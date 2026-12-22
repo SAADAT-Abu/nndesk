@@ -1,5 +1,7 @@
-//! `webrtc-host` 纯 Rust Sans-IO `str0m` 实例配置、RFC 3758 PR-SCTP 通道参数、
-//! 物理网卡 IPv4 + 原生公网 IPv6 候选绑定及同端口快速 STUN `srflx` 收集模块。
+//! `webrtc-host` module for pure Rust Sans-IO `str0m` instance configuration, RFC 3758 PR-SCTP
+//! channel parameters,
+//! physical NIC IPv4 + native public IPv6 candidate binding and fast same-port STUN `srflx`
+//! gathering.
 //!
 //! @author kongweiguang
 
@@ -30,23 +32,26 @@ use crate::{
     udp_socket::{bind_resilient_udp_socket, is_transient_udp_recv_error},
 };
 
-/// 单条 WebRTC SCTP 关联允许缓存的最大待发字节数（4 MiB）。
+/// Maximum pending bytes a single WebRTC SCTP association may buffer (4 MiB).
 pub const WEBRTC_SCTP_MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
-/// `str0m` 内部 ICE/PeerStats 统计事件采样周期（250ms），驱动真实 ICE STUN RTT 与吞吐更新。
+/// Sampling period of `str0m`'s internal ICE/PeerStats statistics events (250ms), driving real ICE
+/// STUN RTT and throughput updates.
 const WEBRTC_PEER_STATS_INTERVAL: Duration = Duration::from_millis(250);
-/// 同端口快速 STUN `srflx` DNS 解析预算（180ms）。
+/// DNS resolution budget of the fast same-port STUN `srflx` (180ms).
 const FAST_SRFLX_DNS_BUDGET: Duration = Duration::from_millis(180);
-/// 同端口快速 STUN `srflx` 首包响应预算（240ms），保证 Answer SDP 在 ~300ms 内极速返回。
+/// First response budget of the fast same-port STUN `srflx` (240ms), so the Answer SDP returns
+/// within ~300ms.
 const FAST_SRFLX_RECV_BUDGET: Duration = Duration::from_millis(240);
 
-/// 已绑定并注册为 `str0m` 本地 ICE `host` 候选的 UDP 套接字描述。
+/// Description of a UDP socket bound and registered as a `str0m` local ICE `host` candidate.
 pub struct BoundIceSocket {
     pub socket: Arc<UdpSocket>,
     pub local_addr: SocketAddr,
     pub is_primary_v4: bool,
 }
 
-/// 使用纯 Rust `str0m-rust-crypto` 加密提供者构造启用了 250ms ICE RTT 统计的 `str0m::Rtc` 实例。
+/// Builds a `str0m::Rtc` instance with 250ms ICE RTT statistics enabled, using the pure Rust
+/// `str0m-rust-crypto` crypto provider.
 pub fn new_str0m_rtc(now: Instant) -> Rtc {
     let crypto = Arc::new(str0m::crypto::from_feature_flags());
     RtcConfig::new()
@@ -56,7 +61,7 @@ pub fn new_str0m_rtc(now: Instant) -> Rtc {
         .build(now)
 }
 
-/// 构造有序可靠 DataChannel 配置（供 `nndesk-ctrl` 与 `nndesk-bulk` 使用）。
+/// Builds the ordered reliable DataChannel config (used by `nndesk-ctrl` and `nndesk-bulk`).
 pub fn ordered_reliable_channel_config(label: &str) -> ChannelConfig {
     ChannelConfig {
         label: label.to_owned(),
@@ -67,8 +72,10 @@ pub fn ordered_reliable_channel_config(label: &str) -> ChannelConfig {
     }
 }
 
-/// 构造 `nndesk-media` 专用的 RFC 3758 PR-SCTP 无序零重传配置（`ordered = false, maxRetransmits = 0`），
-/// 彻底消除无线弱网下 SCTP 丢包重传造成的跨帧队头阻塞（Head-of-Line Blocking）。
+/// Builds the RFC 3758 PR-SCTP unordered zero-retransmission config dedicated to `nndesk-media`
+/// (`ordered = false, maxRetransmits = 0`),
+/// fully removing the cross-frame head-of-line blocking caused by SCTP loss retransmission on weak
+/// wireless networks.
 pub fn media_pr_sctp_channel_config() -> ChannelConfig {
     ChannelConfig {
         label: WEBRTC_DC_MEDIA.to_owned(),
@@ -79,8 +86,9 @@ pub fn media_pr_sctp_channel_config() -> ChannelConfig {
     }
 }
 
-/// 在 Offer 端（如端到端联调测试中的模拟浏览器 `Rtc`）一键挂载三条契约冻结的 NNDesk DataChannel：
-/// 返回 `(ctrl_id, media_id, bulk_id)`。
+/// Attaches the three contract-frozen NNDesk DataChannels in one go on the Offer side (such as the
+/// simulated browser `Rtc` in end-to-end tests):
+/// returns `(ctrl_id, media_id, bulk_id)`.
 pub fn add_standard_offer_channels(
     sdp_api: &mut str0m::change::SdpApi<'_>,
 ) -> (ChannelId, ChannelId, ChannelId) {
@@ -90,11 +98,13 @@ pub fn add_standard_offer_channels(
     (ctrl, media, bulk)
 }
 
-/// 绑定被控端 ICE UDP 候选套接字并注入 `str0m::Rtc`：
-/// 1. 优先按物理网卡在前、虚拟网卡在后的顺序绑定本机私网 IPv4（同局域网 `<2ms` P2P）；
-/// 2. 优先绑定物理网卡的原生公网 IPv6，并保留宿主网桥地址以支持 Hyper-V 等桥接环境。
-/// 3. 绑定 `127.0.0.1:0` 环回套接字（同机浏览器联调）；
-/// 4. 在主物理 IPv4 存活套接字上**原位零重绑**执行快速 STUN 探测并注入 `srflx` 候选。
+/// Binds the host's ICE UDP candidate sockets and injects them into `str0m::Rtc`:
+/// 1. binds local private IPv4 first, physical NICs before virtual ones (same-LAN `<2ms` P2P);
+/// 2. binds the physical NIC's native public IPv6 first, keeping host bridge addresses to support
+///    bridged environments like Hyper-V.
+/// 3. binds a `127.0.0.1:0` loopback socket (same-host browser testing);
+/// 4. runs a fast STUN probe **in place with zero rebinding** on the live primary physical IPv4
+///    socket and injects the `srflx` candidate.
 pub async fn bind_host_ice_sockets(
     rtc: &mut Rtc,
     enable_stun: bool,
@@ -149,7 +159,7 @@ pub async fn bind_host_ice_sockets(
 
     if bound.is_empty() {
         return Err(AppError::Transport(
-            "WebRTC 被控端无法绑定任何本地 UDP ICE 套接字".to_owned(),
+            "The WebRTC host cannot bind any local UDP ICE socket".to_owned(),
         ));
     }
 
@@ -168,7 +178,8 @@ pub async fn bind_host_ice_sockets(
     Ok((bound, srflx_addr))
 }
 
-/// 在已绑定的物理网卡 IPv4 `UdpSocket` 上直接并发探测首包 STUN `srflx` 公网映射（零 `drop` 再 `bind` 竞态）。
+/// Probes the first STUN `srflx` public mapping concurrently directly on the bound physical NIC
+/// IPv4 `UdpSocket` (no `drop` then `bind` race).
 async fn probe_fast_srflx_on_socket(socket: &UdpSocket) -> Option<SocketAddr> {
     let mut dns_set = tokio::task::JoinSet::new();
     for host in DEFAULT_DOMESTIC_STUN_SERVERS {

@@ -74,7 +74,7 @@ pub fn is_non_system_interactive_user_sid(sid: &str) -> bool {
 pub fn build_terminal_pipe_sddl(user_sid: &str) -> Result<String, AppError> {
     if !is_non_system_interactive_user_sid(user_sid) {
         return Err(AppError::PermissionDenied(format!(
-            "拒绝为非交互用户或系统特权账户构造终端命名管道 DACL：{user_sid}"
+            "Refusing to build a terminal named pipe DACL for a non-interactive user or privileged system account: {user_sid}"
         )));
     }
     Ok(format!(
@@ -88,7 +88,7 @@ pub fn build_terminal_pipe_name(session_id: u32, nonce_hex: &str) -> Result<Stri
     let trimmed = nonce_hex.trim();
     if trimmed.len() < 8 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(AppError::InvalidState(
-            "终端命名管道随机一次性令牌必须为 8..=64 位十六进制字符串".to_owned(),
+            "The terminal named pipe random one-time token must be an 8..=64 character hexadecimal string".to_owned(),
         ));
     }
     Ok(format!(r"\\.\pipe\nndesk-term-s{session_id}-{trimmed}"))
@@ -97,8 +97,11 @@ pub fn build_terminal_pipe_name(session_id: u32, nonce_hex: &str) -> Result<Stri
 /// 生成 128-bit 密码学随机十六进制令牌供命名管道防预测命名。
 pub fn generate_pipe_nonce_hex() -> Result<String, AppError> {
     let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw)
-        .map_err(|err| AppError::Internal(format!("生成终端管道安全随机熵失败：{err}")))?;
+    getrandom::fill(&mut raw).map_err(|err| {
+        AppError::Internal(format!(
+            "Failed to generate secure random entropy for the terminal pipe: {err}"
+        ))
+    })?;
     let mut out = String::with_capacity(32);
     for byte in raw {
         use std::fmt::Write as _;
@@ -125,19 +128,29 @@ impl TerminalPipeManifest {
     pub fn write_atomic(&self, config_root: &Path) -> Result<(), AppError> {
         if !is_non_system_interactive_user_sid(&self.user_sid) {
             return Err(AppError::PermissionDenied(
-                "禁止为 SYSTEM 或非交互账户写入终端管道清单".to_owned(),
+                "Writing the terminal pipe manifest for SYSTEM or a non-interactive account is forbidden".to_owned(),
             ));
         }
-        std::fs::create_dir_all(config_root)
-            .map_err(|e| AppError::Storage(format!("创建配置目录失败：{e}")))?;
+        std::fs::create_dir_all(config_root).map_err(|e| {
+            AppError::Storage(format!("Failed to create the config directory: {e}"))
+        })?;
         let final_path = Self::path_for_session(config_root, self.session_id);
         let tmp_path = config_root.join(format!("terminal_pipe_s{}.json.tmp", self.session_id));
-        let encoded = serde_json::to_vec_pretty(self)
-            .map_err(|e| AppError::Storage(format!("序列化终端管道清单失败：{e}")))?;
-        std::fs::write(&tmp_path, encoded)
-            .map_err(|e| AppError::Storage(format!("写入临时终端管道清单失败：{e}")))?;
-        std::fs::rename(&tmp_path, &final_path)
-            .map_err(|e| AppError::Storage(format!("原子替换终端管道清单失败：{e}")))
+        let encoded = serde_json::to_vec_pretty(self).map_err(|e| {
+            AppError::Storage(format!(
+                "Failed to serialize the terminal pipe manifest: {e}"
+            ))
+        })?;
+        std::fs::write(&tmp_path, encoded).map_err(|e| {
+            AppError::Storage(format!(
+                "Failed to write the temporary terminal pipe manifest: {e}"
+            ))
+        })?;
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+            AppError::Storage(format!(
+                "Failed to atomically replace the terminal pipe manifest: {e}"
+            ))
+        })
     }
 
     /// 读取并校验指定会话的活跃终端管道清单。
@@ -205,7 +218,7 @@ impl TerminalHelperSpawner for WindowsTerminalHelperSpawner {
     ) -> Result<Box<dyn ManagedWorkerProcess>, AppError> {
         if !is_non_system_interactive_user_sid(user_sid) {
             return Err(AppError::PermissionDenied(format!(
-                "安全拦截：禁止为非交互账户 {user_sid} 派生 --terminal-helper"
+                "Security block: spawning --terminal-helper for the non-interactive account {user_sid} is forbidden"
             )));
         }
         #[cfg(windows)]
@@ -222,7 +235,8 @@ impl TerminalHelperSpawner for WindowsTerminalHelperSpawner {
         {
             let _ = (&self.exe_path, &self.config_root, session_id, pipe_name);
             Err(AppError::InvalidState(
-                "当前平台非 Windows，不支持 Session 0 --terminal-helper".to_owned(),
+                "This platform is not Windows, so the Session 0 --terminal-helper is not supported"
+                    .to_owned(),
             ))
         }
     }
@@ -245,21 +259,21 @@ pub fn ensure_current_process_non_system_user(
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
         if ok == 0 || raw_token.is_null() {
             return Err(AppError::PermissionDenied(
-                "无法查询当前进程安全令牌 SID，拒绝启动持久化终端".to_owned(),
+                "Cannot query the current process security token SID; refusing to start the persistent terminal".to_owned(),
             ));
         }
         let token_guard = WinHandleGuard(raw_token);
         let sid = extract_token_user_sid(token_guard.0)?;
         if !is_non_system_interactive_user_sid(&sid) {
             return Err(AppError::PermissionDenied(format!(
-                "安全拦截：当前进程运行于系统特权账户（{sid}），严禁启动持久化终端以防 SYSTEM 提权"
+                "Security block: this process runs under a privileged system account ({sid}); starting the persistent terminal is strictly forbidden to prevent SYSTEM elevation"
             )));
         }
         if let Some(exp) = expected_sid
             && !sid.eq_ignore_ascii_case(exp.trim())
         {
             return Err(AppError::PermissionDenied(format!(
-                "安全拦截：当前进程 SID（{sid}）与预期登录用户 SID（{exp}）不一致"
+                "Security block: the current process SID ({sid}) does not match the expected signed-in user SID ({exp})"
             )));
         }
         Ok(sid)

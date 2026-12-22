@@ -1,4 +1,4 @@
-//! 传输层路径地址归一化与本机控制端 IP 匹配回归测试。
+//! Regression tests of transport layer path address normalization and local controller IP matching.
 //!
 //! @author kongweiguang
 
@@ -46,7 +46,8 @@ fn select_local_display_ip_matches_active_transport_path_scope() {
         None
     );
 
-    // 仅有局域网地址时，中继/WAN 仍可优雅回退展示本机私网 IP，不留空也不回退 0.0.0.0
+    // With only LAN addresses, relay/WAN can still gracefully fall back to showing the local
+    // private IP, neither empty nor falling back to 0.0.0.0
     let lan_only = vec!["127.0.0.1:1000".to_owned(), "10.0.0.5:2000".to_owned()];
     assert_eq!(
         select_local_display_ip(TransportPathKind::Relay, &lan_only).as_deref(),

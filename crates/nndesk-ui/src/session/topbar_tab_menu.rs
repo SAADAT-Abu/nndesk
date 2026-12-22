@@ -31,7 +31,7 @@ pub(super) fn render_tab_context_menu(
                     "tab-ctx-merge",
                     theme,
                     IconName::Columns2,
-                    "合并回主窗口",
+                    "Merge back into main window",
                     None,
                     false,
                     false,
@@ -49,7 +49,7 @@ pub(super) fn render_tab_context_menu(
                     "tab-ctx-detach",
                     theme,
                     IconName::SquareArrowOutUpRight,
-                    "拆分为独立副屏窗口",
+                    "Split into a separate secondary display window",
                     None,
                     false,
                     false,
@@ -68,7 +68,7 @@ pub(super) fn render_tab_context_menu(
                 "tab-ctx-single-hint",
                 theme,
                 IconName::Info,
-                "新建虚拟屏后可多屏分窗",
+                "Create a virtual display to split screens into windows",
                 None,
                 false,
                 false,
@@ -79,7 +79,7 @@ pub(super) fn render_tab_context_menu(
                 view.dismiss_menus_restoring_capture(window, cx);
                 view.show_banner_with_tone(
                     BannerTone::Info,
-                    "当前仅 1 块屏幕，点击右侧 [+] 新建扩展虚拟屏后即可拆分为独立副屏窗口",
+                    "Only 1 display now. Click [+] on the right to create an extended virtual display, then split it into a separate secondary display window",
                     cx,
                 );
             })),
@@ -93,9 +93,9 @@ pub(super) fn render_tab_context_menu(
                 theme,
                 IconName::Trash,
                 if is_super_screen {
-                    "退出独占虚拟屏"
+                    "Exit dedicated virtual display"
                 } else {
-                    "销毁此虚拟屏"
+                    "Remove this virtual display"
                 },
                 None,
                 false,

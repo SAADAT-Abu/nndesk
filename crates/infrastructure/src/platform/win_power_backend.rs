@@ -86,7 +86,7 @@ pub fn apply_host_mute_endpoints(
     if unique.is_empty() {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "未找到可用的默认音频输出端点".to_owned(),
+            reason: "No usable default audio output endpoint was found".to_owned(),
         });
     }
     let mut applied: Vec<(String, bool)> = Vec::with_capacity(unique.len());
@@ -107,11 +107,13 @@ pub fn apply_host_mute_endpoints(
                     }
                 }
                 let reason = if rollback_errors.is_empty() {
-                    format!("设置端点 {endpoint_id} 静音失败：{write_err}（已回滚此前已写入端点）")
+                    format!(
+                        "Failed to mute endpoint {endpoint_id}: {write_err} (endpoints written earlier were rolled back)"
+                    )
                 } else {
                     format!(
-                        "设置端点 {endpoint_id} 静音失败：{write_err}；回滚部分端点亦失败：{}",
-                        rollback_errors.join("；")
+                        "Failed to mute endpoint {endpoint_id}: {write_err}; rolling back some endpoints also failed: {}",
+                        rollback_errors.join("; ")
                     )
                 };
                 return Err(InfraError::SystemControl {
@@ -206,7 +208,9 @@ pub trait SystemControlBackend: Send + Sync {
     fn set_host_audio_muted(&self, _muted: bool) -> Result<bool, InfraError> {
         Err(InfraError::Unsupported {
             feature: "host_audio_mute",
-            reason: "当前系统控制后端未实现宿主机扬声器静音控制".to_owned(),
+            reason:
+                "The current system control backend does not implement host speaker mute control"
+                    .to_owned(),
         })
     }
 
@@ -238,7 +242,7 @@ pub trait SystemControlBackend: Send + Sync {
             HostAudioMuteBaseline::Bool(_) => self.set_host_audio_muted(muted),
             HostAudioMuteBaseline::Endpoints(_) => Err(InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: "当前系统控制后端不支持按端点标识再次切换宿主机音频静音".to_owned(),
+                reason: "The current system control backend does not support toggling host audio mute again by endpoint identifier".to_owned(),
             }),
         }
     }
@@ -254,7 +258,7 @@ pub trait SystemControlBackend: Send + Sync {
             }
             HostAudioMuteBaseline::Endpoints(_) => Err(InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: "当前系统控制后端不支持按端点恢复宿主机音频基线".to_owned(),
+                reason: "The current system control backend does not support restoring the host audio baseline by endpoint".to_owned(),
             }),
         }
     }
@@ -464,6 +468,6 @@ fn ticket_generation_error(err: nndesk_application::AppError) -> InfraError {
 fn unsupported_platform_error(action: &'static str) -> InfraError {
     InfraError::SystemControl {
         action,
-        reason: "当前非 Windows 平台暂不支持该远端电源/安全系统控制操作".to_owned(),
+        reason: "This remote power/security system control operation is not supported on non-Windows platforms yet".to_owned(),
     }
 }

@@ -227,7 +227,10 @@ impl AppCatalog {
         if !self.supports(FEAT_STANDALONE_APP_CATALOG).await
             || !self.supports(FEAT_STANDALONE_APP).await
         {
-            return Err("远端版本不支持单应用目录，请升级".to_owned());
+            return Err(
+                "The remote version does not support the single app directory. Please upgrade"
+                    .to_owned(),
+            );
         }
         let request_id = self.standalone_sequence.fetch_add(1, Ordering::Relaxed);
         let mut responses = self.standalone.subscribe();
@@ -243,7 +246,7 @@ impl AppCatalog {
                 responses
                     .changed()
                     .await
-                    .map_err(|_| "单应用目录通道已关闭".to_owned())?;
+                    .map_err(|_| "Single app directory channel closed".to_owned())?;
                 if let Some((id, result)) = responses.borrow_and_update().as_ref()
                     && *id == request_id
                 {
@@ -252,7 +255,7 @@ impl AppCatalog {
             }
         })
         .await
-        .map_err(|_| "等待远端单应用目录超时".to_owned())?
+        .map_err(|_| "Timed out waiting for the remote single app directory".to_owned())?
     }
 
     /// GUI 只读快照，不跨线程等待网络。
@@ -263,7 +266,7 @@ impl AppCatalog {
     /// 只向本连接已有订阅者投递，禁止迟到响应被后续批次复用。
     pub fn publish_icons(&self, icons: Vec<AppIconPayload>) {
         if self.icons.send(icons).is_err() {
-            tracing::debug!("忽略无等待者的图标响应");
+            tracing::debug!("Ignoring an icon response with no waiter");
         }
     }
 
@@ -302,7 +305,7 @@ impl AppCatalog {
                     response
                         .changed()
                         .await
-                        .map_err(|_| "图标通道已关闭".to_owned())?;
+                        .map_err(|_| "Icon channel closed".to_owned())?;
                     let icons = response.borrow_and_update();
                     if !icons.is_empty() && !icons.iter().any(|icon| batch.contains(&icon.path)) {
                         continue;
@@ -317,7 +320,7 @@ impl AppCatalog {
                 }
             })
             .await
-            .map_err(|_| "等待远端应用图标超时".to_owned())??;
+            .map_err(|_| "Timed out waiting for the remote app icon".to_owned())??;
         }
         Ok(result)
     }
@@ -355,7 +358,7 @@ impl AppCatalog {
                 responses
                     .changed()
                     .await
-                    .map_err(|_| AppError::Cancelled("应用目录连接已关闭".into()))
+                    .map_err(|_| AppError::Cancelled("App directory connection closed".into()))
             })
             .await;
             match result {
@@ -363,14 +366,18 @@ impl AppCatalog {
                 Err(_) | Ok(Err(AppError::Timeout(_))) => continue,
                 Ok(Err(AppError::InvalidState(err) | AppError::Transport(err)))
                     if v2
-                        && (err.contains("不支持")
-                            || err.to_lowercase().contains("unsupported")) =>
+                        && (err.contains("不支持") || {
+                            let lower = err.to_lowercase();
+                            lower.contains("unsupported") || lower.contains("not supported")
+                        }) =>
                 {
                     continue;
                 }
-                Ok(Err(err)) => return Err(format!("请求远端应用目录失败：{err}")),
+                Ok(Err(err)) => {
+                    return Err(format!("Failed to request the remote app directory: {err}"));
+                }
             }
         }
-        Err("等待远端应用目录超时，请重试或手动输入应用路径".into())
+        Err("Timed out waiting for the remote app directory. Please retry or enter the app path manually".into())
     }
 }

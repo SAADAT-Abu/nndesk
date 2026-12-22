@@ -1,4 +1,5 @@
-//! Windows RemoteApp 窗口编码回退、帧头与实际载荷一致性及有界重试回归测试。
+//! Regression tests for Windows RemoteApp window encode fallback, consistency of the frame header
+//! with the actual payload, and bounded retries.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -130,7 +131,8 @@ fn window_spec(override_ctor: Option<EncoderSelectionOverride>) -> WindowMediaSp
     }
 }
 
-/// HEVC/硬件初始化失败时窗口编码器回退到 H.264 软件编码，且所有 H.264 候选都保留对端档次要求。
+/// When HEVC/hardware initialization fails the window encoder falls back to H.264 software
+/// encoding, and every H.264 candidate keeps the peer's profile requirement.
 #[test]
 fn standalone_hevc_failure_uses_h264_without_capture_error() {
     let attempts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -172,7 +174,8 @@ fn standalone_hevc_failure_uses_h264_without_capture_error() {
     assert_eq!(attempts.last().map(String::as_str), Some("H264/SW"));
 }
 
-/// 帧头 codec 必须取实际生效编码器，H.264 载荷绝不携带 HDR10/4:4:4 标志，HEVC 标志受有效格式约束。
+/// The frame header codec must come from the encoder actually in effect, H.264 payloads never carry
+/// HDR10/4:4:4 flags, and HEVC flags are bound by the effective format.
 #[test]
 fn standalone_fallback_header_matches_actual_payload() {
     let h264 = EffectiveVideoFormat {
@@ -221,7 +224,8 @@ fn standalone_fallback_header_matches_actual_payload() {
     assert!(hdr_header.frame_flags().unwrap().is_hdr10());
 }
 
-/// M6 回归：单应用 GPU 路径在原生 NVENC 准入拒绝时零构造并独立回退 MF，原生构造失败也不阻断 MF。
+/// M6 regression: the single-app GPU path does zero constructions and falls back independently to
+/// MF when native NVENC admission is refused, and a native construction failure does not block MF.
 #[test]
 fn single_app_gpu_path_respects_native_nvenc_admission_and_falls_back_to_mf() {
     clear_admitted_native_nvenc_codecs();
@@ -267,7 +271,7 @@ fn single_app_gpu_path_respects_native_nvenc_admission_and_falls_back_to_mf() {
         "原生未准入后必须独立继续尝试 MF 硬件编码器"
     );
 
-    // 准入放行但原生构造失败时仍必须回退 MF。
+    // When admission allows it but native construction fails, it must still fall back to MF.
     let fallback_after_native_failure = try_build_window_gpu_backend(
         VideoCodecKind::Hevc,
         |_| true,
@@ -281,7 +285,8 @@ fn single_app_gpu_path_respects_native_nvenc_admission_and_falls_back_to_mf() {
     clear_admitted_native_nvenc_codecs();
 }
 
-/// 窗口媒体失败后的自动重试严格有界，且非 Failed 状态（取消/关闭/最小化）不触发重试。
+/// Automatic retries after a window media failure are strictly bounded, and non-Failed states
+/// (cancel/close/minimize) do not trigger retries.
 #[test]
 fn standalone_terminal_failure_has_bounded_retries() {
     assert!(window_media_retry_allowed(&WindowMediaStatus::Failed, 0));
@@ -301,7 +306,8 @@ fn standalone_terminal_failure_has_bounded_retries() {
     ));
 }
 
-/// 构造窗口阶段不触碰窗口采集；仅验证选择器覆盖注入时配置/档次提示类型对齐。
+/// The window construction phase does not touch window capture; it only verifies the config/profile
+/// hint types line up when the selector override is injected.
 #[test]
 fn standalone_window_uses_peer_h264_profile_hint_and_slot() {
     let seen_hint = Arc::new(std::sync::Mutex::new(None));

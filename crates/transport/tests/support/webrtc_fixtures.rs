@@ -1,4 +1,4 @@
-//! WebRTC 环回协商共用的帧与信令夹具。
+//! Frame and signalling fixtures shared by WebRTC loopback negotiation.
 //!
 //! @author kongweiguang
 
@@ -8,7 +8,7 @@ use nndesk_protocol::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// 用确定的时间戳和屏幕编号区分各屏的关键帧参考链。
+/// Uses fixed timestamps and display numbers to tell each display's keyframe reference chain apart.
 pub(super) fn make_video_header(
     display_id: u16,
     seq: u64,
@@ -30,7 +30,8 @@ pub(super) fn make_video_header(
     )
 }
 
-/// 按精确信令而非睡眠同步测试时序，区分恢复中继与终止协商。
+/// Synchronizes test timing by exact signalling rather than sleeping, distinguishing a relay resume
+/// from a terminated negotiation.
 pub(super) async fn expect_fallback(signals: &mut mpsc::Receiver<ControlMessage>, expected: &str) {
     let signal = tokio::time::timeout(Duration::from_secs(4), signals.recv())
         .await

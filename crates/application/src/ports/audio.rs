@@ -1,4 +1,6 @@
-//! 音频系统端点路由与崩溃自愈端口 Trait：枚举输入/输出设备，安全切换虚拟麦克风为系统默认录音端点并幂等还原。
+//! Audio system endpoint routing and crash self-healing port trait: enumerates input/output
+//! devices, safely switches a virtual microphone to the system default recording endpoint and
+//! restores idempotently.
 //!
 //! @author kongweiguang
 
@@ -6,27 +8,35 @@ use nndesk_domain::AudioDeviceBrief;
 
 use crate::error::AppError;
 
-/// 被控端与主控端共享的系统音频端点管理及默认录音设备路由端口（如 Windows `IPolicyConfig`）。
+/// System audio endpoint management and default recording device routing port shared by host and
+/// viewer (e.g. Windows `IPolicyConfig`).
 pub trait AudioEndpointPort: Send + Sync {
-    /// 枚举当前系统可用的全部播放（输出）音频端点。
+    /// Enumerates every playback (output) audio endpoint currently available on the system.
     fn list_output_devices(&self) -> Result<Vec<AudioDeviceBrief>, AppError>;
 
-    /// 枚举当前系统可用的全部麦克风/虚拟声卡（输入）音频端点。
+    /// Enumerates every microphone/virtual sound card (input) audio endpoint currently available on
+    /// the system.
     fn list_input_devices(&self) -> Result<Vec<AudioDeviceBrief>, AppError>;
 
-    /// 将指定（或自动探测到的虚拟声卡如 VB-Cable / Steam Streaming Mic）录音端点临时设为系统默认录音设备。
+    /// Temporarily sets the given recording endpoint (or an auto-detected virtual sound card such
+    /// as VB-Cable / Steam Streaming Mic) as the system default recording device.
     ///
-    /// 设计约束：实现层在修改系统默认端点前，必须先将用户原本的物理默认麦克风 Endpoint ID 原子落盘至
-    /// `audio_endpoint_state.json`，确保进程崩溃或断电重启后仍能无损还原物理麦。
+    /// Design constraint: before changing the system default endpoint, the implementation must
+    /// atomically persist the user's original physical default microphone Endpoint ID to
+    /// `audio_endpoint_state.json`, so the physical mic can still be restored losslessly after a
+    /// process crash or power loss.
     fn activate_virtual_mic_as_default(
         &self,
         preferred_device_id: Option<&str>,
     ) -> Result<Option<AudioDeviceBrief>, AppError>;
 
-    /// 关闭麦克风透传或远控会话断开时，恢复切换前持久化的用户原物理默认麦克风；无挂起备份时幂等返回 `Ok(false)`。
+    /// When mic passthrough is turned off or the remote session disconnects, restores the user's
+    /// original physical default microphone persisted before the switch; returns `Ok(false)`
+    /// idempotently with no pending backup.
     fn restore_original_default_mic(&self) -> Result<bool, AppError>;
 
-    /// 进程冷启动时扫描残留的 `audio_endpoint_state.json` 并执行自愈还原，防止异常退出导致用户物理麦克风失声。
+    /// On process cold start, scans for a leftover `audio_endpoint_state.json` and self-heals the
+    /// restore, so an abnormal exit cannot leave the user's physical microphone silent.
     fn recover_stale_endpoint_on_startup(&self) -> Result<bool, AppError> {
         self.restore_original_default_mic()
     }

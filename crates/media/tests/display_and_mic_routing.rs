@@ -1,4 +1,5 @@
-//! 显示器虚拟屏识别、DPI 缩放归一化、虚拟麦克风路由匹配与麦克风 PCM 分帧不变量回归测试。
+//! Regression tests for virtual display recognition, DPI scale normalization, virtual microphone
+//! routing matching and microphone PCM framing invariants.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -11,7 +12,8 @@ use nndesk_media::{
 };
 use nndesk_protocol::{DatagramPacket, MAX_DATAGRAM_BYTES};
 
-/// 验证常见虚拟显示器驱动名称（含大小写变体）可被准确识别，物理 GPU 与物理显示器不会被误报。
+/// Verifies common virtual display driver names (including case variants) are recognized
+/// accurately, while physical GPUs and physical displays are not misreported.
 #[test]
 fn virtual_display_device_string_classifies_virtual_and_physical_adapters() {
     let virtual_cases = [
@@ -55,15 +57,16 @@ fn virtual_display_device_string_classifies_virtual_and_physical_adapters() {
     }
 }
 
-/// 验证显示器缩放百分比钳位（`100..=300`）、标准档位 ±3% 吸附及物理/逻辑宽度比值计算。
+/// Verifies display scale percentage clamping (`100..=300`), +/-3% snapping to standard tiers and
+/// the physical/logical width ratio computation.
 #[test]
 fn display_scale_percent_clamps_and_snaps_to_standard_windows_steps() {
-    // 边界钳位
+    // Boundary clamping
     assert_eq!(normalize_display_scale_percent(0), 100);
     assert_eq!(normalize_display_scale_percent(75), 100);
     assert_eq!(normalize_display_scale_percent(450), 300);
 
-    // 标准档位精确命中与 ±3% 误差吸附
+    // Exact hits on standard tiers and +/-3% error snapping
     for &(raw, expected) in &[
         (100, 100),
         (103, 100),
@@ -89,11 +92,11 @@ fn display_scale_percent_clamps_and_snaps_to_standard_windows_steps() {
         );
     }
 
-    // 超出 ±3% 容差的自定义缩放值保持原样
+    // Custom scale values beyond the +/-3% tolerance stay unchanged
     assert_eq!(normalize_display_scale_percent(110), 110);
     assert_eq!(normalize_display_scale_percent(135), 135);
 
-    // 物理像素宽 / 逻辑宽推算常见 HiDPI 缩放档位
+    // Deriving common HiDPI scale tiers from physical pixel width / logical width
     assert_eq!(compute_display_scale_percent(3840, 1920), 200);
     assert_eq!(compute_display_scale_percent(3840, 2560), 150);
     assert_eq!(compute_display_scale_percent(2560, 2048), 125);
@@ -102,7 +105,8 @@ fn display_scale_percent_clamps_and_snaps_to_standard_windows_steps() {
     assert_eq!(compute_display_scale_percent(1920, 0), 100);
 }
 
-/// 验证虚拟麦克风/虚拟声卡渲染端点名称白名单匹配逻辑，严格排除宿主机物理扬声器与耳机。
+/// Verifies the allowlist matching logic for virtual microphone/virtual sound card render endpoint
+/// names, strictly excluding the host's physical speakers and headphones.
 #[test]
 fn virtual_mic_render_endpoint_name_matches_virtual_cables_only() {
     let virtual_endpoints = [
@@ -140,8 +144,10 @@ fn virtual_mic_render_endpoint_name_matches_virtual_cables_only() {
     }
 }
 
-/// 验证 5ms @ 48kHz 立体声 PCM16 麦克风音频帧在封装 `DatagramPacket::MicAudio`（17 字节帧头）后
-/// 严格满足单条 QUIC Datagram MTU 预算（960 + 17 = 977 <= 1200），且单声道 44.1kHz 重采样后编解码无损往返。
+/// Verifies that a 5ms @ 48kHz stereo PCM16 microphone audio frame wrapped in
+/// `DatagramPacket::MicAudio` (17-byte frame header)
+/// strictly fits the single QUIC Datagram MTU budget (960 + 17 = 977 <= 1200), and that mono
+/// 44.1kHz round trips losslessly through the codec after resampling.
 #[test]
 fn microphone_pcm_chunk_fits_single_mic_audio_datagram_with_header() {
     let expected_samples = samples_per_frame(
@@ -151,7 +157,8 @@ fn microphone_pcm_chunk_fits_single_mic_audio_datagram_with_header() {
     );
     assert_eq!(expected_samples, 240 * 2);
 
-    // 模拟单声道 44.1kHz 麦克风输入（约 10ms = 441 采样点）经线性重采样转换为 48kHz 双声道。
+    // Simulates mono 44.1kHz microphone input (about 10ms = 441 samples) converted to 48kHz stereo
+    // by linear resampling.
     let mono_44k: Vec<f32> = (0..441).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
     let mut resampled = Vec::new();
     resample_and_remix_f32(
@@ -203,7 +210,8 @@ fn microphone_pcm_chunk_fits_single_mic_audio_datagram_with_header() {
     assert_eq!(decoded, packet);
 }
 
-/// 验证按设备名打开播放器在名称为空或不存在时显式报错，绝不静默回退至默认物理扬声器。
+/// Verifies opening a player by device name fails explicitly when the name is empty or does not
+/// exist, never silently falling back to the default physical speaker.
 #[test]
 fn named_audio_player_rejects_empty_and_nonexistent_device_without_speaker_fallback() {
     assert!(
@@ -217,7 +225,8 @@ fn named_audio_player_rejects_empty_and_nonexistent_device_without_speaker_fallb
     );
 }
 
-/// Windows 真机冒烟检查：DXGI 显示枚举返回的每个活跃显示器均携带合法缩放百分比与非空设备名。
+/// Windows real device smoke check: every active display returned by DXGI display enumeration
+/// carries a legal scale percentage and a non-empty device name.
 #[cfg(windows)]
 #[test]
 fn windows_dxgi_display_enumeration_reports_valid_scale_percent() {

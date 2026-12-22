@@ -39,8 +39,9 @@ pub struct WindowsServiceConfig {
 impl WindowsServiceConfig {
     /// 构造指向当前可执行文件并带有 `--run-service` 参数的标准服务安装配置。
     pub fn for_current_exe(service_name: impl Into<String>) -> Result<Self, InfraError> {
-        let binary_path = std::env::current_exe()
-            .map_err(|err| InfraError::storage_io("获取当前宿主可执行文件路径", err))?;
+        let binary_path = std::env::current_exe().map_err(|err| {
+            InfraError::storage_io("Getting the current host executable path", err)
+        })?;
         Ok(Self {
             service_name: service_name.into(),
             display_name: NNDESK_SERVICE_DISPLAY_NAME.to_owned(),
@@ -55,12 +56,15 @@ impl WindowsServiceConfig {
 
         validate_service_name(&self.service_name)?;
         let exe = self.binary_path.to_str().ok_or_else(|| {
-            InfraError::invalid_input("binary_path", "可执行文件路径包含非 UTF-8 字符")
+            InfraError::invalid_input(
+                "binary_path",
+                "The executable path contains non-UTF-8 characters",
+            )
         })?;
         if exe.trim().is_empty() {
             return Err(InfraError::invalid_input(
                 "binary_path",
-                "可执行文件路径不能为空",
+                "The executable path cannot be empty",
             ));
         }
         let mut cmd = format!(
@@ -70,12 +74,15 @@ impl WindowsServiceConfig {
         );
         if let Some(root) = &self.config_root {
             let root_str = root.to_str().ok_or_else(|| {
-                InfraError::invalid_input("config_root", "配置目录路径包含非 UTF-8 字符")
+                InfraError::invalid_input(
+                    "config_root",
+                    "The config directory path contains non-UTF-8 characters",
+                )
             })?;
             if root_str.trim().is_empty() {
                 return Err(InfraError::invalid_input(
                     "config_root",
-                    "配置目录路径不能为空",
+                    "The config directory path cannot be empty",
                 ));
             }
             cmd.push_str(" --config-root ");
@@ -98,7 +105,7 @@ pub fn validate_service_name(name: &str) -> Result<(), InfraError> {
     if trimmed.is_empty() || trimmed != name || trimmed.len() > 128 {
         return Err(InfraError::invalid_input(
             "service_name",
-            "Windows 服务名长度必须在 1 到 128 字节之间且不含首尾空白",
+            "The Windows service name must be 1 to 128 bytes long with no leading or trailing whitespace",
         ));
     }
     if !trimmed
@@ -107,7 +114,7 @@ pub fn validate_service_name(name: &str) -> Result<(), InfraError> {
     {
         return Err(InfraError::invalid_input(
             "service_name",
-            "Windows 服务名仅允许 ASCII 字母、数字、'-' 与 '_'",
+            "The Windows service name only allows ASCII letters, digits, '-' and '_'",
         ));
     }
     Ok(())
@@ -131,7 +138,7 @@ pub fn install_windows_service(config: &WindowsServiceConfig) -> Result<(), Infr
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CREATE_SERVICE) }
         .map_err(|err| InfraError::InvalidInput {
             field: "scm",
-            reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
+            reason: format!("Failed to open the Windows Service Control Manager (run with administrator rights): {err}"),
         })?;
     let _scm_guard = ScHandleGuard(scm);
 
@@ -155,7 +162,10 @@ pub fn install_windows_service(config: &WindowsServiceConfig) -> Result<(), Infr
     }
     .map_err(|err| InfraError::InvalidInput {
         field: "service",
-        reason: format!("注册 Windows 服务 {} 失败：{err}", config.service_name),
+        reason: format!(
+            "Failed to register Windows service {}: {err}",
+            config.service_name
+        ),
     })?;
     let _svc_guard = ScHandleGuard(service);
     Ok(())
@@ -186,7 +196,7 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .map_err(|err| InfraError::InvalidInput {
             field: "scm",
-            reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
+            reason: format!("Failed to open the Windows Service Control Manager (run with administrator rights): {err}"),
         })?;
     let _scm_guard = ScHandleGuard(scm);
 
@@ -208,7 +218,7 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
             }
             return Err(InfraError::InvalidInput {
                 field: "service",
-                reason: format!("打开 Windows 服务 {service_name} 失败：{err}"),
+                reason: format!("Failed to open Windows service {service_name}: {err}"),
             });
         }
     };
@@ -221,14 +231,16 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
     if !ops::wait_service_stopped_bounded(service) {
         return Err(InfraError::InvalidInput {
             field: "service",
-            reason: "等待 Windows 服务停止超时，请稍后重试卸载".to_owned(),
+            reason:
+                "Timed out waiting for the Windows service to stop. Try uninstalling again later"
+                    .to_owned(),
         });
     }
 
     // SAFETY: 句柄持有 `DELETE` 权限且受守卫管理。
     unsafe { DeleteService(service) }.map_err(|err| InfraError::InvalidInput {
         field: "service",
-        reason: format!("删除 Windows 服务 {service_name} 失败：{err}"),
+        reason: format!("Failed to delete Windows service {service_name}: {err}"),
     })?;
     Ok(())
 }
@@ -248,12 +260,12 @@ pub fn run_windows_service_dispatcher(
             .lock()
             .map_err(|_| InfraError::InvalidInput {
                 field: "service_dispatch",
-                reason: "Windows 服务分发状态锁已中毒".to_owned(),
+                reason: "The Windows service dispatcher state lock is poisoned".to_owned(),
             })?;
         if slot.is_some() {
             return Err(InfraError::invalid_input(
                 "service_dispatch",
-                "当前进程已存在活动中的 Windows 服务分发器",
+                "This process already has an active Windows service dispatcher",
             ));
         }
         *slot = Some(ActiveServiceState {
@@ -287,7 +299,7 @@ pub fn run_windows_service_dispatcher(
         return Err(InfraError::InvalidInput {
             field: "scm_dispatcher",
             reason: format!(
-                "启动 Windows SCM 分发器失败（`--run-service` 须由 Windows 服务管理器拉起，前台调试请改用 `--run-console`）：{err}"
+                "Failed to start the Windows SCM dispatcher (`--run-service` must be launched by the Windows Service Control Manager; for foreground debugging use `--run-console`): {err}"
             ),
         });
     }
@@ -303,7 +315,7 @@ pub fn install_windows_service(config: &WindowsServiceConfig) -> Result<(), Infr
     let _ = config.build_service_command_line()?;
     Err(InfraError::invalid_input(
         "platform",
-        "当前平台非 Windows，不支持 SCM 服务安装（Linux 请使用 systemd + `--run-console`）",
+        "This is not Windows, so SCM service installation is not supported (on Linux use systemd + `--run-console`)",
     ))
 }
 
@@ -313,7 +325,7 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
     validate_service_name(service_name)?;
     Err(InfraError::invalid_input(
         "platform",
-        "当前平台非 Windows，不支持 SCM 服务卸载",
+        "This is not Windows, so SCM service uninstallation is not supported",
     ))
 }
 
@@ -326,7 +338,7 @@ pub fn run_windows_service_dispatcher(
     validate_service_name(service_name)?;
     Err(InfraError::invalid_input(
         "platform",
-        "当前平台非 Windows，请使用 `--run-console` 模式运行守护进程",
+        "This is not Windows; use `--run-console` mode to run the daemon",
     ))
 }
 

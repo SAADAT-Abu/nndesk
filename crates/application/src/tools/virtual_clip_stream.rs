@@ -1,10 +1,14 @@
-//! 双向虚拟文件剪贴板 `8 MiB` 滑动窗口流式发送器（`tokio::select!` 0ms 响应取消并释放本地文件句柄）。
+//! Two-way virtual file clipboard `8 MiB` sliding window streaming sender (`tokio::select!`
+//! responds to cancellation within 0ms and releases the local file handle).
 //!
-//! 根因设计：
-//! - 将对端反向 `stream.recv_frame()` 固定（pin）在分块循环外，在每一次磁盘读取与 `stream.send_frame(Chunk)`
-//!   阻塞等待流控窗口期间，通过 `tokio::select! { biased; ... }` 并发监听 `FileTransferFrame::Cancel`、
-//!   流关闭/重置与本地取消通道；
-//! - 一旦触发取消，**0ms 执行 `drop(file)` 释放操作系统文件句柄**，绝不在满载套接字缓冲上滞留文件锁。
+//! Root-cause design:
+//! - the peer's reverse `stream.recv_frame()` is pinned outside the chunk loop, and during every
+//!   disk read and every `stream.send_frame(Chunk)`
+//!   blocked on the flow control window, `tokio::select! { biased; ... }` concurrently watches
+//!   `FileTransferFrame::Cancel`,
+//!   stream close/reset and the local cancel channel;
+//! - once cancellation fires, **`drop(file)` runs within 0ms to release the OS file handle**, never
+//!   holding a file lock on a full socket buffer.
 //!
 //! @author kongweiguang
 
@@ -27,7 +31,7 @@ use crate::{
     tools::virtual_clip_tree::{VIRTUAL_STREAM_CHUNK_BYTES, VIRTUAL_STREAM_WINDOW_BYTES},
 };
 
-/// 单个 `StreamRangeRequest` 窗口发送请求的参数集合。
+/// Parameter set for sending a single `StreamRangeRequest` window.
 pub struct StreamRangeServeParams<'a> {
     pub transfer_id: TransferId,
     pub authorized_local_path: &'a Path,
@@ -36,8 +40,10 @@ pub struct StreamRangeServeParams<'a> {
     pub max_bytes: u64,
 }
 
-/// 响应对端 `FileTransferFrame::StreamRangeRequest`：按 `8 MiB` 窗口上限流式读取并写出分块，
-/// 全程用 `tokio::select!` 并发监听对端 `Cancel` / 流重置，收到取消时 0ms 关闭本地文件句柄。
+/// Answers the peer's `FileTransferFrame::StreamRangeRequest`: streams reads and writes chunks up
+/// to the `8 MiB` window cap,
+/// using `tokio::select!` throughout to watch for peer `Cancel` / stream reset, closing the local
+/// file handle within 0ms on cancellation.
 pub async fn serve_virtual_stream_range(
     stream: &dyn BulkStream,
     params: StreamRangeServeParams<'_>,
@@ -54,13 +60,18 @@ pub async fn serve_virtual_stream_range(
     let meta = match tokio::fs::symlink_metadata(authorized_local_path).await {
         Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
         Ok(_) => {
-            send_reject(stream, transfer_id, "目标路径不是普通文件或为符号链接").await;
+            send_reject(
+                stream,
+                transfer_id,
+                "The target path is not a regular file or is a symlink",
+            )
+            .await;
             return Err(AppError::PermissionDenied(
-                "拒绝流式发送非普通文件或符号链接".to_owned(),
+                "Refusing to stream a non-regular file or symlink".to_owned(),
             ));
         }
         Err(err) => {
-            let reason = format!("无法读取待发送虚拟文件：{err}");
+            let reason = format!("Cannot read the virtual file to send: {err}");
             send_reject(stream, transfer_id, &reason).await;
             return Err(AppError::NotFound(reason));
         }
@@ -68,7 +79,9 @@ pub async fn serve_virtual_stream_range(
 
     let total_file_bytes = meta.len();
     if offset > total_file_bytes {
-        let reason = format!("流式请求偏移越界：offset={offset}, total={total_file_bytes}");
+        let reason = format!(
+            "Streaming request offset out of range: offset={offset}, total={total_file_bytes}"
+        );
         send_reject(stream, transfer_id, &reason).await;
         return Err(AppError::Transport(reason));
     }
@@ -84,7 +97,7 @@ pub async fn serve_virtual_stream_range(
     let mut file = match File::open(authorized_local_path).await {
         Ok(f) => f,
         Err(err) => {
-            let reason = format!("打开虚拟剪贴板源文件失败：{err}");
+            let reason = format!("Failed to open the virtual clipboard source file: {err}");
             send_reject(stream, transfer_id, &reason).await;
             return Err(AppError::Storage(reason));
         }
@@ -94,7 +107,7 @@ pub async fn serve_virtual_stream_range(
         && let Err(err) = file.seek(SeekFrom::Start(offset)).await
     {
         drop(file);
-        let reason = format!("定位虚拟剪贴板源文件偏移失败：{err}");
+        let reason = format!("Failed to seek in the virtual clipboard source file: {err}");
         send_reject(stream, transfer_id, &reason).await;
         return Err(AppError::Storage(reason));
     }
@@ -127,7 +140,7 @@ pub async fn serve_virtual_stream_range(
             biased;
             _ = wait_optional_watch(&mut local_cancel) => {
                 drop(file);
-                return Err(AppError::Cancelled("本地会话中止了虚拟文件窗口发送".to_owned()));
+                return Err(AppError::Cancelled("The local session aborted sending the virtual file window".to_owned()));
             }
             peer_msg = &mut peer_watch => {
                 drop(file);
@@ -137,7 +150,7 @@ pub async fn serve_virtual_stream_range(
                 Ok(n) => n,
                 Err(err) => {
                     drop(file);
-                    let reason = format!("流式读取本地虚拟文件失败：{err}");
+                    let reason = format!("Failed to stream the local virtual file: {err}");
                     send_reject(stream, transfer_id, &reason).await;
                     return Err(AppError::Storage(reason));
                 }
@@ -146,7 +159,7 @@ pub async fn serve_virtual_stream_range(
 
         if read_len == 0 {
             drop(file);
-            let reason = "本地虚拟文件在流式读取中途被截断".to_owned();
+            let reason = "The local virtual file was truncated midway through streaming".to_owned();
             send_reject(stream, transfer_id, &reason).await;
             return Err(AppError::Storage(reason));
         }
@@ -162,7 +175,7 @@ pub async fn serve_virtual_stream_range(
             biased;
             _ = wait_optional_watch(&mut local_cancel) => {
                 drop(file);
-                return Err(AppError::Cancelled("本地会话在写出分块时取消了虚拟文件发送".to_owned()));
+                return Err(AppError::Cancelled("The local session cancelled the virtual file send while writing chunks".to_owned()));
             }
             peer_msg = &mut peer_watch => {
                 drop(file);
@@ -179,7 +192,8 @@ pub async fn serve_virtual_stream_range(
         sent_in_window = sent_in_window.saturating_add(read_len as u64);
     }
 
-    // 窗口分块一经读完立即释放操作系统文件句柄，不等待尾包网络往返。
+    // The OS file handle is released as soon as the window's chunks are read, without waiting for
+    // the tail packet's network round trip.
     drop(file);
 
     let window_hash = *hasher.finalize().as_bytes();
@@ -190,7 +204,7 @@ pub async fn serve_virtual_stream_range(
     tokio::select! {
         biased;
         _ = wait_optional_watch(&mut local_cancel) => {
-            return Err(AppError::Cancelled("发送窗口 Complete 时会话已取消".to_owned()));
+            return Err(AppError::Cancelled("The session was cancelled while sending the window Complete".to_owned()));
         }
         peer_msg = &mut peer_watch => {
             return Err(map_peer_interrupt(peer_msg));
@@ -203,7 +217,7 @@ pub async fn serve_virtual_stream_range(
     let ack_res = tokio::select! {
         biased;
         _ = wait_optional_watch(&mut local_cancel) => {
-            Err(AppError::Cancelled("等待窗口 Ack 时会话已取消".to_owned()))
+            Err(AppError::Cancelled("The session was cancelled while waiting for the window Ack".to_owned()))
         }
         peer_msg = &mut peer_watch => match peer_msg? {
             Some(BulkFrame::FileTransfer(FileTransferFrame::Ack {
@@ -217,7 +231,7 @@ pub async fn serve_virtual_stream_range(
                 Err(AppError::Transport(reason))
             }
             other => Err(AppError::Transport(format!(
-                "等待窗口 Ack 收到非预期帧：{other:?}"
+                "Waiting for the window Ack received an unexpected frame: {other:?}"
             ))),
         }
     };
@@ -225,7 +239,8 @@ pub async fn serve_virtual_stream_range(
     ack_res
 }
 
-/// 将发送循环期间监听到的对端反向控制帧（`Cancel` / `Reject` / 流关闭）映射为应用层错误。
+/// Maps reverse control frames from the peer seen during the send loop (`Cancel` / `Reject` /
+/// stream close) to application-layer errors.
 fn map_peer_interrupt(peer_msg: Result<Option<BulkFrame>, AppError>) -> AppError {
     match peer_msg {
         Ok(Some(BulkFrame::FileTransfer(FileTransferFrame::Cancel { reason, .. }))) => {
@@ -234,13 +249,19 @@ fn map_peer_interrupt(peer_msg: Result<Option<BulkFrame>, AppError>) -> AppError
         Ok(Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. }))) => {
             AppError::Transport(reason)
         }
-        Ok(None) => AppError::Cancelled("对端已关闭或重置虚拟文件拉流子流".to_owned()),
-        Err(err) => AppError::Cancelled(format!("虚拟文件拉流子流中断：{err}")),
-        Ok(Some(other)) => AppError::Transport(format!("发送期收到非预期反向帧：{other:?}")),
+        Ok(None) => AppError::Cancelled(
+            "The peer closed or reset the virtual file pull substream".to_owned(),
+        ),
+        Err(err) => AppError::Cancelled(format!(
+            "The virtual file pull substream was interrupted: {err}"
+        )),
+        Ok(Some(other)) => AppError::Transport(format!(
+            "Received an unexpected reverse frame while sending: {other:?}"
+        )),
     }
 }
 
-/// 向对端发送窗口级 `FileTransferFrame::Reject` 并优雅关闭发送半部。
+/// Sends the peer a window-level `FileTransferFrame::Reject` and gracefully closes the send half.
 async fn send_reject(stream: &dyn BulkStream, transfer_id: TransferId, reason: &str) {
     let _ = stream
         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
@@ -251,7 +272,8 @@ async fn send_reject(stream: &dyn BulkStream, transfer_id: TransferId, reason: &
     let _ = stream.close().await;
 }
 
-/// 等待可选的本地取消信号通道变为 `true`；未传入通道时永远挂起以让出 `tokio::select!` 其它分支。
+/// Waits for the optional local cancel signal channel to become `true`; with no channel it pends
+/// forever, yielding to the other `tokio::select!` branches.
 pub(crate) async fn wait_optional_watch(rx: &mut Option<watch::Receiver<bool>>) {
     match rx {
         Some(inner) => crate::tools::virtual_clip_reader::wait_watch_true(inner).await,

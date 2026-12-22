@@ -103,11 +103,15 @@ where
 {
     let mut file = tokio::fs::File::open(opts.local_path)
         .await
-        .map_err(|err| AppError::Storage(format!("打开待上传文件失败：{err}")))?;
+        .map_err(|err| AppError::Storage(format!("Failed to open the file to upload: {err}")))?;
     let total_bytes = file
         .metadata()
         .await
-        .map_err(|err| AppError::Storage(format!("读取待上传文件元数据失败：{err}")))?
+        .map_err(|err| {
+            AppError::Storage(format!(
+                "Failed to read the metadata of the file to upload: {err}"
+            ))
+        })?
         .len();
 
     let mut task = TransferTask::new(
@@ -201,16 +205,19 @@ pub async fn wait_if_paused<F>(
 
 /// 当发生断点续传（`resume_offset > 0`）时，在后台并发计算完整本地文件的 BLAKE3 摘要。
 async fn compute_full_file_blake3(path: PathBuf) -> Result<[u8; 32], AppError> {
-    let mut reader = tokio::fs::File::open(&path)
-        .await
-        .map_err(|err| AppError::Storage(format!("打开续传源文件计算校验摘要失败：{err}")))?;
+    let mut reader = tokio::fs::File::open(&path).await.map_err(|err| {
+        AppError::Storage(format!(
+            "Failed to open the resume source file to compute the checksum: {err}"
+        ))
+    })?;
     let mut hasher = blake3::Hasher::new();
     let mut scratch = vec![0u8; STREAMING_UPLOAD_CHUNK_BYTES];
     loop {
-        let n = reader
-            .read(&mut scratch)
-            .await
-            .map_err(|err| AppError::Storage(format!("读取续传源文件计算校验摘要失败：{err}")))?;
+        let n = reader.read(&mut scratch).await.map_err(|err| {
+            AppError::Storage(format!(
+                "Failed to read the resume source file to compute the checksum: {err}"
+            ))
+        })?;
         if n == 0 {
             break;
         }
@@ -251,12 +258,12 @@ where
         })) if transfer_id == task_id => resume_offset.min(task.total_bytes),
         Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => {
             return Err(AppError::PermissionDenied(format!(
-                "对端拒绝接收文件：{reason}"
+                "The peer refused to receive the file: {reason}"
             )));
         }
         other => {
             return Err(AppError::Transport(format!(
-                "文件传输握手收到非预期响应：{other:?}"
+                "The file transfer handshake received an unexpected response: {other:?}"
             )));
         }
     };
@@ -269,7 +276,9 @@ where
 
     file.seek(SeekFrom::Start(resume_offset))
         .await
-        .map_err(|err| AppError::Storage(format!("定位文件续传偏移失败：{err}")))?;
+        .map_err(|err| {
+            AppError::Storage(format!("Failed to seek to the file resume offset: {err}"))
+        })?;
 
     let bg_hash_task = if resume_offset > 0 {
         Some(tokio::spawn(compute_full_file_blake3(
@@ -294,7 +303,7 @@ where
             if let Some(handle) = bg_hash_task {
                 handle.abort();
             }
-            let reason = "用户取消了文件传输".to_owned();
+            let reason = "The user cancelled the file transfer".to_owned();
             let _ = stream
                 .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
                     transfer_id: task_id,
@@ -304,16 +313,18 @@ where
             return Err(AppError::Cancelled(reason));
         }
         let remaining = (task.total_bytes - offset).min(buf.len() as u64) as usize;
-        let read_n = file
-            .read(&mut buf[..remaining])
-            .await
-            .map_err(|err| AppError::Storage(format!("分块读取待上传文件失败：{err}")))?;
+        let read_n = file.read(&mut buf[..remaining]).await.map_err(|err| {
+            AppError::Storage(format!(
+                "Failed to read a chunk of the file to upload: {err}"
+            ))
+        })?;
         if read_n == 0 {
             if let Some(handle) = bg_hash_task {
                 handle.abort();
             }
             return Err(AppError::Storage(
-                "待上传文件在发送途中被截断，已中止传输".to_owned(),
+                "The file to upload was truncated during sending; the transfer was aborted"
+                    .to_owned(),
             ));
         }
         if let Some(hasher) = inline_hasher.as_mut() {
@@ -333,9 +344,11 @@ where
 
     let blake3_hash = match (inline_hasher, bg_hash_task) {
         (Some(hasher), _) => *hasher.finalize().as_bytes(),
-        (None, Some(handle)) => handle
-            .await
-            .map_err(|err| AppError::Internal(format!("后台 BLAKE3 计算协程异常终止：{err}")))??,
+        (None, Some(handle)) => handle.await.map_err(|err| {
+            AppError::Internal(format!(
+                "The background BLAKE3 computation task terminated abnormally: {err}"
+            ))
+        })??,
         (None, None) => *blake3::Hasher::new().finalize().as_bytes(),
     };
 
@@ -359,11 +372,13 @@ where
             on_task_update(task.clone());
             Ok(())
         }
-        Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => Err(
-            AppError::Transport(format!("对端 BLAKE3 校验失败并拒收：{reason}")),
-        ),
+        Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => {
+            Err(AppError::Transport(format!(
+                "The peer BLAKE3 check failed and the file was rejected: {reason}"
+            )))
+        }
         other => Err(AppError::Transport(format!(
-            "等待文件完成确认收到非预期帧：{other:?}"
+            "Waiting for the file completion confirmation received an unexpected frame: {other:?}"
         ))),
     }
 }

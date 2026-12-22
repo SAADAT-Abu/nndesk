@@ -1,6 +1,10 @@
-//! Windows 原生 DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutput1`) 屏幕采集器：
-//! 支持多显示器与 IddCx 虚拟屏切换、同 LUID 纯显存零拷贝与跨物理 GPU LUID Staging 快速上传、
-//! `WAIT_TIMEOUT` 锁外主动让出 `5ms` 防硬编线程饥饿、首帧静止初始快照保底及 RAII 帧释放防泄漏。
+//! Windows native DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1` / `IDXGIOutput1`)
+//! screen capturer:
+//! supports multiple displays and IddCx virtual display switching, pure VRAM zero-copy on the same
+//! LUID and fast staging upload across physical GPU LUIDs,
+//! actively yielding `5ms` outside the lock on `WAIT_TIMEOUT` to prevent starving the hardware
+//! encode thread, an initial still snapshot fallback for the first frame, and RAII frame release
+//! against leaks.
 //!
 //! @author kongweiguang
 
@@ -69,33 +73,41 @@ pub use crate::capture::win_dxgi_gpu::{
     GpuCaptureOutcome as DxgiGpuCaptureOutcome, GpuCapturedFrame as DxgiGpuCapturedFrame,
 };
 
-/// `AcquireNextFrame` 返回 `DXGI_ERROR_WAIT_TIMEOUT` 退出复制作用域后主动让出的休眠时间（2ms），
-/// 配合媒体线程 1ms 高精度定时器，既消除高频空转抢占 D3D11 锁饿死硬编线程，又把动静切换首帧响应缩短至 ~2ms。
+/// Sleep time actively yielded after leaving the duplication scope when `AcquireNextFrame` returns
+/// `DXGI_ERROR_WAIT_TIMEOUT` (2ms);
+/// together with the media thread's 1ms high-precision timer it removes high-frequency spinning
+/// that grabs the D3D11 lock and starves the hardware encode thread, while shortening the first
+/// frame response on a still/motion switch to ~2ms.
 const DXGI_WAIT_TIMEOUT_YIELD: Duration = Duration::from_millis(2);
 
-/// RAII 帧释放守卫：无论抓取过程是否报错或提前返回，均保证调用 `ReleaseFrame` 绝不阻塞 DWM。
+/// RAII frame release guard: whether the grab errors or returns early, `ReleaseFrame` is always
+/// called so DWM is never blocked.
 struct FrameReleaseGuard<'a> {
     duplication: &'a IDXGIOutputDuplication,
 }
 
 impl Drop for FrameReleaseGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: 该守卫仅在 `AcquireNextFrame` 成功后创建，按 DXGI 契约必须配对释放一次。
+        // SAFETY: this guard is only created after `AcquireNextFrame` succeeds, and per the DXGI
+        // contract it must be released exactly once.
         let _ = unsafe { self.duplication.ReleaseFrame() };
     }
 }
 
-/// 内部抓取中间结果，用于统一 CPU 读回与 VRAM 零拷贝/跨 LUID 上传两条采集路径。
+/// Internal intermediate grab result, unifying the two capture paths of CPU readback and VRAM
+/// zero-copy/cross-LUID upload.
 enum AcquiredStep<T> {
     Ready(T),
     Unchanged,
     AccessLost,
 }
 
-/// 连续 `AccessLost` / 桌面切换期间触发显示器唤醒脉冲的最小冷却间隔，防高频重复注入。
+/// Minimum cooldown interval for triggering display wakeup pulses during consecutive `AccessLost` /
+/// desktop switches, preventing high-frequency repeated injection.
 const RUNTIME_WAKE_COOLDOWN: Duration = Duration::from_secs(1);
 
-/// 内部初始化失败包装，携带底层 `HRESULT` 与是否属于可唤醒重试的瞬态错误标志。
+/// Internal initialization failure wrapper, carrying the underlying `HRESULT` and a flag for
+/// whether it is a transient error that a wakeup retry can fix.
 struct DuplicationInitError {
     error: AppError,
     hresult: Option<i32>,
@@ -114,7 +126,8 @@ impl From<AppError> for DuplicationInitError {
 
 impl From<DxgiDuplicateFailure> for DuplicationInitError {
     fn from(failure: DxgiDuplicateFailure) -> Self {
-        // 仅瞬态桌面访问/切换错误允许启动重试；`DXGI_ERROR_UNSUPPORTED` 等确定性错误立即失败交由上层降级 GDI。
+        // Only transient desktop access/switch errors allow a startup retry; deterministic errors
+        // like `DXGI_ERROR_UNSUPPORTED` fail immediately for the upper layer to degrade to GDI.
         Self {
             error: failure.error,
             hresult: failure.hresult,
@@ -125,19 +138,29 @@ impl From<DxgiDuplicateFailure> for DuplicationInitError {
     }
 }
 
-/// 判定 DXGI 启动重试预算耗尽时是否应降级进入延迟恢复态（`duplication: None`）而非直接中止会话：
-/// - 仅当最后一次失败属于可恢复瞬态错误（如锁屏 `0x80070005`、`DXGI_ERROR_ACCESS_LOST` 或熄屏期暂无活跃输出）时允许降级，
-///   让运行期恢复循环保持连接存活并在解锁/亮屏瞬间自动出画；
-/// - 显式不可恢复错误（如指定不存在的显示器 ID）仍立即向上报错。
+/// Decides whether, when the DXGI startup retry budget is exhausted, it should degrade into the
+/// delayed recovery state (`duplication: None`) rather than abort the session:
+/// - degradation is allowed only when the last failure is a recoverable transient error (such as
+///   lock screen `0x80070005`, `DXGI_ERROR_ACCESS_LOST` or no active output while dark),
+///   letting the runtime recovery loop keep the connection alive and display automatically the
+///   moment it unlocks/lights up;
+/// - explicitly unrecoverable errors (such as a nonexistent display ID) are still reported upward
+///   immediately.
 pub const fn should_defer_dxgi_startup_recovery(recoverable: bool) -> bool {
     recoverable
 }
 
-/// 结合启动重试预算耗尽时的最后一次 `HRESULT`，判定是否应进入延迟恢复态：
-/// - 若完整唤醒与桌面同步重试后仍稳定返回 `DXGI_ERROR_UNSUPPORTED (0x887A0004)`，说明当前环境
-///   （如 RDP 会话、虚拟机、基础显示驱动或双显卡路由受限）确定性不支持 DXGI Desktop Duplication，
-///   返回 `false` 立即交还上层透明降级至 Windows GDI 采集，彻底避免永久黑屏空等首帧；
-/// - 锁屏 `0x80070005`、`ACCESS_LOST` 或息屏无输出（`None`）继续进入延迟恢复态以保持解锁自动出画。
+/// Uses the last `HRESULT` when the startup retry budget is exhausted to decide whether to enter
+/// the delayed recovery state:
+/// - if it still returns `DXGI_ERROR_UNSUPPORTED (0x887A0004)` steadily after full wakeup and
+///   desktop sync retries, the current environment
+///   (such as an RDP session, virtual machine, basic display driver or restricted dual GPU routing)
+///   deterministically does not support DXGI Desktop Duplication,
+///   so it returns `false` to hand back to the upper layer immediately for a transparent
+///   degradation to Windows GDI capture, fully avoiding a permanent black screen waiting for the
+///   first frame;
+/// - lock screen `0x80070005`, `ACCESS_LOST` or no output while dark (`None`) continue into the
+///   delayed recovery state, keeping automatic display after unlock.
 pub const fn should_defer_dxgi_startup_recovery_for_hresult(
     recoverable: bool,
     last_hresult: Option<i32>,
@@ -151,12 +174,15 @@ pub const fn should_defer_dxgi_startup_recovery_for_hresult(
     }
 }
 
-/// 按统一身份优先级解析目标输出索引：
-/// 1. 已记录的 `output_device_name` 存在时只按名称解析，名称失效即失败，确保 `ACCESS_LOST`/PnP 后锁定同一输出；
-/// 2. 尚未记录名称时使用显式 `display_id`；
-/// 3. 仅当没有显式 `display_id`（初始化默认主屏）时才选择主输出或首个输出。
+/// Resolves the target output index by the unified identity priority:
+/// 1. when a recorded `output_device_name` exists it resolves by name only, failing if the name is
+///    gone, so the same output stays locked after `ACCESS_LOST`/PnP;
+/// 2. when no name has been recorded yet, the explicit `display_id` is used;
+/// 3. only without an explicit `display_id` (initializing the default primary) is the primary or
+///    first output chosen.
 ///
-/// 明确的陈旧 `display_id` 同样不回落主屏/首屏，避免静默串采另一块显示器。
+/// An explicitly stale `display_id` also does not fall back to the primary/first display, avoiding
+/// silently capturing another display.
 fn select_output_index_by_identity<T>(
     items: &[T],
     name_of: impl Fn(&T) -> &str,
@@ -179,7 +205,8 @@ fn select_output_index_by_identity<T>(
         .or_else(|| (!items.is_empty()).then_some(0))
 }
 
-/// 纯函数：按输出设备名优先、显式编号次之的规则定位 DXGI 显示器索引，供单元测试锁死身份匹配。
+/// Pure function: locates the DXGI display index by output device name first and explicit number
+/// second, for unit tests to pin down identity matching.
 pub fn select_dxgi_output_index(
     displays: &[DisplayInfo],
     stored_device_name: Option<&str>,
@@ -195,17 +222,19 @@ pub fn select_dxgi_output_index(
     )
 }
 
-/// 读取 duplication 权威旋转并诊断 output 不一致；未知枚举必须让上层降级而不能静默误转。
+/// Reads the authoritative rotation of the duplication and diagnoses output disagreements; unknown
+/// enums must make the upper layer degrade rather than rotate wrongly in silence.
 fn query_display_rotation(
     duplication: &IDXGIOutputDuplication,
     output_desc: &DXGI_OUTPUT_DESC,
 ) -> Result<DisplayRotation, AppError> {
-    // SAFETY: duplication 与 output_desc 来自同一次成功初始化，GetDesc 不保留任何帧资源。
+    // SAFETY: duplication and output_desc come from the same successful initialization, and GetDesc
+    // keeps no frame resources.
     let dupl_raw = unsafe { duplication.GetDesc() }.Rotation.0;
     let output_raw = output_desc.Rotation.0;
     let (rotation, mismatched) = resolve_dxgi_rotation(dupl_raw, output_raw).map_err(|unknown| {
         AppError::Media(format!(
-            "DXGI 未知显示旋转枚举 {unknown}（duplication={dupl_raw}, output={output_raw})，降级 GDI 以避免错误方向"
+            "Unknown DXGI display rotation enum {unknown} (duplication={dupl_raw}, output={output_raw}); downgrading to GDI to avoid a wrong orientation"
         ))
     })?;
     if mismatched {
@@ -219,7 +248,7 @@ fn query_display_rotation(
     Ok(rotation)
 }
 
-/// Windows DXGI Desktop Duplication 屏幕采集器。
+/// Windows DXGI Desktop Duplication screen capturer.
 pub struct DxgiScreenCapturer {
     pool: FrameBufferPool,
     selected_display_id: u16,
@@ -244,20 +273,28 @@ pub struct DxgiScreenCapturer {
     last_wake_at: Option<Instant>,
 }
 
-// SAFETY: `DxgiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，且底层 D3D11 设备已开启多线程保护。
+// SAFETY: `DxgiScreenCapturer` is held exclusively by a single dedicated capture OS thread, and the
+// underlying D3D11 device has multithread protection on.
 unsafe impl Send for DxgiScreenCapturer {}
 
 impl DxgiScreenCapturer {
-    /// 创建并初始化 DXGI 桌面复制采集器；`display_id` 为 `None` 时自动绑定主显示器。
+    /// Creates and initializes the DXGI desktop duplication capturer; with `display_id` `None` it
+    /// binds the primary display automatically.
     pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
         Self::new_with_device(display_id, pool, None)
     }
 
-    /// 创建 DXGI 桌面复制采集器并尝试复用外部（如硬件编码器）的 `ID3D11Device`：
-    /// - 启动前先将当前采集 OS 线程附着至活动输入桌面（含 `Winlogon` 锁屏安全桌面）；
-    /// - 遇显示器熄屏或桌面切换瞬态错误（如 `0x80070005` / 暂无活跃输出）时，主动唤醒显示器并在有界预算内重试，
-    ///   避免息屏首连瞬间秒断；
-    /// - 同物理 GPU LUID 时直接共享设备实现真 VRAM 零拷贝采集；跨适配器 LUID 时自动建桥安全上传至编码 GPU。
+    /// Creates the DXGI desktop duplication capturer and tries to reuse an external `ID3D11Device`
+    /// (such as the hardware encoder's):
+    /// - before starting it first attaches the current capture OS thread to the active input
+    ///   desktop (including the `Winlogon` lock screen secure desktop);
+    /// - on transient errors from the display going dark or a desktop switch (such as `0x80070005`
+    ///   / no active output yet), it actively wakes the display and retries within a bounded
+    ///   budget,
+    ///   so the first connection to a dark screen does not drop instantly;
+    /// - on the same physical GPU LUID it shares the device directly for real VRAM zero-copy
+    ///   capture; across adapter LUIDs it builds a bridge automatically to upload safely to the
+    ///   encode GPU.
     pub fn new_with_device(
         display_id: Option<u16>,
         pool: FrameBufferPool,
@@ -310,13 +347,15 @@ impl DxgiScreenCapturer {
         }
 
         Err(AppError::Media(
-            "DXGI 桌面复制初始化超出最大唤醒重试次数".to_owned(),
+            "DXGI desktop duplication initialization exceeded the maximum wake retries".to_owned(),
         ))
     }
 
-    /// 构造延迟恢复态 DXGI 采集器（`duplication: None`）：
-    /// 由运行期 `acquire_and_process` 周期性切桌面、触发唤醒并重试 `init_duplication_for`，
-    /// 确保锁屏/息屏时连接不断并在解锁瞬间自动恢复画面。
+    /// Builds a DXGI capturer in the delayed recovery state (`duplication: None`):
+    /// runtime `acquire_and_process` periodically switches desktops, triggers wakeups and retries
+    /// `init_duplication_for`,
+    /// so the connection stays up during lock/dark screen and the picture recovers automatically
+    /// the moment it unlocks.
     fn new_deferred_recovery(
         display_id: Option<u16>,
         pool: FrameBufferPool,
@@ -360,7 +399,8 @@ impl DxgiScreenCapturer {
         }
     }
 
-    /// 执行单次 DXGI 输出枚举与桌面复制会话初始化，区分可重试瞬态错误与明确不可恢复错误。
+    /// Runs one DXGI output enumeration and desktop duplication session initialization,
+    /// distinguishing retryable transient errors from explicitly unrecoverable ones.
     fn try_init_once(
         display_id: Option<u16>,
         pool: FrameBufferPool,
@@ -370,7 +410,7 @@ impl DxgiScreenCapturer {
         let bindings = collect_output_bindings().map_err(DuplicationInitError::from)?;
         if bindings.is_empty() {
             return Err(DuplicationInitError {
-                error: AppError::Media("未检测到任何活跃的桌面 DXGI 显示器".to_owned()),
+                error: AppError::Media("No active desktop DXGI display detected".to_owned()),
                 hresult: None,
                 recoverable: true,
             });
@@ -385,7 +425,7 @@ impl DxgiScreenCapturer {
         )
         .ok_or_else(|| DuplicationInitError {
             error: AppError::NotFound(format!(
-                "未找到 DXGI 显示器 #{}",
+                "DXGI display #{} not found",
                 display_id.unwrap_or_default()
             )),
             hresult: None,
@@ -420,12 +460,14 @@ impl DxgiScreenCapturer {
         Ok(capturer)
     }
 
-    /// 返回当前真实光标形态；DXGI 视频不烘焙光标，因此只可能为 `Separate` 或 `Excluded`。
+    /// Returns the current real cursor mode; DXGI video does not bake in the cursor, so it can only
+    /// be `Separate` or `Excluded`.
     pub const fn cursor_capture_mode(&self) -> CursorCaptureMode {
         self.cursor_capture_mode
     }
 
-    /// 热切换光标元数据；`Embedded` 请求诚实降级为 `Separate`，`Excluded` 立即清空待发观察。
+    /// Hot switches cursor metadata; an `Embedded` request honestly degrades to `Separate`, and
+    /// `Excluded` clears pending observations immediately.
     pub fn set_cursor_capture_mode(
         &mut self,
         mode: CursorCaptureMode,
@@ -441,22 +483,25 @@ impl DxgiScreenCapturer {
         Ok(actual)
     }
 
-    /// 返回当前采集器绑定的 `ID3D11Device`，供外部核验是否与编码器同设备。
+    /// Returns the `ID3D11Device` bound to the current capturer, for external checks of whether it
+    /// is the encoder's device.
     pub fn d3d11_device(&self) -> Option<&ID3D11Device> {
         self.device.as_ref()
     }
 
-    /// 返回当前是否成功复用了外部传入的共享 `ID3D11Device`（同 GPU LUID 零拷贝就绪）。
+    /// Returns whether the externally supplied shared `ID3D11Device` was reused successfully (same
+    /// GPU LUID zero-copy ready).
     pub fn is_sharing_encoder_device(&self) -> bool {
         self.uses_shared_device
     }
 
-    /// 返回当前选中显示器的最新拓扑描述。
+    /// Returns the latest topology description of the currently selected display.
     pub fn selected_display_info(&self) -> &DisplayInfo {
         &self.selected_display_info
     }
 
-    /// 更换外部共享 `ID3D11Device` 并安全重建桌面复制会话（内部先释放旧 `IDXGIOutputDuplication` 再重建）。
+    /// Replaces the external shared `ID3D11Device` and safely rebuilds the desktop duplication
+    /// session (internally releasing the old `IDXGIOutputDuplication` before rebuilding).
     pub fn rebind_shared_device(
         &mut self,
         shared_device: Option<ID3D11Device>,
@@ -465,11 +510,17 @@ impl DxgiScreenCapturer {
         self.init_duplication_for(self.selected_display_id)
     }
 
-    /// 抓取下一帧供硬件编码器消费的 GPU 纹理：
-    /// - 当采集适配器与编码器适配器 **LUID 相同**（或未绑定外部编码设备）时，执行同设备 VRAM `CopyResource` 零拷贝；
-    /// - 当 **跨物理 GPU LUID**（如虚拟屏落在核显/IddCx 而硬编在独显）时，自动经采集侧持久化 Staging Texture
-    ///   CPU 映射并 `UpdateSubresource` 快速上传至编码侧 GPU 纹理，彻底杜绝跨设备裸传 `ID3D11Texture2D` 黑屏或崩溃；
-    /// - 旋转帧先恢复 upright 方向，GPU 失败时读回并 CPU 旋转，两种路径最终都进入四槽环，不把转换器单目标直接交给异步编码器。
+    /// Grabs the next GPU texture frame for the hardware encoder to consume:
+    /// - when the capture adapter and encoder adapter have the **same LUID** (or no external encode
+    ///   device is bound), it does a same-device VRAM `CopyResource` zero-copy;
+    /// - across **physical GPU LUIDs** (e.g. a virtual display on the iGPU/IddCx while hardware
+    ///   encoding is on the dGPU), it automatically maps a persistent capture-side staging texture
+    ///   to the CPU and uploads quickly with `UpdateSubresource` into an encode-side GPU texture,
+    ///   fully preventing black screens or crashes from passing a raw `ID3D11Texture2D` across
+    ///   devices;
+    /// - rotated frames are first restored to upright orientation, with readback and CPU rotation
+    ///   when the GPU fails; both paths end in the four-slot ring, never handing the converter's
+    ///   single target directly to the async encoder.
     pub fn capture_gpu_frame(&mut self, timeout_ms: u32) -> Result<GpuCaptureOutcome, AppError> {
         let step = self.acquire_and_process(
             timeout_ms,
@@ -480,7 +531,9 @@ impl DxgiScreenCapturer {
                         this.readback_rotated_cpu(desktop_tex, desc)?;
                     output_desc.Width = width;
                     output_desc.Height = height;
-                    // 与 GPU 转换器一致保留源 UNORM/UNORM_SRGB 格式，环池也按格式隔离，避免回退时中途变格式。
+                    // Keeps the source UNORM/UNORM_SRGB format like the GPU converter, and the ring
+                    // pool is also isolated by format, so the format does not change midway on
+                    // fallback.
                     let uploaded = match (&this.shared_device, this.uses_shared_device) {
                         (Some(enc_dev), false) => {
                             let enc_dev = enc_dev.clone();
@@ -496,13 +549,13 @@ impl DxgiScreenCapturer {
                                 .device
                                 .as_ref()
                                 .ok_or_else(|| {
-                                    AppError::Media("DXGI 采集器尚未初始化 D3D11 设备".to_owned())
+                                    AppError::Media("The DXGI capturer has not initialized the D3D11 device yet".to_owned())
                                 })?
                                 .clone();
                             let context = this
                                 .context
                                 .as_ref()
-                                .ok_or_else(|| AppError::Media("DXGI 采集上下文缺失".to_owned()))?
+                                .ok_or_else(|| AppError::Media("The DXGI capture context is missing".to_owned()))?
                                 .clone();
                             this.gpu_copy_cache.upload_bgra(
                                 &device,
@@ -513,7 +566,8 @@ impl DxgiScreenCapturer {
                             )
                         })(),
                     };
-                    // 无论上传成功或失败，同步调用结束后都必须归还池化字节。
+                    // Whether the upload succeeds or fails, the pooled bytes must be returned once
+                    // the synchronous call ends.
                     this.pool.recycle(data);
                     uploaded?
                 } else {
@@ -524,7 +578,7 @@ impl DxgiScreenCapturer {
                             let capture_ctx = this
                                 .context
                                 .as_ref()
-                                .ok_or_else(|| AppError::Media("DXGI 采集上下文缺失".to_owned()))?
+                                .ok_or_else(|| AppError::Media("The DXGI capture context is missing".to_owned()))?
                                 .clone();
                             this.cross_adapter_bridge.transfer_via_staging(
                                 &capture_ctx,
@@ -539,25 +593,26 @@ impl DxgiScreenCapturer {
                                 .device
                                 .as_ref()
                                 .ok_or_else(|| {
-                                    AppError::Media("DXGI 采集器尚未初始化 D3D11 设备".to_owned())
+                                    AppError::Media("The DXGI capturer has not initialized the D3D11 device yet".to_owned())
                                 })?
                                 .clone();
                             let dst_tex = this.gpu_copy_cache.ensure(&device, desc)?;
                             let context = this
                                 .context
                                 .as_ref()
-                                .ok_or_else(|| AppError::Media("DXGI 采集上下文缺失".to_owned()))?;
-                            // SAFETY: 同物理 GPU 设备显存内 `CopyResource`，无 CPU `Map` 停顿。
+                                .ok_or_else(|| AppError::Media("The DXGI capture context is missing".to_owned()))?;
+                            // SAFETY: `CopyResource` within the same physical GPU device's VRAM,
+                            // with no CPU `Map` stall.
                             unsafe {
                                 let dst_res: ID3D11Resource = dst_tex.cast().map_err(|err| {
                                     AppError::Media(format!(
-                                        "dst_tex 转换 ID3D11Resource 失败：{err}"
+                                        "Converting dst_tex to ID3D11Resource failed: {err}"
                                     ))
                                 })?;
                                 let src_res: ID3D11Resource =
                                     desktop_tex.cast().map_err(|err| {
                                         AppError::Media(format!(
-                                            "desktop_tex 转换 ID3D11Resource 失败：{err}"
+                                            "Converting desktop_tex to ID3D11Resource failed: {err}"
                                         ))
                                     })?;
                                 context.CopyResource(&dst_res, &src_res);
@@ -586,15 +641,22 @@ impl DxgiScreenCapturer {
         })
     }
 
-    /// 在启动、切屏或 `AccessLost` 重建后首帧即遭遇 `WAIT_TIMEOUT` 时，立即合成桌面初始快照并上传至编码侧 GPU 纹理，
-    /// 确保被控端在绝对静止桌面上也能 `0ms` 立即产出带内联 `VPS/SPS/PPS` 的首帧或恢复 IDR。
+    /// When the first frame after startup, a display switch or an `AccessLost` rebuild hits
+    /// `WAIT_TIMEOUT`, an initial desktop snapshot is synthesized immediately and uploaded to an
+    /// encode-side GPU texture,
+    /// so the host can produce a first frame or recovery IDR with inline `VPS/SPS/PPS` in `0ms`
+    /// even on a completely still desktop.
     pub fn capture_initial_gpu_snapshot(&mut self) -> Result<GpuCapturedFrame, AppError> {
         let cpu_frame = capture_gdi_desktop_snapshot_bgra(&self.selected_display_info, &self.pool);
         let target_device = self
             .shared_device
             .as_ref()
             .or(self.device.as_ref())
-            .ok_or_else(|| AppError::Media("DXGI 采集器尚未持有可用 D3D11 设备".to_owned()))?
+            .ok_or_else(|| {
+                AppError::Media(
+                    "The DXGI capturer does not hold a usable D3D11 device yet".to_owned(),
+                )
+            })?
             .clone();
         let tex = upload_bgra_frame_to_d3d11_texture(&target_device, &cpu_frame);
         let capture_timestamp_us = cpu_frame.capture_timestamp_us;
@@ -615,7 +677,8 @@ impl DxgiScreenCapturer {
         })
     }
 
-    /// 抓取当前选中显示器的 CPU 内存桌面初始快照（供非 VRAM 通用管线首帧 `WAIT_TIMEOUT` 保底使用）。
+    /// Grabs an initial CPU memory desktop snapshot of the currently selected display (for the
+    /// first frame `WAIT_TIMEOUT` fallback of the non-VRAM generic pipeline).
     pub fn capture_initial_cpu_snapshot(&mut self) -> CapturedFrame {
         let mut frame = capture_gdi_desktop_snapshot_bgra(&self.selected_display_info, &self.pool);
         self.metadata
@@ -624,7 +687,8 @@ impl DxgiScreenCapturer {
         frame
     }
 
-    /// 主动释放全部 D3D11 / DXGI 句柄并复位旋转状态，为切换显示器或 `ACCESS_LOST` 重建做好准备。
+    /// Actively releases every D3D11 / DXGI handle and resets the rotation state, preparing for a
+    /// display switch or `ACCESS_LOST` rebuild.
     fn reset_duplication(&mut self) {
         self.hdr_converter = None;
         self.rotation = DisplayRotation::Identity;
@@ -641,18 +705,21 @@ impl DxgiScreenCapturer {
         self.has_presented_initial_frame = false;
     }
 
-    /// 显式切换目标显示器前清空旧输出名身份，确保后续初始化优先采用调用方给定 `display_id`。
+    /// Clears the old output name identity before explicitly switching the target display, so later
+    /// initialization prefers the `display_id` the caller gave.
     fn clear_output_identity(&mut self) {
         self.output_device_name = [0; 32];
     }
 
-    /// 按目标 `display_id` 重新创建或复用共享 D3D11 设备与 `IDXGIOutputDuplication`（优先 `DuplicateOutput1`）。
+    /// Recreates or reuses the shared D3D11 device and `IDXGIOutputDuplication` for the target
+    /// `display_id` (preferring `DuplicateOutput1`).
     fn init_duplication_for(&mut self, display_id: u16) -> Result<(), AppError> {
         self.init_duplication_for_detailed(display_id)
             .map_err(|err| err.error)
     }
 
-    /// 同步当前采集线程至最新活动输入桌面并重建 `IDXGIOutputDuplication`，保留底层可恢复错误判定。
+    /// Syncs the current capture thread to the latest active input desktop and rebuilds
+    /// `IDXGIOutputDuplication`, keeping the underlying recoverable error classification.
     fn init_duplication_for_detailed(
         &mut self,
         display_id: u16,
@@ -664,7 +731,7 @@ impl DxgiScreenCapturer {
         let bindings = collect_output_bindings().map_err(DuplicationInitError::from)?;
         if bindings.is_empty() {
             return Err(DuplicationInitError {
-                error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
+                error: AppError::Media("No active DXGI display output available".to_owned()),
                 hresult: None,
                 recoverable: true,
             });
@@ -678,17 +745,18 @@ impl DxgiScreenCapturer {
             Some(display_id),
         )
         .ok_or_else(|| DuplicationInitError {
-            error: AppError::NotFound(format!("未找到 DXGI 显示器 #{display_id}")),
+            error: AppError::NotFound(format!("DXGI display #{display_id} not found")),
             hresult: None,
             recoverable: false,
         })?;
         let binding = &bindings[binding_index];
 
-        // SAFETY: 标准 Win32 DXGI 工厂枚举与 D3D11 设备初始化，全部返回值显式校验。
+        // SAFETY: standard Win32 DXGI factory enumeration and D3D11 device initialization, with
+        // every return value checked explicitly.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|err| {
                 DuplicationInitError::from(AppError::Media(format!(
-                    "CreateDXGIFactory1 失败：{err}"
+                    "CreateDXGIFactory1 failed: {err}"
                 )))
             })?;
             let adapter: IDXGIAdapter1 =
@@ -696,11 +764,11 @@ impl DxgiScreenCapturer {
                     .EnumAdapters1(binding.adapter_index)
                     .map_err(|err| {
                         DuplicationInitError::from(AppError::Media(format!(
-                            "EnumAdapters1 失败：{err}"
+                            "EnumAdapters1 failed: {err}"
                         )))
                     })?;
             let output: IDXGIOutput = adapter.EnumOutputs(binding.output_index).map_err(|err| {
-                DuplicationInitError::from(AppError::Media(format!("EnumOutputs 失败：{err}")))
+                DuplicationInitError::from(AppError::Media(format!("EnumOutputs failed: {err}")))
             })?;
 
             let mut bound = None;
@@ -715,8 +783,11 @@ impl DxgiScreenCapturer {
             let (device, context, duplication, shared_flag) = match bound {
                 Some(tuple) => tuple,
                 None => {
-                    // `create_adapter_d3d11_device` 已完整遍历三级标志与 11_1..9_1 全部特性级别；
-                    // 全部梯队均失败属于适配器/驱动确定性不支持，绝不触发息屏鼠标唤醒休眠循环，立即交由上层降级 GDI。
+                    // `create_adapter_d3d11_device` has already walked all three flag tiers and
+                    // every feature level from 11_1 to 9_1;
+                    // failing every tier means deterministic adapter/driver lack of support, which
+                    // never triggers the dark screen mouse wakeup sleep loop, handing over to the
+                    // upper layer to degrade to GDI immediately.
                     let (dev, ctx) = create_adapter_d3d11_device(&adapter).map_err(|failure| {
                         DuplicationInitError {
                             error: failure.error,
@@ -731,7 +802,7 @@ impl DxgiScreenCapturer {
 
             let output_desc = output.GetDesc().map_err(|err| {
                 DuplicationInitError::from(AppError::Media(format!(
-                    "IDXGIOutput::GetDesc 失败：{err}"
+                    "IDXGIOutput::GetDesc failed: {err}"
                 )))
             })?;
             let rotation = query_display_rotation(&duplication, &output_desc)
@@ -767,9 +838,11 @@ impl DxgiScreenCapturer {
         Ok(())
     }
 
-    /// 公共抓取调度：获取桌面帧、提取光标与 upright 脏区，并在需要时执行 GPU 旋转。
+    /// Common grab dispatch: acquires the desktop frame, extracts the cursor and upright dirty
+    /// rects, and runs GPU rotation when needed.
     ///
-    /// 最后的布尔值仅标记 GPU 不可用时的 CPU 回退；Identity 帧保持原有零额外变换快速路径。
+    /// The final boolean only marks the CPU fallback when the GPU is unavailable; Identity frames
+    /// keep the original fast path with zero extra transforms.
     fn acquire_and_process<T, F>(
         &mut self,
         timeout_ms: u32,
@@ -787,8 +860,9 @@ impl DxgiScreenCapturer {
         if self.duplication.is_none()
             && let Err(err) = self.init_duplication_for_detailed(self.selected_display_id)
         {
-            // 只有瞬态桌面访问/切换错误才退避重试；其余任何初始化错误都必须向上抛出，
-            // 避免 `E_INVALIDARG` 等致命失败被伪装成 `AccessLost` 无限空转。
+            // Only transient desktop access/switch errors back off and retry; any other
+            // initialization error must be raised upward,
+            // so fatal failures like `E_INVALIDARG` cannot pose as `AccessLost` and spin forever.
             let transient = err
                 .hresult
                 .map_or(err.recoverable, is_transient_dxgi_capture_hresult);
@@ -818,7 +892,8 @@ impl DxgiScreenCapturer {
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource = None;
-        // SAFETY: `AcquireNextFrame` 成功返回后立即由 `FrameReleaseGuard` 托管释放。
+        // SAFETY: once `AcquireNextFrame` returns successfully its release is managed immediately
+        // by `FrameReleaseGuard`.
         let acquire_res = unsafe {
             duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource)
         };
@@ -864,7 +939,7 @@ impl DxgiScreenCapturer {
                     "DXGI AcquireNextFrame 返回确定性不支持错误，停止恢复循环并交由上层降级 GDI"
                 );
                 return Err(AppError::Media(format!(
-                    "DXGI AcquireNextFrame 不支持当前桌面复制：{err}"
+                    "DXGI AcquireNextFrame does not support the current desktop duplication: {err}"
                 )));
             }
             warn!(
@@ -872,7 +947,7 @@ impl DxgiScreenCapturer {
                 "DXGI AcquireNextFrame 返回不可恢复错误，停止恢复循环并交由上层处理"
             );
             return Err(AppError::Media(format!(
-                "DXGI AcquireNextFrame 失败：{err}"
+                "DXGI AcquireNextFrame failed: {err}"
             )));
         }
 
@@ -894,11 +969,13 @@ impl DxgiScreenCapturer {
             return Ok(AcquiredStep::Unchanged);
         };
         let desktop_tex: ID3D11Texture2D = resource.cast().map_err(|err| {
-            AppError::Media(format!("DXGI 桌面资源转换 ID3D11Texture2D 失败：{err}"))
+            AppError::Media(format!(
+                "Converting the DXGI desktop resource to ID3D11Texture2D failed: {err}"
+            ))
         })?;
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `desktop_tex` 有效。
+        // SAFETY: `desktop_tex` is valid.
         unsafe { desktop_tex.GetDesc(&mut desc) };
         if !self.has_presented_initial_frame {
             info!(
@@ -916,7 +993,8 @@ impl DxgiScreenCapturer {
                     converted_tex
                 }
                 Err(hdr_err) => {
-                    // 必须先释放当前已获取帧与 duplication 克隆，再重建 BGRA8 桌面复制会话。
+                    // The currently acquired frame and duplication clone must be released first
+                    // before rebuilding the BGRA8 desktop duplication session.
                     drop(desktop_tex);
                     drop(_release_guard);
                     drop(duplication);
@@ -928,16 +1006,18 @@ impl DxgiScreenCapturer {
                 && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
             {
                 return Err(AppError::Media(format!(
-                    "DXGI 桌面纹理格式 {:?} 非 BGRA8/FP16，拒绝误解析",
+                    "The DXGI desktop texture format {:?} is not BGRA8/FP16; refusing to misparse it",
                     desc.Format
                 )));
             }
-            // 若输出已切回普通 BGRA8 桌面，及时释放闲置的 HDR 渲染目标纹理，避免无谓显存驻留。
+            // If the output has switched back to an ordinary BGRA8 desktop, the idle HDR render
+            // target texture is released promptly, avoiding needless VRAM residency.
             self.hdr_converter = None;
             desktop_tex
         };
 
-        // 脏区必须在纹理旋转前按原始宽高裁剪，再统一变换到 upright 坐标。
+        // Dirty rects must be clipped by the original width and height before texture rotation,
+        // then transformed uniformly into upright coordinates.
         let dirty_rects = self.metadata.extract_dirty_rects(
             &duplication,
             &frame_info,
@@ -970,7 +1050,8 @@ impl DxgiScreenCapturer {
         Ok(AcquiredStep::Ready(value))
     }
 
-    /// 惰性创建 GPU 旋转器；初始化或绘制错误交由统一调度层标记并切入 CPU 回退。
+    /// Lazily creates the GPU rotator; initialization or draw errors are marked by the unified
+    /// dispatch layer and switch to the CPU fallback.
     fn rotate_gpu_frame(
         &mut self,
         source: &ID3D11Texture2D,
@@ -980,25 +1061,32 @@ impl DxgiScreenCapturer {
             let device = self
                 .device
                 .as_ref()
-                .ok_or_else(|| AppError::Media("DXGI 采集器尚未初始化 D3D11 设备".to_owned()))?
+                .ok_or_else(|| {
+                    AppError::Media(
+                        "The DXGI capturer has not initialized the D3D11 device yet".to_owned(),
+                    )
+                })?
                 .clone();
             let context = self
                 .context
                 .as_ref()
-                .ok_or_else(|| AppError::Media("DXGI 采集上下文缺失".to_owned()))?
+                .ok_or_else(|| AppError::Media("The DXGI capture context is missing".to_owned()))?
                 .clone();
             self.rotation_converter = Some(DxgiRotationConverter::new(device, context)?);
         }
         let rotation = self.rotation;
         self.rotation_converter
             .as_mut()
-            .ok_or_else(|| AppError::Media("DXGI 旋转转换器未就绪".to_owned()))?
+            .ok_or_else(|| AppError::Media("The DXGI rotation converter is not ready".to_owned()))?
             .rotate(source, desc, rotation)
     }
 
-    /// GPU 失败时读回原始桌面并旋转到池化缓冲，返回 upright 宽高、紧凑步长和字节。
+    /// When the GPU fails, reads back the original desktop and rotates it into a pooled buffer,
+    /// returning the upright width and height, compact stride and bytes.
     ///
-    /// 所有尺寸计算先于读回完成；原始 Vec 在旋转结果出来后无论成败都归还池，目标 PooledBuffer 由 RAII 回收。
+    /// All size computations finish before the readback; the original Vec is returned to the pool
+    /// once the rotation result is out whether or not it succeeded, and the target PooledBuffer is
+    /// reclaimed by RAII.
     fn readback_rotated_cpu(
         &mut self,
         source: &ID3D11Texture2D,
@@ -1007,17 +1095,20 @@ impl DxgiScreenCapturer {
         let (width, height) = rotated_dimensions(desc.Width, desc.Height, self.rotation);
         let dst_stride = width
             .checked_mul(4)
-            .ok_or_else(|| AppError::Media("CPU 旋转目标步长溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("CPU rotation target stride overflowed".to_owned()))?;
         let dst_len = (dst_stride as usize)
             .checked_mul(height as usize)
-            .ok_or_else(|| AppError::Media("CPU 旋转目标缓冲长度溢出".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::Media("CPU rotation target buffer length overflowed".to_owned())
+            })?;
         let staging = self.ensure_staging_texture(desc)?;
         let context = self
             .context
             .as_ref()
-            .ok_or_else(|| AppError::Media("DXGI 采集上下文缺失".to_owned()))?
+            .ok_or_else(|| AppError::Media("The DXGI capture context is missing".to_owned()))?
             .clone();
-        // SAFETY: 原始纹理与 staging 同设备，读回函数负责 Map/Unmap 和行步长处理。
+        // SAFETY: the original texture and staging are on the same device, and the readback
+        // function handles Map/Unmap and row stride.
         let (src_stride, src_data) =
             unsafe { readback_desktop_via_staging(&context, source, &staging, desc, &self.pool)? };
         let mut pooled = self.pool.acquire_sized(dst_len);
@@ -1035,7 +1126,8 @@ impl DxgiScreenCapturer {
         Ok((width, height, dst_stride, pooled.into_vec()))
     }
 
-    /// 惰性初始化并将 `R16G16B16A16_FLOAT`（HDR / WCG scRGB）桌面纹理归一化渲染为 `B8G8R8A8_UNORM`。
+    /// Lazily initializes normalized rendering of `R16G16B16A16_FLOAT` (HDR / WCG scRGB) desktop
+    /// textures into `B8G8R8A8_UNORM`.
     fn tonemap_hdr_frame(
         &mut self,
         source: &ID3D11Texture2D,
@@ -1047,7 +1139,9 @@ impl DxgiScreenCapturer {
                 .as_ref()
                 .ok_or_else(|| HdrTonemapError {
                     kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
-                    error: AppError::Media("DXGI 采集器尚未初始化 D3D11 设备".to_owned()),
+                    error: AppError::Media(
+                        "The DXGI capturer has not initialized the D3D11 device yet".to_owned(),
+                    ),
                 })?
                 .clone();
             let context = self
@@ -1055,12 +1149,15 @@ impl DxgiScreenCapturer {
                 .as_ref()
                 .ok_or_else(|| HdrTonemapError {
                     kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
-                    error: AppError::Media("DXGI 采集上下文缺失".to_owned()),
+                    error: AppError::Media("The DXGI capture context is missing".to_owned()),
                 })?
                 .clone();
             let output = self.output.as_ref().ok_or_else(|| HdrTonemapError {
                 kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
-                error: AppError::Media("DXGI 输出句柄缺失，无法初始化 HDR 归一化".to_owned()),
+                error: AppError::Media(
+                    "The DXGI output handle is missing, so HDR normalization cannot be initialized"
+                        .to_owned(),
+                ),
             })?;
             let converter =
                 DxgiHdrToSdrConverter::new(device, context, output, self.output_device_name)?;
@@ -1070,14 +1167,17 @@ impl DxgiScreenCapturer {
             Some(converter) => converter.convert(source, desc),
             None => Err(HdrTonemapError {
                 kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
-                error: AppError::Media("HDR 归一化转换器未就绪".to_owned()),
+                error: AppError::Media("The HDR normalization converter is not ready".to_owned()),
             }),
         }
     }
 
-    /// 当 HDR 着色器初始化或渲染失败时安全丢弃转换器并原地重建纯 BGRA8 桌面复制会话：
-    /// - 永久性故障（如缺少 `d3dcompiler_47.dll`）同步置位进程级禁用标记，避免后续采集器重复踩坑；
-    /// - 重建成功返回 `Unchanged` 让下一帧无缝切入 BGRA8，重建失败则重置会话交由上层 `AccessLost` 恢复。
+    /// When the HDR shader fails to initialize or render, the converter is dropped safely and a
+    /// plain BGRA8 desktop duplication session rebuilt in place:
+    /// - permanent failures (such as a missing `d3dcompiler_47.dll`) set the process-wide disable
+    ///   flag synchronously, so later capturers do not hit the same pitfall;
+    /// - a successful rebuild returns `Unchanged` so the next frame switches seamlessly to BGRA8,
+    ///   while a failed rebuild resets the session for the upper layer's `AccessLost` recovery.
     fn abandon_hdr_tonemap<T>(
         &mut self,
         err: HdrTonemapError,
@@ -1095,12 +1195,13 @@ impl DxgiScreenCapturer {
         self.duplication = None;
 
         if let (Some(output), Some(device)) = (self.output.clone(), self.device.clone()) {
-            // SAFETY: 当前已先释放旧 `duplication`，可在同设备与输出上重建纯 BGRA8 桌面复制。
+            // SAFETY: the old `duplication` has been released, so a plain BGRA8 desktop duplication
+            // can be rebuilt on the same device and output.
             match unsafe { duplicate_output_bgra_only(&output, &device) } {
                 Ok(new_dup) => {
                     let rotation = unsafe { output.GetDesc() }
                         .map_err(|err| {
-                            AppError::Media(format!("HDR 降级后读取输出描述失败：{err}"))
+                            AppError::Media(format!("Reading the output description after the HDR downgrade failed: {err}"))
                         })
                         .and_then(|desc| query_display_rotation(&new_dup, &desc));
                     match rotation {
@@ -1108,7 +1209,9 @@ impl DxgiScreenCapturer {
                             self.rotation = rotation;
                             self.rotation_converter = None;
                             self.duplication = Some(new_dup);
-                            // 重建后重置首帧门控与光标形状指纹，避免静止桌面新会话首帧被跳过。
+                            // After the rebuild the first frame gate and cursor shape fingerprint
+                            // are reset, so the first frame of a new session on a still desktop is
+                            // not skipped.
                             self.has_presented_initial_frame = false;
                             self.metadata.reset_for_display_change();
                             return Ok(AcquiredStep::Unchanged);
@@ -1135,15 +1238,15 @@ impl DxgiScreenCapturer {
         Ok(AcquiredStep::AccessLost)
     }
 
-    /// 确保采集设备侧的 CPU 可读 staging 纹理与当前桌面纹理尺寸及像素格式完全一致。
+    /// Ensures the CPU-readable staging texture on the capture device matches the current desktop
+    /// texture's size and pixel format exactly.
     fn ensure_staging_texture(
         &mut self,
         desc: &D3D11_TEXTURE2D_DESC,
     ) -> Result<ID3D11Texture2D, AppError> {
-        let device = self
-            .device
-            .as_ref()
-            .ok_or_else(|| AppError::Media("DXGI 采集器尚未初始化 D3D11 设备".to_owned()))?;
+        let device = self.device.as_ref().ok_or_else(|| {
+            AppError::Media("The DXGI capturer has not initialized the D3D11 device yet".to_owned())
+        })?;
         self.staging_cache.ensure(device, desc)
     }
 }
@@ -1158,7 +1261,8 @@ impl ScreenCapturer for DxgiScreenCapturer {
         self.init_duplication_for(display_id)
     }
 
-    /// 返回 upright 宽高、脏区和 BGRA 字节；仅 GPU 旋转不可用时额外执行池化 CPU 旋转。
+    /// Returns the upright width and height, dirty rects and BGRA bytes; pooled CPU rotation runs
+    /// additionally only when GPU rotation is unavailable.
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         let step = self.acquire_and_process(
             timeout_ms,
@@ -1167,11 +1271,11 @@ impl ScreenCapturer for DxgiScreenCapturer {
                     this.readback_rotated_cpu(desktop_tex, desc)?
                 } else {
                     let staging = this.ensure_staging_texture(desc)?;
-                    let context = this
-                        .context
-                        .as_ref()
-                        .ok_or_else(|| AppError::Media("DXGI 采集上下文缺失".to_owned()))?;
-                    // SAFETY: 同设备 GPU -> staging 拷贝并在读取后立即 Unmap，快速归还 DWM 帧。
+                    let context = this.context.as_ref().ok_or_else(|| {
+                        AppError::Media("The DXGI capture context is missing".to_owned())
+                    })?;
+                    // SAFETY: a same-device GPU -> staging copy, unmapped immediately after reading
+                    // so the DWM frame is returned quickly.
                     let (stride, data) = unsafe {
                         readback_desktop_via_staging(
                             context,
@@ -1213,12 +1317,13 @@ impl ScreenCapturer for DxgiScreenCapturer {
         Some("DXGI")
     }
 
-    /// 返回 DXGI 实际光标元数据形态。
+    /// Returns the actual cursor metadata mode of DXGI.
     fn cursor_capture_mode(&self) -> CursorCaptureMode {
         DxgiScreenCapturer::cursor_capture_mode(self)
     }
 
-    /// 应用光标形态并返回真实值，不假装支持视频内嵌光标。
+    /// Applies the cursor mode and returns the real value, without pretending to support cursors
+    /// embedded in the video.
     fn set_cursor_capture_mode(
         &mut self,
         mode: CursorCaptureMode,

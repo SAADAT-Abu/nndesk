@@ -58,7 +58,9 @@ impl HostPowerControlPort for UnsupportedHostPlatformAdapter {
             supports_display_scale_switch: false,
             supports_quick_launch: false,
             supports_remote_terminal: false,
-            missing_permissions: vec!["当前目标平台不支持作为桌面被控端宿主机运行".to_owned()],
+            missing_permissions: vec![
+                "This target platform cannot run as a desktop host".to_owned(),
+            ],
         }
     }
 
@@ -66,7 +68,7 @@ impl HostPowerControlPort for UnsupportedHostPlatformAdapter {
     fn execute_power_action(&self, _action: RemotePowerAction) -> Result<(), AppError> {
         Err(unsupported_error(
             "host_power_control",
-            "当前目标平台不支持执行宿主机电源或安全组合键控制",
+            "This target platform does not support host power or security key combination control",
         ))
     }
 
@@ -74,7 +76,7 @@ impl HostPowerControlPort for UnsupportedHostPlatformAdapter {
     fn set_privacy_screen(&self, _enabled: bool) -> Result<(), AppError> {
         Err(unsupported_error(
             "privacy_screen",
-            "当前目标平台不支持桌面被控端隐私防窥屏",
+            "This target platform does not support the desktop host privacy screen",
         ))
     }
 
@@ -82,7 +84,7 @@ impl HostPowerControlPort for UnsupportedHostPlatformAdapter {
     fn set_input_locked(&self, _locked: bool) -> Result<(), AppError> {
         Err(unsupported_error(
             "lock_remote_input",
-            "当前目标平台不支持锁定物理键鼠输入",
+            "This target platform does not support locking physical keyboard and mouse input",
         ))
     }
 
@@ -90,7 +92,7 @@ impl HostPowerControlPort for UnsupportedHostPlatformAdapter {
     fn set_host_audio_muted(&self, _muted: bool) -> Result<(), AppError> {
         Err(unsupported_error(
             "host_audio_mute",
-            "当前目标平台不支持宿主机物理扬声器静音控制",
+            "This target platform does not support muting the host's physical speakers",
         ))
     }
 
@@ -110,7 +112,7 @@ impl AutoStartPort for UnsupportedHostPlatformAdapter {
     fn set_enabled(&self, _enabled: bool) -> Result<(), AppError> {
         Err(unsupported_error(
             "auto_start",
-            "当前目标平台不支持桌面登录开机自启配置",
+            "This target platform does not support desktop launch-at-login configuration",
         ))
     }
 }
@@ -121,7 +123,7 @@ impl SleepInhibitPort for UnsupportedHostPlatformAdapter {
         if inhibited {
             Err(unsupported_error(
                 "sleep_inhibit",
-                "当前目标平台不支持桌面级防休眠抑制适配器",
+                "This target platform does not support a desktop-level sleep prevention adapter",
             ))
         } else {
             Ok(())
@@ -141,8 +143,8 @@ impl PlatformPermissionPort for UnsupportedHostPlatformAdapter {
             screen_capture: PermissionStatus::Unsupported,
             input_injection: PermissionStatus::Unsupported,
             audio_capture: PermissionStatus::Unsupported,
-            missing_permissions: vec!["当前目标平台不支持桌面被控端权限探针".to_owned()],
-            guidance: Some("当前操作系统仅作为主控端运行，不支持桌面被控端采屏与注入".to_owned()),
+            missing_permissions: vec!["This target platform does not support the desktop host permission probe".to_owned()],
+            guidance: Some("This operating system only runs as a controller and does not support desktop host screen capture and injection".to_owned()),
         }
     }
 
@@ -150,7 +152,7 @@ impl PlatformPermissionPort for UnsupportedHostPlatformAdapter {
     fn request_missing_permissions(&self) -> Result<PlatformPermissionState, AppError> {
         Err(unsupported_error(
             "platform_permissions",
-            "当前目标平台不支持申请桌面被控端录屏或辅助功能权限",
+            "This target platform does not support requesting desktop host screen recording or accessibility permissions",
         ))
     }
 
@@ -158,7 +160,7 @@ impl PlatformPermissionPort for UnsupportedHostPlatformAdapter {
     fn open_permission_settings(&self, _permission: &str) -> Result<(), AppError> {
         Err(unsupported_error(
             "platform_permissions",
-            "当前目标平台无对应的桌面被控端权限设置面板",
+            "This target platform has no matching desktop host permission settings panel",
         ))
     }
 }
@@ -181,7 +183,7 @@ impl AudioEndpointPort for UnsupportedHostPlatformAdapter {
     ) -> Result<Option<AudioDeviceBrief>, AppError> {
         Err(unsupported_error(
             "virtual_mic_routing",
-            "当前目标平台不支持虚拟麦克风默认录音端点路由",
+            "This target platform does not support routing the virtual microphone as the default recording endpoint",
         ))
     }
 

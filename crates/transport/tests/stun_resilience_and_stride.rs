@@ -1,4 +1,5 @@
-//! 验证分流出口、顺序映射、Windows 单目标 ICMP 错误和周期通告的安全边界。
+//! Verifies the safety boundaries of split exits, sequential mappings, Windows single-target ICMP
+//! errors and periodic announcements.
 //!
 //! @author kongweiguang
 
@@ -21,7 +22,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// 为每个观测使用独立服务端，避免同源去重掩盖出口分歧。
+/// Uses a separate server for each observation, so same-source dedup cannot hide exit divergence.
 fn classify(ports: &[u16], outlier: bool) -> StunTopologyProbe {
     let mut samples: Vec<_> = ports
         .iter()
@@ -40,7 +41,8 @@ fn classify(ports: &[u16], outlier: bool) -> StunTopologyProbe {
     classify_stun_topology(45000, &samples)
 }
 
-/// 国内异源共识优先，且单次翻译映射仍能为原套接字提供候选。
+/// Domestic distinct-source consensus comes first, and a single translated mapping can still
+/// provide a candidate for the original socket.
 #[test]
 fn split_route_consensus_survives_overseas_outlier() {
     let probe = classify(&[59781, 59781], true);
@@ -63,7 +65,8 @@ fn split_route_consensus_survives_overseas_outlier() {
     assert_eq!(single.to_cone_probe_result().unwrap().external_addr, addr);
 }
 
-/// 正负步长以最后一次发包为基准，混合出口、非线性和越界端口均不能生成伪候选。
+/// Positive and negative steps are based on the last packet sent; mixed exits, nonlinear and
+/// out-of-range ports cannot produce fake candidates.
 #[test]
 fn symmetric_predictions_require_consistent_small_deltas() {
     for (ports, stride, expected) in [
@@ -94,7 +97,8 @@ fn symmetric_predictions_require_consistent_small_deltas() {
     }
 }
 
-/// 双端口共用一个 IP，故意逆序响应以验证步长使用发送顺序而非回包顺序。
+/// Two ports share one IP and respond in reverse order on purpose, verifying the step uses send
+/// order rather than reply order.
 #[tokio::test]
 async fn custom_dual_port_keeps_send_order_and_ignores_duplicate_target() {
     let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -128,7 +132,8 @@ async fn custom_dual_port_keeps_send_order_and_ignores_duplicate_target() {
     assert_eq!(probe.external_addr.unwrap().port(), 41002);
 }
 
-/// 显式启用 Windows ICMP 错误上报，使测试真实覆盖调用方传入未配置韧性选项的套接字。
+/// Enables Windows ICMP error reporting explicitly, so the test really covers a caller passing a
+/// socket without the resilience options configured.
 #[cfg(windows)]
 fn enable_reset(socket: &UdpSocket) {
     use std::{os::windows::io::AsRawSocket, ptr};
@@ -153,7 +158,8 @@ fn enable_reset(socket: &UdpSocket) {
     );
 }
 
-/// 先向已关闭端口发包，再让同一客户端接收有效事务，单个坏目标不能结束整轮探测。
+/// First send to a closed port, then let the same client receive a valid transaction; a single bad
+/// target cannot end the whole probe round.
 #[tokio::test]
 async fn closed_loopback_target_does_not_hide_valid_reply() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -186,7 +192,8 @@ async fn closed_loopback_target_does_not_hide_valid_reply() {
     );
 }
 
-/// 真实 Iroh 端点：临时套接字观测绝不注入新映射，只在真实公网 IP 变化时移除陈旧告示并停止取消。
+/// Real Iroh endpoint: observations from temporary sockets never inject new mappings, and stale
+/// announcements are removed and cancellation stopped only when the real public IP changes.
 #[tokio::test]
 async fn maintainer_never_synthesizes_ephemeral_mapping_and_removes_stale_on_change() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -251,11 +258,13 @@ async fn maintainer_never_synthesizes_ephemeral_mapping_and_removes_stale_on_cha
             .unwrap()
             .unwrap();
         assert_eq!(*observer.borrow_and_update(), probe);
-        // 临时观测套接字的新 IP/端口绝不被合成成传输候选。
+        // A new IP/port from a temporary observation socket is never synthesized into a transport
+        // candidate.
         assert!(!endpoint.remove_external_addr(&mapped).await);
         assert!(!endpoint.remove_external_addr(&rotated).await);
         if sample_index == 0 {
-            // 真实公网 IP 变化后，旧的同套接字候选已失效并被移除。
+            // After the real public IP changes, the old same-socket candidate is invalid and
+            // removed.
             assert!(!endpoint.remove_external_addr(&old).await);
         }
     }
@@ -272,7 +281,8 @@ async fn maintainer_never_synthesizes_ephemeral_mapping_and_removes_stale_on_cha
     endpoint.close().await;
 }
 
-/// 真实公网 IP 变化时代次递增触发会话立即维护，重复同一地址则不抖动。
+/// When the real public IP changes the generation increments to trigger immediate session
+/// maintenance, while repeating the same address does not jitter.
 #[tokio::test]
 async fn maintainer_generation_triggers_on_public_ip_change_only() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -327,7 +337,8 @@ async fn maintainer_generation_triggers_on_public_ip_change_only() {
         .unwrap()
         .unwrap();
     assert_eq!(*generation_rx.borrow_and_update(), 1);
-    // 下一轮提交相同公网 IP，不得继续增加代次造成维护重试抖动。
+    // Submitting the same public IP in the next round must not keep incrementing the generation and
+    // cause maintenance retry jitter.
     timeout(Duration::from_secs(2), starts.recv())
         .await
         .unwrap()
@@ -346,10 +357,13 @@ async fn maintainer_generation_triggers_on_public_ip_change_only() {
     endpoint.close().await;
 }
 
-/// 单台自建双端口 STUN 在两个端口回送**完全相同**的外部 IP:端口时，绝不能判成对称 NAT。
+/// When a single self-hosted dual-port STUN echoes **exactly the same** external IP:port on both
+/// ports, it must never be judged symmetric NAT.
 ///
-/// 旧实现只看 `observations.len() >= 2 && single_external_ip` 就落到 Symmetric + Randomized，
-/// 会把稳定 NAT 误标为地址端口相关型并让双方选到 `RelayMaintenance`（pre-release 审计 P1-01）。
+/// The old implementation fell into Symmetric + Randomized just from
+/// `observations.len() >= 2 && single_external_ip`,
+/// mislabelling a stable NAT as address and port dependent and making both sides pick
+/// `RelayMaintenance` (pre-release audit P1-01).
 #[test]
 fn identical_mapping_from_one_dual_port_stun_site_stays_unknown() {
     let mapped: SocketAddr = "61.183.115.203:40400".parse().unwrap();
@@ -378,7 +392,8 @@ fn identical_mapping_from_one_dual_port_stun_site_stays_unknown() {
         "没有分歧证据时不得生成端口预测"
     );
 
-    // 同一外部 IP 但端口确实分歧：这才是 APDM 证据，仍应判为对称。
+    // Same external IP but the ports really diverge: this is APDM evidence and should still be
+    // judged symmetric.
     let diverging = [
         StunServerObservation {
             server_ip: Ipv4Addr::new(203, 0, 113, 7).into(),

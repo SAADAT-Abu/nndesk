@@ -368,7 +368,7 @@ fn emergency_exit_stops_before_lock_and_teardown_when_display_not_confirmed() {
         || teardown += 1,
     )
     .expect_err("物理屏未确认在线时必须中止紧急退出并保留恢复责任");
-    assert!(err.to_string().contains("未确认点亮"));
+    assert!(err.to_string().contains("not confirmed as lit"));
     assert_eq!(unlocked, 1);
     assert_eq!(cursor_restored, 1);
     assert_eq!(locked, 0, "未确认物理屏点亮前不得执行锁屏");
@@ -763,7 +763,7 @@ fn mac_power_unsupported_without_sync_and_emergency_hotkey_cancels_resync() {
     let err = mp
         .set_privacy_mode(PrivacyScreenMode::BlackoutCurtain)
         .expect_err("未绑定窗口排除同步器时必须拒绝开启防窥");
-    assert!(err.to_string().contains("窗口排除协调器"));
+    assert!(err.to_string().contains("window exclusion coordinator"));
     assert!(
         !mp.privacy_recovery_pending(),
         "零 OS 资源创建前拒绝不得残留 RecoveryPending"

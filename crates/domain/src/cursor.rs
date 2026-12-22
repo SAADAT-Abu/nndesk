@@ -1,4 +1,5 @@
-//! 光标采集、展示与单光标渲染裁决：所有平台共享的纯领域契约。
+//! Cursor capture, presentation and single-cursor rendering decisions: a pure domain contract
+//! shared by all platforms.
 //!
 //! @author kongweiguang
 
@@ -6,35 +7,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::stream::CursorMode;
 
-/// 视频中光标的采集形态；枚举顺序属于持久化与线缆契约，只许末尾追加。
+/// How the cursor is captured in the video; variant order is part of the persistence and wire
+/// contract, append only.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CursorCaptureMode {
-    /// 光标像素已烘焙进视频，不得再叠加同源光标。
+    /// Cursor pixels are baked into the video; never overlay a cursor from the same source.
     Embedded,
-    /// 视频不含光标，另行传输形状、位置与可见性元数据。
+    /// The video has no cursor; shape, position and visibility metadata are sent separately.
     Separate,
-    /// 视频不含光标，也没有可靠的光标元数据。
+    /// The video has no cursor and there is no reliable cursor metadata.
     #[default]
     Excluded,
 }
 
-/// 主控端最终使用的光标呈现方式。
+/// The cursor presentation the viewer ends up using.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CursorPresentation {
-    /// 显示查看方操作系统原生指针。
+    /// Show the viewer operating system's native pointer.
     #[default]
     NativeLocal,
-    /// 隐藏原生指针，在本地指针位置绘制远端形状。
+    /// Hide the native pointer and draw the remote shape at the local pointer position.
     LocalOverlay,
-    /// 隐藏画布上的原生指针，在宿主权威坐标绘制远端形状。
+    /// Hide the native pointer over the canvas and draw the remote shape at host-authoritative
+    /// coordinates.
     RemoteOverlay,
-    /// 隐藏画布上的原生指针，仅使用视频内烘焙光标。
+    /// Hide the native pointer over the canvas and rely only on the cursor baked into the video.
     EmbeddedVideo,
-    /// 隐藏原生指针且不绘制叠加光标。
+    /// Hide the native pointer and draw no overlay cursor.
     Hidden,
 }
 
-/// 从首选呈现方式降级时记录的结构化原因。
+/// Structured reason recorded when falling back from the preferred presentation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CursorFallbackReason {
     BackendEmbeddedOnly,
@@ -45,7 +48,8 @@ pub enum CursorFallbackReason {
     LegacyPeer,
 }
 
-/// 采集后端真实具备的光标能力，避免用平台名以外的猜测驱动渲染。
+/// Cursor capabilities the capture backend really has, so rendering is not driven by guesses beyond
+/// the platform name.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct CursorBackendCapabilities {
     pub supports_embedded: bool,
@@ -54,7 +58,8 @@ pub struct CursorBackendCapabilities {
 }
 
 impl CursorBackendCapabilities {
-    /// 按采集后端短标签返回保守能力集；未知后端只声明光标排除能力。
+    /// Returns a conservative capability set for a capture backend short label; unknown backends
+    /// only declare cursor exclusion.
     pub fn for_backend_label(label: &str) -> Self {
         match label {
             "SCK" | "PipeWire" => Self {
@@ -67,7 +72,7 @@ impl CursorBackendCapabilities {
                 supports_separate_shape: true,
                 supports_excluded: true,
             },
-            // `GDI`、`Stub` 及未知后端统一使用最保守的能力集。
+            // `GDI`, `Stub` and unknown backends all use the most conservative capability set.
             _ => Self {
                 supports_embedded: false,
                 supports_separate_shape: false,
@@ -76,7 +81,8 @@ impl CursorBackendCapabilities {
         }
     }
 
-    /// 返回旧版后端隐含的采集形态；未知标签返回 `None`，不得伪装成已知能力。
+    /// Returns the capture mode implied by a legacy backend; unknown labels return `None` and never
+    /// masquerade as known capabilities.
     pub fn legacy_capture_mode_for_backend(label: &str) -> Option<CursorCaptureMode> {
         match label {
             "SCK" | "PipeWire" => Some(CursorCaptureMode::Embedded),
@@ -87,7 +93,8 @@ impl CursorBackendCapabilities {
     }
 }
 
-/// 宿主采集与呈现协商结果，`fallback_reason` 只在真正降级时出现。
+/// Host capture and presentation negotiation result; `fallback_reason` only appears on a real
+/// fallback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostCursorResolution {
     pub capture_mode: CursorCaptureMode,
@@ -95,10 +102,13 @@ pub struct HostCursorResolution {
     pub fallback_reason: Option<CursorFallbackReason>,
 }
 
-/// 根据请求模式、观看权限、后端能力与隐私状态计算宿主侧目标形态。
+/// Computes the host-side target mode from the requested mode, view permission, backend
+/// capabilities and privacy state.
 ///
-/// 隐私态只有在能够改用 `Excluded` 并保留可用本地指针时才记录 `PrivacySuppressed`；
-/// 后端没有可行替代时保留原交互路径，避免把“隐私降级”变成“完全没有光标”。
+/// Privacy state records `PrivacySuppressed` only when it can switch to `Excluded` and keep a
+/// usable local pointer;
+/// when the backend has no viable alternative the original interaction path is kept, so "privacy
+/// fallback" never becomes "no cursor at all".
 pub fn resolve_host_cursor_capture(
     requested: CursorMode,
     view_only: bool,
@@ -221,17 +231,19 @@ pub fn resolve_host_cursor_capture(
     resolution
 }
 
-/// 叠加光标的位置来源，归一化坐标使用 `0..=65535`。
+/// Source of the overlay cursor position; normalized coordinates use `0..=65535`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CursorOverlayPlacement {
     LocalPointer,
     RemoteNormalized { x_norm: u16, y_norm: u16 },
 }
 
-/// 查看方渲染指令。
+/// Viewer rendering instruction.
 ///
-/// FullControl 下调用方必须原子执行 `hide_native` 与 `overlay`，保证指针替换最多一种光标可见；
-/// view-only 是观察叠加，允许原生导航指针与宿主权威远端光标同时可见，但绝不隐藏原生指针。
+/// Under FullControl the caller must apply `hide_native` and `overlay` atomically, so pointer
+/// replacement shows at most one cursor;
+/// view-only is an observation overlay: the native navigation pointer and the host-authoritative
+/// remote cursor may both be visible, but the native pointer is never hidden.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CursorRenderDecision {
     pub presentation: CursorPresentation,
@@ -239,7 +251,8 @@ pub struct CursorRenderDecision {
     pub overlay: Option<CursorOverlayPlacement>,
 }
 
-/// 查看方渲染所需的本地窗口状态与宿主最新光标状态快照。
+/// Snapshot of the local window state and the host's latest cursor state needed for viewer
+/// rendering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ViewerCursorDecisionInput {
     pub is_streaming: bool,
@@ -253,13 +266,15 @@ pub struct ViewerCursorDecisionInput {
     pub has_active_shape: bool,
     pub remote_position_norm: Option<(u16, u16)>,
     pub native_hide_supported: bool,
-    /// 采用失败显式建模：隐藏请求尚未确认不等于失败，但已知失败时绝不绘制自定义叠加。
+    /// Failure is modelled explicitly: an unconfirmed hide request is not a failure, but a known
+    /// failure never draws a custom overlay.
     pub native_hide_failed: bool,
     pub pointer_lock_active: bool,
 }
 
 impl Default for ViewerCursorDecisionInput {
-    /// 返回安全的非活动窗口默认值，任何缺失状态都回退到原生本地指针。
+    /// Returns a safe inactive-window default; any missing state falls back to the native local
+    /// pointer.
     fn default() -> Self {
         Self {
             is_streaming: false,
@@ -279,11 +294,14 @@ impl Default for ViewerCursorDecisionInput {
     }
 }
 
-/// 计算查看方渲染指令，分别强制 FullControl 指针替换与 view-only 观察叠加的不变量。
+/// Computes the viewer rendering instruction, enforcing the FullControl pointer-replacement and
+/// view-only observation-overlay invariants separately.
 ///
-/// FullControl 保证：`embedded_visible + native_visible + overlay_visible <= 1`，
-/// 任何 `hide_native == false` 或原生隐藏失败时都禁止自定义叠加。view-only 则是独立观察语义：
-/// 原生指针继续用于本地导航，同时允许在宿主权威坐标绘制远端光标，但绝不使用本地指针替代叠加。
+/// FullControl guarantee: `embedded_visible + native_visible + overlay_visible <= 1`;
+/// any `hide_native == false` or failed native hide forbids a custom overlay. View-only has its own
+/// observation semantics:
+/// the native pointer stays for local navigation while the remote cursor may be drawn at
+/// host-authoritative coordinates, never replacing the local pointer.
 pub fn resolve_viewer_cursor_decision(input: ViewerCursorDecisionInput) -> CursorRenderDecision {
     let native = CursorRenderDecision {
         presentation: CursorPresentation::NativeLocal,
@@ -294,8 +312,10 @@ pub fn resolve_viewer_cursor_decision(input: ViewerCursorDecisionInput) -> Curso
         return native;
     }
 
-    // 观看模式没有远端输入所有权：本地原生指针始终保留，远端形状只按宿主权威坐标观察。
-    // 该分支故意不在画布内也生效，观察者可以移动本地鼠标浏览窗口而不影响远端光标。
+    // View mode has no remote input ownership: the local native pointer always stays, and the
+    // remote shape is only observed at host-authoritative coordinates.
+    // This branch deliberately applies outside the canvas too, so an observer can move the local
+    // mouse around the window without affecting the remote cursor.
     if input.view_only {
         if input.effective_capture_mode == CursorCaptureMode::Separate
             && input.remote_cursor_visible == Some(false)
@@ -396,7 +416,8 @@ pub fn resolve_viewer_cursor_decision(input: ViewerCursorDecisionInput) -> Curso
         _ => native,
     };
 
-    // FullControl 最后一道闸门：视图模式已在上方独立返回，此处绝不允许未隐藏原生指针时叠加。
+    // Final FullControl gate: view mode already returned above; an overlay is never allowed while
+    // the native pointer is not hidden.
     if decision.overlay.is_some() && (!decision.hide_native || input.native_hide_failed) {
         native
     } else {

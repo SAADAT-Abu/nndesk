@@ -51,7 +51,7 @@ pub fn render(
     let update_tip = view
         .update_status
         .titlebar_tooltip()
-        .unwrap_or_else(|| "应用更新".to_owned());
+        .unwrap_or_else(|| "App updates".to_owned());
     let update_dot_color = if update_is_error {
         theme.danger
     } else {
@@ -128,7 +128,7 @@ pub fn render(
                     TitlebarIconButtonSpec {
                         id: "titlebar-account",
                         icon: IconName::User,
-                        tooltip: SharedString::from("账号与设备同步"),
+                        tooltip: SharedString::from("Account & device sync"),
                         active: account_active,
                         active_color: theme.accent,
                         badge_dot_color: None,
@@ -142,7 +142,7 @@ pub fn render(
                     TitlebarIconButtonSpec {
                         id: "titlebar-settings",
                         icon: IconName::Settings,
-                        tooltip: SharedString::from("应用设置"),
+                        tooltip: SharedString::from("App settings"),
                         active: settings_active,
                         active_color: theme.accent,
                         badge_dot_color: None,

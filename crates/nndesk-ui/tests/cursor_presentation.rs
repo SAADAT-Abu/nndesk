@@ -257,7 +257,10 @@ fn fallback_note_surfaces_backend_embedded_only_for_local_request() {
         Some(CursorFallbackReason::BackendEmbeddedOnly),
         CursorCaptureMode::Embedded,
     );
-    assert_eq!(note, Some("当前被控端仅支持画面内光标，已自动使用远端光标"));
+    assert_eq!(
+        note,
+        Some("This host only supports an in-video cursor; the remote cursor is used automatically")
+    );
 
     // 请求远端光标时不提示（符合预期）。
     assert_eq!(

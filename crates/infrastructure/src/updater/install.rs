@@ -108,7 +108,7 @@ impl CurrentInstallKind {
 pub fn detect_current_install_kind() -> CurrentInstallKind {
     let Ok(current_exe) = std::env::current_exe() else {
         return CurrentInstallKind::ManualOnly {
-            reason: "无法解析当前程序路径，请前往 GitHub Releases 手动下载新版本".to_owned(),
+            reason: "Cannot resolve the current program path. Go to GitHub Releases to download the new version manually".to_owned(),
         };
     };
 
@@ -165,7 +165,7 @@ pub fn detect_windows_install_kind(
 ) -> CurrentInstallKind {
     if current_exe.parent().is_none() {
         return CurrentInstallKind::ManualOnly {
-            reason: "无法解析当前程序所在目录，请前往 GitHub Releases 手动更新".to_owned(),
+            reason: "Cannot resolve the current program's directory. Go to GitHub Releases to update manually".to_owned(),
         };
     }
 
@@ -188,7 +188,7 @@ pub fn detect_windows_install_kind(
     }
 
     CurrentInstallKind::ManualOnly {
-        reason: "当前为开发或未安装运行态，请运行官方安装程序安装或升级".to_owned(),
+        reason: "This is a development or uninstalled runtime. Run the official installer to install or upgrade".to_owned(),
     }
 }
 
@@ -197,7 +197,7 @@ pub fn detect_macos_install_kind(current_exe: &Path) -> CurrentInstallKind {
     if let Some(bundle_path) = resolve_macos_app_bundle_path(current_exe) {
         let Some(parent) = bundle_path.parent() else {
             return CurrentInstallKind::ManualOnly {
-                reason: "无法解析应用所在父目录，请前往 GitHub Releases 下载 DMG 手动更新"
+                reason: "Cannot resolve the app's parent directory. Go to GitHub Releases to download the DMG and update manually"
                     .to_owned(),
             };
         };
@@ -206,7 +206,7 @@ pub fn detect_macos_install_kind(current_exe: &Path) -> CurrentInstallKind {
         }
         return CurrentInstallKind::ManualOnly {
             reason:
-                "当前 nnDesk 运行在只读磁盘映像或无写入权限的目录中，请先拖入“应用程序”后再更新，或前往发布页下载 DMG"
+                "nnDesk is running from a read-only disk image or a directory without write permission. Drag it into “Applications” before updating, or go to the releases page to download the DMG"
                     .to_owned(),
         };
     }
@@ -216,7 +216,7 @@ pub fn detect_macos_install_kind(current_exe: &Path) -> CurrentInstallKind {
             install_dir: parent.to_path_buf(),
         },
         _ => CurrentInstallKind::ManualOnly {
-            reason: "当前程序目录无写入权限，请前往 GitHub Releases 下载 DMG 手动更新".to_owned(),
+            reason: "There is no write permission on the program directory. Go to GitHub Releases to download the DMG and update manually".to_owned(),
         },
     }
 }
@@ -229,19 +229,19 @@ pub fn detect_linux_install_kind(
     if let Some(appimage_path) = appimage_env.filter(|path| !path.as_os_str().is_empty()) {
         let Ok(meta) = fs::symlink_metadata(appimage_path) else {
             return CurrentInstallKind::ManualOnly {
-                reason: "当前 AppImage 文件路径无效，请前往 GitHub Releases 手动下载新版本"
+                reason: "The current AppImage file path is invalid. Go to GitHub Releases to download the new version manually"
                     .to_owned(),
             };
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             return CurrentInstallKind::ManualOnly {
-                reason: "当前 AppImage 路径不是可替换的常规文件，请前往 GitHub Releases 手动更新"
+                reason: "The current AppImage path is not a replaceable regular file. Go to GitHub Releases to update manually"
                     .to_owned(),
             };
         }
         let Some(parent) = appimage_path.parent() else {
             return CurrentInstallKind::ManualOnly {
-                reason: "无法解析 AppImage 所在目录，请前往 GitHub Releases 手动更新".to_owned(),
+                reason: "Cannot resolve the AppImage's directory. Go to GitHub Releases to update manually".to_owned(),
             };
         };
         if is_dir_writable(parent) {
@@ -250,14 +250,14 @@ pub fn detect_linux_install_kind(
             };
         }
         return CurrentInstallKind::ManualOnly {
-            reason: "当前 AppImage 所在目录无写入权限，请将其移至用户目录或前往发布页手动更新"
+            reason: "There is no write permission on the AppImage's directory. Move it to your user directory or go to the releases page to update manually"
                 .to_owned(),
         };
     }
 
     if is_linux_system_managed_path(current_exe) {
         return CurrentInstallKind::ManualOnly {
-            reason: "当前版本由系统包管理器（DEB）安装，请前往 GitHub Releases 下载新版安装包升级"
+            reason: "This version was installed by the system package manager (DEB). Go to GitHub Releases to download the new package and upgrade"
                 .to_owned(),
         };
     }
@@ -267,7 +267,7 @@ pub fn detect_linux_install_kind(
             install_dir: parent.to_path_buf(),
         },
         _ => CurrentInstallKind::ManualOnly {
-            reason: "当前程序目录无写入权限，请前往 GitHub Releases 手动下载新版本".to_owned(),
+            reason: "There is no write permission on the program directory. Go to GitHub Releases to download the new version manually".to_owned(),
         },
     }
 }

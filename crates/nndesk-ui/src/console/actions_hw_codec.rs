@@ -47,13 +47,13 @@ impl MainConsoleView {
                         view.hardware_codec_status = status.clone();
                         view.settings_save_error = None;
                         view.recover_settings_sync_error_if_converged();
-                        view.settings_status_note = Some("已自动保存偏好设置".to_owned());
+                        view.settings_status_note = Some("Preferences saved automatically".to_owned());
                         if enabled {
                             view.show_hardware_codec_outcome_notice(&status, cx);
                         } else {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "已关闭硬件编解码加速，新会话将使用 OpenH264 软件编解码",
+                                "Hardware codec acceleration disabled; new sessions will use OpenH264 software encoding",
                                 cx,
                             );
                         }
@@ -115,7 +115,8 @@ impl MainConsoleView {
                         view.complete_settings_sync_operation(
                             SettingsSyncOperation::ReprobeHardwareCodecs,
                         );
-                        view.settings_status_note = Some("已重新检测硬件编解码能力".to_owned());
+                        view.settings_status_note =
+                            Some("Hardware codec capabilities detected again".to_owned());
                         view.show_hardware_codec_outcome_notice(&status, cx);
                     }
                     Err(err) => {
@@ -126,7 +127,7 @@ impl MainConsoleView {
                         );
                         view.show_notice(
                             NoticeKind::Error,
-                            format!("重新检测硬件编解码失败：{err}"),
+                            format!("Failed to detect hardware codecs again: {err}"),
                             cx,
                         );
                     }

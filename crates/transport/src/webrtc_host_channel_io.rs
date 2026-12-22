@@ -1,4 +1,5 @@
-//! `webrtc-host` DataChannel 15KiB 分片收发、可靠队列入队、控制面 `Ping`/`Pong` 测距与出站命令执行辅助模块。
+//! `webrtc-host` helper module for DataChannel 15KiB fragment send/receive, reliable queue
+//! enqueueing, control plane `Ping`/`Pong` ranging and outbound command execution.
 //!
 //! @author kongweiguang
 
@@ -25,7 +26,8 @@ use crate::{
     webrtc_reliable_queue::{LosslessMpscOutbox, ReliableChannelTxQueue, ReliableWriteAck},
 };
 
-/// 在已经更新本地路由状态后向两端发布同一原因，保持浏览器与视频泵一致。
+/// Publishes the same reason to both ends after updating the local route state, keeping the browser
+/// and the video pump consistent.
 pub(crate) fn emit_fallback(
     signal_outbox: &mut LosslessMpscOutbox<ControlMessage>,
     inbound_outbox: &mut LosslessMpscOutbox<WebRtcInboundEvent>,
@@ -42,8 +44,10 @@ pub(crate) fn emit_fallback(
     });
 }
 
-/// 将 `split_webrtc_message` 产出的 15KiB 媒体分片序列写入不可靠 PR-SCTP DataChannel；
-/// 任一分片遭 SCTP 缓冲区拒绝时立即返回 `false` 供视频通道触发按屏 P 帧锁死自愈。
+/// Writes the 15KiB media fragment sequence produced by `split_webrtc_message` to the unreliable
+/// PR-SCTP DataChannel;
+/// returns `false` immediately when any fragment is refused by the SCTP buffer, so the video
+/// channel can trigger per-display P-frame lock self-healing.
 pub(crate) fn write_media_chunks_to_channel(
     rtc: &mut Rtc,
     cid: ChannelId,
@@ -60,7 +64,8 @@ pub(crate) fn write_media_chunks_to_channel(
     true
 }
 
-/// 将一条可靠消息（`Control` 或 `Bulk`）拆分为 `<= 15KiB` 分片并送入对应通道的 `ReliableChannelTxQueue`，绝不静默丢片。
+/// Splits a reliable message (`Control` or `Bulk`) into `<= 15KiB` fragments and feeds them into
+/// the corresponding channel's `ReliableChannelTxQueue`, never silently dropping fragments.
 pub(crate) fn enqueue_reliable_payload(
     kind: WebRtcChannelKind,
     payload: &[u8],
@@ -83,7 +88,8 @@ pub(crate) fn enqueue_reliable_payload(
     }
 }
 
-/// 在 `nndesk-ctrl` 有序队列上入队微秒级 `ControlMessage::Ping`，与业务控制帧严格整包串行不交错。
+/// Enqueues a microsecond `ControlMessage::Ping` on the ordered `nndesk-ctrl` queue, serialized
+/// strictly as whole packets with business control frames without interleaving.
 pub(crate) fn send_dc_ping(
     rtc: &mut Rtc,
     ctrl_cid: Option<ChannelId>,
@@ -112,7 +118,8 @@ pub(crate) fn send_dc_ping(
     }
 }
 
-/// 重组并处理 `nndesk-ctrl` 入站分片：内建 `Ping`/`Pong` 实时往返 RTT/抖动更新，并通过无损队列上送业务控制帧。
+/// Reassembles and handles inbound `nndesk-ctrl` fragments: built-in `Ping`/`Pong` live round-trip
+/// RTT/jitter updates, delivering business control frames up through the lossless queue.
 pub(crate) fn handle_ctrl_chunk(
     rtc: &mut Rtc,
     cid: ChannelId,
@@ -173,7 +180,8 @@ pub(crate) fn handle_ctrl_chunk(
     }
 }
 
-/// 处理 `nndesk-media` PR-SCTP 入站分片：缺片或下游媒体缓冲满时按 `display_id` 锁死 P 帧并无损投递 `RequestIdr`。
+/// Handles inbound `nndesk-media` PR-SCTP fragments: on missing fragments or a full downstream
+/// media buffer, P-frames are locked per `display_id` and `RequestIdr` delivered losslessly.
 pub(crate) fn handle_media_chunk(
     data: &[u8],
     gate: &mut WebRtcVideoRxGate,
@@ -215,7 +223,8 @@ pub(crate) fn handle_media_chunk(
     }
 }
 
-/// 重组 `nndesk-bulk` 有序可靠 DataChannel 分片并通过无损队列上送 `BulkFrame`，严禁 `try_send` 丢块。
+/// Reassembles ordered reliable `nndesk-bulk` DataChannel fragments and delivers `BulkFrame`s up
+/// through the lossless queue; `try_send` chunk drops are forbidden.
 pub(crate) fn handle_bulk_chunk(
     data: &[u8],
     reasm: &mut WebRtcReassembler,
@@ -232,7 +241,8 @@ pub(crate) fn handle_bulk_chunk(
     }
 }
 
-/// 执行可靠控制/批量/信令命令（与高频媒体通道完全隔离）；返回 `false` 表示应优雅退出主循环。
+/// Runs reliable control/bulk/signalling commands (fully isolated from the high-frequency media
+/// channel); returning `false` means the main loop should exit gracefully.
 pub(crate) fn handle_reliable_cmd(
     cmd: ReliableBridgeCmd,
     rtc: &mut Rtc,
@@ -288,7 +298,7 @@ pub(crate) fn handle_reliable_cmd(
     }
 }
 
-/// 执行不可靠实时媒体（视频帧 / 音频 Datagram）发送命令。
+/// Runs unreliable real-time media (video frame / audio datagram) send commands.
 pub(crate) fn handle_media_cmd(
     cmd: MediaBridgeCmd,
     rtc: &mut Rtc,
@@ -300,7 +310,8 @@ pub(crate) fn handle_media_cmd(
         MediaBridgeCmd::SendAudioDatagram { raw, is_audio, ack } => {
             let accepted = write_audio_datagram_to_channel(rtc, media_cid, &raw, next_msg_id);
             if !accepted && is_audio {
-                // writer 拒绝与 mpsc 入队拒绝使用同一计数口径，且不把 mouse/telemetry 误计为音频。
+                // Writer refusals and mpsc enqueue refusals use the same counting definition, and
+                // mouse/telemetry are not miscounted as audio.
                 shared.audio_datagram_drops.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(ack) = ack {
@@ -325,7 +336,8 @@ pub(crate) fn handle_media_cmd(
     }
 }
 
-/// 返回音频 Datagram 是否完整写入 PR-SCTP；任何背压、分片或 writer 失败都明确返回 `false`。
+/// Returns whether the audio datagram was fully written to PR-SCTP; any backpressure, fragmentation
+/// or writer failure explicitly returns `false`.
 fn write_audio_datagram_to_channel(
     rtc: &mut Rtc,
     media_cid: Option<ChannelId>,
@@ -351,8 +363,10 @@ fn write_audio_datagram_to_channel(
     write_media_chunks_to_channel(rtc, cid, &chunks)
 }
 
-/// 将单帧视频按 15KiB 分片投递至 `nndesk-media` PR-SCTP 通道；若 SCTP 缓冲超阈值或分片写入失败，
-/// 仅锁死当前 `display_id` 的后续 P 帧并触发按屏 IDR 回调，绝不波及其它屏幕。
+/// Delivers a single video frame in 15KiB fragments to the `nndesk-media` PR-SCTP channel; if the
+/// SCTP buffer exceeds the threshold or a fragment write fails,
+/// only the later P-frames of the current `display_id` are locked and the per-display IDR callback
+/// triggered, never affecting other displays.
 fn send_video_over_media_channel(
     rtc: &mut Rtc,
     media_cid: Option<ChannelId>,
@@ -391,7 +405,8 @@ fn send_video_over_media_channel(
     }
 }
 
-/// 标记指定 `display_id` 进入出站 P 帧丢弃锁死态，并在节流允许时回调宿主编码器立刻生成新 IDR。
+/// Marks a given `display_id` as entering the outbound P-frame drop lock state, and calls back the
+/// host encoder to generate a new IDR immediately when the throttle allows.
 fn lock_display_and_notify_idr(display_id: u16, shared: &LoopSharedState) {
     let fire = shared
         .pframe_locks
@@ -403,7 +418,8 @@ fn lock_display_and_notify_idr(display_id: u16, shared: &LoopSharedState) {
     }
 }
 
-/// 读取当前 UNIX 墙钟微秒时间戳，供 `ControlMessage::Ping`/`Pong` 携带往返时戳。
+/// Reads the current UNIX wall clock timestamp in microseconds, for `ControlMessage::Ping`/`Pong`
+/// to carry round-trip timestamps.
 fn now_unix_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

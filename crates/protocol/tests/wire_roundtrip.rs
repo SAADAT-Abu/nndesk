@@ -1,4 +1,5 @@
-//! 线缆协议 v3 编解码与坏包边界测试：覆盖 28 字节视频帧头、Datagram、控制消息与持久化终端批量流。
+//! Wire protocol v3 codec and bad-packet boundary tests: covers the 28-byte video frame header,
+//! datagrams, control messages and persistent terminal bulk streams.
 //!
 //! @author kongweiguang
 
@@ -47,7 +48,7 @@ fn video_frame_header_v3_encodes_exact_28_bytes_with_encode_time_and_keepalive_f
     assert!(decoded.frame_flags().expect("flags").is_still_keepalive());
     assert!(!decoded.frame_flags().expect("flags").is_hdr10());
 
-    // 截断缓冲区拒绝（27 字节不足 28 字节）
+    // Truncated buffer rejected (27 bytes, short of 28)
     assert!(matches!(
         VideoFrameHeader::decode(&raw[..27]),
         Err(ProtocolError::BufferTooShort {
@@ -56,7 +57,7 @@ fn video_frame_header_v3_encodes_exact_28_bytes_with_encode_time_and_keepalive_f
         })
     ));
 
-    // 未知编解码器字节拒绝
+    // Unknown codec byte rejected
     let mut bad_codec = raw;
     bad_codec[18] = 0x7F;
     assert!(matches!(
@@ -67,7 +68,7 @@ fn video_frame_header_v3_encodes_exact_28_bytes_with_encode_time_and_keepalive_f
         })
     ));
 
-    // 未定义标志位拒绝
+    // Undefined flag bits rejected
     let mut bad_flags = raw;
     bad_flags[19] = 0x80;
     assert!(matches!(
@@ -75,7 +76,7 @@ fn video_frame_header_v3_encodes_exact_28_bytes_with_encode_time_and_keepalive_f
         Err(ProtocolError::InvalidFlags { bits: 0x80 })
     ));
 
-    // 超限视频载荷长度拒绝
+    // Oversized video payload length rejected
     let mut oversized = raw;
     oversized[20..24].copy_from_slice(&(MAX_VIDEO_PAYLOAD_BYTES + 1).to_be_bytes());
     assert!(matches!(
@@ -218,7 +219,7 @@ fn control_messages_v3_roundtrip_multi_display_dpi_relay_and_audio_devices() {
         },
         ControlMessage::DisplayTopology(vec![DisplayDescriptor {
             id: 0,
-            name: "显示屏 1".to_owned(),
+            name: "Display 1".to_owned(),
             model_name: Some("Q27G2G3R4B".to_owned()),
             width: 2560,
             height: 1440,
@@ -425,7 +426,7 @@ fn bulk_persistent_terminal_frames_roundtrip_and_enforce_session_cap() {
         assert_eq!(decoded, frame);
     }
 
-    // 超过 5 个持久化终端会话必须在编码前拦截
+    // More than 5 persistent terminal sessions must be blocked before encoding
     let too_many = BulkFrame::RemoteTerminal(RemoteTerminalFrame::SessionsListed {
         sessions: (0..6)
             .map(|idx| TerminalSessionInfo {
@@ -450,8 +451,9 @@ fn bulk_persistent_terminal_frames_roundtrip_and_enforce_session_cap() {
     assert_eq!(corner.to_pixel(2560, 1440), (2559, 1439));
 }
 
-/// 验证 `SetVoiceIntercom`、`SystemControlKind::VoiceIntercom` 线协议往返编解码，
-/// 以及缺少 `supports_voice_intercom` 的旧版 `HostPlatformCapabilities` 结构体按 `#[serde(default)]` 向后兼容反序列化。
+/// Verifies the `SetVoiceIntercom` and `SystemControlKind::VoiceIntercom` wire round-trip,
+/// and that an older `HostPlatformCapabilities` struct missing `supports_voice_intercom`
+/// deserializes backward-compatibly via `#[serde(default)]`.
 #[test]
 fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
     use serde::{
@@ -460,7 +462,8 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
     };
     use std::fmt;
 
-    // 1. 线协议往返：覆盖语音对讲开/关、虚拟麦克风开关与 VoiceIntercom 回执
+    // 1. Wire round-trip: covers voice intercom on/off, the virtual microphone toggle and the
+    //    VoiceIntercom receipt
     let voice_messages = vec![
         ControlMessage::SetMicPassthrough { enabled: true },
         ControlMessage::SetMicPassthrough { enabled: false },
@@ -509,7 +512,8 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
         assert_eq!(decoded, msg);
     }
 
-    // 2. 自描述映射反序列化器（零额外测试依赖）：模拟旧版载荷缺少 `supports_voice_intercom` 等带 default 字段
+    // 2. Self-describing map deserializer (no extra test dependencies): simulates an older payload
+    //    missing defaulted fields such as `supports_voice_intercom`
     #[derive(Clone)]
     enum FieldVal {
         Bool(bool),
@@ -590,7 +594,8 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
         }
     }
 
-    // 故意省略 `supports_voice_intercom`（以及其他 `#[serde(default)]` 增量字段）
+    // Deliberately omits `supports_voice_intercom` (and the other `#[serde(default)]` incremental
+    // fields)
     let legacy_entries = [
         ("supports_privacy_screen", FieldVal::Bool(true)),
         ("supports_lock_input", FieldVal::Bool(true)),
@@ -613,7 +618,8 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
     assert_eq!(decoded_caps.missing_permissions, vec!["Audio".to_owned()]);
 }
 
-/// 系统控制请求关联扩展只能追加在末尾并通过专用特性位门控，旧端基础消息布局与特性位保持不变。
+/// The system control request correlation extension may only be appended at the end and gated by a
+/// dedicated feature bit; older peers' base message layout and feature bits stay unchanged.
 #[test]
 fn tracked_system_control_messages_are_feature_gated_and_roundtrip() {
     let messages = [

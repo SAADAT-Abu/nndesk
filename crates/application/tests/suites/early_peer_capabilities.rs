@@ -1,4 +1,4 @@
-//! 真实握手顺序与扩展能力交付回归。@author kongweiguang
+//! Regression for the real handshake order and extended capability delivery. @author kongweiguang
 use super::support;
 
 use chrono::Utc;
@@ -13,7 +13,8 @@ use std::{
     time::Duration,
 };
 
-/// 使用不同于默认档位的请求，确保提前通告的能力和下一帧配置都被处理。
+/// Uses a request different from the default tier, so both the early announced capabilities and the
+/// next frame's config are handled.
 #[tokio::test]
 async fn early_capabilities_configure_transport_and_preserve_profile() {
     let host = HostSessionOrchestrator::new(

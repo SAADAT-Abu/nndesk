@@ -1,5 +1,7 @@
-//! 视频编解码器策略模块与工厂：优先实例化硬件低延迟编解码器，失败时透明优雅降级至 OpenH264。
-//! 非桌面（`--no-default-features`）模式下仅导出 100% 纯 Rust 的 `annex_b` 比特流与参数集缓存引擎。
+//! Video codec strategy module and factory: instantiates hardware low-latency codecs first,
+//! degrading transparently and gracefully to OpenH264 on failure.
+//! In non-desktop (`--no-default-features`) mode only the 100% pure Rust `annex_b` bitstream and
+//! parameter set cache engine is exported.
 //!
 //! @author kongweiguang
 
@@ -64,35 +66,46 @@ pub mod win_nvenc_native;
 #[cfg(all(feature = "desktop", windows))]
 mod win_nvenc_surface;
 
-/// 旧版编码器兼容接口的最低目标码率（32 kbps），仅供存量公共 API 调用方使用。
-/// 设计原因：保留既有 `resolve_encoder_*` 的 32 kbps／8 KiB 行为避免破坏外部调用；
-/// 实际编码器统一使用下方 `clamp_encoder_*` 的领域 64 kbps 生产下限，不把 51 kbps 等分摊份额抬回 256 kbps。
+/// Minimum target bitrate (32 kbps) of the legacy encoder compatibility interface, only for
+/// existing public API callers.
+/// Design: keeps the 32 kbps / 8 KiB behaviour of the existing `resolve_encoder_*` so external
+/// callers are not broken;
+/// actual encoders uniformly use the domain 64 kbps production floor of `clamp_encoder_*` below,
+/// without raising split shares like 51 kbps back to 256 kbps.
 pub const MIN_ENCODER_BITRATE_KBPS: u32 = 32;
 
-/// 编码器允许接收的最高目标码率上限（kbps），与领域层串流 500 Mbps 上限共享单一真值源。
+/// Cap on the highest target bitrate encoders accept (kbps), sharing a single source of truth with
+/// the domain layer's 500 Mbps streaming cap.
 pub const MAX_ENCODER_BITRATE_KBPS: u32 = nndesk_domain::stream::MAX_STREAM_BITRATE_KBPS;
 
-/// 编码器 1.5x 突发码率上限（bps）：兼容 500 Mbps 自定义码率并封顶 600 Mbps。
+/// Encoder 1.5x burst bitrate cap (bps): compatible with a 500 Mbps custom bitrate and capped at
+/// 600 Mbps.
 const MAX_ENCODER_MAX_BITRATE_BPS: u32 = 600_000_000;
-/// 编码器 0.5 秒稳态 VBV 缓冲字节下限（8 KiB），避免极低份额被 64 KiB 地板反向放大超 1 秒视频。
+/// Encoder 0.5 second steady state VBV buffer byte floor (8 KiB), so very low shares are not
+/// inflated by a 64 KiB floor into more than 1 second of video.
 const MIN_ENCODER_VBV_BYTES: u32 = 8_192;
-/// 编码器 VBV 缓冲字节上限（16 MiB）。
+/// Encoder VBV buffer byte cap (16 MiB).
 const MAX_ENCODER_VBV_BYTES: u32 = 16_000_000;
 
-/// 旧版兼容接口将任意目标码率归一到 `[32, 500_000] kbps`。
-/// 约束：仅校正 0 与越界输入；新生产编码路径不得使用该接口，而应使用 `clamp_encoder_bitrate_kbps` 的 64 kbps 下限。
+/// The legacy compatibility interface normalizes any target bitrate to `[32, 500_000] kbps`.
+/// Constraint: only corrects 0 and out-of-range input; new production encode paths must not use
+/// this interface, but the 64 kbps floor of `clamp_encoder_bitrate_kbps` instead.
 pub fn resolve_encoder_bitrate_kbps(bitrate_kbps: u32) -> u32 {
     bitrate_kbps.clamp(MIN_ENCODER_BITRATE_KBPS, MAX_ENCODER_BITRATE_KBPS)
 }
 
-/// 旧版兼容接口将目标码率从 kbps 换算为 bps，供存量外部调用方保持原有行为。
-/// 约束：上限 500000 kbps × 1000 = 500000000 bps；OpenH264/MF/NVENC/VideoToolbox 生产入口已改用 `clamp_encoder_bitrate_bps`。
+/// The legacy compatibility interface converts the target bitrate from kbps to bps, keeping the
+/// original behaviour for existing external callers.
+/// Constraint: cap 500000 kbps x 1000 = 500000000 bps; the OpenH264/MF/NVENC/VideoToolbox
+/// production entries have switched to `clamp_encoder_bitrate_bps`.
 pub fn resolve_encoder_bitrate_bps(bitrate_kbps: u32) -> u32 {
     resolve_encoder_bitrate_kbps(bitrate_kbps).saturating_mul(1_000)
 }
 
-/// 旧版兼容接口计算 1.5x 瞬时突发码率上限（bps），并封顶 600 Mbps。
-/// 设计原因：保留存量调用方的峰值口径；生产 MF/NVENC 使用 `clamp_encoder_max_bitrate_bps` 同源计算。
+/// The legacy compatibility interface computes the 1.5x momentary burst bitrate cap (bps), capped
+/// at 600 Mbps.
+/// Design: keeps the peak semantics for existing callers; production MF/NVENC compute it from the
+/// same source through `clamp_encoder_max_bitrate_bps`.
 pub fn resolve_encoder_max_bitrate_bps(bitrate_kbps: u32) -> u32 {
     let mean_bps = resolve_encoder_bitrate_bps(bitrate_kbps);
     mean_bps
@@ -100,34 +113,44 @@ pub fn resolve_encoder_max_bitrate_bps(bitrate_kbps: u32) -> u32 {
         .clamp(mean_bps, MAX_ENCODER_MAX_BITRATE_BPS)
 }
 
-/// 旧版兼容接口计算 0.5 秒 VBV 字节数，低份额保留 8 KiB 地板。
-/// 约束：与 `resolve_encoder_vbv_bits` 保持严格 8 倍换算；Windows 生产路径使用 16 KiB canonical VBV 辅助函数。
+/// The legacy compatibility interface computes the 0.5 second VBV byte count, keeping an 8 KiB
+/// floor for low shares.
+/// Constraint: stays strictly a factor of 8 from `resolve_encoder_vbv_bits`; Windows production
+/// paths use the 16 KiB canonical VBV helpers.
 pub fn resolve_encoder_vbv_bytes(bitrate_kbps: u32) -> u32 {
     let mean_bps = resolve_encoder_bitrate_bps(bitrate_kbps);
     (mean_bps / 16).clamp(MIN_ENCODER_VBV_BYTES, MAX_ENCODER_VBV_BYTES)
 }
 
-/// 由字节口径严格 ×8 派生 0.5 秒 VBV 缓冲大小（bits），供旧版 NVENC 兼容接口使用。
-/// 约束：低份额地板为 65536 bits = 8 KiB，与 `resolve_encoder_vbv_bytes` 永远同源；
-/// 新生产编码路径不得使用该 32 kbps/8 KiB 兼容口径，而应使用下方 `clamp_encoder_*` 与 canonical VBV 辅助函数。
+/// Derives the 0.5 second VBV buffer size (bits) strictly x8 from the byte semantics, for the
+/// legacy NVENC compatibility interface.
+/// Constraint: the low share floor is 65536 bits = 8 KiB, always from the same source as
+/// `resolve_encoder_vbv_bytes`;
+/// new production encode paths must not use these 32 kbps/8 KiB compatibility semantics, but
+/// `clamp_encoder_*` below and the canonical VBV helpers instead.
 pub fn resolve_encoder_vbv_bits(bitrate_kbps: u32) -> u32 {
     resolve_encoder_vbv_bytes(bitrate_kbps).saturating_mul(8)
 }
 
-/// Windows 生产编码路径统一使用的 0.5 秒 VBV 最小字节数（16 KiB = 131,072 bits）。
+/// The 0.5 second VBV minimum byte count used uniformly by Windows production encode paths (16 KiB
+/// = 131,072 bits).
 ///
-/// 设计原因：旧 `resolve_encoder_*` 兼容接口保留 32 kbps/8 KiB 口径，而实际编码器必须使用
-/// 64 kbps/16 KiB，避免低预算多屏总和被抬高；仅 Windows NVENC/MF 消费该常量，其他平台不产生死代码。
+/// Design: the old `resolve_encoder_*` compatibility interface keeps the 32 kbps/8 KiB semantics,
+/// while actual encoders must use
+/// 64 kbps/16 KiB, so the sum of low-budget multi-display shares is not raised; only Windows
+/// NVENC/MF consume this constant, so other platforms produce no dead code.
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) const MIN_CANONICAL_ENCODER_VBV_BYTES: u32 = 16 * 1024;
-/// Windows 生产编码路径统一使用的 0.5 秒 VBV 最大字节数（16 MB）。
+/// The 0.5 second VBV maximum byte count used uniformly by Windows production encode paths (16 MB).
 #[cfg(all(feature = "desktop", windows))]
 const MAX_CANONICAL_ENCODER_VBV_BYTES: u32 = 16_000_000;
 
-/// 将生产编码器码率钳位到领域统一安全区间 `64..=500_000 kbps`。
+/// Clamps production encoder bitrates to the domain's unified safe range `64..=500_000 kbps`.
 ///
-/// 约束：底层编码器不得各自硬编码 100/256 kbps 抬高多屏低预算；单流配置与 UI 的
-/// 256 kbps 下限仍由领域 `StreamProfile` 校验负责，旧 32 kbps 接口仅供兼容调用方。
+/// Constraint: underlying encoders must not each hard-code 100/256 kbps and raise low multi-display
+/// budgets; the single-stream config and UI
+/// 256 kbps floor is still validated by the domain `StreamProfile`, and the old 32 kbps interface
+/// is only for compatibility callers.
 #[cfg(feature = "desktop")]
 pub(crate) fn clamp_encoder_bitrate_kbps(bitrate_kbps: u32) -> u32 {
     bitrate_kbps.clamp(
@@ -136,13 +159,15 @@ pub(crate) fn clamp_encoder_bitrate_kbps(bitrate_kbps: u32) -> u32 {
     )
 }
 
-/// 将生产编码器目标码率从 kbps 换算为统一钳位后的 bps（`64_000..=500_000_000`）。
+/// Converts the production encoder target bitrate from kbps to uniformly clamped bps
+/// (`64_000..=500_000_000`).
 #[cfg(feature = "desktop")]
 pub(crate) fn clamp_encoder_bitrate_bps(bitrate_kbps: u32) -> u32 {
     clamp_encoder_bitrate_kbps(bitrate_kbps).saturating_mul(1_000)
 }
 
-/// 计算 Windows 生产编码器的 1.5x 突发码率，复用同一 64 kbps 平均码率真源并封顶 600 Mbps。
+/// Computes the Windows production encoder's 1.5x burst bitrate, reusing the same 64 kbps average
+/// bitrate source and capping at 600 Mbps.
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) fn clamp_encoder_max_bitrate_bps(bitrate_kbps: u32) -> u32 {
     let mean_bps = clamp_encoder_bitrate_bps(bitrate_kbps);
@@ -151,9 +176,11 @@ pub(crate) fn clamp_encoder_max_bitrate_bps(bitrate_kbps: u32) -> u32 {
         .clamp(mean_bps, MAX_ENCODER_MAX_BITRATE_BPS)
 }
 
-/// 按 `0.5s` 比例计算 Windows 生产编码器 VBV 字节数，并钳位到 `16 KiB..=16 MB`。
+/// Computes the Windows production encoder's VBV byte count by the `0.5s` ratio, clamped to
+/// `16 KiB..=16 MB`.
 ///
-/// 取舍：16 KiB 地板覆盖低码率 IDR 突发，同时避免旧 64 KiB 水库把 64~350 kbps 分支放大数秒。
+/// Trade-off: the 16 KiB floor covers low-bitrate IDR bursts, while avoiding the old 64 KiB
+/// reservoir inflating the 64~350 kbps branches by several seconds.
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) fn encoder_vbv_bytes_for_half_second(bitrate_bps: u32) -> u32 {
     (bitrate_bps / 16).clamp(
@@ -232,16 +259,19 @@ use tracing::warn;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 use tracing::warn;
 
-/// 视频编码器工厂：硬件优先（NVENC / VideoToolbox / AMF / QSV）并支持按需透明回退到 OpenH264 软编。
+/// Video encoder factory: hardware first (NVENC / VideoToolbox / AMF / QSV), with transparent
+/// on-demand fallback to OpenH264 software encoding.
 #[cfg(feature = "desktop")]
 pub struct EncoderFactory;
 
 #[cfg(feature = "desktop")]
 impl EncoderFactory {
-    /// 仅尝试构造指定编码标准的硬件编码器，不做跨编码标准或软编回退。
+    /// Only tries to construct a hardware encoder for the given codec, without cross-codec or
+    /// software fallback.
     ///
-    /// 约束：供候选策略精确控制回退顺序与失败归因，避免工厂内部再次隐式尝试软编导致重复占用
-    /// 硬件会话或跳过用户请求的候选。
+    /// Constraint: lets the candidate strategy control the fallback order and failure attribution
+    /// precisely, so the factory does not implicitly try software encoding again, occupying
+    /// a hardware session twice or skipping the candidate the user requested.
     pub fn create_hardware(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -249,9 +279,12 @@ impl EncoderFactory {
         Self::create_hardware_with_profile_hint(codec, config, H264ProfileHint::High)
     }
 
-    /// 仅构造指定编码标准的硬件编码器，并在构造阶段传入 H.264 档次提示。
-    /// 设计原因：先按 High 建会话再事后切换 Baseline 会强制重建硬件会话，
-    /// 且 setter 失败无法回传给候选选择器，故必须作为候选构造的一部分。
+    /// Only constructs a hardware encoder for the given codec, passing the H.264 profile hint at
+    /// construction time.
+    /// Design: creating the session as High first and switching to Baseline afterwards forces a
+    /// hardware session rebuild,
+    /// and a setter failure cannot be passed back to the candidate selector, so it must be part of
+    /// candidate construction.
     pub fn create_hardware_with_profile_hint(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -259,12 +292,12 @@ impl EncoderFactory {
     ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
         if !hw_guard::platform_supports_hardware_codecs() {
             return Err(AppError::Media(
-                "当前平台暂不支持 GPU 硬件编解码，当前使用 OpenH264 软件编解码".to_owned(),
+                "This platform does not support GPU hardware encoding yet; using OpenH264 software encoding".to_owned(),
             ));
         }
         if !hw_guard::is_hardware_codec_allowed() {
             return Err(AppError::Media(
-                "当前硬件编解码受环境、用户偏好或驱动护盾禁用".to_owned(),
+                "Hardware encoding is disabled by the environment, user preference or the driver shield".to_owned(),
             ));
         }
         #[cfg(windows)]
@@ -346,11 +379,12 @@ impl EncoderFactory {
 
         let _ = (config, h264_profile_hint);
         Err(AppError::Media(format!(
-            "当前环境无可用 {codec:?} 硬件编码器"
+            "No usable {codec:?} hardware encoder in this environment"
         )))
     }
 
-    /// 仅构造 OpenH264 软件编码器；用于候选策略中的显式软编兜底步骤。
+    /// Only constructs the OpenH264 software encoder; used for the explicit software fallback step
+    /// of the candidate strategy.
     pub fn create_software_h264(
         config: EncoderConfig,
     ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
@@ -358,7 +392,9 @@ impl EncoderFactory {
         Ok((CodecBackendKind::OpenH264Software, Box::new(sw)))
     }
 
-    /// 创建最佳可用编码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件编码器，失败则对 H.264 优雅回退软编。
+    /// Creates the best available encoder; with `prefer_hardware` `true` it tries the platform
+    /// native hardware encoder first, falling back gracefully to software encoding for H.264 on
+    /// failure.
     pub fn create(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -373,19 +409,21 @@ impl EncoderFactory {
         match codec {
             VideoCodecKind::H264 => Self::create_software_h264(config),
             other => Err(AppError::Media(format!(
-                "当前环境无可用的 {other:?} 硬件编码器，且仅 H.264 提供软件兜底"
+                "No usable {other:?} hardware encoder in this environment, and only H.264 has a software fallback"
             ))),
         }
     }
 }
 
-/// 视频解码器工厂：平台原生硬件解码优先并支持透明回退到 OpenH264 软解。
+/// Video decoder factory: platform native hardware decoding first, with transparent fallback to
+/// OpenH264 software decoding.
 #[cfg(feature = "desktop")]
 pub struct DecoderFactory;
 
 #[cfg(feature = "desktop")]
 impl DecoderFactory {
-    /// 创建最佳可用解码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件解码器，失败则对 H.264 回退软解。
+    /// Creates the best available decoder; with `prefer_hardware` `true` it tries the platform
+    /// native hardware decoder first, falling back to software decoding for H.264 on failure.
     pub fn create(
         codec: VideoCodecKind,
         prefer_hardware: bool,
@@ -459,7 +497,7 @@ impl DecoderFactory {
                 Ok((CodecBackendKind::OpenH264Software, Box::new(sw)))
             }
             other => Err(AppError::Media(format!(
-                "当前环境无可用的 {other:?} 硬件解码器，且仅 H.264 提供软件兜底"
+                "No usable {other:?} hardware decoder in this environment, and only H.264 has a software fallback"
             ))),
         }
     }

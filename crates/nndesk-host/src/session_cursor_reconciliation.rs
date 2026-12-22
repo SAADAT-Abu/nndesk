@@ -2,7 +2,7 @@
 // @author kongweiguang
 
 /// 媒体层 ScreenCaptureKit 不确定结果标记；该瞬时错误允许退避重试。
-const SCK_CURSOR_CONFIG_INDETERMINATE_MARKER: &str = "ScreenCaptureKit 光标配置结果不确定";
+const SCK_CURSOR_CONFIG_INDETERMINATE_MARKER: &str = "The ScreenCaptureKit cursor config result is uncertain";
 
 /// 仅超时、媒体瞬时错误与 SCK 不确定结果值得重试；权限或 Portal 永久拒绝不得空转。
 pub(crate) fn is_retryable_cursor_capture_error(error: &AppError) -> bool {
@@ -261,7 +261,7 @@ impl HostCursorRegistry {
                         tracing::warn!(
                             display_id,
                             error = %error,
-                            "光标捕获后端永久拒绝运行期热切换，保留当前呈现并结算策略代次"
+                            "The cursor capture backend permanently refuses runtime hot switching; keeping the current presentation and settling the policy generation"
                         );
                         let applied = runner.applied_state();
                         let mut state = self.lock();

@@ -30,7 +30,7 @@ pub(super) fn load(path: &Path) -> Result<LoadedLedger, InfraError> {
                 corrupt_moved_to: None,
             });
         }
-        Err(error) => return Err(InfraError::storage_io("读取视口账本", error)),
+        Err(error) => return Err(InfraError::storage_io("Reading the viewport ledger", error)),
     };
     match serde_json::from_slice::<LedgerFile>(&bytes) {
         Ok(file) if file.schema_version > LEDGER_SCHEMA_VERSION => {
@@ -46,8 +46,9 @@ pub(super) fn load(path: &Path) -> Result<LoadedLedger, InfraError> {
         }),
         Err(error) => {
             let quarantine = corrupt_path(path);
-            fs::rename(path, &quarantine)
-                .map_err(|err| InfraError::storage_io("隔离损坏的视口账本", err))?;
+            fs::rename(path, &quarantine).map_err(|err| {
+                InfraError::storage_io("Quarantining the corrupted viewport ledger", err)
+            })?;
             tracing::warn!(error = %error, path = %quarantine.display(), "视口账本已损坏，已改名保留");
             Ok(LoadedLedger {
                 file: None,
@@ -65,11 +66,17 @@ pub(super) fn save(path: &Path, file: &LedgerFile) -> Result<(), InfraError> {
         return match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(InfraError::storage_io("删除空视口账本", error)),
+            Err(error) => Err(InfraError::storage_io(
+                "Deleting the empty viewport ledger",
+                error,
+            )),
         };
     }
     let bytes = serde_json::to_vec_pretty(file).map_err(|error| {
-        InfraError::invalid_input("viewport_ledger", format!("账本序列化失败：{error}"))
+        InfraError::invalid_input(
+            "viewport_ledger",
+            format!("Ledger serialization failed: {error}"),
+        )
     })?;
     atomic_write_file(path, &bytes)
 }

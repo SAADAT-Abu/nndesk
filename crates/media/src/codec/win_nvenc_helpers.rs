@@ -1,4 +1,5 @@
-//! 原生 NVENC 硬件编码器的 CPU 上传纹理创建、原地码率/帧率热重配与 BGRA8 输入边界校验辅助子模块。
+//! Native NVENC hardware encoder helper submodule for CPU upload texture creation, in-place
+//! bitrate/frame rate hot reconfiguration and BGRA8 input bounds checks.
 //!
 //! @author kongweiguang
 
@@ -16,7 +17,8 @@ use crate::codec::{
     win_nvenc_ffi::{NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_SUCCESS, NvEncBuf, nvenc_err},
 };
 
-/// 在所属 NVIDIA D3D11 设备上创建用于 CPU `CapturedFrame` `UpdateSubresource` 上传的 BGRA8 默认纹理。
+/// Creates a default BGRA8 texture on the owning NVIDIA D3D11 device for uploading CPU
+/// `CapturedFrame`s with `UpdateSubresource`.
 pub(crate) fn create_upload_bgra_texture(
     device: &ID3D11Device,
     width: u32,
@@ -38,16 +40,24 @@ pub(crate) fn create_upload_bgra_texture(
         MiscFlags: 0,
     };
     let mut created = None;
-    // SAFETY: 在所属 NVIDIA 设备创建标准 BGRA8 默认纹理用于 `UpdateSubresource`。
+    // SAFETY: creates a standard default BGRA8 texture on the owning NVIDIA device for
+    // `UpdateSubresource`.
     unsafe {
         device
             .CreateTexture2D(&desc, None, Some(&mut created))
-            .map_err(|err| AppError::Media(format!("创建 NVENC CPU 上传纹理失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to create the NVENC CPU upload texture: {err}"
+                ))
+            })?;
     }
-    created.ok_or_else(|| AppError::Media("创建上传纹理返回空句柄".to_owned()))
+    created.ok_or_else(|| {
+        AppError::Media("Creating the upload texture returned a null handle".to_owned())
+    })
 }
 
-/// 同分辨率/色度/位深下原地热更新 NVENC 码率与目标帧率（零重建会话、零更换 D3D11 设备）。
+/// Hot updates the NVENC bitrate and target frame rate in place at the same resolution/chroma/bit
+/// depth (zero session rebuilds, zero D3D11 device changes).
 pub(crate) fn reconfigure_nvenc_rate_control_in_place(
     handle: &NvencSessionHandle,
     enc_cfg: &mut NvEncBuf<3584>,
@@ -69,7 +79,8 @@ pub(crate) fn reconfigure_nvenc_rate_control_in_place(
     let mut reconf = NvEncBuf::<1824>::with_version(NV_ENC_RECONFIGURE_PARAMS_VER);
     reconf.as_bytes_mut()[8..8 + 1808].copy_from_slice(init_params.as_bytes());
     reconf.update_bits_u32(1816, 0x3, 0x0);
-    // SAFETY: 热更新当前活跃 NVENC 会话码率与帧率参数；被驱动拒绝时置位 resetEncoder+forceIDR 重试。
+    // SAFETY: hot updates the bitrate and frame rate parameters of the currently active NVENC
+    // session; when the driver refuses, it sets resetEncoder+forceIDR and retries.
     let mut status =
         unsafe { (handle.api.reconfigure_encoder)(handle.session, reconf.as_mut_ptr()) };
     if status != NV_ENC_SUCCESS {
@@ -87,7 +98,8 @@ pub(crate) fn reconfigure_nvenc_rate_control_in_place(
     Ok(())
 }
 
-/// 严格校验 CPU BGRA8 输入帧的行步长与缓冲字节长度，杜绝 `UpdateSubresource` 越界内存读 UB。
+/// Strictly checks the row stride and buffer byte length of the CPU BGRA8 input frame, preventing
+/// out-of-bounds memory read UB in `UpdateSubresource`.
 pub(crate) fn validate_bgra_input_bounds(
     w: u32,
     h: u32,
@@ -95,25 +107,27 @@ pub(crate) fn validate_bgra_input_bounds(
     bytes: &[u8],
 ) -> Result<(), AppError> {
     if w == 0 || h == 0 {
-        return Err(AppError::Media(format!("BGRA8 输入帧尺寸非法：{w}x{h}")));
+        return Err(AppError::Media(format!(
+            "Invalid BGRA8 input frame size: {w}x{h}"
+        )));
     }
     let row = (w as usize)
         .checked_mul(4)
-        .ok_or_else(|| AppError::Media("行字节溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("Row bytes overflowed".to_owned()))?;
     let st = stride as usize;
     if st < row {
         return Err(AppError::Media(format!(
-            "BGRA8 stride ({stride}) < 最小行宽 ({row})"
+            "BGRA8 stride ({stride}) < minimum row width ({row})"
         )));
     }
     let req = (h as usize)
         .saturating_sub(1)
         .checked_mul(st)
         .and_then(|v| v.checked_add(row))
-        .ok_or_else(|| AppError::Media("总字节溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("Total bytes overflowed".to_owned()))?;
     if bytes.len() < req {
         return Err(AppError::Media(format!(
-            "BGRA8 缓冲不足：actual={}, req={req}",
+            "BGRA8 buffer too short: actual={}, req={req}",
             bytes.len()
         )));
     }

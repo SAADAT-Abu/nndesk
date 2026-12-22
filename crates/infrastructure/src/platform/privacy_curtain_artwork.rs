@@ -148,11 +148,11 @@ fn decode_png_bgra(
     premultiply: bool,
 ) -> Result<DecodedCurtainBitmap, String> {
     let image = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
-        .map_err(|err| format!("解码{label} PNG 失败：{err}"))?;
+        .map_err(|err| format!("Failed to decode the {label} PNG: {err}"))?;
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
-        return Err(format!("{label}尺寸为 0"));
+        return Err(format!("{label} size is 0"));
     }
     let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
     for px in rgba.pixels() {
@@ -178,7 +178,7 @@ fn decode_png_bgra(
 pub fn decode_curtain_artwork_bgra_from_bytes(
     png_bytes: &[u8],
 ) -> Result<DecodedCurtainBitmap, String> {
-    decode_png_bgra(png_bytes, "防窥壁纸", false)
+    decode_png_bgra(png_bytes, "privacy wallpaper", false)
 }
 
 /// 解码内嵌默认防窥壁纸为不透明 BGRA 位图。
@@ -188,7 +188,7 @@ pub fn decode_default_curtain_artwork_bgra() -> Result<DecodedCurtainBitmap, Str
 
 /// 将 PNG 字节解码为预乘 alpha 的顶向下 BGRA 品牌图标位图（适配 `AlphaBlend`）。
 pub fn decode_brand_icon_bgra_from_bytes(png_bytes: &[u8]) -> Result<DecodedCurtainBitmap, String> {
-    decode_png_bgra(png_bytes, "品牌图标", true)
+    decode_png_bgra(png_bytes, "brand icon", true)
 }
 
 /// 按模式决定是否执行壁纸解码：`MonitorPowerOff` 与 `Off` 严格绕过解码器，仅黑幕模式加载素材。
@@ -345,14 +345,17 @@ pub fn fallback_measured_text(dpi: u32) -> MeasuredOverlayText {
     let _ = dpi.max(96);
     MeasuredOverlayText {
         brand: estimate_text_extent("nnDesk", BRAND_FONT_DIP),
-        title: estimate_text_extent("隐私防窥模式已开启", TITLE_FONT_DIP),
-        subtitle: estimate_text_extent("此屏幕正在受到远程安全保护", SUBTITLE_FONT_DIP),
-        prefix: estimate_text_extent("本机按", HINT_FONT_DIP),
+        title: estimate_text_extent("Privacy mode is on", TITLE_FONT_DIP),
+        subtitle: estimate_text_extent(
+            "This screen is under remote security protection",
+            SUBTITLE_FONT_DIP,
+        ),
+        prefix: estimate_text_extent("Press", HINT_FONT_DIP),
         ctrl: estimate_text_extent("Ctrl", KEYCAP_FONT_DIP),
         alt: estimate_text_extent("Alt", KEYCAP_FONT_DIP),
         p: estimate_text_extent("P", KEYCAP_FONT_DIP),
         plus: estimate_text_extent("+", HINT_FONT_DIP),
-        action: estimate_text_extent("紧急退出并锁屏", HINT_FONT_DIP),
+        action: estimate_text_extent("to exit and lock the screen", HINT_FONT_DIP),
     }
 }
 

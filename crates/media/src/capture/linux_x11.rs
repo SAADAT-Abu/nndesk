@@ -1,11 +1,16 @@
-//! Linux X11 原生屏幕与硬件光标采集器（基于纯 Rust `x11rb`：XRandR + XShm + XFixes）。
+//! Linux X11 native screen and hardware cursor capturer (based on pure Rust `x11rb`: XRandR +
+//! XShm + XFixes).
 //!
-//! 关键工程防坑设计：
-//! - XShm 共享内存段在 `shmat` + `shm::attach().check()` 成功后立即调用 `shmctl(IPC_RMID)`，
-//!   由内核引用计数保障进程异常退出也不泄漏 SysV SHM 段；
-//! - 通过 `x11rb` 线缆协议原生解码 `XFixesGetCursorImage` 的 `Vec<u32>` ARGB 像素，彻底免疫
-//!   64 位 Xlib `c_long` 像素位宽陷阱；
-//! - 静态帧比对与 `CursorStateTracker` 增量去重配合，无变化时返回 `CaptureOutcome::Unchanged` 实现 0fps 节能。
+//! Key engineering pitfall avoidance:
+//! - the XShm shared memory segment calls `shmctl(IPC_RMID)` immediately after `shmat` +
+//!   `shm::attach().check()` succeed,
+//!   so kernel reference counting guarantees the SysV SHM segment does not leak even if the process
+//!   exits abnormally;
+//! - the `Vec<u32>` ARGB pixels of `XFixesGetCursorImage` are decoded natively through the `x11rb`
+//!   wire protocol, fully immune to
+//!   the 64-bit Xlib `c_long` pixel width trap;
+//! - static frame comparison combined with `CursorStateTracker` delta dedup returns
+//!   `CaptureOutcome::Unchanged` when nothing changed, saving power at 0fps.
 //!
 //! @author kongweiguang
 
@@ -41,23 +46,26 @@ use crate::{
     input::CursorStateTracker,
 };
 
-/// 枚举当前 X11 会话的所有已连接物理/虚拟显示器（基于 XRandR 1.3+，无输出时回退根窗口尺寸）。
+/// Enumerates every connected physical/virtual display of the current X11 session (based on XRandR
+/// 1.3+, falling back to the root window size without outputs).
 pub fn enumerate_x11_displays() -> Result<Vec<DisplayInfo>, AppError> {
-    let (conn, screen_num) = RustConnection::connect(None)
-        .map_err(|err| AppError::Media(format!("连接 X11 显示服务器失败：{err}")))?;
+    let (conn, screen_num) = RustConnection::connect(None).map_err(|err| {
+        AppError::Media(format!(
+            "Failed to connect to the X11 display server: {err}"
+        ))
+    })?;
     enumerate_displays_on_connection(&conn, screen_num)
 }
 
-/// 在已建立的 `x11rb` 连接上枚举全部活跃 XRandR 显示器拓扑。
+/// Enumerates the full active XRandR display topology on an established `x11rb` connection.
 fn enumerate_displays_on_connection(
     conn: &RustConnection,
     screen_num: usize,
 ) -> Result<Vec<DisplayInfo>, AppError> {
-    let screen = conn
-        .setup()
-        .roots
-        .get(screen_num)
-        .ok_or_else(|| AppError::Media(format!("X11 屏幕索引 {screen_num} 不存在")))?;
+    let screen =
+        conn.setup().roots.get(screen_num).ok_or_else(|| {
+            AppError::Media(format!("X11 screen index {screen_num} does not exist"))
+        })?;
     let root = screen.root;
 
     let mut displays = Vec::new();
@@ -152,7 +160,8 @@ fn enumerate_displays_on_connection(
     Ok(displays)
 }
 
-/// 根据 XRandR `ModeInfo` 像素时钟与总扫描周期计算显示器刷新率（Hz）。
+/// Computes the display refresh rate (Hz) from the XRandR `ModeInfo` pixel clock and total scan
+/// period.
 fn compute_mode_refresh_hz(mode: &randr::ModeInfo) -> u16 {
     let denom = u64::from(mode.htotal).saturating_mul(u64::from(mode.vtotal));
     if denom == 0 || mode.dot_clock == 0 {
@@ -162,52 +171,61 @@ fn compute_mode_refresh_hz(mode: &randr::ModeInfo) -> u16 {
     hz as u16
 }
 
-/// XShm 共享内存段 RAII 句柄：创建并附着到 X 服务器后立即 `IPC_RMID`，析构时安全解除附着与映射。
+/// RAII handle of an XShm shared memory segment: marked `IPC_RMID` right after creation and
+/// attachment to the X server, safely detached and unmapped on drop.
 struct X11ShmSegment {
     seg_id: shm::Seg,
     mapped_ptr: *mut u8,
     byte_len: usize,
 }
 
-// SAFETY: `X11ShmSegment` 独占该共享内存映射指针并仅由拥有它的 `X11ScreenCapturer` 访问。
+// SAFETY: `X11ShmSegment` exclusively owns the shared memory mapping pointer, accessed only by the
+// `X11ScreenCapturer` that owns it.
 unsafe impl Send for X11ShmSegment {}
 
 impl X11ShmSegment {
-    /// 分配并附着足以容纳 `byte_len` 字节的 SysV 共享内存段，完成后立即执行 `IPC_RMID` 防止泄漏。
+    /// Allocates and attaches a SysV shared memory segment big enough for `byte_len` bytes, running
+    /// `IPC_RMID` right afterwards to prevent leaks.
     fn create(conn: &RustConnection, byte_len: usize) -> Result<Self, AppError> {
         if byte_len == 0 {
-            return Err(AppError::Media("XShm 共享内存尺寸不能为 0".to_owned()));
+            return Err(AppError::Media(
+                "The XShm shared memory size cannot be 0".to_owned(),
+            ));
         }
 
-        // SAFETY: 标准 POSIX SysV 共享内存分配，使用私有键与 0o600 最小权限。
+        // SAFETY: standard POSIX SysV shared memory allocation, using a private key and minimal
+        // 0o600 permissions.
         let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, byte_len, libc::IPC_CREAT | 0o600) };
         if shmid < 0 {
             return Err(AppError::Media(format!(
-                "shmget({byte_len}) 失败：{}",
+                "shmget({byte_len}) failed: {}",
                 std::io::Error::last_os_error()
             )));
         }
 
-        // SAFETY: 映射刚创建的共享内存段到本进程只读/读写地址空间。
+        // SAFETY: maps the newly created shared memory segment into this process's
+        // read-only/read-write address space.
         let mapped = unsafe { libc::shmat(shmid, ptr::null(), 0) };
         if mapped == (-1isize) as *mut c_void {
             let os_err = std::io::Error::last_os_error();
-            // SAFETY: 映射失败立即销毁段。
+            // SAFETY: the segment is destroyed immediately if mapping fails.
             unsafe {
                 libc::shmctl(shmid, libc::IPC_RMID, ptr::null_mut());
             }
-            return Err(AppError::Media(format!("shmat 失败：{os_err}")));
+            return Err(AppError::Media(format!("shmat failed: {os_err}")));
         }
 
         let seg_id = match conn.generate_id() {
             Ok(id) => id,
             Err(err) => {
-                // SAFETY: 清理已映射段与段 ID。
+                // SAFETY: cleans up the mapped segment and segment ID.
                 unsafe {
                     libc::shmdt(mapped);
                     libc::shmctl(shmid, libc::IPC_RMID, ptr::null_mut());
                 }
-                return Err(AppError::Media(format!("分配 XShm Seg ID 失败：{err}")));
+                return Err(AppError::Media(format!(
+                    "Failed to allocate the XShm Seg ID: {err}"
+                )));
             }
         };
 
@@ -216,20 +234,21 @@ impl X11ShmSegment {
             .map_err(x11rb::errors::ReplyError::from)
             .and_then(|cookie| cookie.check());
 
-        // 无论 X 服务器附着成功与否，均立即标记 IPC_RMID：
-        // 成功时双端均已附着，内核会在双端 detach 或任意一端崩溃时自动回收；
-        // 失败时立即彻底释放内核 SHM 资源，零泄漏。
-        // SAFETY: `shmid` 为本函数刚创建的有效 SysV SHM 标识。
+        // Whether or not the X server attach succeeds, IPC_RMID is marked immediately:
+        // on success both sides are attached, and the kernel reclaims it automatically when both
+        // detach or either side crashes;
+        // on failure the kernel SHM resources are released completely at once, with zero leaks.
+        // SAFETY: `shmid` is a valid SysV SHM identifier just created by this function.
         unsafe {
             libc::shmctl(shmid, libc::IPC_RMID, ptr::null_mut());
         }
 
         if let Err(err) = attach_res {
-            // SAFETY: X 服务器附着失败，解除本进程映射。
+            // SAFETY: the X server attach failed, so this process's mapping is removed.
             unsafe {
                 libc::shmdt(mapped);
             }
-            return Err(AppError::Media(format!("xcb_shm_attach 失败：{err}")));
+            return Err(AppError::Media(format!("xcb_shm_attach failed: {err}")));
         }
 
         Ok(Self {
@@ -239,18 +258,19 @@ impl X11ShmSegment {
         })
     }
 
-    /// 返回当前共享内存映射的只读字节切片。
+    /// Returns a read-only byte slice of the current shared memory mapping.
     fn as_slice(&self) -> &[u8] {
-        // SAFETY: `mapped_ptr` 在 `Self` 存活期内有效且长度严格等于 `byte_len`。
+        // SAFETY: `mapped_ptr` is valid for the lifetime of `Self` and its length is exactly
+        // `byte_len`.
         unsafe { std::slice::from_raw_parts(self.mapped_ptr, self.byte_len) }
     }
 
-    /// 显式从 X 服务器解绑并解除本进程映射。
+    /// Explicitly detaches from the X server and removes this process's mapping.
     fn detach_from(mut self, conn: &RustConnection) {
         let _ = conn.shm_detach(self.seg_id);
         let _ = conn.flush();
         if !self.mapped_ptr.is_null() {
-            // SAFETY: `mapped_ptr` 由 `shmat` 返回且仅解绑一次。
+            // SAFETY: `mapped_ptr` was returned by `shmat` and is detached only once.
             unsafe {
                 libc::shmdt(self.mapped_ptr.cast::<c_void>());
             }
@@ -262,7 +282,8 @@ impl X11ShmSegment {
 impl Drop for X11ShmSegment {
     fn drop(&mut self) {
         if !self.mapped_ptr.is_null() {
-            // SAFETY: 防御性兜底解除本进程内存映射；连接关闭时 X 服务器端自动 detach。
+            // SAFETY: defensive fallback removing this process's memory mapping; the X server side
+            // detaches automatically when the connection closes.
             unsafe {
                 libc::shmdt(self.mapped_ptr.cast::<c_void>());
             }
@@ -271,7 +292,7 @@ impl Drop for X11ShmSegment {
     }
 }
 
-/// 基于 `x11rb`（XRandR + XShm + XFixes）的 Linux X11 原生屏幕采集器。
+/// Linux X11 native screen capturer based on `x11rb` (XRandR + XShm + XFixes).
 pub struct X11ScreenCapturer {
     conn: RustConnection,
     screen_num: usize,
@@ -290,15 +311,19 @@ pub struct X11ScreenCapturer {
 }
 
 impl X11ScreenCapturer {
-    /// 初始化 X11 屏幕采集器，自动探测 XShm 与 XFixes 扩展并锁定目标显示器（`None` 为主屏）。
+    /// Initializes the X11 screen capturer, auto-probing the XShm and XFixes extensions and locking
+    /// the target display (`None` for the primary).
     pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
-        let (conn, screen_num) = RustConnection::connect(None)
-            .map_err(|err| AppError::Media(format!("连接 X11 显示服务器失败：{err}")))?;
+        let (conn, screen_num) = RustConnection::connect(None).map_err(|err| {
+            AppError::Media(format!(
+                "Failed to connect to the X11 display server: {err}"
+            ))
+        })?;
         let root = conn
             .setup()
             .roots
             .get(screen_num)
-            .ok_or_else(|| AppError::Media(format!("X11 屏幕索引 {screen_num} 无效")))?
+            .ok_or_else(|| AppError::Media(format!("Invalid X11 screen index {screen_num}")))?
             .root;
 
         let displays = enumerate_displays_on_connection(&conn, screen_num)?;
@@ -342,7 +367,8 @@ impl X11ScreenCapturer {
         Ok(capturer)
     }
 
-    /// 根据当前选中显示器尺寸重建 XShm 共享内存段；失败时自动退回 `GetImage` 兼容路径。
+    /// Rebuilds the XShm shared memory segment for the currently selected display size; falls back
+    /// automatically to the `GetImage` compatibility path on failure.
     fn rebuild_shm_segment(&mut self) {
         if let Some(old) = self.shm_seg.take() {
             old.detach_from(&self.conn);
@@ -374,12 +400,14 @@ impl X11ScreenCapturer {
         }
     }
 
-    /// 返回当前真实光标形态；X11 视频不内嵌光标，只支持独立元数据或完全排除。
+    /// Returns the current real cursor mode; X11 video never embeds the cursor, supporting only
+    /// separate metadata or full exclusion.
     pub const fn cursor_capture_mode(&self) -> CursorCaptureMode {
         self.cursor_capture_mode
     }
 
-    /// 热切换 XFixes 光标元数据；`Embedded` 请求降级为 `Separate`，排除时清空所有旧状态。
+    /// Hot switches XFixes cursor metadata; an `Embedded` request degrades to `Separate`, and
+    /// exclusion clears all old state.
     pub fn set_cursor_capture_mode(
         &mut self,
         mode: CursorCaptureMode,
@@ -398,7 +426,8 @@ impl X11ScreenCapturer {
         Ok(actual)
     }
 
-    /// 采集 XFixes 原生 32 位 ARGB 光标并经由 `CursorStateTracker` 执行位置/形状指纹增量去重。
+    /// Captures the XFixes native 32-bit ARGB cursor and runs position/shape fingerprint delta
+    /// dedup through `CursorStateTracker`.
     fn capture_cursor_delta(&mut self, disp: &DisplayInfo) -> Option<CursorInfo> {
         if !self.xfixes_supported || self.cursor_capture_mode == CursorCaptureMode::Excluded {
             return None;
@@ -432,19 +461,29 @@ impl X11ScreenCapturer {
         self.cursor_tracker.filter_delta(raw)
     }
 
-    /// 执行一次 XShm 或 GetImage 抓取，返回原始 32bpp 像素切片长度并写入池化缓冲。
+    /// Runs one XShm or GetImage grab, returning the raw 32bpp pixel slice length and writing into
+    /// the pooled buffer.
     fn grab_bgra_into(&mut self, disp: &DisplayInfo) -> Result<Vec<u8>, AppError> {
         let x = i16::try_from(disp.x).unwrap_or(0);
         let y = i16::try_from(disp.y).unwrap_or(0);
-        let w = u16::try_from(disp.width)
-            .map_err(|_| AppError::Media(format!("显示器宽度 {} 超出 X11 u16 上限", disp.width)))?;
+        let w = u16::try_from(disp.width).map_err(|_| {
+            AppError::Media(format!(
+                "Display width {} exceeds the X11 u16 limit",
+                disp.width
+            ))
+        })?;
         let h = u16::try_from(disp.height).map_err(|_| {
-            AppError::Media(format!("显示器高度 {} 超出 X11 u16 上限", disp.height))
+            AppError::Media(format!(
+                "Display height {} exceeds the X11 u16 limit",
+                disp.height
+            ))
         })?;
         let expected_len = (disp.width as usize)
             .checked_mul(disp.height as usize)
             .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| AppError::Media("X11 帧尺寸乘法溢出".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::Media("X11 frame size multiplication overflowed".to_owned())
+            })?;
 
         let mut pooled = self.pool.acquire_sized(expected_len);
         let dst = pooled.as_vec_mut();
@@ -463,14 +502,20 @@ impl X11ScreenCapturer {
                     seg.seg_id,
                     0,
                 )
-                .map_err(|err| AppError::Media(format!("发送 XShmGetImage 请求失败：{err}")))?
+                .map_err(|err| {
+                    AppError::Media(format!("Failed to send the XShmGetImage request: {err}"))
+                })?
                 .reply()
-                .map_err(|err| AppError::Media(format!("接收 XShmGetImage 响应失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!(
+                        "Failed to receive the XShmGetImage response: {err}"
+                    ))
+                })?;
 
             let src = seg.as_slice();
             if src.len() < expected_len {
                 return Err(AppError::Media(format!(
-                    "XShm 缓冲区长度不足：期望 {expected_len}，实际 {}",
+                    "The XShm buffer is too short: expected {expected_len}, actual {}",
                     src.len()
                 )));
             }
@@ -479,13 +524,17 @@ impl X11ScreenCapturer {
             let reply = self
                 .conn
                 .get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0u32)
-                .map_err(|err| AppError::Media(format!("发送 XProto GetImage 失败：{err}")))?
+                .map_err(|err| AppError::Media(format!("Failed to send XProto GetImage: {err}")))?
                 .reply()
-                .map_err(|err| AppError::Media(format!("接收 XProto GetImage 响应失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!(
+                        "Failed to receive the XProto GetImage response: {err}"
+                    ))
+                })?;
 
             if reply.data.len() < expected_len {
                 return Err(AppError::Media(format!(
-                    "X11 GetImage 返回数据不足：期望 {expected_len}，实际 {}",
+                    "X11 GetImage returned too little data: expected {expected_len}, actual {}",
                     reply.data.len()
                 )));
             }
@@ -518,7 +567,8 @@ impl ScreenCapturer for X11ScreenCapturer {
         let data = match self.grab_bgra_into(&disp) {
             Ok(buf) => buf,
             Err(err) => {
-                // 分辨率切换或 RandR 重排时 XShmGetImage 可能返回 BadMatch，返回 AccessLost 触发重建。
+                // On a resolution switch or RandR rearrangement XShmGetImage may return BadMatch,
+                // returning AccessLost to trigger a rebuild.
                 warn!("X11 抓帧失败，通知管线触发采集重建：{err}");
                 return Ok(CaptureOutcome::AccessLost);
             }
@@ -527,7 +577,8 @@ impl ScreenCapturer for X11ScreenCapturer {
 
         let pixels_unchanged = self.last_frame_bytes == data;
         if pixels_unchanged {
-            // 纯光标运动只进入待取槽，绝不把未变化桌面包装成新视频帧触发全帧编码。
+            // Pure cursor motion only enters the pending slot, never wrapping an unchanged desktop
+            // as a new video frame that triggers full frame encoding.
             if let Some(latest) = cursor {
                 self.pending_cursor = Some(merge_cursor_info_updates(
                     self.pending_cursor.take(),
@@ -563,22 +614,23 @@ impl ScreenCapturer for X11ScreenCapturer {
         }))
     }
 
-    /// 取出静帧期间累积的光标更新，不触发任何视频帧编码。
+    /// Takes the cursor updates accumulated during still frames, without triggering any video frame
+    /// encoding.
     fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
         self.take_pending_cursor_update()
     }
 
-    /// 返回 X11 采集后端诊断短标签。
+    /// Returns the X11 capture backend diagnostic short label.
     fn backend_label(&self) -> Option<&'static str> {
         Some("X11")
     }
 
-    /// 返回 XFixes 元数据的真实采集形态。
+    /// Returns the real capture mode of the XFixes metadata.
     fn cursor_capture_mode(&self) -> CursorCaptureMode {
         X11ScreenCapturer::cursor_capture_mode(self)
     }
 
-    /// 热切换 XFixes 元数据并返回真实降级结果。
+    /// Hot switches XFixes metadata and returns the real degradation result.
     fn set_cursor_capture_mode(
         &mut self,
         mode: CursorCaptureMode,
@@ -587,9 +639,10 @@ impl ScreenCapturer for X11ScreenCapturer {
     }
 }
 
-/// 固有待取槽实现，供 trait 转发时避免方法递归。
+/// Inherent pending slot implementation, avoiding method recursion when forwarding from the trait.
 impl X11ScreenCapturer {
-    /// 取出静帧期间累积的最新光标状态；Excluded 模式不保留或返回任何元数据。
+    /// Takes the latest cursor state accumulated during still frames; Excluded mode keeps and
+    /// returns no metadata.
     fn take_pending_cursor_update(&mut self) -> Option<CursorInfo> {
         if self.cursor_capture_mode == CursorCaptureMode::Excluded {
             self.pending_cursor = None;
@@ -608,7 +661,8 @@ impl Drop for X11ScreenCapturer {
     }
 }
 
-/// 按请求 ID 解析目标显示器索引，缺省优先主屏，兜底第 0 块屏幕。
+/// Resolves the target display index by requested ID, preferring the primary by default and falling
+/// back to screen 0.
 fn select_display_index(displays: &[DisplayInfo], display_id: Option<u16>) -> usize {
     if let Some(target_id) = display_id
         && let Some(idx) = displays.iter().position(|d| d.id == target_id)
@@ -618,7 +672,8 @@ fn select_display_index(displays: &[DisplayInfo], display_id: Option<u16>) -> us
     displays.iter().position(|d| d.is_primary).unwrap_or(0)
 }
 
-/// 将 X11 24/32-bit `ZPixmap`（小端 `BGRx`/`BGRA`）拷贝到输出缓冲，并在 24-bit 深度时强制补齐 `Alpha = 0xFF`。
+/// Copies an X11 24/32-bit `ZPixmap` (little-endian `BGRx`/`BGRA`) into the output buffer, forcing
+/// `Alpha = 0xFF` at 24-bit depth.
 fn copy_x11_zpixmap_to_bgra(src: &[u8], dst: &mut [u8], depth: u8) {
     let len = dst.len().min(src.len());
     dst[..len].copy_from_slice(&src[..len]);
@@ -629,8 +684,10 @@ fn copy_x11_zpixmap_to_bgra(src: &[u8], dst: &mut [u8], depth: u8) {
     }
 }
 
-/// 将 `x11rb` XFixes 原生 `u32` ARGB 光标像素转换为协议层 RGBA32，并传播调用方计算的真实可见性。
-/// 隐藏或越界时保留形状身份与像素供恢复时复用，但 `visible` 绝不硬编码为 `true`。
+/// Converts `x11rb` XFixes native `u32` ARGB cursor pixels into protocol layer RGBA32, propagating
+/// the real visibility computed by the caller.
+/// When hidden or out of bounds the shape identity and pixels are kept for reuse on recovery, but
+/// `visible` is never hard-coded to `true`.
 pub fn convert_xfixes_argb_to_shape(
     reply: &xfixes::GetCursorImageReply,
     visible: bool,
@@ -661,7 +718,7 @@ pub fn convert_xfixes_argb_to_shape(
     })
 }
 
-/// 返回当前 UNIX 微秒时间戳。
+/// Returns the current UNIX timestamp in microseconds.
 fn now_unix_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

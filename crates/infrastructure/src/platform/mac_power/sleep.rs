@@ -1,7 +1,9 @@
-//! macOS 防息屏/防休眠（IOKit `IOPMAssertion`）抑制器。
+//! macOS screen-off/sleep inhibitor (IOKit `IOPMAssertion`).
 //!
-//! 设计取舍：`MacSleepInhibitor` 在 `Drop` 时强制释放持有的断言句柄，防止进程异常退出后
-//! 长期阻止系统息屏休眠；`set_inhibited` 严格幂等，重复调用不泄漏断言 ID。
+//! Design trade-off: `MacSleepInhibitor` forcibly releases the held assertion handle on `Drop`, so
+//! after an abnormal process exit
+//! the system is not kept from screen-off and sleep for long; `set_inhibited` is strictly
+//! idempotent, and repeated calls do not leak assertion IDs.
 //!
 //! @author kongweiguang
 
@@ -13,16 +15,17 @@ use crate::error::InfraError;
 #[cfg(target_os = "macos")]
 use crate::platform::mac_power::native as mac_impl;
 
-/// macOS `IOPMAssertionCreateWithName` 禁止显示器空闲休眠断言类型名。
+/// macOS `IOPMAssertionCreateWithName` assertion type name preventing display idle sleep.
 pub const MAC_ASSERTION_TYPE_DISPLAY_SLEEP: &str = "PreventUserIdleDisplaySleep";
 
-/// macOS `IOPMAssertionCreateWithName` 禁止系统空闲休眠断言类型名。
+/// macOS `IOPMAssertionCreateWithName` assertion type name preventing system idle sleep.
 pub const MAC_ASSERTION_TYPE_SYSTEM_SLEEP: &str = "PreventUserIdleSystemSleep";
 
-/// Apple IOKit 对断言描述字符串的最大推荐长度（字节）。
+/// Maximum recommended length (bytes) of the assertion description string by Apple IOKit.
 const MAC_ASSERTION_REASON_MAX_LEN: usize = 128;
 
-/// 清理并截断传入 IOKit `IOPMAssertionCreateWithName` 的原因文案（移除控制字符、空值兜底、上限 128 字符）。
+/// Cleans and truncates the reason text passed to IOKit `IOPMAssertionCreateWithName` (removing
+/// control characters, defaulting empty values, capped at 128 characters).
 pub fn sanitize_mac_assertion_reason(reason: &str) -> String {
     let cleaned: String = reason
         .chars()
@@ -37,7 +40,7 @@ pub fn sanitize_mac_assertion_reason(reason: &str) -> String {
     }
 }
 
-/// macOS 防息屏/防休眠内部断言状态。
+/// Internal assertion state of macOS screen-off/sleep inhibition.
 #[derive(Default)]
 struct MacSleepState {
     inhibited: bool,
@@ -49,28 +52,30 @@ struct MacSleepState {
     user_activity_assertion_id: Option<u32>,
 }
 
-/// 基于原生 macOS `IOKit` `IOPMAssertionCreateWithName` / `IOPMAssertionRelease` 的防休眠抑制器。
+/// Sleep inhibitor based on native macOS `IOKit` `IOPMAssertionCreateWithName` /
+/// `IOPMAssertionRelease`.
 #[derive(Default)]
 pub struct MacSleepInhibitor {
     state: Mutex<MacSleepState>,
 }
 
 impl MacSleepInhibitor {
-    /// 构造默认 macOS 防休眠抑制器。
+    /// Builds the default macOS sleep inhibitor.
     pub fn new() -> Self {
         Self::default()
     }
 }
 
 impl SleepInhibitPort for MacSleepInhibitor {
-    /// 开启或关闭 macOS 防息屏与防休眠电源断言（严格幂等，重复调用不泄漏断言 ID）。
+    /// Turns the macOS screen-off and sleep inhibition power assertions on or off (strictly
+    /// idempotent, repeated calls do not leak assertion IDs).
     fn set_inhibited(&self, inhibited: bool, reason: &str) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         {
             let mut state = self.state.lock().map_err(|_| {
                 AppError::from(InfraError::SystemControl {
                     action: "mac_sleep_inhibit",
-                    reason: "macOS 防休眠状态锁已中毒".to_owned(),
+                    reason: "The macOS sleep-prevention state lock is poisoned".to_owned(),
                 })
             })?;
             if inhibited == state.inhibited {
@@ -78,8 +83,10 @@ impl SleepInhibitPort for MacSleepInhibitor {
             }
             if inhibited {
                 let safe_reason = sanitize_mac_assertion_reason(reason);
-                // 仅 `PreventUserIdleDisplaySleep` 不会点亮已熄屏的显示器；入站连接开启防休眠时同步调用
-                // `IOPMAssertionDeclareUserActivity` 立即主动唤醒息屏 macOS 显示器。
+                // `PreventUserIdleDisplaySleep` alone does not light up a display that is already
+                // off; when an inbound connection enables sleep inhibition it also calls
+                // `IOPMAssertionDeclareUserActivity` to actively wake the screen-off macOS display
+                // immediately.
                 let wake_id = mac_impl::declare_user_activity(&safe_reason).ok();
                 let display_id =
                     mac_impl::create_pm_assertion(MAC_ASSERTION_TYPE_DISPLAY_SLEEP, &safe_reason)
@@ -126,7 +133,7 @@ impl SleepInhibitPort for MacSleepInhibitor {
                 } else {
                     Err(AppError::from(InfraError::SystemControl {
                         action: "mac_sleep_inhibit",
-                        reason: errors.join("；"),
+                        reason: errors.join("; "),
                     }))
                 }
             }
@@ -140,12 +147,14 @@ impl SleepInhibitPort for MacSleepInhibitor {
             );
             Err(AppError::from(InfraError::Unsupported {
                 feature: "mac_sleep_inhibit",
-                reason: "当前非 macOS 平台，不支持 IOKit IOPMAssertion 防休眠".to_owned(),
+                reason:
+                    "This is not macOS, so IOKit IOPMAssertion sleep prevention is not supported"
+                        .to_owned(),
             }))
         }
     }
 
-    /// 返回当前是否持有活跃的 macOS 防休眠断言。
+    /// Returns whether an active macOS sleep inhibition assertion is currently held.
     fn is_inhibited(&self) -> bool {
         self.state
             .lock()
@@ -155,7 +164,8 @@ impl SleepInhibitPort for MacSleepInhibitor {
 }
 
 impl Drop for MacSleepInhibitor {
-    /// 销毁时自动释放所有持有的 `IOPMAssertion` 句柄，避免阻止 macOS 正常息屏休眠。
+    /// Releases every held `IOPMAssertion` handle automatically on destruction, so normal macOS
+    /// screen-off and sleep are not prevented.
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         {

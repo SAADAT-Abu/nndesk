@@ -1,4 +1,5 @@
-//! Windows VRAM 零拷贝被控端循环状态机：负责静帧缓存重编、GPU 编码派发、连续报错自愈与控制指令处理。
+//! Windows VRAM zero-copy host loop state machine: handles still cache re-encoding, GPU encode
+//! dispatch, self-healing on consecutive errors and control instruction handling.
 //!
 //! @author kongweiguang
 
@@ -59,7 +60,8 @@ pub(crate) struct VramLoopState {
     pub(crate) encoder: VramEncoderBackend,
     pub(crate) encoded_tx: Sender<EncodedFrame>,
     pub(crate) counters: Arc<SharedHostCounters>,
-    /// 最后真实 GPU 帧确认的共享显示器 ID，也是超时回滚的目标。
+    /// Shared display ID confirmed by the last real GPU frame, which is also the rollback target on
+    /// timeout.
     pub(crate) active_display_id: Arc<AtomicU16>,
     pub(crate) budget_gate: HostBudgetGate,
     pub(crate) frame_seq: u64,
@@ -79,22 +81,26 @@ pub(crate) struct VramLoopState {
     pub(crate) idr_reencode_non_keyframe_attempts: u8,
     pub(crate) consecutive_encode_errors: u32,
     pub(crate) encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
-    /// 当前连续故障周期是否已消费过一次“原地重置会话”机会；再次失败即上报跨候选恢复。
+    /// Whether the current consecutive fault cycle has already used its one "reset session in
+    /// place" chance; another failure reports cross-candidate recovery.
     pub(crate) hardware_reset_used: bool,
-    /// 静默输出饥饿起始时刻与已接受输入计数；有真实输出立即清零。
+    /// Start time of silent output starvation and the accepted input count; cleared immediately on
+    /// real output.
     pub(crate) output_starved_since: Option<Instant>,
     pub(crate) accepted_without_output: u32,
 }
 
 impl VramLoopState {
-    /// 清空静帧缓存纹理与静态保活节拍状态，防止跨设备、切屏或 epoch 后复用失效纹理。
+    /// Clears the still cache texture and static keepalive cadence state, preventing reuse of
+    /// invalid textures across devices, display switches or epochs.
     pub(crate) fn clear_still_cache(&mut self) {
         self.still_cache = None;
         self.still_pacing.on_reset();
         self.counters.in_keepalive.store(false, Ordering::Release);
     }
 
-    /// 进入新采集 epoch 时清空 GPU 静帧并阻塞所有静止补编，直到真实新帧到达。
+    /// On entering a new capture epoch the GPU still frame is cleared and every still re-encode
+    /// blocked until a real new frame arrives.
     pub(crate) fn begin_cursor_epoch(&mut self, cursor_capture_epoch: u64) {
         self.cursor_capture_epoch = cursor_capture_epoch;
         self.awaiting_cursor_epoch_frame = true;
@@ -102,7 +108,7 @@ impl VramLoopState {
         self.arm_idr_reencode();
     }
 
-    /// 复位 VRAM 切屏涉及的旧尺寸、纹理、光标与 IDR 状态。
+    /// Resets the old size, texture, cursor and IDR state involved in a VRAM display switch.
     fn reset_display_switch_state(&mut self) {
         self.captured_dimensions = None;
         self.counters.clear_captured_dimensions();
@@ -112,7 +118,8 @@ impl VramLoopState {
         self.arm_idr_reencode();
     }
 
-    /// 确认 VRAM 切屏并复位旧光标与纹理状态，返回采集器实际选中的显示器 ID。
+    /// Confirms the VRAM display switch and resets the old cursor and texture state, returning the
+    /// display ID the capturer actually selected.
     pub(crate) fn confirm_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         self.capturer.select_display(display_id)?;
         let actual = self.capturer.selected_display_info().id;
@@ -120,14 +127,16 @@ impl VramLoopState {
         Ok(actual)
     }
 
-    /// 受确认切屏只选择并复位，实际 ID 留待首个真实 GPU 帧确认。
+    /// A confirmed display switch only selects and resets, leaving the actual ID to be confirmed by
+    /// the first real GPU frame.
     fn prepare_confirmed_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         self.capturer.select_display(display_id)?;
         self.reset_display_switch_state();
         Ok(display_id)
     }
 
-    /// 超时或回复失败时恢复上次真实确认的显示器及共享路由 ID。
+    /// On timeout or reply failure the last really confirmed display and the shared routing ID are
+    /// restored.
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
         let previous_display_id = pending.previous_display_id;
         if let Err(err) = self.capturer.select_display(previous_display_id) {
@@ -144,13 +153,14 @@ impl VramLoopState {
             let _ = pending.reply.try_send((
                 pending.command_id,
                 Err(AppError::Timeout(format!(
-                    "确认切屏超时，已恢复显示器 #{previous_display_id}"
+                    "Confirming the display switch timed out; restored display #{previous_display_id}"
                 ))),
             ));
         }
     }
 
-    /// 每轮迭代检查取消与期限，过期时恢复旧显示器并跳过本轮采集。
+    /// Each iteration checks cancellation and the deadline, restoring the old display and skipping
+    /// this round's capture when expired.
     pub(crate) fn rollback_expired_display_switch(&mut self) -> bool {
         let Some(pending) = self.pending_display_switch.take() else {
             return false;
@@ -163,7 +173,8 @@ impl VramLoopState {
         true
     }
 
-    /// 真实 GPU 帧提交前再次检查终态；回复失败时回滚并禁止该帧编码。
+    /// Checks the terminal state again before committing a real GPU frame; on reply failure it
+    /// rolls back and forbids encoding that frame.
     pub(crate) fn complete_confirmed_display_switch(&mut self, actual_display_id: u16) -> bool {
         let Some(pending) = self.pending_display_switch.take() else {
             return true;
@@ -186,7 +197,8 @@ impl VramLoopState {
         true
     }
 
-    /// 返回静帧期光标归一化所需尺寸，没有真实帧时保守使用 1×1 触发坐标夹紧。
+    /// Returns the size needed for cursor normalization during the still period, conservatively
+    /// using 1x1 to trigger coordinate clamping when there is no real frame.
     pub(crate) fn cursor_frame_dimensions(&self) -> (u32, u32) {
         self.captured_dimensions.unwrap_or_else(|| {
             self.last_pipeline_shape
@@ -194,7 +206,8 @@ impl VramLoopState {
         })
     }
 
-    /// 先发布无损最新状态，再兼容旧版有界通道；调用方必须传入该观察所属真实帧尺寸。
+    /// Publishes the lossless latest state first, then the compatible old bounded channel; the
+    /// caller must pass the size of the real frame this observation belongs to.
     pub(crate) fn emit_cursor(
         &mut self,
         cursor: Option<CursorInfo>,
@@ -215,14 +228,16 @@ impl VramLoopState {
         }
     }
 
-    /// 标记编码器下一帧强制输出 IDR 并武装静帧缓存重编回补标志。
+    /// Marks the encoder to force an IDR on the next frame and arms the still cache re-encode
+    /// backfill flag.
     pub(crate) fn arm_idr_reencode(&mut self) {
         self.encoder.request_keyframe();
         self.pending_idr_reencode = true;
         self.idr_reencode_non_keyframe_attempts = 0;
     }
 
-    /// 检测编码器底层 `ID3D11Device` 是否更换，若变更则同步重绑 DXGI 采集共享设备。
+    /// Detects whether the encoder's underlying `ID3D11Device` changed, rebinding the DXGI capture
+    /// shared device in sync if so.
     pub(crate) fn sync_device_change(&mut self, prev_dev_raw: usize) -> bool {
         let changed = device_raw_addr(self.encoder.d3d11_device()) != prev_dev_raw;
         if changed
@@ -235,8 +250,10 @@ impl VramLoopState {
         changed
     }
 
-    /// GPU 产物准备在短锁外完成，提交时由 commit_if_generation 原子核对代次、预留序号并 try_send。
-    /// 跨暂停恢复边界的产物不递增帧序号、不进入输出队列，并重新武装 IDR。
+    /// GPU product preparation finishes outside the short lock, and at commit commit_if_generation
+    /// atomically checks the generation, reserves the sequence and runs try_send.
+    /// Products crossing a pause/resume boundary do not increment the frame sequence or enter the
+    /// output queue, and re-arm the IDR.
     pub(crate) fn encode_and_dispatch(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -380,7 +397,8 @@ impl VramLoopState {
         }
     }
 
-    /// 处理桌面无变化（`WAIT_TIMEOUT`）轮询：驱动首帧初始快照、IDR 回补、动转静细化与保活脉冲。
+    /// Handles desktop no-change (`WAIT_TIMEOUT`) polls: drives the first-frame initial snapshot,
+    /// IDR backfill, motion-to-still refinement and keepalive pulses.
     pub(crate) fn handle_unchanged_tick(
         &mut self,
         cursor_tx: &Sender<CursorInfo>,
@@ -460,7 +478,8 @@ impl VramLoopState {
         disconnected
     }
 
-    /// 复用最近一帧已采集的显存纹理重新编码（用于静帧 IDR 回补、QP 细化或保活帧）。
+    /// Re-encodes the most recently captured VRAM texture (for still IDR backfill, QP refinement or
+    /// keepalive frames).
     fn reencode_cached_vram(&mut self, force_idr: bool, is_keepalive: bool) -> bool {
         let Some(cached) = self.still_cache.as_ref() else {
             return false;
@@ -497,7 +516,8 @@ impl VramLoopState {
         disc
     }
 
-    /// 排空控制面下发的全部热更新指令（强制 IDR、码率/帧率重配、切屏或停机）。
+    /// Drains every hot update instruction the control plane sent (forced IDR, bitrate/frame rate
+    /// reconfiguration, display switch or shutdown).
     pub(crate) fn drain_commands(&mut self, cmd_rx: &Receiver<HostPipelineCommand>) -> bool {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -512,7 +532,8 @@ impl VramLoopState {
                     let prev_dev_raw = device_raw_addr(self.encoder.d3d11_device());
                     match self.encoder.reconfigure(&cfg) {
                         Ok(()) => {
-                            // 只有成功落地才提交 shape 与帧间隔，避免控制面误认未应用配置。
+                            // The shape and frame interval are committed only on success, so the
+                            // control plane does not mistake an unapplied config.
                             self.last_pipeline_shape = Some(next_shape);
                             self.frame_interval = target_frame_interval(cfg.target_fps);
                             let device_changed = self.sync_device_change(prev_dev_raw);
@@ -607,7 +628,8 @@ impl VramLoopState {
     }
 }
 
-/// 返回可选 `ID3D11Device` COM 指针地址数值，用于轻量判定设备实例是否发生重建。
+/// Returns the address value of the optional `ID3D11Device` COM pointer, for cheaply deciding
+/// whether the device instance was rebuilt.
 fn device_raw_addr(device: Option<&ID3D11Device>) -> usize {
     device.map_or(0, |dev| dev.as_raw() as usize)
 }

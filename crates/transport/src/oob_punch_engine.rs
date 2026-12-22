@@ -1,5 +1,8 @@
-//! 一轮探测由一个 future 独占全部 socket；读、写、限速与交接共享生命周期。
-//! 角色在双方观测交换后确定：稳定端单套接字有界猜端口/预测，困难端多套接字集中访问稳定端点。
+//! One probe round owns every socket in a single future; reads, writes, rate limiting and handover
+//! share its lifetime.
+//! Roles are fixed after both sides exchange observations: the stable side guesses/predicts ports
+//! with a single bounded socket, while the hard side concentrates many sockets on the stable
+//! endpoint.
 //! @author kongweiguang
 
 use std::{
@@ -36,20 +39,27 @@ use crate::{
 const MAX_SOCKETS: usize = 128;
 const MAX_RATE: u32 = 150;
 const GRACE: Duration = Duration::from_millis(50);
-/// 提名应答宽限期：失败方必须至少跨过一个完整提名重传周期才能离场，
-/// 否则提名 Pong 丢包时两侧会给出不一致结果（审计 P1-06）。
+/// Nomination reply grace period: the failing side must span at least one full nomination
+/// retransmission period before leaving,
+/// otherwise when a nomination Pong is lost the two sides report inconsistent results (audit
+/// P1-06).
 const NOMINATION_GRACE_MIN: Duration = Duration::from_millis(120);
 const NOMINATION_GRACE_MAX: Duration = Duration::from_millis(400);
-/// 提名宽限覆盖的探测节拍倍数：配合 1/4 探测让位于备选扫描的调度，约覆盖 1.5 轮提名重传。
+/// Probe tick multiple covered by the nomination grace: with 1/4 of probes yielding to standby
+/// scanning, it covers about 1.5 rounds of nomination retransmission.
 const NOMINATION_GRACE_TICKS: u32 = 6;
-/// 单候选若在窗口内收不到可确认证据即降权，继续扫描备选，防止单向候选垄断整轮。
+/// A single candidate that gets no confirmable evidence within the window is demoted and standby
+/// scanning continues, so a one-way candidate cannot monopolize the round.
 const TENTATIVE_DEADLINE: Duration = Duration::from_millis(320);
-/// 已认证但对端来源不在已通告候选内的 peer-reflexive 候选上限。
+/// Cap on peer-reflexive candidates that are authenticated but whose peer source is not among the
+/// announced candidates.
 const MAX_PEER_REFLEXIVE: usize = 4;
 const CHALLENGE_INTERVAL: Duration = Duration::from_millis(120);
-// 协调端选定一条实测路径后才置位，解决多对端口同时命中时双端各自选胜的问题。
+// Set only after the coordinator picks a measured path, fixing both sides picking different winners
+// when several port pairs hit at once.
 const NOMINATED: u16 = 1 << 15;
-// 同一公网地址下可能收到自己的探测，以发起方向区分 NAT 回环与有效对端。
+// Under the same public address our own probes may come back, so the initiating direction is used
+// to tell NAT loopback from a valid peer.
 const FOLLOWER: u16 = 1 << 14;
 const REPLY_QUEUE_CAP: usize = 48;
 type Path = (usize, SocketAddr);
@@ -67,20 +77,25 @@ pub struct OobPunchConfig {
     pub birthday_socket_count: usize,
     pub max_packets_per_sec: u32,
     pub enable_low_ttl_prewarm: bool,
-    /// 双端观测交换后由规划器确定的显式计划；旧协议兼容路径为 `None`。
+    /// Explicit plan fixed by the planner after both sides exchange observations; `None` on the
+    /// legacy protocol compatibility path.
     pub plan: Option<nndesk_domain::TraversalPlan>,
-    /// 本端在本轮计划中的角色，必须由会话层按计划填写。
+    /// This side's role in this round's plan, which the session layer must fill in per the plan.
     pub role: Option<PunchRole>,
-    /// 由远端 NAT 档案推导出的预测端口窗口（最多 64 个，仅对公网 IPv4 展开）。
+    /// Predicted port window derived from the remote NAT profile (at most 64, expanded only for
+    /// public IPv4).
     pub remote_predicted_ports: Vec<u16>,
-    /// 远端实测公网 IPv4 观测 IP（可覆盖测试/模拟器入口，正常由 NAT 档案填充）。
+    /// Remote measured public IPv4 observed IP (an entry point tests/simulators can override,
+    /// normally filled from the NAT profile).
     pub remote_public_ipv4: Vec<Ipv4Addr>,
-    /// 允许测试在环回别名上验证端口预测/生日调度；生产与默认均关闭。
+    /// Lets tests verify port prediction/birthday scheduling on loopback aliases; off in production
+    /// and by default.
     pub allow_loopback: bool,
 }
 
 impl Default for OobPunchConfig {
-    /// 默认禁用无条件低 TTL 预热，速率与预算落在生产安全范围。
+    /// Unconditional low-TTL warm-up is disabled by default, keeping rates and budgets within
+    /// production-safe ranges.
     fn default() -> Self {
         Self {
             session_nonce: 0,
@@ -112,7 +127,8 @@ pub struct OobPunchSuccess {
     pub mode: PunchMode,
 }
 
-/// 生日模式使用独立端口维持多个 NAT 映射，其他模式复用单端口；池受限时按可用数量优雅降级。
+/// Birthday mode uses separate ports to keep several NAT mappings, other modes reuse a single port;
+/// when the pool is limited it degrades gracefully to the available count.
 pub async fn bind_punch_sockets(
     mode: PunchMode,
     birthday_count: usize,
@@ -147,12 +163,13 @@ pub async fn bind_punch_sockets(
     Ok(sockets)
 }
 
-/// 保留系统错误文本供控制流诊断。
+/// Keeps the system error text for control flow diagnostics.
 fn transport(error: io::Error) -> AppError {
     AppError::Transport(error.to_string())
 }
 
-/// 直接候选优先级：LAN/环回优先、其次公网 IPv6 与普通公网 IPv4 Reflexive，最后 CGNAT。
+/// Direct candidate priority: LAN/loopback first, then public IPv6 and ordinary public IPv4
+/// reflexive, CGNAT last.
 fn direct_target_priority(ip: IpAddr) -> u8 {
     match classify_ip_address_scope(ip) {
         IpAddressScope::Loopback => 0,
@@ -164,7 +181,8 @@ fn direct_target_priority(ip: IpAddr) -> u8 {
     }
 }
 
-/// 判断候选是否可作为端口扩张目标；只允许公网 IPv4（测试显式允许环回别名）。
+/// Returns whether a candidate may be a port expansion target; only public IPv4 is allowed (tests
+/// may explicitly allow loopback aliases).
 fn is_expansion_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -178,21 +196,25 @@ fn is_expansion_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     }
 }
 
-/// 有序探测路径计划：在绑定时一次性生成确定序列，纯测试可直接遍历同一计划统计预算。
+/// Ordered probe path plan: a deterministic sequence generated once at bind time, so pure tests can
+/// walk the same plan directly to count budgets.
 #[derive(Clone, Debug, Default)]
 pub struct PunchSchedule {
     sequence: Vec<(usize, SocketAddr)>,
     cursor: usize,
-    /// 双侧可预测时承担逐序号预测的套接字：映射序号必须严格 = 预测序号。
+    /// Socket responsible for per-sequence prediction when both sides are predictable: the mapping
+    /// sequence number must strictly equal the predicted one.
     prediction_socket: Option<usize>,
-    /// 备用套接字：直连候选、挑战与意外回复经它发出，避免多消耗一个映射序号。
+    /// Standby socket: direct candidates, challenges and unexpected replies go out through it,
+    /// avoiding consuming an extra mapping sequence number.
     aux_socket: Option<usize>,
-    /// 预测步骤目标集合，用于区分“序号内”与“序号外”发送。
+    /// Target set of prediction steps, used to tell "in-sequence" from "out-of-sequence" sends.
     prediction_targets: HashSet<SocketAddr>,
 }
 
 impl PunchSchedule {
-    /// 按配置与套接字地址族生成有序计划；调用方与测试共用同一调度真值源。
+    /// Generates the ordered plan from the config and socket address families; callers and tests
+    /// share the same scheduling source of truth.
     pub fn new(config: &OobPunchConfig, socket_is_ipv6: &[bool]) -> Self {
         let strategy = effective_strategy(config);
         let role = effective_role(config);
@@ -236,12 +258,16 @@ impl PunchSchedule {
                     .nth(1)
                     .or(first_v6);
                 if let Some(socket) = v4_socket {
-                    // 双向可预测的根因修复（审计 P0-04）：预测目标按计划顺序**独占**主套接字，
-                    // 一步一条新映射；直连候选全部改由备用套接字发送，否则每条多余目的地址
-                    // 都会推进本机 NAT 的顺手分配序号，使所有后续预测端口与对端预测错位。
+                    // Root-cause fix for two-way predictability (audit P0-04): prediction targets
+                    // **own** the primary socket in plan order,
+                    // one new mapping per step; all direct candidates are sent via the standby
+                    // socket instead, otherwise every extra destination address
+                    // advances the local NAT's sequential allocation number, misaligning every
+                    // later predicted port with the peer's prediction.
                     let predicted = divisible_targets(config, &expansion_ips);
                     if predicted.is_empty() {
-                        // 没有可预测目标时不做序号保护，避免把所有发送都重定向到备用套接字。
+                        // With no predictable target there is no sequence protection, avoiding
+                        // redirecting every send to the standby socket.
                         sequence.extend(direct_pairs);
                         return Self {
                             sequence,
@@ -294,35 +320,40 @@ impl PunchSchedule {
         }
     }
 
-    /// 暴露完整有序计划供统计回归直接验证映射创建与互异端口预算。
+    /// Exposes the full ordered plan so statistical regressions can verify mapping creation and the
+    /// distinct port budget directly.
     pub fn sequence(&self) -> &[(usize, SocketAddr)] {
         &self.sequence
     }
 
-    /// 该套接字是否承担逐序号预测（映射序号敏感）。
+    /// Whether this socket is responsible for per-sequence prediction (sensitive to mapping
+    /// sequence numbers).
     pub fn is_prediction_socket(&self, socket: usize) -> bool {
         self.prediction_socket == Some(socket)
     }
 
-    /// 该目标是否属于计划内的预测步骤。
+    /// Whether this target is one of the planned prediction steps.
     pub fn is_prediction_target(&self, target: SocketAddr) -> bool {
         self.prediction_targets.contains(&target)
     }
 
-    /// 备用套接字；没有备用套接字时返回 `None`。
+    /// Standby socket; `None` when there is none.
     pub fn aux_socket(&self) -> Option<usize> {
         self.aux_socket
     }
 
-    /// 预测窗口总步数：窗口内每步必须恰好消耗一条新映射。
+    /// Total steps of the prediction window: each step in the window must consume exactly one new
+    /// mapping.
     pub fn prediction_window(&self) -> usize {
         self.prediction_targets.len()
     }
 
-    /// 把一次发送重定向到不污染预测序号的套接字。
+    /// Redirects a send to a socket that does not pollute the predicted sequence numbers.
     ///
-    /// 约束：只要预测窗口未走完，任何非预测目标的发送都会让本机 NAT 多消耗一条顺手分配，
-    /// 使后续预测端口整体错位（审计 P0-04），所以窗口内直接返回 `None` 让调用方跳过本次发送。
+    /// Constraint: while the prediction window is not finished, any send to a non-prediction target
+    /// makes the local NAT consume an extra sequential allocation,
+    /// misaligning all later predicted ports (audit P0-04), so within the window it returns `None`
+    /// directly and the caller skips this send.
     pub fn route_off_prediction(
         &self,
         socket: usize,
@@ -343,7 +374,8 @@ impl PunchSchedule {
     }
 }
 
-/// 提名后的离场宽限：必须跨过一个对端提名重传周期，让丢包的一侧仍能再收到一次提名。
+/// Leave grace after nomination: must span one peer nomination retransmission period, so the side
+/// that lost packets can still receive the nomination once more.
 pub fn nomination_grace(interval: Duration) -> Duration {
     interval
         .saturating_mul(NOMINATION_GRACE_TICKS)
@@ -353,7 +385,8 @@ pub fn nomination_grace(interval: Duration) -> Duration {
 impl Iterator for PunchSchedule {
     type Item = (usize, SocketAddr);
 
-    /// 顺序取下一项；序列循环使用但稳定端第一遍保证覆盖全部互异猜测端口。
+    /// Takes the next item in order; the sequence is cycled, but the stable side's first pass is
+    /// guaranteed to cover every distinct guessed port.
     fn next(&mut self) -> Option<Self::Item> {
         if self.sequence.is_empty() {
             return None;
@@ -379,7 +412,8 @@ fn effective_role(config: &OobPunchConfig) -> PunchRole {
     config.role.unwrap_or(PunchRole::Stable)
 }
 
-/// 提取远端可扩张公网 IPv4；显式字段优先，其次仅取公网单播/测试允许的环回别名，绝不含 LAN 与 IPv6。
+/// Extracts the remote expandable public IPv4; the explicit field first, then only public
+/// unicast/test-allowed loopback aliases, never LAN or IPv6.
 fn expansion_ips(config: &OobPunchConfig) -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
     for ip in &config.remote_public_ipv4 {
@@ -407,7 +441,8 @@ fn expansion_ips(config: &OobPunchConfig) -> Vec<Ipv4Addr> {
     ips
 }
 
-/// 直接候选去重排序并按地址族匹配持久套接字；IPv6/LAN 永不附加端口预测。
+/// Dedupes and sorts direct candidates and matches them to persistent sockets by address family;
+/// IPv6/LAN never get port prediction attached.
 fn build_direct_pairs(
     config: &OobPunchConfig,
     _socket_is_ipv6: &[bool],
@@ -427,7 +462,8 @@ fn build_direct_pairs(
     pairs
 }
 
-/// 稳定端向远端公网 IPv4 发送预测窗口；无预测端口时回退旧 `remote_port_stride` 候选基址。
+/// The stable side sends the prediction window to the remote public IPv4; with no predicted ports
+/// it falls back to the legacy `remote_port_stride` candidate base.
 fn divisible_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
@@ -461,7 +497,8 @@ fn divisible_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec
     targets
 }
 
-/// 稳定端有界互素步长猜端口；总量来自计划（192/256/320）或旧协议默认 256，跨 IP 按预算均分。
+/// The stable side guesses ports with a bounded coprime step; the total comes from the plan
+/// (192/256/320) or the legacy default of 256, split evenly across IPs by budget.
 fn birthday_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
     let total = config
         .plan
@@ -490,7 +527,8 @@ fn birthday_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<
     targets
 }
 
-/// 困难端瞄准的同一批稳定对端精确端点：远端公网 IPv4 的观测候选地址，按预算截断。
+/// Exact endpoints of the stable peer the hard side aims at: observed candidate addresses of the
+/// remote public IPv4, truncated by budget.
 fn stable_peer_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
@@ -521,7 +559,8 @@ fn stable_peer_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> V
     targets
 }
 
-/// 单持久套接字：先快速覆盖直接候选，再覆盖互异猜测/预测，两者交错保留 LAN/IPv6 自愈机会。
+/// Single persistent socket: quickly covers direct candidates first, then distinct
+/// guesses/predictions, interleaving the two to keep LAN/IPv6 self-healing chances.
 fn append_single_socket_sequence(
     sequence: &mut Vec<(usize, SocketAddr)>,
     direct_pairs: &[(usize, SocketAddr)],
@@ -542,7 +581,8 @@ fn append_single_socket_sequence(
     }
 }
 
-/// 困难端：每个池套接字轮流瞄准同一批稳定端点，并保留低频直接候选探测。
+/// Hard side: each pool socket takes turns aiming at the same set of stable endpoints, keeping
+/// low-frequency direct candidate probes.
 fn append_pool_sequence(
     sequence: &mut Vec<(usize, SocketAddr)>,
     direct_pairs: &[(usize, SocketAddr)],
@@ -573,7 +613,8 @@ fn append_pool_sequence(
             break;
         }
     }
-    // 循环边界再补一次池首套接字，保证短预算轮也能让每个套接字至少创建映射。
+    // The first pool socket is added once more at the loop boundary, so even a short budget round
+    // lets every socket create at least one mapping.
     if let (Some(&socket), Some(&target)) = (pool.first(), stable_targets.first())
         && !sequence.contains(&(socket, target))
     {
@@ -581,7 +622,8 @@ fn append_pool_sequence(
     }
 }
 
-/// 对端身份候选或观测公网 IP 的任意端口均视为已通告可达端点；跨 IP 别名走认证 peer-reflexive。
+/// Any port on the peer identity candidates or the observed public IP counts as an announced
+/// reachable endpoint; cross-IP aliases go through authenticated peer-reflexive.
 fn is_known_remote(source: SocketAddr, config: &OobPunchConfig) -> bool {
     config.remote_candidates.contains(&source)
 }
@@ -595,7 +637,8 @@ struct PathEvidence {
     peer_reflexive: bool,
     peer_nominated: bool,
     nomination_replied: bool,
-    /// 已应答的提名 Pong 数量，用于丢包场景下的重传收敛诊断。
+    /// Number of nomination Pongs answered, for diagnosing retransmission convergence under packet
+    /// loss.
     nomination_replies: u8,
     created: Instant,
     last_challenge: Option<Instant>,
@@ -638,7 +681,8 @@ struct Attempt {
 }
 
 impl Attempt {
-    /// 构造只接受当前轮方向标记的对端探测，leader 负责提名。
+    /// Builds peer probes that only accept the current round's direction marker; the leader is
+    /// responsible for nomination.
     fn new(leader: bool) -> Self {
         Self {
             leader,
@@ -652,7 +696,8 @@ impl Attempt {
         }
     }
 
-    /// 插入路径证据；对 peer-reflexive 严格应用上限并在满池时淘汰最早未验证候选。
+    /// Inserts path evidence; the cap is applied strictly to peer-reflexive candidates, evicting
+    /// the oldest unverified candidate when the pool is full.
     fn insert_path(&mut self, path: Path, routable: bool, peer_reflexive: bool, now: Instant) {
         if self.paths.contains_key(&path) {
             return;
@@ -685,14 +730,16 @@ impl Attempt {
         );
     }
 
-    /// 仅排队有效响应的最短去重队列，满时丢弃重复而非阻塞后续反探。
+    /// Shortest deduplicated queue holding only valid responses; when full it drops duplicates
+    /// rather than blocking later reverse probes.
     fn queue_reply(&mut self, path: Path, seq: u16) {
         if self.replies.len() < REPLY_QUEUE_CAP && !self.replies.contains(&(path, seq)) {
             self.replies.push_back((path, seq));
         }
     }
 
-    /// 到期清空 tentative focus 证据；继续保留扫描预算探测其他候选。
+    /// Clears tentative focus evidence on expiry; the scanning budget keeps probing other
+    /// candidates.
     fn expire_focus(&mut self, now: Instant) {
         if let Some((_, deadline)) = self.focus
             && now >= deadline
@@ -701,8 +748,10 @@ impl Attempt {
         }
     }
 
-    /// 选择下一条 Ping 路径：挑战优先于轮换，focus 占 3/4 探测但每 4 次必让出一次备选扫描。
-    /// 第四项表示该路径是否来自计划序列（用于推进预测窗口计数）。
+    /// Picks the next Ping path: challenges come before rotation, and focus takes 3/4 of probes but
+    /// must yield one in every 4 to standby scanning.
+    /// The fourth item says whether the path comes from the plan sequence (used to advance the
+    /// prediction window count).
     fn next_probe_path(
         &mut self,
         schedule: &mut PunchSchedule,
@@ -741,7 +790,7 @@ impl Attempt {
         {
             return Some((path.0, path.1, true, false));
         }
-        // 跳过已退役套接字的调度项，最多尝试整个序列一轮。
+        // Skips schedule items of retired sockets, trying at most one full pass of the sequence.
         let len = schedule.sequence().len();
         for _ in 0..len {
             let (socket, addr) = schedule.next()?;
@@ -755,7 +804,8 @@ impl Attempt {
     }
 }
 
-/// 借用 socket 注册同一个 waker，取消即解除所有读操作，无需后台任务或 Arc 回收。
+/// Borrowed sockets register the same waker, so cancellation releases every read without background
+/// tasks or Arc reclamation.
 async fn receive(
     sockets: &[UdpSocket],
     cursor: usize,
@@ -777,7 +827,7 @@ async fn receive(
     .await
 }
 
-/// 统一入口：直接网络 socket 发送。
+/// Unified entry: direct network socket send.
 pub async fn execute_oob_punch(
     local_sockets: Vec<UdpSocket>,
     config: OobPunchConfig,
@@ -787,8 +837,10 @@ pub async fn execute_oob_punch(
     execute_oob_punch_internal::<DirectHook>(local_sockets, config, cancel, None).await
 }
 
-/// 可注入确定性发送钩子的入口：钩子参数为（套接字下标、本机源地址、报文、目标地址）。
-/// 生产路径使用直接 socket，NAT 模拟器用它转发到网关状态机而不改变引擎调度与收包路径。
+/// Entry that accepts a deterministic send hook: the hook arguments are (socket index, local source
+/// address, packet, target address).
+/// The production path uses the socket directly, and the NAT simulator uses this to forward to the
+/// gateway state machine without changing the engine's scheduling or receive path.
 pub async fn execute_oob_punch_with_sender<F>(
     local_sockets: Vec<UdpSocket>,
     config: OobPunchConfig,
@@ -827,20 +879,24 @@ where
                 || addr.ip() == IpAddr::V4(Ipv4Addr::BROADCAST)
         })
     {
-        return Err(AppError::InvalidState("无效的打洞身份、候选或预算".into()));
+        return Err(AppError::InvalidState(
+            "Invalid hole punching identity, candidates or budget".into(),
+        ));
     }
     if let Some(plan) = &config.plan
         && let Err(reason) = plan.validate()
     {
-        return Err(AppError::InvalidState(format!("无效打洞计划：{reason}")));
+        return Err(AppError::InvalidState(format!(
+            "Invalid hole punching plan: {reason}"
+        )));
     }
     let (path, rtt) = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(AppError::Cancelled("带外打洞".into())),
+        _ = cancel.cancelled() => return Err(AppError::Cancelled("Out-of-band hole punching".into())),
         result = tokio::time::timeout(
             config.timeout,
             drive(&local_sockets, &config, send_hook),
-        ) => result.map_err(|_| AppError::Timeout("带外打洞".into()))??,
+        ) => result.map_err(|_| AppError::Timeout("Out-of-band hole punching".into()))??,
     };
     let socket = local_sockets
         .swap_remove(path.0)
@@ -856,7 +912,8 @@ where
     })
 }
 
-/// 按实际发送时刻推进全局节拍；回复、挑战、反向探测和预热均占同一预算。
+/// Advances the global tick by actual send time; replies, challenges, reverse probes and warm-up
+/// all share the same budget.
 async fn drive<F>(
     sockets: &[UdpSocket],
     config: &OobPunchConfig,
@@ -883,7 +940,9 @@ where
         .collect::<Result<_, _>>()?;
     let mut schedule = PunchSchedule::new(config, &socket_is_ipv6);
     if schedule.sequence().is_empty() {
-        return Err(AppError::InvalidState("候选与绑定地址族不匹配".into()));
+        return Err(AppError::InvalidState(
+            "The candidate and bound address families do not match".into(),
+        ));
     }
     let plan_rate = config
         .plan
@@ -930,7 +989,8 @@ where
                     None
                 };
                 if let Some((path, number)) = reply {
-                    // 预测窗口内的“序号外”回复会多消耗一条映射，必须推迟到窗口之后。
+                    // An "out-of-sequence" reply within the prediction window would consume an
+                    // extra mapping, so it must be deferred until after the window.
                     let Some(reply_socket) = schedule.route_off_prediction(
                         path.0,
                         path.1,
@@ -957,8 +1017,11 @@ where
                                 }
                             }
                             if nominated_answer && !leader && routable_now {
-                                // 失败方不再“发完一个未确认 Pong 就离场”：只要对端继续重传提名，
-                                // 就继续应答并顺延离场时刻，两侧才能在各式丢包下一致收敛（审计 P1-06）。
+                                // The failing side no longer "leaves after sending one unconfirmed
+                                // Pong": as long as the peer keeps retransmitting the nomination,
+                                // it keeps replying and pushes back its leave time, so both sides
+                                // converge consistently under all kinds of packet loss (audit
+                                // P1-06).
                                 let until = now + nomination_window;
                                 attempt.winner = Some(match attempt.winner {
                                     Some((existing, deadline)) if existing == path => {
@@ -975,7 +1038,8 @@ where
                     continue;
                 }
                 if attempt.winner.is_some() {
-                    // 已提名后停止一切新探测，只在宽限期内处理残留响应。
+                    // After nomination every new probe stops, and only leftover responses are
+                    // handled during the grace period.
                     next = Instant::now() + interval;
                     continue;
                 }
@@ -985,8 +1049,10 @@ where
                     next = now + interval;
                     continue;
                 };
-                // 序号保护：预测套接字只允许向计划内预测步骤发送，其余全部改走备用套接字；
-                // 预测窗口内其余发送一律推迟，否则映射序号与对端预测会整体错位。
+                // Sequence protection: the prediction socket may only send to planned prediction
+                // steps, and everything else goes through the standby socket;
+                // all other sends within the prediction window are deferred, otherwise mapping
+                // sequence numbers would be misaligned with the peer's prediction as a whole.
                 let Some(socket_index) = schedule.route_off_prediction(
                     socket_index,
                     target,
@@ -1063,7 +1129,8 @@ where
                     Err(err) => return Err(transport(err)),
                 };
                 receive_cursor = (path.0 + 1) % sockets.len();
-                // 关键顺序：先验证 MAC/轮次，再把来源作为 peer-reflexive 候选，绝不先按 IP 白名单丢弃。
+                // Key ordering: the MAC/round is verified first, then the source is taken as a
+                // peer-reflexive candidate; it is never dropped first by an IP allowlist.
                 let Some(packet) = decode_punch_packet(&buffer[..size], config.session_nonce, &key) else {
                     continue;
                 };
@@ -1097,12 +1164,15 @@ where
                             attempt.insert_path(path, false, !known, now);
                         }
                         if !attempt.paths.contains_key(&path) {
-                            // 上限已满且无可淘汰项时仍视作一次性 RTT 响应，不建立可提名候选。
+                            // When the cap is full and nothing can be evicted it is still treated
+                            // as a one-off RTT response, without creating a nominatable candidate.
                             continue;
                         }
                         let rtt = now.saturating_duration_since(pending.sent);
                         let nominated_pong = packet.seq & NOMINATED != 0;
-                        // 只有直发候选或发往该新来源的挑战收到应答才具备可返回性；跨 IP Pong 本身不越过挑战。
+                        // Only replies to directly sent candidates or to challenges sent to that
+                        // new source prove returnability; a cross-IP Pong by itself does not bypass
+                        // the challenge.
                         let validated = known || pending.target == path.1;
                         if !validated {
                             continue;
@@ -1151,7 +1221,8 @@ fn transient_send_error(err: &io::Error) -> bool {
         )
 }
 
-/// 统一直接发送与测试钩子发送；钩子存在时仍按真实套接字源地址记账。
+/// Unifies direct sends and test hook sends; with a hook present, accounting still uses the real
+/// socket source address.
 async fn send_with<F>(
     sockets: &[UdpSocket],
     send_hook: &mut Option<F>,

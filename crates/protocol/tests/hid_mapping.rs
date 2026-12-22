@@ -1,4 +1,5 @@
-//! USB HID Usage Page 0x07 跨平台键盘枢纽双向映射、特殊键处理与可逆修饰键重映射测试。
+//! Tests for the USB HID Usage Page 0x07 cross-platform keyboard hub two-way mapping, special key
+//! handling and reversible modifier remapping.
 //!
 //! @author kongweiguang
 
@@ -114,7 +115,7 @@ fn hid_table_roundtrips_across_key_names_windows_macos_linux_and_x11() {
         }
     }
 
-    // X11 keycode 小于 8 必须安全返回 None，绝不发生无符号下溢
+    // An X11 keycode below 8 must safely return None, never underflowing an unsigned value
     for low in 0..LINUX_EVDEV_TO_X11_OFFSET {
         assert_eq!(x11_keycode_to_evdev(low), None);
         assert_eq!(x11_keycode_to_hid(low), None);
@@ -123,7 +124,7 @@ fn hid_table_roundtrips_across_key_names_windows_macos_linux_and_x11() {
 
 #[test]
 fn special_keys_iso_layout_modifiers_and_aliases_map_accurately() {
-    // Pause/Break 与 PrintScreen / NumLock / ContextMenu 特殊语义
+    // Special semantics of Pause/Break and PrintScreen / NumLock / ContextMenu
     let pause = hid_to_win_scancode(usage::PAUSE).expect("pause win");
     assert_eq!(pause.vk_fallback, Some(0x13));
     assert_eq!(win_scancode_to_hid(0xE11D), Some(usage::PAUSE));
@@ -147,7 +148,7 @@ fn special_keys_iso_layout_modifiers_and_aliases_map_accurately() {
     assert_eq!(ctx.code, 0x5D);
     assert_eq!(hid_to_linux_evdev(usage::CONTEXT_MENU), Some(127));
 
-    // macOS ANSI 与 ISO 键盘上的 0x0A / 0x32 精确区分与双向还原
+    // Precise distinction and two-way restoration of 0x0A / 0x32 on macOS ANSI and ISO keyboards
     assert_eq!(
         hid_to_mac_keycode_for_layout(usage::GRAVE, MacKeyboardLayout::Ansi),
         Some(0x32)
@@ -173,14 +174,14 @@ fn special_keys_iso_layout_modifiers_and_aliases_map_accurately() {
         Some(usage::INTL_BACKSLASH)
     );
 
-    // F13/F14/F15/Help 反向规范查表
+    // Canonical reverse lookup of F13/F14/F15/Help
     assert_eq!(mac_keycode_to_hid(0x69), Some(usage::F13));
     assert_eq!(mac_keycode_to_hid(0x6B), Some(usage::F14));
     assert_eq!(mac_keycode_to_hid(0x71), Some(usage::F15));
     assert_eq!(mac_keycode_to_hid(0x72), Some(usage::HELP));
     assert_eq!(hid_to_mac_keycode(usage::INSERT), Some(0x72));
 
-    // 左右修饰键 0xE0..=0xE7 完整覆盖且不混淆左右手
+    // Full coverage of left/right modifiers 0xE0..=0xE7 without mixing up left and right
     let modifiers = [
         (usage::CONTROL_LEFT, 0x001Du32, 0x3Bu16, 29u16),
         (usage::SHIFT_LEFT, 0x002Au32, 0x38u16, 42u16),
@@ -203,7 +204,7 @@ fn special_keys_iso_layout_modifiers_and_aliases_map_accurately() {
         assert_eq!(linux_evdev_to_hid(linux_kc), Some(hid));
     }
 
-    // 常见 GPUI/W3C 别名与 resolve_hid_usage 优先级校验
+    // Common GPUI/W3C aliases and resolve_hid_usage priority checks
     assert_eq!(key_name_to_hid("ESC"), Some(usage::ESCAPE));
     assert_eq!(key_name_to_hid("Return"), Some(usage::ENTER));
     assert_eq!(key_name_to_hid("ArrowLeft"), Some(usage::ARROW_LEFT));
@@ -274,11 +275,11 @@ fn modifier_mapping_policy_is_bidirectional_and_reversible_for_all_bijections() 
                 "修饰键 0x{hid:02X} 在 {mapping:?} 下未可逆还原"
             );
         }
-        // 非修饰键（如 A）保持原样
+        // Non-modifier keys (such as A) stay unchanged
         assert_eq!(to_mac.remap_hid_usage(usage::A), usage::A);
         assert_eq!(from_mac.remap_hid_usage(usage::A), usage::A);
 
-        // 全部 16 种 ModifierFlags 组合双向完全可逆
+        // All 16 ModifierFlags combinations are fully reversible both ways
         for bits in 0u8..16 {
             let flags = ModifierFlags(bits);
             let mapped = to_mac.remap_modifier_flags(flags);
@@ -291,7 +292,7 @@ fn modifier_mapping_policy_is_bidirectional_and_reversible_for_all_bijections() 
         }
     }
 
-    // 专项检查 Ctrl <-> Command 互换预设（保留左右手）
+    // Dedicated check of the Ctrl <-> Command swap preset (preserving left/right)
     let swap = ModifierMappingPolicy::ToMacOs(MacKeyMapping::ctrl_command_swap());
     assert_eq!(swap.remap_hid_usage(usage::CONTROL_LEFT), usage::META_LEFT);
     assert_eq!(
@@ -305,7 +306,7 @@ fn modifier_mapping_policy_is_bidirectional_and_reversible_for_all_bijections() 
     );
     assert_eq!(swap.remap_hid_usage(usage::ALT_LEFT), usage::ALT_LEFT);
 
-    // 同构 OS 返回 Identity
+    // Same-platform OS pairs return Identity
     assert_eq!(
         ModifierMappingPolicy::for_os_pair(
             DeviceOs::Windows,
@@ -323,7 +324,7 @@ fn modifier_mapping_policy_is_bidirectional_and_reversible_for_all_bijections() 
         ModifierMappingPolicy::Identity
     );
 
-    // 非双射配置可被准确检测
+    // Non-bijective configs are detected accurately
     let non_bijective = MacKeyMapping {
         win_key: MacModifierTarget::Command,
         alt_key: MacModifierTarget::Command,

@@ -28,8 +28,7 @@ use crate::{
 };
 
 /// 被控端缺少成对虚拟声卡时回传主控端的权威引导文案（严禁静默降级物理音箱公放）。
-pub(crate) const MISSING_PAIRED_VIRTUAL_MIC_DETAIL: &str =
-    "被控端未配置成对虚拟声卡（可在被控端「设置 → 驱动」启用 Steam 虚拟声卡或安装 VB-Cable）";
+pub(crate) const MISSING_PAIRED_VIRTUAL_MIC_DETAIL: &str = "The host has no paired virtual sound card configured (enable the Steam virtual sound card or install VB-Cable in “Settings → Drivers” on the host)";
 
 /// 会话断开后的反向语音串行清理核心：
 /// 1. 第一时间取消会话令牌，阻断任何刚完成阻塞打开的语音异步任务写回状态；
@@ -66,15 +65,15 @@ pub fn format_voice_intercom_opened_detail(
         .filter(|s| !s.is_empty());
     match (host_audio_muted, virtual_hint) {
         (true, Some(name)) => format!(
-            "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音；且默认输出设备为虚拟声卡「{name}」）"
+            "Voice chat on (note: the host is muted, so unmute it first if the other side should hear; also the default output device is the virtual sound card “{name}”)"
         ),
         (true, None) => {
-            "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音）".to_owned()
+            "Voice chat on (note: the host is muted, so unmute it first if the other side should hear)".to_owned()
         }
         (false, Some(name)) => format!(
-            "已开启被控端扬声器语音对讲（提示：当前系统默认输出为虚拟声卡「{name}」，若无外放声请检查系统默认扬声器）"
+            "Host speaker voice chat on (note: the system default output is the virtual sound card “{name}”; if there is no sound, check the system default speaker)"
         ),
-        (false, None) => "已开启被控端扬声器语音对讲".to_owned(),
+        (false, None) => "Host speaker voice chat on".to_owned(),
     }
 }
 
@@ -98,7 +97,7 @@ where
     };
     let player = open_player(&route.render_device_name)?;
     let mut detail = format!(
-        "虚拟麦克风已激活（{}）：{}",
+        "Virtual microphone activated ({}): {}",
         route.family.display_name(),
         route.capture_device_name
     );
@@ -106,14 +105,16 @@ where
         match ep.activate_virtual_mic_as_default(Some(route.capture_device_id.as_str())) {
             Ok(Some(switched)) => {
                 detail = format!(
-                    "已自动切换系统默认麦克风至虚拟声卡（{}）：{}",
+                    "Switched the system default microphone to the virtual sound card automatically ({}): {}",
                     route.family.display_name(),
                     switched.name
                 );
             }
             Ok(None) => {}
             Err(err) => {
-                warn!("自动切换默认录音端点至成对虚拟麦克风失败：{err}");
+                warn!(
+                    "Failed to switch the default recording endpoint to the paired virtual microphone automatically: {err}"
+                );
             }
         }
     }
@@ -165,16 +166,18 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlRxContext>, enabled: bool
         });
         let audio_ep = ctx.deps.audio_endpoint.clone();
 
-        let open_res =
-            run_blocking_bounded("打开被控端虚拟麦克风注入通道", move || {
+        let open_res = run_blocking_bounded(
+            "Open the host virtual microphone injection channel",
+            move || {
                 open_paired_virtual_mic_with(
                     preferred_input.as_deref(),
                     audio_ep.as_ref(),
                     probe_paired_virtual_mic,
                     CpalAudioPlayer::new_for_device_name,
                 )
-            })
-            .await;
+            },
+        )
+        .await;
 
         match open_res {
             Ok(Some((player, detail))) => {
@@ -194,7 +197,7 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlRxContext>, enabled: bool
                     *guard = Some(Box::new(player));
                 }
                 ctx.mic_passthrough_enabled.store(true, Ordering::SeqCst);
-                info!(session_id = %ctx.session_id, %detail, "桌面被控端虚拟麦克风已就绪");
+                info!(session_id = %ctx.session_id, %detail, "Desktop host virtual microphone ready");
                 send_system_control_ack(
                     &ctx.peer_ctrl,
                     &ctx.webrtc_slot,
@@ -255,7 +258,7 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlRxContext>, enabled: bool)
 
         let host_audio_muted = ctx.power_guard.is_host_audio_muted();
         let open_res =
-            run_blocking_bounded("打开被控端扬声器语音对讲通道", move || {
+            run_blocking_bounded("Open the host speaker voice chat channel", move || {
                 let default_virtual_output = enumerate_audio_output_devices()
                     .into_iter()
                     .find(|dev| {
@@ -267,7 +270,7 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlRxContext>, enabled: bool)
                 let player =
                     CpalAudioPlayer::new_with_reference_tap(None, None).map_err(|err| {
                         AppError::Media(format!(
-                            "被控端无可用扬声器播放端点，无法开启语音对讲：{err}"
+                            "The host has no usable speaker playback endpoint, so voice chat cannot be turned on: {err}"
                         ))
                     })?;
                 let detail = format_voice_intercom_opened_detail(
@@ -297,7 +300,7 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlRxContext>, enabled: bool)
                     let _ = ep.restore_original_default_mic();
                 }
                 ctx.voice_intercom_enabled.store(true, Ordering::SeqCst);
-                info!(session_id = %ctx.session_id, %detail, "桌面被控端扬声器语音对讲已就绪");
+                info!(session_id = %ctx.session_id, %detail, "Desktop host speaker voice chat ready");
                 send_system_control_ack(
                     &ctx.peer_ctrl,
                     &ctx.webrtc_slot,
@@ -346,14 +349,17 @@ pub(crate) fn spawn_rebind_virtual_mic_op(ctx: Arc<ControlRxContext>, preferred:
                     .clone()
             });
         let audio_ep = ctx.deps.audio_endpoint.clone();
-        let rebind_res = run_blocking_bounded("热切换虚拟麦克风配对声卡", move || {
-            open_paired_virtual_mic_with(
-                effective_preferred.as_deref(),
-                audio_ep.as_ref(),
-                probe_paired_virtual_mic,
-                CpalAudioPlayer::new_for_device_name,
-            )
-        })
+        let rebind_res = run_blocking_bounded(
+            "Hot switch the virtual microphone paired sound card",
+            move || {
+                open_paired_virtual_mic_with(
+                    effective_preferred.as_deref(),
+                    audio_ep.as_ref(),
+                    probe_paired_virtual_mic,
+                    CpalAudioPlayer::new_for_device_name,
+                )
+            },
+        )
         .await;
         match rebind_res {
             Ok(Some((player, detail))) => {
@@ -368,16 +374,16 @@ pub(crate) fn spawn_rebind_virtual_mic_op(ctx: Arc<ControlRxContext>, preferred:
                     return;
                 }
                 *ctx.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(player));
-                info!(session_id = %ctx.session_id, %detail, "桌面被控端虚拟麦克风已热切换同家族端点");
+                info!(session_id = %ctx.session_id, %detail, "The desktop host virtual microphone hot switched to a same-family endpoint");
             }
             Ok(None) => {
                 warn!(
                     session_id = %ctx.session_id,
-                    "热切换虚拟麦克风输入设备未命中成对虚拟声卡，保持既有通道不变"
+                    "The hot switched virtual microphone input device did not match a paired virtual sound card; keeping the existing channel"
                 );
             }
             Err(err) => {
-                warn!(session_id = %ctx.session_id, "热切换虚拟麦克风端点失败：{err}");
+                warn!(session_id = %ctx.session_id, "Failed to hot switch the virtual microphone endpoint: {err}");
             }
         }
     });

@@ -1,7 +1,10 @@
-//! Issue #24 被控端采集/编码恢复回归测试：
-//! 1. `HostMediaRunner::request_idr()` 在控制命令通道满载时仍通过原子标志保证 IDR 关键帧送达；
-//! 2. `AccessLost` 延迟恢复状态具备可观测诊断计数并在采集恢复后归零；
-//! 3. DXGI 瞬态桌面访问错误与确定性不支持错误分类分离，确定性不支持允许透明降级 GDI。
+//! Issue #24 host capture/encode recovery regression tests:
+//! 1. `HostMediaRunner::request_idr()` still guarantees IDR keyframe delivery through an atomic
+//!    flag when the control command channel is full;
+//! 2. the `AccessLost` delayed recovery state has observable diagnostic counts that return to zero
+//!    after capture recovers;
+//! 3. DXGI transient desktop access errors are classified separately from deterministic unsupported
+//!    errors, and deterministic unsupported errors allow a transparent degradation to GDI.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -33,7 +36,8 @@ use nndesk_media::{
     is_transient_dxgi_capture_hresult, should_fallback_windows_dxgi_to_gdi,
 };
 
-/// 构造最小合法 BGRA 采集帧，满足 HostMediaRunner 的尺寸与内存布局校验。
+/// Builds a minimal legal BGRA capture frame satisfying HostMediaRunner's size and memory layout
+/// checks.
 fn sample_frame(width: u32, height: u32) -> CapturedFrame {
     let stride = width * 4;
     let mut data = vec![0u8; (stride * height) as usize];
@@ -53,7 +57,7 @@ fn sample_frame(width: u32, height: u32) -> CapturedFrame {
     }
 }
 
-/// 记录关键帧请求与编码关键帧标志的轻量编码替身。
+/// Lightweight encoder double recording keyframe requests and encoded keyframe flags.
 struct RecordingEncoder {
     keyframe_pending: bool,
     keyframe_requests: Arc<AtomicUsize>,
@@ -99,7 +103,8 @@ impl VideoEncoder for RecordingEncoder {
     }
 }
 
-/// 首次采集阻塞在测试门闩上，让控制命令通道在被测时刻处于满载；释放后返回单帧再报 Unchanged。
+/// The first capture blocks on a test latch so the control command channel is full at the moment
+/// under test; after release it returns one frame and then reports Unchanged.
 struct BlockingFirstCapture {
     calls: Arc<AtomicU32>,
     entered_tx: mpsc::Sender<()>,
@@ -128,7 +133,8 @@ impl ScreenCapturer for BlockingFirstCapture {
     }
 }
 
-/// 立即返回不可恢复错误的模拟采集器，用于验证媒体线程不再按 25ms 高频空转重试。
+/// Simulated capturer returning an unrecoverable error immediately, for verifying the media thread
+/// no longer spins on retries at a high 25ms frequency.
 struct FatalCaptureError {
     calls: Arc<AtomicUsize>,
 }
@@ -148,7 +154,8 @@ impl ScreenCapturer for FatalCaptureError {
     }
 }
 
-/// 可切换的模拟采集器：初始持续 AccessLost，放开后先返回一帧真实画面再回归 Unchanged。
+/// Switchable simulated capturer: initially continuous AccessLost, and once released it returns one
+/// real picture before going back to Unchanged.
 struct ToggleAccessLostCapture {
     released: Arc<AtomicBool>,
     delivered_frame: Arc<AtomicBool>,
@@ -175,8 +182,9 @@ impl ScreenCapturer for ToggleAccessLostCapture {
     }
 }
 
-/// 回归测试：命令通道被 32 条 `Reconfigure` 填满时调用 `request_idr()` 仍必须在下一轮编码输出 IDR，
-/// 不得因有损 `try_send(RequestIdr)` 失败而丢失关键帧请求。
+/// Regression test: with the command channel filled by 32 `Reconfigure` entries, calling
+/// `request_idr()` must still output an IDR on the next encode round,
+/// without losing the keyframe request because a lossy `try_send(RequestIdr)` failed.
 #[test]
 fn host_runner_request_idr_guarantees_idr_when_command_channel_is_full() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -270,7 +278,9 @@ fn host_runner_request_idr_guarantees_idr_when_command_channel_is_full() {
         .expect("优雅关闭 HostMediaRunner");
 }
 
-/// 回归测试：采集连续 AccessLost 时统计显式标记延迟恢复态，恢复返回真实帧后计数归零。
+/// Regression test: while capture is continuously AccessLost, statistics explicitly mark the
+/// delayed recovery state, and the count returns to zero once a real frame is returned after
+/// recovery.
 #[test]
 fn host_runner_exposes_deferred_recovery_diagnostics_and_clears_on_recovery() {
     let released = Arc::new(AtomicBool::new(false));
@@ -324,8 +334,9 @@ fn host_runner_exposes_deferred_recovery_diagnostics_and_clears_on_recovery() {
         .expect("优雅关闭 HostMediaRunner");
 }
 
-/// 回归测试：运行期不可恢复采集错误必须立即终止媒体线程并断开输出通道，
-/// 绝不允许按 25ms 周期持续空转刷屏告警。
+/// Regression test: an unrecoverable runtime capture error must end the media thread immediately
+/// and disconnect the output channel,
+/// never allowed to keep spinning and spamming warnings on a 25ms period.
 #[test]
 fn host_runner_stops_retrying_fatal_capture_error() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -363,7 +374,7 @@ fn host_runner_stops_retrying_fatal_capture_error() {
     assert!(
         fatal_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("不可恢复")),
+            .is_some_and(|reason| reason.contains("unrecoverable")),
         "不可恢复采集错误必须写入可读致命退出原因: {fatal_reason:?}"
     );
     runner
@@ -371,8 +382,10 @@ fn host_runner_stops_retrying_fatal_capture_error() {
         .expect("已终止的媒体线程应可立即回收");
 }
 
-/// 回归测试：DXGI 瞬态桌面访问错误与确定性不支持错误严格分离；
-/// 持续 `DXGI_ERROR_UNSUPPORTED` 在 Windows 启动延迟恢复决策中必须被拒绝并交由上层降级 GDI。
+/// Regression test: DXGI transient desktop access errors are strictly separated from deterministic
+/// unsupported errors;
+/// persistent `DXGI_ERROR_UNSUPPORTED` must be rejected in the Windows startup delayed recovery
+/// decision and handed to the upper layer to degrade to GDI.
 #[test]
 fn dxgi_recovery_policy_separates_transient_access_from_deterministic_unsupported() {
     for transient in [
@@ -394,7 +407,8 @@ fn dxgi_recovery_policy_separates_transient_access_from_deterministic_unsupporte
     assert!(is_deterministic_dxgi_unsupported_hresult(
         HRESULT_DXGI_ERROR_UNSUPPORTED
     ));
-    // 兼容分类函数保留对既有测试与诊断的并集语义，但延迟恢复决策必须排除确定性不支持。
+    // The compatibility classification function keeps the union semantics for existing tests and
+    // diagnostics, but the delayed recovery decision must exclude deterministic unsupported errors.
     assert!(is_recoverable_dxgi_capture_hresult(
         HRESULT_DXGI_ERROR_UNSUPPORTED
     ));
@@ -414,7 +428,8 @@ fn dxgi_recovery_policy_separates_transient_access_from_deterministic_unsupporte
     assert!(!should_fallback_windows_dxgi_to_gdi(&not_found));
 }
 
-/// Windows 启动延迟恢复决策：瞬态桌面访问错误保持延迟恢复，确定性不支持与预算耗尽则退出重试。
+/// Windows startup delayed recovery decision: transient desktop access errors keep the delayed
+/// recovery, while deterministic unsupported errors and budget exhaustion exit the retry.
 #[cfg(windows)]
 #[test]
 fn dxgi_startup_recovery_defers_only_transient_access_errors() {

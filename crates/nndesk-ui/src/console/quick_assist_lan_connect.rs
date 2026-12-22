@@ -31,9 +31,9 @@ use crate::{
 
 /// LAN 凭据输入框占位文案，明确空凭据仅用于已信任或同账号免密连接。
 pub const LAN_CONNECT_CREDENTIAL_PLACEHOLDER: &str =
-    "输入 6 位验证码或无人值守密码（信任设备可留空）";
+    "Enter the 6-digit PIN or unattended password (can be empty for trusted devices)";
 /// LAN 凭据分流说明，与桌面端 `resolve_launch_auth_strategy` 的真实鉴权策略保持一致。
-pub const LAN_CONNECT_CREDENTIAL_HELP: &str = "留空将尝试已信任设备/同账号免密连接；输入 6 位数字按临时验证码验证；其他文本按无人值守密码验证";
+pub const LAN_CONNECT_CREDENTIAL_HELP: &str = "Leave empty to try a passwordless connection as a trusted/same-account device; 6 digits are verified as a temporary PIN; other text is verified as the unattended password";
 
 /// 将 mDNS 发现快照编码为隐藏连接目标，完整保留直连地址、设备名和 OS，编码失败时退回节点标识。
 pub fn build_lan_peer_target_ticket(peer: &DiscoveredLanPeer) -> String {
@@ -57,7 +57,7 @@ pub(super) const fn lan_peer_os_label(os: DeviceOs) -> &'static str {
         DeviceOs::Windows => "Windows",
         DeviceOs::MacOs => "macOS",
         DeviceOs::Linux => "Linux",
-        DeviceOs::Unknown => "未知系统",
+        DeviceOs::Unknown => "Unknown system",
     }
 }
 
@@ -198,7 +198,7 @@ fn submit_lan_connection(
             view.close_modal_and_clear_lan_credential(window, cx);
             view.show_notice(
                 NoticeKind::Success,
-                format!("正在通过局域网直连 {peer_name}…"),
+                format!("Connecting directly to {peer_name} over the LAN…"),
                 cx,
             );
         }
@@ -226,7 +226,7 @@ pub(super) fn render_lan_connect_modal(
             theme,
             IconName::Link2,
             theme.accent,
-            "连接局域网设备",
+            "Connect to LAN device",
             "modal-lan-connect-close",
             cx,
         ))
@@ -275,7 +275,7 @@ pub(super) fn render_lan_connect_modal(
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.subtle)
-                .child("凭据仅用于本次连接，不会保存到设备簿或最近连接。"),
+                .child("The credentials are only used for this connection and are not saved to the device list or recent connections."),
         )
         .child(Input::new(&view.lan_connect_credential_input).id("lan_connect_credential_input"))
         .when_some(error_note, |card, err| {
@@ -300,7 +300,7 @@ pub(super) fn render_lan_connect_modal(
                 .child(
                     Button::new("modal-lan-connect-cancel")
                         .small()
-                        .label("取消")
+                        .label("Cancel")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.close_modal_and_clear_lan_credential(window, cx);
                         })),
@@ -309,7 +309,7 @@ pub(super) fn render_lan_connect_modal(
                     Button::new("modal-lan-connect-submit")
                         .primary()
                         .small()
-                        .label("发起连接")
+                        .label("Connect")
                         .on_click(cx.listener(|view, _, window, cx| {
                             submit_lan_connection(view, window, cx);
                         })),

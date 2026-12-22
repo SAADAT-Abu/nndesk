@@ -1,7 +1,10 @@
-//! 会话级显示器拓扑同步状态机：
-//! 跟踪单会话已发送的拓扑代际、输入注入器同步代际与漂移探测节流，
-//! 确保多会话并发时任一会话触发的拓扑变更都会完整送达其他会话，发送失败时按 tick 自动重试，
-//! 并在异步枚举期间发生关屏/代际推进时拒绝过期快照覆写。
+//! Session-level display topology sync state machine:
+//! tracks a single session's sent topology generation, input injector sync generation and drift
+//! probe throttling,
+//! ensuring that with concurrent sessions a topology change triggered by any session is fully
+//! delivered to the others, failed sends retry automatically per tick,
+//! and stale snapshots are refused when a display closes or the generation advances during async
+//! enumeration.
 //!
 //! @author kongweiguang
 
@@ -12,7 +15,7 @@ use nndesk_protocol::DisplayDescriptor;
 
 use crate::{AppError, host::HostSessionOrchestrator, ports::media::DisplayInfo};
 
-/// 单会话的显示器拓扑送达与漂移探测状态。
+/// Display topology delivery and drift probe state of a single session.
 #[derive(Clone, Debug)]
 pub struct SessionTopologySyncState {
     last_delivered_gen: u64,
@@ -22,7 +25,8 @@ pub struct SessionTopologySyncState {
 }
 
 impl SessionTopologySyncState {
-    /// 切屏入队和本地发送均成功才可确认操作，任一等待点过期都应让新代际接管。
+    /// An operation is confirmed only when both the display switch enqueue and the local send
+    /// succeed; expiry at any waiting point lets the new generation take over.
     pub async fn publish_control(
         current: impl Fn() -> bool,
         switch: impl FnOnce() -> Result<(), AppError>,
@@ -31,7 +35,7 @@ impl SessionTopologySyncState {
         let ensure_current = || {
             current()
                 .then_some(())
-                .ok_or_else(|| AppError::Cancelled("显示器状态已变化".into()))
+                .ok_or_else(|| AppError::Cancelled("The display state changed".into()))
         };
         ensure_current()?;
         switch()?;
@@ -40,7 +44,8 @@ impl SessionTopologySyncState {
         ensure_current()
     }
 
-    /// 优先核对驱动提供的设备名。无名句柄只允许认领唯一新增虚拟屏，尺寸和临时编号都不能排除串槽。
+    /// Driver-provided device names are checked first. A nameless handle may only claim the single
+    /// newly added virtual display; neither size nor temporary ID can rule out slot cross-talk.
     pub fn attachment_target<'a>(
         displays: &'a [DisplayInfo],
         previous: &std::collections::HashSet<String>,
@@ -60,17 +65,20 @@ impl SessionTopologySyncState {
         candidates.next().is_none().then_some(target)
     }
 
-    /// 运行期探测保留空结果，让调用方重试，避免握手默认屏被当作真实设备提交。
+    /// Runtime probes keep empty results so the caller retries, avoiding committing the handshake's
+    /// default display as a real device.
     pub fn probe_descriptors(displays: &[DisplayInfo]) -> Vec<DisplayDescriptor> {
         displays.iter().map(DisplayInfo::to_descriptor).collect()
     }
 
-    /// 握手未携带已发送代际，首次 tick 从保留值零开始补发，覆盖创建任务之前的变更。
+    /// The handshake carries no sent generation, so the first tick resends starting from the
+    /// reserved value zero, covering changes made before the task was created.
     pub fn for_startup() -> Self {
         Self::new(0)
     }
 
-    /// 会话建立时沿用握手快照，不继承其他会话未完成的探测请求。
+    /// Session setup reuses the handshake snapshot and does not inherit other sessions' unfinished
+    /// probe requests.
     pub fn new(initial_generation: u64) -> Self {
         Self {
             last_delivered_gen: initial_generation,
@@ -80,7 +88,8 @@ impl SessionTopologySyncState {
         }
     }
 
-    /// 注入器只上报一次请求，先记账再节流，避免冷却期、空枚举或代际冲突吞掉唯一的恢复机会。
+    /// The injector reports a request only once; it is recorded before throttling, so a cooldown,
+    /// empty enumeration or generation conflict cannot swallow the only recovery chance.
     pub fn should_probe_drift(
         &mut self,
         now: Instant,
@@ -96,12 +105,14 @@ impl SessionTopologySyncState {
             .is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown)
     }
 
-    /// 记录本次异步枚举探测发起时刻。
+    /// Records when this async enumeration probe was started.
     pub fn mark_probed(&mut self, now: Instant) {
         self.last_probe_at = Some(now);
     }
 
-    /// 同屏仍按媒体层的像素对齐规则核验。输入请求遇到原屏消失或换号时，旧帧尺寸不能否决新拓扑。
+    /// The same display is still checked by the media layer's pixel alignment rules. When an input
+    /// request finds the original display gone or renumbered, old frame sizes cannot veto the new
+    /// topology.
     pub fn accepts_drift_probe(
         &self,
         previous: &DisplayDescriptor,
@@ -118,7 +129,8 @@ impl SessionTopologySyncState {
         current.is_some_and(matches_capture)
     }
 
-    /// 周期与直接枚举共用同一提交校验，无法定位的快照不能消费唯一一次输入请求。
+    /// Periodic and direct enumeration share the same commit validation, and a snapshot that cannot
+    /// be located must not consume the single input request.
     pub fn commit_probe(
         &mut self,
         orchestrator: &HostSessionOrchestrator,
@@ -132,9 +144,10 @@ impl SessionTopologySyncState {
         Some(generation)
     }
 
-    /// 检查该会话是否有尚未成功送达对端的更新拓扑代际：
-    /// - 若会话已失效或已送达最新代际，返回 `None`；
-    /// - 否则返回 `Some((cur_gen, need_injector_sync, displays))`，其中 `need_injector_sync` 表示注入器尚需刷新。
+    /// Checks whether the session has a newer topology generation not yet delivered to the peer:
+    /// - returns `None` if the session is invalid or the latest generation has been delivered;
+    /// - otherwise returns `Some((cur_gen, need_injector_sync, displays))`, where
+    ///   `need_injector_sync` means the injector still needs a refresh.
     pub fn pending_delivery(
         &self,
         orchestrator: &HostSessionOrchestrator,
@@ -151,21 +164,23 @@ impl SessionTopologySyncState {
         Some((cur_gen, need_injector_sync, displays))
     }
 
-    /// 标记本会话的输入注入器已同步至指定拓扑代际。
+    /// Marks this session's input injector as synced to the given topology generation.
     pub fn mark_injector_synced(&mut self, generation: u64) {
         if generation > self.last_injector_gen {
             self.last_injector_gen = generation;
         }
     }
 
-    /// 发送成功只停止本地重试，不代表对端已应用新拓扑或旧输入已排空。
+    /// A successful send only stops local retries; it does not mean the peer applied the new
+    /// topology or that old input has drained.
     pub fn mark_delivered(&mut self, generation: u64) {
         if generation > self.last_delivered_gen {
             self.last_delivered_gen = generation;
         }
     }
 
-    /// 返回当前已成功送达对端的拓扑代际（供外置测试断言）。
+    /// Returns the topology generation already delivered to the peer (for external test
+    /// assertions).
     pub fn last_delivered_generation(&self) -> u64 {
         self.last_delivered_gen
     }

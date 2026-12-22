@@ -70,7 +70,7 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                                 width = enc_cfg.width,
                                 height = enc_cfg.height,
                                 fps = enc_cfg.target_fps,
-                                "无头被控端已启用原生 NVIDIA NVENC 显存零拷贝编码管线"
+                                "The headless host enabled the native NVIDIA NVENC zero-copy video memory encoding pipeline"
                             );
                             return Some(StartedHostMedia {
                                 runner,
@@ -84,17 +84,19 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                             if nndesk_media::is_dxgi_capture_unsupported_error(&err) {
                                 skip_mf_vram = true;
                                 warn!(
-                                    "原生 NVENC 显存零拷贝因 DXGI 采集不支持失败，直接回退标准采集编码路径：{err}"
+                                    "Native NVENC zero-copy failed because DXGI capture is unsupported; falling back directly to the standard capture encoding path: {err}"
                                 );
                             } else {
                                 warn!(
-                                    "原生 NVENC 显存零拷贝管线启动失败，回退 MF 硬件零拷贝：{err}"
+                                    "The native NVENC zero-copy video memory pipeline failed to start; falling back to MF hardware zero-copy: {err}"
                                 );
                             }
                         }
                     }
                 }
-                Err(err) => warn!("原生 NVENC 初始化失败，回退 MF 硬件零拷贝：{err}"),
+                Err(err) => warn!(
+                    "Native NVENC initialization failed; falling back to MF hardware zero-copy: {err}"
+                ),
             }
         }
 
@@ -116,7 +118,7 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                                 width = enc_cfg.width,
                                 height = enc_cfg.height,
                                 fps = enc_cfg.target_fps,
-                                "无头被控端已启用 Windows MF 硬件 MFT 显存零拷贝编码管线"
+                                "The headless host enabled the Windows MF hardware MFT zero-copy video memory encoding pipeline"
                             );
                             return Some(StartedHostMedia {
                                 runner,
@@ -127,11 +129,15 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                             });
                         }
                         Err(err) => {
-                            warn!("MF 硬件 MFT 零拷贝管线启动失败，回退标准采集编码路径：{err}");
+                            warn!(
+                                "The MF hardware MFT zero-copy pipeline failed to start; falling back to the standard capture encoding path: {err}"
+                            );
                         }
                     }
                 }
-                Err(err) => warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂：{err}"),
+                Err(err) => warn!(
+                    "Media Foundation hardware encoder initialization failed; falling back to the standard encoder factory: {err}"
+                ),
             }
         }
     }
@@ -157,7 +163,7 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                     width = enc_cfg.width,
                     height = enc_cfg.height,
                     fps = enc_cfg.target_fps,
-                    "无头被控端已启用 macOS ScreenCaptureKit + VideoToolbox IOSurface 零拷贝硬编管线"
+                    "The headless host enabled the macOS ScreenCaptureKit + VideoToolbox IOSurface zero-copy hardware encoding pipeline"
                 );
                 return Some(StartedHostMedia {
                     runner,
@@ -168,7 +174,9 @@ pub(super) fn try_spawn_zero_copy_host_runner(
                 });
             }
             Err(err) => {
-                warn!("macOS IOSurface 零拷贝管线启动失败，回退标准采集编码路径：{err}");
+                warn!(
+                    "The macOS IOSurface zero-copy pipeline failed to start; falling back to the standard capture encoding path: {err}"
+                );
             }
         }
     }

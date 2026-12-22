@@ -31,17 +31,17 @@ pub fn unattended_password_result_notice(
         Ok(()) => (
             NoticeKind::Success,
             if cleared {
-                "无人值守密码已清除".to_owned()
+                "Unattended password cleared".to_owned()
             } else {
-                "无人值守密码已保存".to_owned()
+                "Unattended password saved".to_owned()
             },
         ),
         Err(err) => (
             NoticeKind::Error,
             if cleared {
-                format!("清除无人值守密码失败：{err}")
+                format!("Failed to clear the unattended password: {err}")
             } else {
-                format!("保存无人值守密码失败：{err}，请保留输入后重试")
+                format!("Failed to save the unattended password: {err}. Keep your input and retry")
             },
         ),
     }
@@ -79,16 +79,19 @@ pub(crate) fn finish_unattended_password_operation(
                 pending.fallback_to_pin_only || prev_auth_mode == AssistAuthMode::UnattendedOnly;
             if need_fallback && view.ui_prefs.assist_auth_mode == AssistAuthMode::PinOnly {
                 kind = NoticeKind::Success;
-                text = "无人值守密码已清除，已自动切换为仅临时验证码".to_owned();
+                text = "Unattended password cleared; switched to temporary PIN only automatically"
+                    .to_owned();
             } else if view.ui_prefs.assist_auth_mode == AssistAuthMode::UnattendedOnly {
                 if view.commit_ui_prefs_change(|p| p.assist_auth_mode = AssistAuthMode::PinOnly, cx)
                 {
                     kind = NoticeKind::Success;
-                    text = "无人值守密码已清除，已自动切换为仅临时验证码".to_owned();
+                    text =
+                        "Unattended password cleared; switched to temporary PIN only automatically"
+                            .to_owned();
                 } else {
                     kind = NoticeKind::Info;
                     text =
-                        "无人值守密码已清除，但外部验证方式未自动切回「仅临时验证码」，请手动切换"
+                        "Unattended password cleared, but the external verification method did not switch back to “Temporary PIN only” automatically. Please switch it manually"
                             .to_owned();
                 }
             }
@@ -112,11 +115,19 @@ impl MainConsoleView {
         let pwd = self.unattended_password_input.read(cx).value().to_string();
         let trimmed = pwd.trim();
         if trimmed.is_empty() {
-            self.show_notice(NoticeKind::Info, "请输入至少 6 位无人值守密码", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                "Please enter an unattended password of at least 6 characters",
+                cx,
+            );
             return;
         }
         if trimmed.chars().count() < 6 {
-            self.show_notice(NoticeKind::Error, "无人值守密码长度至少需要 6 位", cx);
+            self.show_notice(
+                NoticeKind::Error,
+                "The unattended password must be at least 6 characters",
+                cx,
+            );
             return;
         }
         self.submit_unattended_password_operation(pwd, false, window, cx);
@@ -186,9 +197,9 @@ impl MainConsoleView {
             ),
             Ok(false) => {
                 let msg = if clearing {
-                    "正在清除无人值守密码…"
+                    "Clearing the unattended password…"
                 } else {
-                    "正在保存无人值守密码…"
+                    "Saving the unattended password…"
                 };
                 self.show_notice(NoticeKind::Info, msg, cx);
                 cx.notify();

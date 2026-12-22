@@ -75,7 +75,7 @@ pub fn render_transfer_queue(
                 .justify_center()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("暂无文件传输任务，请在上方勾选文件后点击「发送」开始传输"),
+                .child("No file transfer tasks. Check files above and click “Send” to start transferring"),
         );
     } else {
         for item in &view.transfers {
@@ -116,7 +116,7 @@ pub fn render_transfer_queue(
                                 .text_size(theme.text_sm)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("传输列表"),
+                                .child("Transfer list"),
                         )
                         .when(total_count > 0, |header| {
                             header.child(
@@ -142,7 +142,7 @@ pub fn render_transfer_queue(
                                 .xsmall()
                                 .disabled(!has_in_progress)
                                 .icon(IconName::Pause)
-                                .label("全部暂停")
+                                .label("Pause all")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.pause_all_transfers(cx);
                                 })),
@@ -153,7 +153,7 @@ pub fn render_transfer_queue(
                                 .xsmall()
                                 .disabled(!has_paused)
                                 .icon(IconName::Play)
-                                .label("全部开始")
+                                .label("Start all")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.resume_all_transfers(cx);
                                 })),
@@ -165,7 +165,7 @@ pub fn render_transfer_queue(
                                     .xsmall()
                                     .disabled(!has_active)
                                     .icon(IconName::X)
-                                    .label("全部取消")
+                                    .label("Cancel all")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.confirming_cancel_all = true;
                                         cx.notify();
@@ -177,7 +177,7 @@ pub fn render_transfer_queue(
                                 Button::new("ft-queue-cancel-all-keep")
                                     .ghost()
                                     .xsmall()
-                                    .label("返回")
+                                    .label("Back")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.confirming_cancel_all = false;
                                         cx.notify();
@@ -187,7 +187,7 @@ pub fn render_transfer_queue(
                                 Button::new("ft-queue-cancel-all-confirm")
                                     .danger()
                                     .xsmall()
-                                    .label("确认全部取消")
+                                    .label("Confirm cancel all")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.cancel_all_transfers(cx);
                                     })),
@@ -199,7 +199,7 @@ pub fn render_transfer_queue(
                                 .xsmall()
                                 .disabled(!has_finished)
                                 .icon(IconName::Trash)
-                                .label("清除完结任务")
+                                .label("Clear finished tasks")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.clear_finished_transfers(cx);
                                 })),
@@ -226,17 +226,17 @@ fn render_queue_table_header(theme: ThemeTokens) -> AnyElement {
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.subtle)
-        .child(div().w(px(180.0)).flex_shrink_0().child("名称"))
-        .child(div().w(px(196.0)).flex_shrink_0().child("状态"))
-        .child(div().w(px(96.0)).flex_shrink_0().child("大小"))
-        .child(div().flex_1().min_w_0().child("发送路径"))
-        .child(div().flex_1().min_w_0().child("接收路径"))
+        .child(div().w(px(180.0)).flex_shrink_0().child("Name"))
+        .child(div().w(px(196.0)).flex_shrink_0().child("Status"))
+        .child(div().w(px(96.0)).flex_shrink_0().child("Size"))
+        .child(div().flex_1().min_w_0().child("Source path"))
+        .child(div().flex_1().min_w_0().child("Destination path"))
         .child(
             div()
                 .w(px(124.0))
                 .flex_shrink_0()
                 .text_right()
-                .child("操作"),
+                .child("Actions"),
         )
         .into_any_element()
 }
@@ -269,7 +269,7 @@ fn render_transfer_row(
     };
 
     let (status_text, bar_color, status_color) = match state {
-        TransferState::Queued => ("排队等待中".to_owned(), theme.accent, theme.muted),
+        TransferState::Queued => ("Queued".to_owned(), theme.accent, theme.muted),
         TransferState::InProgress => {
             let speed = format_throughput(item.throughput_bytes_per_sec);
             let txt =
@@ -280,19 +280,23 @@ fn render_transfer_row(
                 };
             (txt, theme.accent, theme.accent)
         }
-        TransferState::Paused => (format!("{pct}% · 已暂停"), theme.subtle, theme.muted),
-        TransferState::Verifying => ("尾包 BLAKE3 核验中".to_owned(), theme.accent, theme.accent),
+        TransferState::Paused => (format!("{pct}% · Paused"), theme.subtle, theme.muted),
+        TransferState::Verifying => (
+            "Verifying final chunk with BLAKE3".to_owned(),
+            theme.accent,
+            theme.accent,
+        ),
         TransferState::Completed => (
-            "已完成 · BLAKE3 ✓".to_owned(),
+            "Done · BLAKE3 ✓".to_owned(),
             theme.success,
             theme.success_text,
         ),
-        TransferState::Cancelled => ("已取消".to_owned(), theme.subtle, theme.muted),
+        TransferState::Cancelled => ("Cancelled".to_owned(), theme.subtle, theme.muted),
         TransferState::Failed => (
             task.error_message
                 .as_deref()
-                .map(|msg| format!("已失败 · {msg}"))
-                .unwrap_or_else(|| "已失败".to_owned()),
+                .map(|msg| format!("Failed · {msg}"))
+                .unwrap_or_else(|| "Failed".to_owned()),
             theme.danger,
             theme.danger,
         ),
@@ -425,7 +429,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-pause-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("暂停")
+                            .label("Pause")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.pause_transfer(transfer_id, cx);
                             })),
@@ -436,7 +440,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-resume-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("继续")
+                            .label("Resume")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.resume_transfer(transfer_id, cx);
                             })),
@@ -447,7 +451,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-cancel-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("取消")
+                            .label("Cancel")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if needs_confirm {
                                     view.confirming_cancel_transfer = Some(transfer_id);
@@ -466,7 +470,7 @@ fn render_transfer_row(
                             )))
                             .ghost()
                             .xsmall()
-                            .label("返回")
+                            .label("Back")
                             .on_click(cx.listener(
                                 |view, _, _, cx| {
                                     view.confirming_cancel_transfer = None;
@@ -480,7 +484,7 @@ fn render_transfer_row(
                             )))
                             .danger()
                             .xsmall()
-                            .label("确认")
+                            .label("Confirm")
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.cancel_transfer(transfer_id, cx);
@@ -493,7 +497,7 @@ fn render_transfer_row(
                         Button::new(SharedString::from(format!("ft-row-retry-{transfer_id}")))
                             .ghost()
                             .xsmall()
-                            .label("重试")
+                            .label("Retry")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.retry_transfer(transfer_id, cx);
                             })),

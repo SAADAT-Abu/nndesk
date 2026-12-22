@@ -1,4 +1,5 @@
-//! 端口映射规则与隧道生命周期编排服务，拦截端口绑定冲突并经 Plane 3 批量流建立转发通道。
+//! Port mapping rule and tunnel lifecycle orchestration service, blocking port binding conflicts
+//! and establishing forwarding channels over Plane 3 bulk streams.
 //!
 //! @author kongweiguang
 
@@ -16,21 +17,22 @@ use uuid::Uuid;
 
 use crate::{error::AppError, ports::transport::BulkStream};
 
-/// 端口映射用例编排服务，维护规则集不变量并编排 `PortForwardFrame` 开闭握手。
+/// Port mapping use case service, maintaining rule set invariants and orchestrating the
+/// `PortForwardFrame` open/close handshake.
 pub struct PortForwardService {
     rules: Mutex<BTreeMap<Uuid, PortMappingRule>>,
     next_stream_id: AtomicU64,
 }
 
 impl Default for PortForwardService {
-    /// 与 `new()` 保持一致，确保隧道流编号始终从 1 开始而非 0。
+    /// Consistent with `new()`, so tunnel stream IDs always start at 1 rather than 0.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl PortForwardService {
-    /// 创建空的端口映射编排服务。
+    /// Creates an empty port mapping orchestration service.
     pub fn new() -> Self {
         Self {
             rules: Mutex::new(BTreeMap::new()),
@@ -38,13 +40,14 @@ impl PortForwardService {
         }
     }
 
-    /// 返回当前全部端口映射规则。
+    /// Returns every current port mapping rule.
     pub fn list_rules(&self) -> Vec<PortMappingRule> {
         let guard = self.rules.lock().expect("port rules mutex poisoned");
         guard.values().cloned().collect()
     }
 
-    /// 添加或更新端口映射规则；若校验失败或与已有启用规则监听地址冲突则拒绝。
+    /// Adds or updates a port mapping rule; refused if validation fails or the listen address
+    /// conflicts with an existing enabled rule.
     pub fn upsert_rule(&self, rule: PortMappingRule) -> Result<(), AppError> {
         rule.validate()?;
         let mut guard = self.rules.lock().expect("port rules mutex poisoned");
@@ -52,7 +55,7 @@ impl PortForwardService {
             for existing in guard.values() {
                 if existing.enabled && rule.conflicts_with(existing) {
                     return Err(AppError::Conflict(format!(
-                        "端口映射规则 '{}' 与 '{}' 在 {}:{} 存在监听冲突",
+                        "Port forwarding rules '{}' and '{}' have a listening conflict on {}:{}",
                         rule.name, existing.name, rule.bind_host, rule.bind_port
                     )));
                 }
@@ -62,13 +65,14 @@ impl PortForwardService {
         Ok(())
     }
 
-    /// 删除指定端口映射规则，返回是否存在并删除。
+    /// Deletes the given port mapping rule, returning whether it existed and was deleted.
     pub fn remove_rule(&self, rule_id: Uuid) -> bool {
         let mut guard = self.rules.lock().expect("port rules mutex poisoned");
         guard.remove(&rule_id).is_some()
     }
 
-    /// 在指定 Plane 3 `BulkStream` 上按规则打开一条远端端口转发隧道并等待对端确认。
+    /// Opens a remote port forwarding tunnel per the rule on the given Plane 3 `BulkStream` and
+    /// waits for the peer's confirmation.
     pub async fn open_tunnel(
         &self,
         rule_id: Uuid,
@@ -76,14 +80,13 @@ impl PortForwardService {
     ) -> Result<u64, AppError> {
         let rule = {
             let guard = self.rules.lock().expect("port rules mutex poisoned");
-            guard
-                .get(&rule_id)
-                .cloned()
-                .ok_or_else(|| AppError::NotFound(format!("未找到端口映射规则 {rule_id}")))?
+            guard.get(&rule_id).cloned().ok_or_else(|| {
+                AppError::NotFound(format!("Port forwarding rule {rule_id} not found"))
+            })?
         };
         if !rule.enabled {
             return Err(AppError::InvalidState(format!(
-                "端口映射规则 '{}' 当前处于禁用状态",
+                "Port forwarding rule '{}' is currently disabled",
                 rule.name
             )));
         }
@@ -109,16 +112,16 @@ impl PortForwardService {
                 stream_id: ack_id,
                 accepted: false,
                 reason,
-            })) if ack_id == stream_id => Err(AppError::Transport(
-                reason.unwrap_or_else(|| "对端拒绝打开端口转发隧道".to_owned()),
-            )),
+            })) if ack_id == stream_id => Err(AppError::Transport(reason.unwrap_or_else(|| {
+                "The peer refused to open the port forwarding tunnel".to_owned()
+            }))),
             other => Err(AppError::Transport(format!(
-                "打开端口转发隧道收到非预期帧：{other:?}"
+                "Opening the port forwarding tunnel received an unexpected frame: {other:?}"
             ))),
         }
     }
 
-    /// 向对端发送关闭端口转发隧道通知。
+    /// Sends the peer a notification to close the port forwarding tunnel.
     pub async fn close_tunnel(
         &self,
         stream_id: u64,

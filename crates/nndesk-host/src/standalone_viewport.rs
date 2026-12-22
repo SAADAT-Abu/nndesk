@@ -151,7 +151,7 @@ impl Backend for SystemBackend {
         {
             Ok(opened) => opened,
             Err(error) => {
-                tracing::error!(%error, "窗口账本不可用");
+                tracing::error!(%error, "The window ledger is unavailable");
                 false
             }
         }
@@ -170,7 +170,7 @@ impl Backend for SystemBackend {
                     self.allowed(token) && !self.cancel.is_cancelled() && work.current()
                 })
         {
-            tracing::warn!(%error, "窗口尺寸提交失败");
+            tracing::warn!(%error, "Window size commit failed");
         }
     }
 
@@ -184,7 +184,7 @@ impl Backend for SystemBackend {
             Ok(Some(None)) => true,
             Ok(None) => false,
             Err(error) => {
-                tracing::warn!(%error, "单窗还原失败");
+                tracing::warn!(%error, "Single window restore failed");
                 false
             }
         }
@@ -193,7 +193,7 @@ impl Backend for SystemBackend {
     /// 所有操作串行结束后才关闭账本，旧代次由账本所有者检查隔离。
     fn close(&mut self, clean: bool) {
         if let Err(error) = self.viewport.close_app_windows(&self.owner, clean) {
-            tracing::error!(%error, "断线还原失败");
+            tracing::error!(%error, "Restore on disconnect failed");
         }
     }
 }

@@ -1,4 +1,5 @@
-//! `NvencNativeEncoder` 的显存表面准备、GPU 缩放/色彩空间转换、比特流锁定拷贝与 CPU 输入上传实现子模块。
+//! Submodule of `NvencNativeEncoder` implementing VRAM surface preparation, GPU scaling/color space
+//! conversion, bitstream lock copy and CPU input upload.
 //!
 //! @author kongweiguang
 
@@ -42,8 +43,11 @@ use crate::{
 };
 
 impl NvencNativeEncoder {
-    /// 接收 GPU `ID3D11Texture2D`（BGRA8 / NV12 / P010 / AYUV）执行纯 VRAM 零 CPU 拷贝编码；
-    /// 采集尺寸变化时自动平滑热重配，超硬件上限或奇数尺寸自动硬件缩降，跨 GPU 设备纹理自动安全回读上传。
+    /// Takes a GPU `ID3D11Texture2D` (BGRA8 / NV12 / P010 / AYUV) for pure VRAM encoding with zero
+    /// CPU copies;
+    /// capture size changes hot reconfigure smoothly, over-cap or odd sizes are scaled down in
+    /// hardware automatically, and textures from other GPU devices are read back and uploaded
+    /// safely.
     pub fn encode_d3d11_texture(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -55,11 +59,11 @@ impl NvencNativeEncoder {
         }
         let started = Instant::now();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `texture` 为有效 COM 引用。
+        // SAFETY: `texture` is a valid COM reference.
         unsafe { texture.GetDesc(&mut desc) };
         if desc.Width < 2 || desc.Height < 2 {
             return Err(AppError::Media(format!(
-                "原生 NVENC 输入纹理尺寸过小：{}x{}",
+                "The native NVENC input texture size is too small: {}x{}",
                 desc.Width, desc.Height
             )));
         }
@@ -97,7 +101,8 @@ impl NvencNativeEncoder {
         res
     }
 
-    /// 将同设备输入纹理通过纯显存路径（HLSL AYUV 着色器 / VideoProcessor 缩放或色彩转换 / GPU CopyResource）写入已注册 NVENC 纹理。
+    /// Writes a same-device input texture into the registered NVENC texture through a pure VRAM
+    /// path (HLSL AYUV shader / VideoProcessor scaling or color conversion / GPU CopyResource).
     pub(crate) fn stage_same_device_texture(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -115,7 +120,7 @@ impl NvencNativeEncoder {
         if needs_scale {
             if !is_bgra && !is_yuv {
                 return Err(AppError::Media(format!(
-                    "原生 NVENC 显存缩放不支持输入格式 {:?}",
+                    "Native NVENC video memory scaling does not support input format {:?}",
                     desc.Format
                 )));
             }
@@ -141,14 +146,16 @@ impl NvencNativeEncoder {
             let scaled_tex = self
                 .vp_scaler
                 .as_mut()
-                .ok_or_else(|| AppError::Media("NVENC VideoProcessor 缩放器未就绪".to_owned()))?
+                .ok_or_else(|| {
+                    AppError::Media("The NVENC VideoProcessor scaler is not ready".to_owned())
+                })?
                 .scale_and_convert(texture)?;
             return self.copy_gpu_texture_to_registered(&scaled_tex);
         }
 
         if !is_bgra {
             return Err(AppError::Media(format!(
-                "原生 NVENC 显存转换不支持输入格式 {:?}",
+                "Native NVENC video memory conversion does not support input format {:?}",
                 desc.Format
             )));
         }
@@ -166,14 +173,13 @@ impl NvencNativeEncoder {
                     self.config.height,
                 )?);
             }
-            let rtv = self
-                .registered_ayuv_rtv
-                .as_ref()
-                .ok_or_else(|| AppError::Media("缺少 AYUV 注册纹理 RTV".to_owned()))?;
+            let rtv = self.registered_ayuv_rtv.as_ref().ok_or_else(|| {
+                AppError::Media("Missing the AYUV registered texture RTV".to_owned())
+            })?;
             let shader = self
                 .ayuv_shader
                 .as_mut()
-                .ok_or_else(|| AppError::Media("AYUV 着色器未就绪".to_owned()))?;
+                .ok_or_else(|| AppError::Media("The AYUV shader is not ready".to_owned()))?;
             shader.convert_bgra_into_rtv(texture, rtv)?;
             return Ok(());
         }
@@ -195,28 +201,34 @@ impl NvencNativeEncoder {
         let yuv_tex = self
             .vp_converter
             .as_mut()
-            .ok_or_else(|| AppError::Media("VideoProcessor 未就绪".to_owned()))?
+            .ok_or_else(|| AppError::Media("The VideoProcessor is not ready".to_owned()))?
             .convert_bgra_to_yuv(texture)?;
         self.copy_gpu_texture_to_registered(&yuv_tex)
     }
 
-    /// 将同设备同格式的源纹理直接 `CopyResource` 拷贝至 NVENC 已注册显存纹理。
+    /// Copies a same-device same-format source texture directly into the NVENC registered VRAM
+    /// texture with `CopyResource`.
     fn copy_gpu_texture_to_registered(&self, src_tex: &ID3D11Texture2D) -> Result<(), AppError> {
-        // SAFETY: 同设备同格式同尺寸显存拷贝。
+        // SAFETY: a same-device, same-format, same-size VRAM copy.
         unsafe {
             let dst: ID3D11Resource = self.registered_tex.cast().map_err(|err| {
-                AppError::Media(format!("registered_tex 转 Resource 失败：{err}"))
+                AppError::Media(format!(
+                    "Converting registered_tex to Resource failed: {err}"
+                ))
             })?;
-            let src: ID3D11Resource = src_tex
-                .cast()
-                .map_err(|err| AppError::Media(format!("源纹理转 Resource 失败：{err}")))?;
+            let src: ID3D11Resource = src_tex.cast().map_err(|err| {
+                AppError::Media(format!(
+                    "Converting the source texture to Resource failed: {err}"
+                ))
+            })?;
             self.context.CopyResource(&dst, &src);
             self.context.Flush();
         }
         Ok(())
     }
 
-    /// 映射已注册显存表面、提交同步超低延迟编码并锁定拷出比特流（确保异常路径配对 Unmap/Unlock）。
+    /// Maps the registered VRAM surface, submits a synchronous ultra-low-latency encode and locks
+    /// to copy out the bitstream (ensuring error paths pair Unmap/Unlock).
     pub(crate) fn encode_registered_surface(
         &mut self,
         started: Instant,
@@ -229,13 +241,14 @@ impl NvencNativeEncoder {
             || self.handle.bitstream.is_null()
         {
             return Err(AppError::Media(
-                "原生 NVENC 会话或显存输入/比特流句柄为空，拒绝调用编码 FFI".to_owned(),
+                "The native NVENC session or video memory input/bitstream handle is null; refusing to call the encoding FFI".to_owned(),
             ));
         }
 
         let mut map_req = NvEncBuf::<1544>::with_version(NV_ENC_MAP_INPUT_RESOURCE_VER);
         map_req.write_ptr(16, self.handle.registered_resource);
-        // SAFETY: 映射已注册 GPU 纹理，下方局部守卫保证无论成功失败均配对 Unmap。
+        // SAFETY: maps the registered GPU texture, and the local guard below guarantees a paired
+        // Unmap whether it succeeds or fails.
         let map_status = unsafe { (api.map_input_resource)(session, map_req.as_mut_ptr()) };
         if map_status != NV_ENC_SUCCESS {
             return Err(nvenc_err(api, session, "nvEncMapInputResource", map_status));
@@ -249,9 +262,9 @@ impl NvencNativeEncoder {
             mapped: *mut c_void,
         }
         impl Drop for UnmapGuard {
-            /// 退出作用域时配对解除已映射的 NVENC 输入显存资源。
+            /// Unmaps the mapped NVENC input VRAM resource in a pair when leaving scope.
             fn drop(&mut self) {
-                // SAFETY: 与 `nvEncMapInputResource` 严格配对。
+                // SAFETY: strictly paired with `nvEncMapInputResource`.
                 let _ = unsafe { (self.api.unmap_input_resource)(self.session, self.mapped) };
             }
         }
@@ -293,7 +306,8 @@ impl NvencNativeEncoder {
         );
         pic.write_u32(68, NV_ENC_PIC_STRUCT_FRAME);
 
-        // SAFETY: `pic` 含已映射显存输入与输出比特流缓冲，执行零 B 帧同步编码。
+        // SAFETY: `pic` contains the mapped VRAM input and output bitstream buffer, running a zero
+        // B-frame synchronous encode.
         let enc_status = unsafe { (api.encode_picture)(session, pic.as_mut_ptr()) };
         if enc_status != NV_ENC_SUCCESS {
             return Err(nvenc_err(api, session, "nvEncEncodePicture", enc_status));
@@ -303,7 +317,8 @@ impl NvencNativeEncoder {
 
         let mut lock = NvEncBuf::<1544>::with_version(NV_ENC_LOCK_BITSTREAM_VER);
         lock.write_ptr(8, self.handle.bitstream);
-        // SAFETY: 锁定输出比特流读取 Annex-B 负载，立即由局部 RAII 守卫确保在任何退出/展开路径配对解锁。
+        // SAFETY: locks the output bitstream to read the Annex-B payload, with a local RAII guard
+        // immediately ensuring a paired unlock on every exit/unwind path.
         let lock_status = unsafe { (api.lock_bitstream)(session, lock.as_mut_ptr()) };
         if lock_status != NV_ENC_SUCCESS {
             return Err(nvenc_err(api, session, "nvEncLockBitstream", lock_status));
@@ -315,9 +330,10 @@ impl NvencNativeEncoder {
             bitstream: *mut c_void,
         }
         impl Drop for UnlockBitstreamGuard {
-            /// 在解除输入映射前优先配对解锁 NVENC 输出比特流缓冲。
+            /// Unlocks the NVENC output bitstream buffer in a pair before unmapping the input.
             fn drop(&mut self) {
-                // SAFETY: 声明在 `_unmap_guard` 之后，严格保证先 `UnlockBitstream` 再 `UnmapInputResource`。
+                // SAFETY: declared after `_unmap_guard`, strictly guaranteeing `UnlockBitstream`
+                // runs before `UnmapInputResource`.
                 let status = unsafe { (self.api.unlock_bitstream)(self.session, self.bitstream) };
                 if status != NV_ENC_SUCCESS {
                     warn!("nvEncUnlockBitstream 返回非零状态：{status}");
@@ -335,7 +351,8 @@ impl NvencNativeEncoder {
         let pic_type = lock.read_u32(64);
         out.clear();
         if !bs_ptr.is_null() && bs_len > 0 {
-            // SAFETY: `nvEncLockBitstream` 保证 `[bs_ptr, bs_ptr + bs_len)` 在 `unlock_guard` 析构前只读有效。
+            // SAFETY: `nvEncLockBitstream` guarantees `[bs_ptr, bs_ptr + bs_len)` stays read-only
+            // valid until `unlock_guard` is dropped.
             let slice = unsafe { std::slice::from_raw_parts(bs_ptr, bs_len) };
             out.extend_from_slice(slice);
         }
@@ -354,7 +371,8 @@ impl NvencNativeEncoder {
         })
     }
 
-    /// 执行 CPU `CapturedFrame` 上传至 GPU 并完成单帧同步硬编（支持奇数尺寸或超上限分辨率自动缩降）。
+    /// Uploads a CPU `CapturedFrame` to the GPU and completes a single-frame synchronous hardware
+    /// encode (supporting automatic downscaling of odd or over-cap resolutions).
     pub(crate) fn encode_cpu_frame_internal(
         &mut self,
         frame: &CapturedFrame,
@@ -363,7 +381,7 @@ impl NvencNativeEncoder {
     ) -> Result<EncodedPacketMeta, AppError> {
         if frame.width < 2 || frame.height < 2 {
             return Err(AppError::Media(format!(
-                "原生 NVENC 输入帧尺寸过小：{}x{}",
+                "The native NVENC input frame size is too small: {}x{}",
                 frame.width, frame.height
             )));
         }
@@ -402,7 +420,8 @@ impl NvencNativeEncoder {
         self.encode_registered_surface(started, out)
     }
 
-    /// 校验 CPU 帧像素格式与边界后上传至临时 D3D11 纹理，再经 GPU 色彩转换写入已注册表面。
+    /// Checks the CPU frame pixel format and bounds, uploads it into a temporary D3D11 texture,
+    /// then writes it into the registered surface through GPU color conversion.
     fn upload_and_stage_cpu_frame(
         &mut self,
         frame: &CapturedFrame,
@@ -444,19 +463,20 @@ impl NvencNativeEncoder {
             }
             other => {
                 return Err(AppError::Media(format!(
-                    "原生 NVENC CPU 路径暂不支持输入像素格式 {other:?}"
+                    "The native NVENC CPU path does not support input pixel format {other:?} yet"
                 )));
             }
         };
 
         validate_bgra_input_bounds(frame.width, frame.height, bgra_stride, bgra_bytes)?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: 已通过受检乘法核验 `bgra_stride >= width * 4` 且 `bgra_bytes` 覆盖完整图像行，无越界读取。
+        // SAFETY: checked multiplication has verified `bgra_stride >= width * 4` and that
+        // `bgra_bytes` covers every image row, so there are no out-of-bounds reads.
         unsafe {
             upload_tex.GetDesc(&mut desc);
-            let dst_res: ID3D11Resource = upload_tex
-                .cast()
-                .map_err(|err| AppError::Media(format!("upload_tex 转 Resource 失败：{err}")))?;
+            let dst_res: ID3D11Resource = upload_tex.cast().map_err(|err| {
+                AppError::Media(format!("Converting upload_tex to Resource failed: {err}"))
+            })?;
             self.context.UpdateSubresource(
                 &dst_res,
                 0,

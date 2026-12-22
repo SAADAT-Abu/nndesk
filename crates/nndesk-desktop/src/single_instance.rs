@@ -287,7 +287,7 @@ pub fn instance_scope_key(data_root: &Path) -> String {
 fn generate_ipc_token() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
-        .map_err(|err| io::Error::other(format!("生成唤醒令牌失败：{err}")))?;
+        .map_err(|err| io::Error::other(format!("Failed to generate the wake-up token: {err}")))?;
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write as _;
@@ -364,7 +364,7 @@ fn run_wakeup_listener(
             continue;
         };
         if !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
-            warn!("忽略携带无效令牌的本机单实例唤醒请求");
+            warn!("Ignoring a local single instance wake-up request with an invalid token");
             continue;
         }
 
@@ -426,7 +426,7 @@ fn try_wake_existing_instance(ipc_path: &Path) -> WakeupAttempt {
         Some(REPLY_OK) => {
             info!(
                 primary_pid = record.pid,
-                "已通过单实例本机 IPC 唤醒运行中的 nnDesk 主控制台窗口"
+                "Woke the running nnDesk main console window through the single instance local IPC"
             );
             WakeupAttempt::Activated {
                 primary_pid: record.pid,

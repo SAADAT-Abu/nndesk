@@ -59,7 +59,11 @@ impl RemoteSessionView {
     fn switch_display_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let len = self.snapshot.displays.len();
         if len <= 1 {
-            self.show_banner_with_tone(BannerTone::Info, "远端当前仅探测到单个显示器", cx);
+            self.show_banner_with_tone(
+                BannerTone::Info,
+                "Only one display was detected on the remote",
+                cx,
+            );
             return;
         }
         let current = self.snapshot.active_display_id.unwrap_or(0);
@@ -91,7 +95,10 @@ impl RemoteSessionView {
     /// 将指定显示器页签拆分为共享同一底层连接的独立副屏窗口。
     pub(crate) fn detach_display_to_window(&mut self, display_id: u16, cx: &mut Context<Self>) {
         match self.bridge.detach_display_window(display_id) {
-            Ok(()) => self.show_banner_note("已将该屏幕拆分为独立副屏窗口", cx),
+            Ok(()) => self.show_banner_note(
+                "Split this screen into a separate secondary display window",
+                cx,
+            ),
             Err(err) => self.show_error_banner(err, cx),
         }
     }
@@ -99,7 +106,10 @@ impl RemoteSessionView {
     /// 将指定独立副屏窗口关闭并合并回主远控窗口页签。
     pub(crate) fn merge_display_to_main_window(&mut self, display_id: u16, cx: &mut Context<Self>) {
         match self.bridge.merge_display_window(display_id) {
-            Ok(()) => self.show_banner_note("已将副屏合并回主远控窗口", cx),
+            Ok(()) => self.show_banner_note(
+                "Merged the secondary display back into the main remote control window",
+                cx,
+            ),
             Err(err) => self.show_error_banner(err, cx),
         }
     }
@@ -124,7 +134,7 @@ impl RemoteSessionView {
         }
         if !self.require_display_feature(
             SessionFeature::VirtualDisplay,
-            "远端不支持扩展虚拟显示器",
+            "The remote does not support extended virtual displays",
             cx,
         ) {
             return;
@@ -136,7 +146,9 @@ impl RemoteSessionView {
         let total_count = displays.len();
         if total_count >= MAX_TOTAL_DISPLAYS {
             self.show_error_banner(
-                format!("远端屏幕总数已达上限（最多 {MAX_TOTAL_DISPLAYS} 块屏幕）"),
+                format!(
+                    "The remote reached the display limit (at most {MAX_TOTAL_DISPLAYS} displays)"
+                ),
                 cx,
             );
             return;
@@ -146,7 +158,7 @@ impl RemoteSessionView {
             find_next_available_virtual_slot(displays, &tracked_slots, MAX_EXTEND_VIRTUAL_DISPLAYS)
         else {
             self.show_error_banner(
-                format!("扩展虚拟屏已达上限（最多 {MAX_EXTEND_VIRTUAL_DISPLAYS} 块），可先点击页签 × 销毁空闲虚拟屏"),
+                format!("The extended virtual display limit was reached (at most {MAX_EXTEND_VIRTUAL_DISPLAYS}). Click × on a tab to remove an idle virtual display first"),
                 cx,
             );
             return;
@@ -166,7 +178,7 @@ impl RemoteSessionView {
                 self.show_banner_with_tone(
                     BannerTone::Info,
                     format!(
-                        "正在新建虚拟屏 {}（{}×{} @ {}Hz），等待被控端确认…",
+                        "Creating virtual display {} ({}×{} @ {}Hz), waiting for the host to confirm…",
                         slot + 1,
                         spec.width,
                         spec.height,
@@ -199,7 +211,7 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    "正在销毁选中的虚拟显示器，等待被控端确认…",
+                    "Removing the selected virtual display, waiting for the host to confirm…",
                     cx,
                 );
             }
@@ -228,7 +240,7 @@ impl RemoteSessionView {
     pub(crate) fn enable_adaptive_window_resolution(&mut self, cx: &mut Context<Self>) {
         if !self.require_display_feature(
             SessionFeature::DisplayModeSwitch,
-            "远端暂不支持动态切换分辨率",
+            "The remote does not support changing the resolution dynamically",
             cx,
         ) {
             return;
@@ -260,7 +272,7 @@ impl RemoteSessionView {
             self.last_adaptive_target = None;
             self.display_resolution_modes
                 .insert(active_id, DisplayResolutionMode::AdaptiveWindow);
-            self.show_banner_note("已开启自适应当前窗口分辨率", cx);
+            self.show_banner_note("Adaptive resolution to the current window enabled", cx);
         }
     }
 
@@ -309,7 +321,7 @@ impl RemoteSessionView {
     pub(crate) fn follow_local_display_resolution(&mut self, cx: &mut Context<Self>) {
         if !self.require_display_feature(
             SessionFeature::DisplayModeSwitch,
-            "远端暂不支持动态切换分辨率",
+            "The remote does not support changing the resolution dynamically",
             cx,
         ) {
             return;
@@ -323,7 +335,7 @@ impl RemoteSessionView {
 
     /// 跟随被控端也会恢复整份拓扑，取消被替代的虚拟屏预设，保留已确认的映射直到回执到达。
     pub(crate) fn follow_remote_native_resolution(&mut self, cx: &mut Context<Self>) {
-        self.send_display_restore("正在恢复被控端原始分辨率配置…", cx);
+        self.send_display_restore("Restoring the host's original resolution config…", cx);
     }
 
     /// 两个还原入口都在发送前拦截重复请求，允许还原打断挂载，但不能让重复回执跨越下次创建。
@@ -385,7 +397,7 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    format!("正在切换分辨率至 {width} × {height}…"),
+                    format!("Switching the resolution to {width} × {height}…"),
                     cx,
                 );
                 true
@@ -406,7 +418,7 @@ impl RemoteSessionView {
     ) {
         if !self.require_display_feature(
             SessionFeature::DisplayScaleSwitch,
-            "远端暂不支持调整缩放比例",
+            "The remote does not support adjusting the scaling",
             cx,
         ) {
             return;
@@ -417,7 +429,7 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    format!("正在调整远端缩放为 {scale_percent}%…"),
+                    format!("Adjusting the remote scaling to {scale_percent}%…"),
                     cx,
                 );
             }
@@ -438,8 +450,11 @@ impl RemoteSessionView {
         } else {
             self.close_control_center(cx);
         }
-        if !self.require_display_feature(SessionFeature::VirtualDisplay, "远端不支持独占虚拟屏", cx)
-            || self.virtual_display_busy(cx)
+        if !self.require_display_feature(
+            SessionFeature::VirtualDisplay,
+            "The remote does not support dedicated virtual displays",
+            cx,
+        ) || self.virtual_display_busy(cx)
         {
             return false;
         }
@@ -463,7 +478,7 @@ impl RemoteSessionView {
                 self.show_banner_with_tone(
                     BannerTone::Info,
                     format!(
-                        "正在请求独占虚拟屏 {}×{} @ {}Hz，等待被控端确认…",
+                        "Requesting a dedicated virtual display {}×{} @ {}Hz, waiting for the host to confirm…",
                         spec.width, spec.height, spec.refresh_hz
                     ),
                     cx,
@@ -491,13 +506,16 @@ impl RemoteSessionView {
         let decision = self.feature_capability(SessionFeature::VirtualDisplay);
         if !can_restore_physical_displays(decision.enabled, has_virtual) {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端不支持虚拟显示器管理".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    "The remote does not support virtual display management".to_owned()
+                }),
                 cx,
             );
             return;
         }
-        self.send_display_restore("正在恢复物理显示器，等待被控端确认…", cx);
+        self.send_display_restore(
+            "Restoring physical displays, waiting for the host to confirm…",
+            cx,
+        );
     }
 }

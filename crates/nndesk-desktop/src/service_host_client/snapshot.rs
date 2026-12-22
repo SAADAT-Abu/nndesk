@@ -157,14 +157,14 @@ impl ServiceHostClient {
                     true,
                 ) {
                     SnapshotApply::EndpointMismatch => Err(self.endpoint_mismatch_error(&rejected)),
-                    SnapshotApply::Stale => Err("连接代次已变化，拒绝采纳过期服务快照".to_owned()),
+                    SnapshotApply::Stale => Err("The connection generation changed; refusing to adopt an expired service snapshot".to_owned()),
                     SnapshotApply::DeferredAdopt(snapshot) => Ok(*snapshot),
                     SnapshotApply::Applied => Ok(self.snapshot()),
                 }
             }
             Err(err) => {
                 self.mark_offline_if_stamp_fresh(start_stamp);
-                Err(format!("读取系统服务快照失败：{err}"))
+                Err(format!("Failed to read the system service snapshot: {err}"))
             }
         }
     }

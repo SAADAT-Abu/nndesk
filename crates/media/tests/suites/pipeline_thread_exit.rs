@@ -1,4 +1,5 @@
-//! 覆盖 Rust 线程函数返回后系统线程尚未结束的关闭边界。
+//! Covers the shutdown boundary where the system thread has not ended yet after the Rust thread
+//! function returns.
 //! @author kongweiguang
 
 use std::{cell::RefCell, sync::mpsc, thread, time::Duration};
@@ -13,7 +14,8 @@ struct BlockThreadExit {
 }
 
 impl Drop for BlockThreadExit {
-    /// 用握手固定线程析构阶段，避免依赖调度时序或休眠。
+    /// Fixes the thread teardown phase with a handshake, avoiding reliance on scheduling timing or
+    /// sleeps.
     fn drop(&mut self) {
         self.entered.send(()).unwrap();
         self.release.recv().unwrap();
@@ -25,7 +27,8 @@ thread_local! {
 }
 
 #[test]
-/// Rust 线程体已返回时仍须等待系统线程退出，并保留句柄供重试。
+/// When the Rust thread body has already returned it must still wait for the system thread to exit,
+/// keeping the handle for retries.
 fn deadline_covers_thread_local_destructors() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();

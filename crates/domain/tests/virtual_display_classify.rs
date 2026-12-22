@@ -1,4 +1,6 @@
-//! 虚拟显示器驱动家族单一真值分类、物理屏 PnP ID 短子串抗误判、活跃监视器筛选与 DXGI 双遍枚举排序回归测试。
+//! Regression tests for single-source virtual display driver family classification, resistance to
+//! short-substring false matches in physical PnP IDs, active monitor filtering and DXGI two-pass
+//! ordering.
 //!
 //! @author kongweiguang
 
@@ -9,7 +11,8 @@ use nndesk_domain::{
     select_two_pass_dxgi_device_names,
 };
 
-/// 验证已知虚拟显示器驱动家族（NNDesk / GameViewer / UU / Parsec / Oray / ToDesk / SudoVDA / MttVDD / Amyuni / Spacedesk）精准归类。
+/// Verifies known virtual display driver families (NNDesk / GameViewer / UU / Parsec / Oray /
+/// ToDesk / SudoVDA / MttVDD / Amyuni / Spacedesk) are classified precisely.
 #[test]
 fn classify_virtual_driver_identifies_all_known_virtual_display_families() {
     let cases = [
@@ -125,8 +128,10 @@ fn classify_virtual_driver_identifies_all_known_virtual_display_families() {
     }
 }
 
-/// 根因回归：物理笔记本内屏（如 2240x1400 面板）与台式机显示器的 PnP 硬件 ID 即便碰巧包含
-/// `idd`、`vdd`、`sdd`、`mtt` 等短子串，也必须 100% 返回 `None`，绝不误报为超级屏。
+/// Root-cause regression: even if the PnP hardware IDs of physical laptop panels (e.g. a 2240x1400
+/// panel) and desktop monitors happen to contain
+/// short substrings like `idd`, `vdd`, `sdd`, `mtt`, they must return `None` 100% of the time and
+/// never be misreported as a super display.
 #[test]
 fn classify_virtual_driver_never_false_positives_on_physical_pnp_ids_with_short_tokens() {
     let physical_cases = [
@@ -187,7 +192,8 @@ fn classify_virtual_driver_never_false_positives_on_physical_pnp_ids_with_short_
     }
 }
 
-/// 验证 `VirtualDisplayDriverKind` 优先级顺序、选择器匹配与 JSON 序列化往返稳定性。
+/// Verifies `VirtualDisplayDriverKind` priority order, selector matching and JSON serialization
+/// round-trip stability.
 #[test]
 fn virtual_display_driver_kind_metadata_selector_and_priority_invariants() {
     let ordered = [
@@ -215,7 +221,8 @@ fn virtual_display_driver_kind_metadata_selector_and_priority_invariants() {
     );
 }
 
-/// 验证活跃监视器过滤跳过 `mon_idx = 0` 的非活跃残留虚拟屏条目，以及双遍 DXGI 输出枚举顺序 1:1 对齐。
+/// Verifies active monitor filtering skips the inactive stale virtual display entry at `mon_idx =
+/// 0`, and that two-pass DXGI output enumeration order aligns 1:1.
 #[test]
 fn active_monitor_filter_and_two_pass_dxgi_order_skip_inactive_ghosts_and_basic_render() {
     let monitors = vec![
@@ -244,7 +251,8 @@ fn active_monitor_filter_and_two_pass_dxgi_order_skip_inactive_ghosts_and_basic_
     ));
 
     let raw = vec![
-        // 适配器 0（软件标志 IddCx 超级屏）：虽然在 DXGI 适配器索引上排在前面，Pass 0 必须跳过，Pass 1 才纳入在物理屏之后！
+        // Adapter 0 (software-flagged IddCx super display): although it comes first by DXGI adapter
+        // index, Pass 0 must skip it and only Pass 1 includes it, after the physical display!
         DxgiRawOutputMeta {
             device_name: "\\\\.\\DISPLAY2".to_owned(),
             vendor_id: MS_BASIC_RENDER_VENDOR_ID,
@@ -254,7 +262,7 @@ fn active_monitor_filter_and_two_pass_dxgi_order_skip_inactive_ghosts_and_basic_
             is_software_adapter: true,
             is_virtual_output: true,
         },
-        // 适配器 1（硬件 GPU 物理屏）：Pass 0 优先纳入为 display_id = 0
+        // Adapter 1 (hardware GPU physical display): included first by Pass 0 as display_id = 0
         DxgiRawOutputMeta {
             device_name: "\\\\.\\DISPLAY1".to_owned(),
             vendor_id: 0x8086,
@@ -264,7 +272,8 @@ fn active_monitor_filter_and_two_pass_dxgi_order_skip_inactive_ghosts_and_basic_
             is_software_adapter: false,
             is_virtual_output: false,
         },
-        // 适配器 2（纯 Microsoft Basic Render Driver 冗余镜像与非虚拟输出）：必须按小写去重并排除
+        // Adapter 2 (plain Microsoft Basic Render Driver redundant mirror and non-virtual output):
+        // must be deduped by lowercase name and excluded
         DxgiRawOutputMeta {
             device_name: "\\\\.\\display1".to_owned(),
             vendor_id: MS_BASIC_RENDER_VENDOR_ID,
@@ -290,7 +299,8 @@ fn active_monitor_filter_and_two_pass_dxgi_order_skip_inactive_ghosts_and_basic_
     );
 }
 
-/// 验证物理便携副屏（含 `"Mobile Monitor"` 字样但非虚拟屏）绝不被误判，同时新版 `VDD by MTT` 与 `Root\Parsec\VDA` 精确命中。
+/// Verifies a physical portable secondary display (containing "Mobile Monitor" but not virtual) is
+/// never misjudged, while the newer `VDD by MTT` and `Root\Parsec\VDA` match exactly.
 #[test]
 fn portable_physical_mobile_monitor_not_misclassified_and_new_vdd_signatures_recognized() {
     assert_eq!(

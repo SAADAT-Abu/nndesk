@@ -1,4 +1,5 @@
-//! 真实双端点与临时双向 TLS 直连的四平面交接回归。@author kongweiguang
+//! Four-plane handover regression for real dual endpoints and an ephemeral mutual TLS direct link.
+//! @author kongweiguang
 
 use nndesk_application::ports::transport::{PeerConnectionStats, PeerTransport};
 use nndesk_domain::P2pUpgradePhase;
@@ -15,14 +16,15 @@ use tokio::sync::mpsc;
 #[path = "support/punch_proxy.rs"]
 mod punch_proxy;
 
-/// 显式模拟中继才能在环回环境测试热切换。
+/// Only an explicitly simulated relay lets hot switching be tested in a loopback environment.
 fn relay_fixture() -> EndpointConfig {
     let mut config = EndpointConfig::loopback();
     config.oob_timing.exercise_loopback_relay = true;
     config
 }
 
-/// 仿照组合根按真实主控制帧驱动协商，业务帧通过单一接收器观察顺序。
+/// Drives negotiation by real main control frames like the composition root, observing business
+/// frame order through a single receiver.
 fn pump(
     peer: Arc<IrohPeerTransport>,
     proxy: Option<Arc<punch_proxy::PunchProxy>>,
@@ -56,7 +58,8 @@ fn pump(
     rx
 }
 
-/// 保留两个真实端点直到断言完成，避免端点析构与被测链路竞争。
+/// Keeps both real endpoints until the assertions finish, so endpoint destruction does not race
+/// with the link under test.
 async fn peers() -> (
     IrohTransportEndpoint,
     IrohTransportEndpoint,
@@ -79,7 +82,8 @@ async fn peers() -> (
     (host, viewer, client, server)
 }
 
-/// 截住应答方的切换栅栏，保证主动端的视频路径停在零代，随后实际读取回退首帧。
+/// Holds back the responder's switch barrier, so the initiator's video path stays at generation
+/// zero, then actually reads the fallback first frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asymmetric_failback_delivers_epoch_two_on_primary() {
     let (_host, _viewer, client, server) = peers().await;
@@ -129,7 +133,8 @@ async fn asymmetric_failback_delivers_epoch_two_on_primary() {
     }
 }
 
-/// 单帧超过直连流接收窗口，让两侧同时写入并逐批核实交付顺序及路径。
+/// A single frame exceeds the direct stream receive window, so both sides write at once and the
+/// delivery order and path are checked batch by batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_control_drains_bidirectionally_under_flow_control() {
     let (_host, _viewer, client, server) = peers().await;
@@ -174,7 +179,7 @@ async fn direct_control_drains_bidirectionally_under_flow_control() {
     }
 }
 
-/// 每次接收后再开下一 GoP，保证前置流编号实际推进。
+/// Open the next GoP only after each receive, so the preceding stream numbers really advance.
 async fn video(sender: &IrohPeerTransport, receiver: &IrohPeerTransport, seq: u64) {
     let header = VideoFrameHeader::new(
         seq,
@@ -193,7 +198,8 @@ async fn video(sender: &IrohPeerTransport, receiver: &IrohPeerTransport, seq: u6
     );
 }
 
-/// 对每个阶段实收一个完整无序报文，避免只验证发送 API。
+/// Actually receives a complete unordered packet in each stage, so not only the send API is
+/// verified.
 async fn datagram(sender: &IrohPeerTransport, receiver: &IrohPeerTransport, seq: u64) {
     let packet = DatagramPacket::TelemetryPing {
         seq,
@@ -203,7 +209,8 @@ async fn datagram(sender: &IrohPeerTransport, receiver: &IrohPeerTransport, seq:
     assert_eq!(receiver.recv_datagram().await.unwrap(), Some(packet));
 }
 
-/// 在显式关闭前留下未确认控制帧，以连续序号验证重放去重与顺序。
+/// Leaves unacknowledged control frames before the explicit close, verifying replay dedup and
+/// ordering with consecutive sequence numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_planes_survive_switch_and_direct_loss() {
     let host = IrohTransportEndpoint::bind(relay_fixture()).await.unwrap();
@@ -315,7 +322,8 @@ async fn four_planes_survive_switch_and_direct_loss() {
     server.close("done", deadline).await.unwrap();
 }
 
-/// 以底层选路为采样前提，避免把建连或回退时短暂的候选路径当成已恢复的主路径。
+/// Uses the underlying path selection as the sampling precondition, so a candidate path briefly
+/// present during connection setup or fallback is not taken as a recovered main path.
 async fn selected_primary_stats(peer: &IrohPeerTransport) -> PeerConnectionStats {
     tokio::time::timeout(Duration::from_secs(2), async {
         let primary = peer.connection();
@@ -328,8 +336,10 @@ async fn selected_primary_stats(peer: &IrohPeerTransport) -> PeerConnectionStats
     .expect("主连接未在时限内选定路径")
 }
 
-/// 在环回隔离模式快速推进中继触发条件，直接丢弃线上 UDP 包测量静默故障检测时延。
-/// 校验升级前、升级后和回退后的完整文案，防止泄露地址或在回退后残留升级状态。
+/// Advances the relay trigger condition quickly in loopback isolation mode, dropping UDP packets on
+/// the wire directly to measure silent failure detection latency.
+/// Checks the full text before upgrade, after upgrade and after fallback, preventing address leaks
+/// or leftover upgrade state after fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_round_survives_silent_udp_blackhole() {
     let mut config = EndpointConfig::loopback();
@@ -361,9 +371,9 @@ async fn automatic_round_survives_silent_udp_blackhole() {
     assert_eq!(initial.p2p_upgrade_phase, P2pUpgradePhase::Unavailable);
     if relay.is_some() {
         assert_eq!(initial.path_kind, nndesk_domain::TransportPathKind::Relay);
-        assert_eq!(initial.p2p_diagnostics, "中继 · 原生路径");
+        assert_eq!(initial.p2p_diagnostics, "Relay · native path");
     } else {
-        assert_eq!(initial.p2p_diagnostics, "局域网直连 · 原生路径");
+        assert_eq!(initial.p2p_diagnostics, "LAN direct · native path");
     }
     let _client_rx = pump(client.clone(), Some(proxy.clone()));
     let mut host_rx = pump(server.clone(), Some(proxy.clone()));
@@ -382,7 +392,7 @@ async fn automatic_round_survives_silent_udp_blackhole() {
             upgraded.path_kind,
             nndesk_domain::TransportPathKind::DirectLan
         );
-        assert_eq!(upgraded.p2p_diagnostics, "局域网直连 · P2P 升级路径");
+        assert_eq!(upgraded.p2p_diagnostics, "LAN direct · P2P upgrade path");
         let start = Instant::now();
         proxy.blackhole();
         client
@@ -398,9 +408,11 @@ async fn automatic_round_survives_silent_udp_blackhole() {
             tokio::task::yield_now().await;
         }
         let elapsed = start.elapsed();
-        // `direct_blackhole_timeout = 75ms` + `direct_heartbeat_interval = 15ms`，
-        // 在共享 CI Runner（Windows 15.6ms 时钟粒度 / macOS 虚拟化调度抖动）下双端收敛常见 100~130ms，
-        // 250ms 预算与上方 `four_planes_survive_switch_and_direct_loss` 对齐且远低于 20s QUIC 空闲超时。
+        // `direct_blackhole_timeout = 75ms` + `direct_heartbeat_interval = 15ms`:
+        // on shared CI runners (Windows 15.6ms clock granularity / macOS virtualization scheduling
+        // jitter) both sides usually converge in 100~130ms,
+        // and the 250ms budget matches `four_planes_survive_switch_and_direct_loss` above while
+        // staying far below the 20s QUIC idle timeout.
         assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
         println!("双向 UDP 黑洞回退 {elapsed:?}");
         let restored = selected_primary_stats(&client).await;

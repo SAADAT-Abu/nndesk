@@ -1,4 +1,5 @@
-//! 双端观测到计划的确定性预算、角色与快速优先级回归。
+//! Regression for deterministic budgets, roles and fast-path priority from two-ended observations
+//! to the plan.
 //!
 //! @author kongweiguang
 
@@ -23,7 +24,8 @@ fn profile(
     }
 }
 
-/// 稳定端/困难端只由交换后的观测决定，生日预算随失败档位有界增长。
+/// Stable/hard sides are decided only by the exchanged observations, and the birthday budget grows
+/// boundedly with the failure tier.
 #[test]
 fn asymmetric_birthday_roles_and_budgets_are_bounded() {
     let stable = profile(
@@ -51,14 +53,16 @@ fn asymmetric_birthday_roles_and_budgets_are_bounded() {
         assert_eq!(plan.duration_ms, duration, "attempt {attempt}");
         plan.validate().unwrap();
     }
-    // 发起/应答顺序交换后角色仍跟随各自观测，而不是固定跟随发起方。
+    // After swapping initiator/responder order, roles still follow each side's own observations
+    // rather than always following the initiator.
     let plan = plan_traversal(&difficult, &stable, 0);
     assert_eq!(plan.initiator_role, PunchRole::Difficult);
     assert_eq!(plan.responder_role, PunchRole::Stable);
     assert_eq!(plan.role_for(false), PunchRole::Stable);
 }
 
-/// 双端可预测使用 <1.5s 快路径；双随机只做有界维护直探，绝不猜测或扩张。
+/// Two-ended predictable uses the <1.5s fast path; double random only does bounded maintenance
+/// direct probes, never guessing or expanding.
 #[test]
 fn predictable_and_dual_random_plans_keep_fast_and_conservative_branches() {
     let first_observations: Vec<SocketAddr> = vec!["61.183.115.203:40000".parse().unwrap()];
@@ -107,7 +111,8 @@ fn predictable_and_dual_random_plans_keep_fast_and_conservative_branches() {
     simulated.validate().unwrap();
 }
 
-/// 预测窗口限制最多 64 个目标，并保留步长邻居以吸收 ±1/±2 抖动。
+/// The prediction window is limited to 64 targets and keeps stride neighbours to absorb ±1/±2
+/// jitter.
 #[test]
 fn predicted_ports_cover_stride_neighbors_within_cap() {
     let difficult = NatProfile {
@@ -147,8 +152,9 @@ fn predicted_ports_cover_stride_neighbors_within_cap() {
     );
 }
 
-/// 观测窗口必须保留**最近**四条：端口步长预测以最新分配为基准，截断保留最早者会系统性错位
-/// （pre-release 审计 P1-02）。
+/// The observation window must keep the **most recent** four: port stride prediction is based on
+/// the latest allocation, and keeping the earliest ones would misalign systematically
+/// (pre-release audit P1-02).
 #[test]
 fn sanitize_keeps_most_recent_observations_as_prediction_base() {
     let observed: Vec<SocketAddr> = (0..6_u16)

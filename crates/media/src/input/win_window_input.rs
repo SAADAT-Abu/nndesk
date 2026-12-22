@@ -1,4 +1,5 @@
-//! 每个连接只允许一个持键目标；最终身份检查和注入在同一输入线程执行。
+//! Each connection allows only one key-holding target; the final identity check and injection run
+//! on the same input thread.
 //! @author kongweiguang
 
 use super::{
@@ -28,7 +29,8 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-/// 以物理像素中心反推绝对坐标，禁止夹紧到其他屏幕上的邻接窗口。
+/// Derives absolute coordinates back from the physical pixel center, forbidding clamping onto an
+/// adjacent window on another screen.
 pub fn map_point(
     rect: Rect,
     pos: NormalizedCoord,
@@ -45,7 +47,8 @@ pub fn map_point(
     Some((pixel, absolute_from_pixel(pixel, desktop)?))
 }
 
-/// 将已可信的物理像素转换为虚拟桌面绝对坐标，供几何降级时的配对鼠标释放复用。
+/// Converts already trusted physical pixels into virtual desktop absolute coordinates, reused by
+/// the paired mouse release when geometry degrades.
 fn absolute_from_pixel(pixel: (i32, i32), desktop: VirtualDesktopBounds) -> Option<(i32, i32)> {
     let axis = |screen: i32, origin: i32, size: u32| {
         let offset = i64::from(screen) - i64::from(origin);
@@ -58,7 +61,8 @@ fn absolute_from_pixel(pixel: (i32, i32), desktop: VirtualDesktopBounds) -> Opti
     ))
 }
 
-/// 仅以最终扫描码判定，不能用伪造的 HID 或空修饰位绕过系统切换限制。
+/// Decides only by the final scancode, so forged HID or empty modifier bits cannot bypass the
+/// system switching restrictions.
 pub fn blocked_key(key: ResolvedWinKey, mods: Mods) -> bool {
     if mods.contains(Mods::META) {
         return true;
@@ -73,7 +77,8 @@ pub fn blocked_key(key: ResolvedWinKey, mods: Mods) -> bool {
             && (code == 1 || mods.contains(Mods::ALT)))
 }
 
-/// 窗口输入被阻止的软原因，不解除视频流也不销毁解码器。
+/// Soft reason window input was blocked, which neither stops the video stream nor destroys the
+/// decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputBlockReason {
     FocusLost,
@@ -81,7 +86,8 @@ pub enum InputBlockReason {
     IntegrityDenied,
 }
 
-/// 单次窗口输入校验/注入的结构化结果；区分可恢复软阻塞与必须停流的硬屏障。
+/// Structured result of a single window input check/injection; distinguishes recoverable soft
+/// blocks from hard barriers that must stop the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowInputOutcome {
     Injected,
@@ -92,7 +98,8 @@ pub enum WindowInputOutcome {
 }
 
 impl WindowInputOutcome {
-    /// 按线缆协议语义映射软阻塞（UIPI 仍归为遮挡，避免误报安全桌面）。
+    /// Maps soft blocks by the wire protocol semantics (UIPI is still classed as occlusion,
+    /// avoiding a false secure desktop report).
     pub fn wire_pause(self) -> Option<Pause> {
         match self {
             Self::InputBlocked(InputBlockReason::FocusLost) => Some(Pause::FocusLost),
@@ -104,13 +111,13 @@ impl WindowInputOutcome {
         }
     }
 
-    /// 是否已经真正写入系统输入队列。
+    /// Whether it was really written into the system input queue.
     pub const fn injected(self) -> bool {
         matches!(self, Self::Injected)
     }
 }
 
-/// 将旧暂停枚举归类为软输入阻塞或硬视频屏障。
+/// Classifies the old pause enum into soft input blocks or hard video barriers.
 fn outcome_from_pause(reason: Pause) -> WindowInputOutcome {
     match reason {
         Pause::FocusLost => WindowInputOutcome::InputBlocked(InputBlockReason::FocusLost),
@@ -123,7 +130,8 @@ fn outcome_from_pause(reason: Pause) -> WindowInputOutcome {
     }
 }
 
-/// 释放校验只豁免几何变化，窗口实例、桌面、权限和归属错误仍原样返回。
+/// The release check only exempts geometry changes; window instance, desktop, permission and
+/// ownership errors are still returned as-is.
 fn release_validation(
     result: Result<(), WindowInputOutcome>,
     is_release: bool,
@@ -134,7 +142,8 @@ fn release_validation(
     }
 }
 
-/// 判断事件是否可能申请输入归属：被动悬停、抬起、空滚轮与强制释放永不抢归属。
+/// Returns whether an event may claim input ownership: passive hover, release, empty scroll and
+/// forced release never grab ownership.
 pub fn claims_input_ownership(event: &Event) -> bool {
     match event {
         Event::Pointer { .. } | Event::ReleaseAll => false,
@@ -146,12 +155,13 @@ pub fn claims_input_ownership(event: &Event) -> bool {
     }
 }
 
-/// 将原生句柄数值转换为 Windows HWND，仅在系统适配层使用。
+/// Converts a native handle value into a Windows HWND, used only in the system adapter layer.
 fn raw_hwnd(handle: u64) -> HWND {
     HWND(handle as usize as *mut std::ffi::c_void)
 }
 
-/// 窗口输入的系统查询边界；生产使用 Win32，回归可在同一调用链注入确定性事实。
+/// System query boundary of window input; production uses Win32, while regression tests can inject
+/// deterministic facts into the same call chain.
 pub trait WindowInputSystem: Send + Sync {
     fn is_iconic(&self, handle: u64) -> bool;
     fn foreground_window(&self) -> u64;
@@ -162,26 +172,27 @@ pub trait WindowInputSystem: Send + Sync {
     fn virtual_desktop_bounds(&self) -> VirtualDesktopBounds;
 }
 
-/// 默认 Win32 系统实现，保留原有 DWM、前台、UIPI 和命中测试语义。
+/// Default Win32 system implementation, keeping the original DWM, foreground, UIPI and hit testing
+/// semantics.
 pub struct Win32InputSystem;
 
 impl WindowInputSystem for Win32InputSystem {
-    /// 读取真实最小化状态。
+    /// Reads the real minimized state.
     fn is_iconic(&self, handle: u64) -> bool {
         unsafe { IsIconic(raw_hwnd(handle)) }.as_bool()
     }
 
-    /// 读取当前真实前台窗口。
+    /// Reads the current real foreground window.
     fn foreground_window(&self) -> u64 {
         unsafe { GetForegroundWindow() }.0 as u64
     }
 
-    /// 读取已验证实例的最新外框。
+    /// Reads the latest outer frame of the verified instance.
     fn bounds(&self, token: &WindowInstanceToken, extended_frame: bool) -> Option<Rect> {
         bounds(token, extended_frame)
     }
 
-    /// 在前台执行 UIPI 完整性检查。
+    /// Runs the UIPI integrity check on the foreground.
     fn check_foreground_integrity(&self) -> Result<(), WindowInputOutcome> {
         let mut probe = UipiTargetProbe::new();
         probe
@@ -189,7 +200,7 @@ impl WindowInputSystem for Win32InputSystem {
             .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))
     }
 
-    /// 在指定像素执行 UIPI 完整性检查。
+    /// Runs the UIPI integrity check at the given pixel.
     fn check_point_integrity(&self, point: (i32, i32)) -> Result<(), WindowInputOutcome> {
         let mut probe = UipiTargetProbe::new();
         probe
@@ -197,7 +208,8 @@ impl WindowInputSystem for Win32InputSystem {
             .map_err(|_| WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied))
     }
 
-    /// 返回指定像素的根窗口；空命中返回 0，祖先查询失败时保留原始窗口。
+    /// Returns the root window at the given pixel; an empty hit returns 0, and the original window
+    /// is kept when the ancestor query fails.
     fn window_root_at(&self, point: (i32, i32)) -> u64 {
         let raw = unsafe {
             WindowFromPoint(POINT {
@@ -216,7 +228,7 @@ impl WindowInputSystem for Win32InputSystem {
         }
     }
 
-    /// 读取真实虚拟桌面原点和尺寸，供所有坐标映射共用。
+    /// Reads the real virtual desktop origin and size, shared by every coordinate mapping.
     fn virtual_desktop_bounds(&self) -> VirtualDesktopBounds {
         query_virtual_desktop_bounds()
     }
@@ -232,7 +244,8 @@ pub struct InputTarget {
 }
 
 impl InputTarget {
-    /// 仅目标自身和实时强归属瞬态可继承输入；模态、弱浮层和无关兄弟窗口一律拒绝。
+    /// Only the target itself and live strongly owned transients can inherit input; modals, weak
+    /// overlays and unrelated sibling windows are all refused.
     pub fn allows(&self, handle: HWND) -> bool {
         let parent = hwnd(&self.window.token);
         if handle == parent {
@@ -243,7 +256,8 @@ impl InputTarget {
         })
     }
 
-    /// 先核验安全桌面、实例令牌与最小化等硬屏障，确保安全失败优先于几何重扫。
+    /// Hard barriers such as the secure desktop, instance token and minimized state are verified
+    /// first, so security failures take priority over geometry rescans.
     fn check_environment(&self) -> Result<(), WindowInputOutcome> {
         (self.desktop)().map_err(outcome_from_pause)?;
         let token = &self.window.token;
@@ -256,7 +270,8 @@ impl InputTarget {
         Ok(())
     }
 
-    /// 核验目标或其验证归属弹层仍在前台且未被 UIPI 拦截，独立于几何缓存。
+    /// Verifies that the target or its verified owned popup is still in the foreground and not
+    /// blocked by UIPI, independent of the geometry cache.
     fn check_foreground(&self) -> Result<(), WindowInputOutcome> {
         if !self.allows(raw_hwnd(self.system.foreground_window())) {
             return Err(WindowInputOutcome::InputBlocked(
@@ -267,12 +282,14 @@ impl InputTarget {
         Ok(())
     }
 
-    /// 读取最新 DWM 外框判断缓存几何是否已过期，供拖拽巡检只触发重扫而不释放持键。
+    /// Reads the latest DWM outer frame to decide whether the cached geometry is stale, so drag
+    /// inspection only triggers a rescan without releasing held keys.
     fn geometry_changed(&self) -> bool {
         self.system.bounds(&self.window.token, true) != Some(self.window.rect)
     }
 
-    /// 注入前用最新已验证外框刷新映射矩形；刷新失败返回 GeometryChanged 以保留持键状态。
+    /// Refreshes the mapped rect from the latest verified outer frame before injection; a refresh
+    /// failure returns GeometryChanged to keep the held key state.
     fn refresh_geometry(&mut self) -> Result<bool, WindowInputOutcome> {
         self.check_environment()?;
         let Some(actual) = self.system.bounds(&self.window.token, true) else {
@@ -286,7 +303,8 @@ impl InputTarget {
         }
     }
 
-    /// 键盘/文本只核验环境、前台归属与前台 UIPI，不因窗口中心被遮挡而拒绝键盘。
+    /// Keyboard/text only verifies the environment, foreground ownership and foreground UIPI, never
+    /// refusing the keyboard because the window center is occluded.
     pub(super) fn check_keyboard(&self) -> Result<(), WindowInputOutcome> {
         self.check_environment()?;
         self.check_foreground()?;
@@ -296,7 +314,8 @@ impl InputTarget {
         )
     }
 
-    /// 位置类事件按真实目标像素命中测试，仅接受目标根窗及其已验证子控件/受控弹层。
+    /// Positional events are hit tested at the real target pixel, accepting only the target root
+    /// window and its verified child controls/owned popups.
     pub(super) fn check_positional(
         &self,
         pixel: Option<(i32, i32)>,
@@ -325,7 +344,8 @@ impl InputTarget {
         Ok(())
     }
 
-    /// 巡检持键/拖拽：安全失败优先，几何变化相对上次映射矩形时也只返回重扫而不释放输入。
+    /// Inspects held keys/drags: security failures come first, and a geometry change relative to
+    /// the last mapped rect only returns a rescan without releasing input.
     fn inspect_held(
         &self,
         point: Option<(i32, i32)>,
@@ -342,7 +362,8 @@ impl InputTarget {
     }
 }
 
-/// 几何与缓存外框不一致只归类为需要重新发现，不能误报遮挡或暂停视频。
+/// A mismatch between the geometry and the cached outer frame is only classed as needing
+/// rediscovery, never falsely reported as occlusion or a video pause.
 fn classify_geometry(actual: Option<Rect>, expected: Rect) -> Result<(), WindowInputOutcome> {
     if actual == Some(expected) {
         Ok(())
@@ -351,17 +372,19 @@ fn classify_geometry(actual: Option<Rect>, expected: Rect) -> Result<(), WindowI
     }
 }
 
-/// 需要执行的目标校验类型。
+/// The kind of target check to run.
 #[derive(Clone, Copy)]
 enum CheckKind {
     Keyboard,
     Positional(Option<(i32, i32)>),
 }
 
-/// 最终输入线程上的校验闭包，测试 guard 与生产 worker 共用同一类型。
+/// Check closure on the final input thread, the same type shared by the test guard and the
+/// production worker.
 type WindowGuard = Box<dyn FnOnce() -> Result<(), WindowInputOutcome> + Send + 'static>;
 
-/// 一次窗口输入的完整路由和事件，避免参数列表随身份字段继续膨胀。
+/// The complete route and event of one window input, keeping the parameter list from growing with
+/// more identity fields.
 pub struct InputDispatch {
     pub target: InputTarget,
     pub slot: u16,
@@ -371,7 +394,7 @@ pub struct InputDispatch {
 }
 
 impl InputTarget {
-    /// 按事件类型运行对应校验并返回实际目标像素。
+    /// Runs the matching check for the event type and returns the actual target pixel.
     fn check_event(
         &self,
         event: &Event,
@@ -394,7 +417,8 @@ impl InputTarget {
         }
     }
 
-    /// 供最终注入线程复核的闭包使用，保持同类校验与真实目标像素一致。
+    /// Used by the closure the final injection thread rechecks with, keeping same-kind checks
+    /// consistent with the real target pixel.
     fn verify_kind(&self, kind: CheckKind) -> Result<(), WindowInputOutcome> {
         match kind {
             CheckKind::Keyboard => self.check_keyboard(),
@@ -403,26 +427,29 @@ impl InputTarget {
     }
 }
 
-/// 同窗几何/DPI 换代或槽位重绑时传给输入账本的完整改绑描述。
+/// Complete rebind description passed to the input ledger on a same-window geometry/DPI generation
+/// change or slot rebind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowInputRebind {
-    /// 保持不变的逻辑窗口编号。
+    /// The logical window number, which stays unchanged.
     pub window_id: u64,
-    /// 改绑前的流槽位。
+    /// The stream slot before the rebind.
     pub old_slot: u16,
-    /// 改绑前的目录代次。
+    /// The directory generation before the rebind.
     pub old_generation: u64,
-    /// 改绑后的新流槽位。
+    /// The new stream slot after the rebind.
     pub new_slot: u16,
-    /// 改绑后的新目录代次。
+    /// The new directory generation after the rebind.
     pub new_generation: u64,
-    /// 必须一致的最新原生 HWND 句柄，身份变化一律拒绝改绑。
+    /// The latest native HWND handle, which must match; any identity change refuses the rebind.
     pub handle: u64,
-    /// 连续重绑前后必须相同；终止边界不允许通过改绑保留持键。
+    /// Must be the same before and after consecutive rebinds; a terminal boundary may not keep held
+    /// keys through a rebind.
     pub input_epoch: u64,
 }
 
-/// 当前持键/拖拽的完整账本，额外携带原生 HWND 身份防止跨实例重绑偷带旧按下状态。
+/// The complete ledger of current held keys/drags, additionally carrying the native HWND identity
+/// so a rebind across instances cannot smuggle old pressed state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeldInput {
     window_id: u64,
@@ -435,13 +462,14 @@ struct HeldInput {
 }
 
 impl HeldInput {
-    /// 返回协议绑定三元组，供宿主与输入归属匹配。
+    /// Returns the protocol binding triple, for matching the host against input ownership.
     fn binding(&self) -> (u64, u16, u64) {
         (self.window_id, self.stream_slot, self.generation)
     }
 }
 
-/// 判断一次注入结果是否必须立即释放持键；几何重扫与被动忽略不得合成抬起。
+/// Returns whether an injection result requires releasing held keys immediately; geometry rescans
+/// and passive ignores must not synthesize releases.
 pub(super) fn outcome_requires_release(outcome: WindowInputOutcome) -> bool {
     matches!(
         outcome,
@@ -449,7 +477,8 @@ pub(super) fn outcome_requires_release(outcome: WindowInputOutcome) -> bool {
     )
 }
 
-/// 综合巡检结果：安全/前台失败立即返回释放原因，仅几何变化优先返回重扫而不做命中判定。
+/// Combined inspection result: security/foreground failures return the release reason immediately,
+/// and only a geometry change returns a rescan first without hit testing.
 fn resolve_inspection(
     environment: Result<(), WindowInputOutcome>,
     foreground: Result<(), WindowInputOutcome>,
@@ -465,7 +494,8 @@ fn resolve_inspection(
     if keyboard_only { Ok(()) } else { positional() }
 }
 
-/// 当前唯一的前台输入归属；同一时刻只有该归属允许注入并持有按键/鼠标按下账本。
+/// The single current foreground input ownership; at any moment only that owner may inject and hold
+/// the key/mouse press ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputOwner {
     None,
@@ -481,7 +511,8 @@ pub enum InputOwner {
 }
 
 impl InputOwner {
-    /// 单应用会话回收与巡检只影响属于该连接的窗口归属，不扰动并存桌面。
+    /// Single-app session teardown and inspection only affect window ownership belonging to that
+    /// connection, without disturbing a coexisting desktop.
     pub fn is_app_window_of(&self, session_id: SessionId) -> bool {
         matches!(
             self,
@@ -492,7 +523,8 @@ impl InputOwner {
         )
     }
 
-    /// 仅匹配同一会话内的指定窗口，确保单窗口暂停不会误清同会话其他窗口持键。
+    /// Only matches the given window within the same session, so pausing one window cannot wrongly
+    /// clear held keys of other windows in the same session.
     pub fn is_app_window_of_window(&self, session_id: SessionId, window_id: u64) -> bool {
         matches!(
             self,
@@ -511,24 +543,28 @@ pub struct WindowInputEngine {
     buttons: HashSet<MouseButton>,
     held: Option<HeldInput>,
     retry: bool,
-    /// 同窗改绑后尚未收到新指针移动或按键事件前抑制旧 `mapped_rect` 比较，避免 83 Hz 假几何重扫风暴。
+    /// After a same-window rebind and before new pointer move or key events arrive, the old
+    /// `mapped_rect` comparison is suppressed, avoiding an 83 Hz storm of fake geometry rescans.
     rebound_pending_pointer: bool,
 }
 
 impl Default for WindowInputEngine {
-    /// 单应用窗口输入引擎默认绑定进程共享输入线程，与桌面注入及物理输入锁保持同线程契约。
+    /// The single-app window input engine binds the process-shared input thread by default, keeping
+    /// the same-thread contract with desktop injection and the physical input lock.
     fn default() -> Self {
         Self::with_worker(shared_win_sendinput_worker())
     }
 }
 
 impl WindowInputEngine {
-    /// 返回绑定的共享输入线程工作器引用（供契约测试核对与桌面注入/BlockInput 同线程）。
+    /// Returns a reference to the bound shared input thread worker (for contract tests to check it
+    /// is the same thread as desktop injection/BlockInput).
     pub fn worker(&self) -> &WinSendInputWorker {
         self.worker.as_ref()
     }
 
-    /// 显式绑定输入线程工作器，供隔离测试验证持键释放逻辑而不触发真实系统输入。
+    /// Explicitly binds an input thread worker, for isolated tests to verify held key release logic
+    /// without triggering real system input.
     pub fn with_worker(worker: Arc<WinSendInputWorker>) -> Self {
         Self {
             worker,
@@ -541,7 +577,8 @@ impl WindowInputEngine {
     }
 }
 
-/// 全局串行输入归属与注入协调器；锁只跨越单次同步状态转换/注入，绝不跨 `.await` 或会话寿命持有。
+/// Global serial input ownership and injection coordinator; the lock only spans a single
+/// synchronous state transition/injection, never held across `.await` or a session lifetime.
 pub struct InputCoordinator {
     owner: InputOwner,
     app: WindowInputEngine,
@@ -550,7 +587,8 @@ pub struct InputCoordinator {
 }
 
 impl Default for InputCoordinator {
-    /// 创建独立隔离的输入归属协调器实例，供测试或隔离上下文验证状态转换。
+    /// Creates a separate isolated input ownership coordinator instance, for tests or isolated
+    /// contexts to verify state transitions.
     fn default() -> Self {
         Self {
             owner: InputOwner::None,
@@ -563,7 +601,8 @@ impl Default for InputCoordinator {
 
 static SHARED_INPUT: OnceLock<Mutex<InputCoordinator>> = OnceLock::new();
 
-/// 取得全局输入归属协调器锁，锁只覆盖单次同步状态转换或注入，不跨异步边界。
+/// Takes the global input ownership coordinator lock, which only covers a single synchronous state
+/// transition or injection, never crossing async boundaries.
 fn coordinator() -> MutexGuard<'static, InputCoordinator> {
     SHARED_INPUT
         .get_or_init(|| {
@@ -578,7 +617,8 @@ fn coordinator() -> MutexGuard<'static, InputCoordinator> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// 为桌面注入器分配唯一会话归属；同一进程内多个桌面连接互不冒领。
+/// Allocates a unique session ownership for the desktop injector; multiple desktop connections in
+/// the same process never impersonate each other.
 pub(super) fn desktop_input_owner() -> InputOwner {
     InputOwner::Desktop {
         session_id: SessionId::new(),
@@ -587,7 +627,9 @@ pub(super) fn desktop_input_owner() -> InputOwner {
 }
 
 impl InputCoordinator {
-    /// 切换归属前完整释放前任持键/按钮，失败则保持原归属阻塞新注入，防止残留按键跨会话卡住。
+    /// Before switching ownership it fully releases the previous owner's held keys/buttons; on
+    /// failure it keeps the original ownership and blocks new injection, preventing leftover keys
+    /// from getting stuck across sessions.
     fn transition_locked(&mut self, next: &InputOwner) -> Result<bool, AppError> {
         self.transition_with(
             next,
@@ -596,7 +638,8 @@ impl InputCoordinator {
         )
     }
 
-    /// 可注入释放操作的归属切换内核，供回归测试验证失败保留与释放顺序而不触碰真实系统输入。
+    /// Ownership switch core with injectable release operations, for regression tests to verify
+    /// failure retention and release order without touching real system input.
     fn transition_with(
         &mut self,
         next: &InputOwner,
@@ -628,10 +671,12 @@ impl InputCoordinator {
         Ok(true)
     }
 
-    /// 应用窗口事件的归属决策与注入内核（可注入释放与注入闭包，供回归测试复现迟到事件）。
+    /// Ownership decision and injection core for app window events (with injectable release and
+    /// injection closures, for regression tests to reproduce late events).
     ///
-    /// 决策顺序是根因修复点：先看事件是否允许接管（释放类一律不允许），再看目标是否通过前台预检，
-    /// 最后才驱逐现有归属。
+    /// The decision order is the root-cause fix: first whether the event may take over (release
+    /// kinds never may), then whether the target passes the foreground precheck,
+    /// and only last evicting the existing ownership.
     fn dispatch_app_event_with(
         &mut self,
         owner: &InputOwner,
@@ -659,7 +704,8 @@ impl InputCoordinator {
         inject(&mut self.app)
     }
 
-    /// 仅释放属于指定应用会话的当前归属；可注入释放操作便于测试确认桌面归属不受影响。
+    /// Only releases the current ownership belonging to the given app session; the injectable
+    /// release operation makes it easy for tests to confirm desktop ownership is unaffected.
     fn release_app_session_with(
         &mut self,
         session_id: SessionId,
@@ -674,7 +720,8 @@ impl InputCoordinator {
         Ok(true)
     }
 
-    /// 仅释放属于指定应用会话且指定窗口的当前归属，同会话兄弟窗口与桌面持键均不受影响。
+    /// Only releases the current ownership belonging to the given app session and window; sibling
+    /// windows of the same session and desktop held keys are unaffected.
     fn release_app_window_with(
         &mut self,
         session_id: SessionId,
@@ -690,7 +737,8 @@ impl InputCoordinator {
         Ok(true)
     }
 
-    /// 返回当前属于该应用会话的持键绑定三元组，用于多窗口隔离与重绑验证。
+    /// Returns the held key binding triple currently belonging to that app session, for
+    /// multi-window isolation and rebind verification.
     pub fn held_window_input(&self, session_id: SessionId) -> Option<(u64, u16, u64)> {
         self.owner
             .is_app_window_of(session_id)
@@ -698,12 +746,14 @@ impl InputCoordinator {
             .flatten()
     }
 
-    /// 返回当前活跃输入归属引用，供多窗口及跨会话隔离测试核验。
+    /// Returns a reference to the currently active input ownership, for multi-window and
+    /// cross-session isolation tests to check.
     pub fn owner(&self) -> &InputOwner {
         &self.owner
     }
 
-    /// 隔离上下文注入入口：沿完整生产路由校验与账本更新，仅将最终系统批注入替换为回调。
+    /// Isolated context injection entry: runs the full production route checks and ledger updates,
+    /// replacing only the final system batch injection with a callback.
     pub fn inject_app_with_sink(
         &mut self,
         owner: InputOwner,
@@ -762,7 +812,8 @@ impl InputCoordinator {
         )
     }
 
-    /// 隔离上下文按 `(session_id, window_id)` 定向释放持键，回调返回实际释放的 `INPUT` 条数。
+    /// Isolated context targeted release of held keys by `(session_id, window_id)`, with the
+    /// callback returning the number of `INPUT` entries actually released.
     pub fn release_app_window_with_sink(
         &mut self,
         session_id: SessionId,
@@ -774,7 +825,8 @@ impl InputCoordinator {
         })
     }
 
-    /// 隔离上下文按 `session_id` 会话级释放持键，用于锁屏/安全桌面与会话关闭校验。
+    /// Isolated context session-level release of held keys by `session_id`, for lock screen/secure
+    /// desktop and session close checks.
     pub fn release_app_session_with_sink(
         &mut self,
         session_id: SessionId,
@@ -785,7 +837,8 @@ impl InputCoordinator {
         })
     }
 
-    /// 同一原生窗因尺寸/DPI 世代或槽位重绑时在归属内改绑持键账本，不触发任何合成释放。
+    /// When the same native window rebinds due to a size/DPI generation or slot rebind, the held
+    /// key ledger is rebound within the ownership without triggering any synthetic release.
     pub fn rebind_app_window(&mut self, session_id: SessionId, rebind: WindowInputRebind) -> bool {
         let InputOwner::AppWindow {
             session_id: owner_session,
@@ -809,7 +862,8 @@ impl InputCoordinator {
         true
     }
 
-    /// 仅在当前归属仍为调用方时同步桌面持键快照，供下次切换释放。
+    /// Syncs the desktop held key snapshot only while the current ownership is still the caller,
+    /// for release at the next switch.
     fn sync_desktop_held(
         &mut self,
         owner: &InputOwner,
@@ -827,19 +881,22 @@ impl InputCoordinator {
     }
 }
 
-/// 桌面注入守卫：进入时确保当前归属并返回是否需要清理本地陈旧账本。
+/// Desktop injection guard: ensures current ownership on entry and returns whether the local stale
+/// ledger needs cleaning.
 pub(super) struct DesktopInputGuard {
     inner: MutexGuard<'static, InputCoordinator>,
     reset: bool,
 }
 
 impl DesktopInputGuard {
-    /// 当另一归属曾介入并释放旧持键后，注入器必须清空本地陈旧按下集再处理新事件。
+    /// When another ownership has stepped in and released the old held keys, the injector must
+    /// clear its local stale pressed set before handling new events.
     pub(super) fn reset_local(&self) -> bool {
         self.reset
     }
 
-    /// 单次同步注入结束后提交当前持键快照，供归属切换时释放。
+    /// Commits the current held key snapshot after a single synchronous injection, for release on
+    /// an ownership switch.
     pub(super) fn sync_held(
         &mut self,
         keys: &HashSet<ResolvedWinKey>,
@@ -850,14 +907,16 @@ impl DesktopInputGuard {
     }
 }
 
-/// 桌面注入操作进入当前归属；释放失败时拒绝注入并保留原归属等待重试。
+/// The desktop injection operation enters current ownership; on release failure it refuses
+/// injection and keeps the original ownership to wait for a retry.
 pub(super) fn enter_desktop_input(owner: &InputOwner) -> Result<DesktopInputGuard, AppError> {
     let mut inner = coordinator();
     let reset = inner.transition_locked(owner)?;
     Ok(DesktopInputGuard { inner, reset })
 }
 
-/// 仅在调用方已是当前归属时取得释放守卫，避免非前台桌面断开时抢走 RemoteApp 输入。
+/// Takes the release guard only when the caller is already the current owner, so disconnecting a
+/// non-foreground desktop cannot grab RemoteApp input.
 pub(super) fn enter_desktop_input_if_owner(owner: &InputOwner) -> Option<DesktopInputGuard> {
     let inner = coordinator();
     (inner.owner == *owner).then_some(DesktopInputGuard {
@@ -866,7 +925,8 @@ pub(super) fn enter_desktop_input_if_owner(owner: &InputOwner) -> Option<Desktop
     })
 }
 
-/// 桌面注入器销毁时仅释放自己持有的归属，绝不影响正在使用的 RemoteApp 归属。
+/// When the desktop injector is destroyed it only releases the ownership it holds, never affecting
+/// a RemoteApp ownership in use.
 pub(super) fn release_desktop_input(
     owner: &InputOwner,
     keys: &HashSet<ResolvedWinKey>,
@@ -890,8 +950,11 @@ pub(super) fn release_desktop_input(
     inner.epoch = inner.epoch.wrapping_add(1);
 }
 
-/// 跨归属接管前按绑定、夺权事件语义与实时几何预检目标，避免移动后旧外框在预检阶段误报 `GeometryChanged`，
-/// 同时保留未改写的原始 `target` 供后续 `session.bound` 精确绑定核验。
+/// Before taking over across ownerships, the target is prechecked by binding, takeover event
+/// semantics and live geometry, so an old outer frame after a move cannot falsely report
+/// `GeometryChanged` during the precheck,
+/// while keeping the unrewritten original `target` for the later exact `session.bound` binding
+/// check.
 fn precheck_takeover_target(
     session: &WindowSession,
     target: &InputTarget,
@@ -912,12 +975,16 @@ fn precheck_takeover_target(
     Ok(())
 }
 
-/// 应用窗口输入按当前事件窗口原子进入归属；迟到释放绝不得抢走当前前台归属。
+/// App window input enters ownership atomically by the current event's window; a late release must
+/// never grab the current foreground ownership.
 ///
-/// 设计约束（根因）：早期实现在尚未校验事件语义与目标前台状态前就调用 `transition_locked`，
-/// 于是旧的 RemoteApp 会话失焦后延迟到达的 `ReleaseAll` / 抬键 / 鼠标抬起，会把自己重新变成
-/// 输入归属并释放当前桌面会话按住的 Ctrl，导致后续 `Ctrl+V` 退化为普通 `V`。这里把“取得归属”
-/// 与“处理事件”彻底分开。
+/// Design constraint (root cause): the early implementation called `transition_locked` before
+/// checking the event semantics and the target's foreground state,
+/// so a late `ReleaseAll` / key up / mouse up arriving after an old RemoteApp session lost focus
+/// would make it the
+/// input owner again and release the Ctrl the current desktop session was holding, degrading a
+/// later `Ctrl+V` into a plain `V`. Here "taking ownership"
+/// and "handling the event" are fully separated.
 pub fn inject_window_input(
     owner: InputOwner,
     session: &WindowSession,
@@ -944,7 +1011,8 @@ pub fn inject_window_input(
     )
 }
 
-/// 仅当当前归属属于该单应用会话时巡检其持键；桌面控制期间不干扰远程桌面。
+/// Inspects held keys only when the current ownership belongs to that single-app session; it does
+/// not disturb the remote desktop during desktop control.
 pub fn inspect_window_input(
     session_id: SessionId,
     target: Option<&InputTarget>,
@@ -956,17 +1024,21 @@ pub fn inspect_window_input(
     inner.app.inspect(target)
 }
 
-/// 将 worker 屏障错误转回普通 AppError，保持释放重试路径兼容。
+/// Converts worker barrier errors back into ordinary AppErrors, keeping the release retry path
+/// compatible.
 fn outcome_to_app_error(outcome: WindowInputOutcome) -> AppError {
     match outcome {
         WindowInputOutcome::InputBlocked(InputBlockReason::IntegrityDenied) => {
-            AppError::PermissionDenied("窗口输入被系统完整性隔离拦截".into())
+            AppError::PermissionDenied(
+                "Window input was blocked by system integrity isolation".into(),
+            )
         }
-        other => AppError::Media(format!("窗口输入未完成：{other:?}")),
+        other => AppError::Media(format!("Window input did not finish: {other:?}")),
     }
 }
 
-/// 释放失败只在无法归还旧归属时升级为硬屏障，绝不误报安全桌面。
+/// A release failure is only escalated to a hard barrier when the old ownership cannot be returned,
+/// never falsely reporting the secure desktop.
 fn release_error_outcome(error: AppError) -> WindowInputOutcome {
     match error {
         AppError::PermissionDenied(_) => {
@@ -976,13 +1048,15 @@ fn release_error_outcome(error: AppError) -> WindowInputOutcome {
     }
 }
 
-/// 同窗几何/DPI 换代或槽位重绑时改绑持键绑定，HWND 身份变化或非当前归属时返回否由宿主释放。
+/// Rebinds the held key binding on a same-window geometry/DPI generation change or slot rebind; an
+/// HWND identity change or non-current ownership returns no, letting the host release.
 pub fn rebind_window_input(session_id: SessionId, rebind: WindowInputRebind) -> bool {
     let mut inner = coordinator();
     inner.rebind_app_window(session_id, rebind)
 }
 
-/// 返回当前属于该单应用会话的持键绑定三元组，其他归属持键不会泄漏给本会话。
+/// Returns the held key binding triple currently belonging to that single-app session; held keys of
+/// other ownerships never leak to this session.
 pub fn held_window_input(session_id: SessionId) -> Option<(u64, u16, u64)> {
     let inner = coordinator();
     inner
@@ -992,7 +1066,8 @@ pub fn held_window_input(session_id: SessionId) -> Option<(u64, u16, u64)> {
         .flatten()
 }
 
-/// 关闭单应用仅撤销并释放自己的持键归属；若当前正由桌面持有则保持不动。
+/// Closing a single app only revokes and releases its own held key ownership; if the desktop
+/// currently holds it, it stays untouched.
 pub fn release_window_input(session_id: SessionId) {
     let mut inner = coordinator();
     if let Err(error) =
@@ -1002,8 +1077,10 @@ pub fn release_window_input(session_id: SessionId) {
     }
 }
 
-/// 单窗口暂停或旧协议换代失败时，原子校验 `(session_id, window_id)` 后仅释放该窗口持键，
-/// 绝不误清同会话其他活跃窗口或并存桌面的持键。
+/// When a single window pauses or an old protocol generation change fails,
+/// `(session_id, window_id)` is checked atomically before releasing only that window's held keys,
+/// never wrongly clearing held keys of other active windows in the same session or a coexisting
+/// desktop.
 pub fn release_window_input_for_window(session_id: SessionId, window_id: u64) {
     let mut inner = coordinator();
     if let Err(error) =
@@ -1019,7 +1096,8 @@ pub fn release_window_input_for_window(session_id: SessionId, window_id: u64) {
 }
 
 impl WindowInputEngine {
-    /// 从独立快照批次释放旧归属持键，部分投递后仍可幂等重试。
+    /// Releases the old ownership's held keys from a separate snapshot batch, still retryable
+    /// idempotently after a partial delivery.
     fn release_snapshot(
         &mut self,
         keys: &mut HashSet<ResolvedWinKey>,
@@ -1029,7 +1107,8 @@ impl WindowInputEngine {
         self.release_snapshot_with(keys, buttons, |batch| worker.dispatch_inputs(batch))
     }
 
-    /// 可注入发送闭包的快照释放内核，供协调器与隔离测试共用同一重试逻辑。
+    /// Snapshot release core with an injectable send closure, sharing the same retry logic between
+    /// the coordinator and isolated tests.
     fn release_snapshot_with(
         &mut self,
         keys: &mut HashSet<ResolvedWinKey>,
@@ -1048,8 +1127,10 @@ impl WindowInputEngine {
         }
         unreachable!()
     }
-    /// 同一原生窗口换代/重槽时只改绑内部账本；旧协议零 epoch（`input_epoch == 0`）、
-    /// HWND 身份变化或旧绑定不匹配均拒绝改绑，防止释放包无法路由导致远端永久卡键。
+    /// When the same native window changes generation/slot only the internal ledger is rebound; an
+    /// old protocol zero epoch (`input_epoch == 0`),
+    /// an HWND identity change or a mismatched old binding all refuse the rebind, so release
+    /// packets that cannot be routed do not leave keys stuck on the remote forever.
     pub fn rebind_binding(&mut self, rebind: WindowInputRebind) -> bool {
         let Some(held) = self.held.as_mut() else {
             return false;
@@ -1070,12 +1151,13 @@ impl WindowInputEngine {
         true
     }
 
-    /// 即使没有后续输入，也必须对拖动和长按进行失焦巡检。
+    /// Even without further input, drags and long presses must be inspected for focus loss.
     pub fn held_target(&self) -> Option<(u64, u16, u64)> {
         self.held.map(|held| held.binding())
     }
 
-    /// 先核验绑定，再检测桌面和遮挡；几何变化仅保留持键待重扫，安全失败立即释放。
+    /// Verifies the binding first, then checks the desktop and occlusion; geometry changes only
+    /// keep held keys pending a rescan, while security failures release immediately.
     pub fn inspect(&mut self, target: Option<&InputTarget>) -> WindowInputOutcome {
         let Some(held) = self.held else {
             return WindowInputOutcome::Ignored;
@@ -1116,7 +1198,8 @@ impl WindowInputEngine {
         }
     }
 
-    /// 失败保留原集合并锁住后续注入，限定重试次数避免关停卡死。
+    /// On failure the original set is kept and further injection locked, with a limited retry count
+    /// so shutdown cannot hang.
     pub fn release_all_modifiers(&mut self) -> Result<(), AppError> {
         self.release_with(|worker, batch| {
             worker
@@ -1125,7 +1208,8 @@ impl WindowInputEngine {
         })
     }
 
-    /// 允许测试替换系统调用，生产与回归共用同一份原子持键记账。
+    /// Lets tests replace system calls, with production and regression sharing the same atomic held
+    /// key bookkeeping.
     fn release_with(
         &mut self,
         mut send: impl FnMut(&WinSendInputWorker, Vec<INPUT>) -> Result<(), AppError>,
@@ -1154,7 +1238,8 @@ impl WindowInputEngine {
         unreachable!()
     }
 
-    /// worker 最终失败后确定性补偿；失败保留待释放账本，成功才清零并报告释放完成。
+    /// Deterministic compensation after the worker finally fails; failure keeps the pending release
+    /// ledger, and only success clears it and reports release completion.
     fn compensate_release_with(
         &mut self,
         outcome: WindowInputOutcome,
@@ -1173,9 +1258,11 @@ impl WindowInputEngine {
         }
     }
 
-    /// 绑定不符直接丢弃，不能借旧事件释放新窗口的持键。
+    /// A binding mismatch is dropped directly, so an old event cannot release a new window's held
+    /// keys.
     ///
-    /// 只有精确绑定或同一 input_epoch 的连续别名才能释放；跨连接、暂停和撤权旧事件一律拒绝。
+    /// Only an exact binding or a consecutive alias with the same input_epoch can release; old
+    /// events across connections, pauses and revocations are all refused.
     pub fn inject(
         &mut self,
         session: &WindowSession,
@@ -1205,7 +1292,8 @@ impl WindowInputEngine {
         )
     }
 
-    /// 共用注入校验与账本内核，允许隔离测试替换最终 `SendInput` 派发与释放补偿。
+    /// Shares the injection check and ledger core, letting isolated tests replace the final
+    /// `SendInput` dispatch and release compensation.
     fn inject_with_hooks(
         &mut self,
         session: &WindowSession,
@@ -1253,7 +1341,8 @@ impl WindowInputEngine {
             .map_or((slot, generation, input_epoch), |route| {
                 (route.stream_slot, route.generation, route.input_epoch)
             });
-        // 合法连续重绑只改写账本绑定，配对抬键仍走专用释放路径而非全释放。
+        // A legal consecutive rebind only rewrites the ledger binding, and paired key releases
+        // still go through the dedicated release path instead of release-all.
         if is_release
             && let Some(held) = &mut self.held
             && held.window_id == id
@@ -1264,7 +1353,8 @@ impl WindowInputEngine {
             held.generation = generation;
         }
         if event == Event::ReleaseAll {
-            // ReleaseAll 不读取几何，但仍执行实例、桌面、权限与归属校验，并保证账本归零。
+            // ReleaseAll does not read geometry, but still runs the instance, desktop, permission
+            // and ownership checks, and guarantees the ledger is zeroed.
             let validation = target
                 .check_environment()
                 .and_then(|()| target.check_foreground());
@@ -1312,7 +1402,8 @@ impl WindowInputEngine {
         outcome
     }
 
-    /// 鼠标释放优先使用最新外框；几何不可信时回退到持键账本点，绝不因刚变化就拒绝。
+    /// Mouse release prefers the latest outer frame; when geometry is untrustworthy it falls back
+    /// to the held key ledger point, never refusing just because it just changed.
     fn mapped_release_point(
         &self,
         target: &InputTarget,
@@ -1329,7 +1420,8 @@ impl WindowInputEngine {
         map_point(target.window.rect, pos, desktop)
     }
 
-    /// 同一注入主体允许替换系统 guard 和补偿发送，生产包装不改变任何校验顺序。
+    /// The same injection body allows replacing the system guard and compensation send, and the
+    /// production wrapper changes no check order.
     fn send_with_hooks(
         &mut self,
         dispatch: InputDispatch,
@@ -1345,7 +1437,8 @@ impl WindowInputEngine {
         } = dispatch;
         let id = target.window.window_id;
         let handle = target.window.token.handle.0;
-        // P0-01：释放事件在几何变化时不因 refresh_geometry 失败而丢弃。
+        // P0-01: release events are not dropped when refresh_geometry fails during a geometry
+        // change.
         let is_release = matches!(
             event,
             Event::ReleaseAll
@@ -1363,12 +1456,13 @@ impl WindowInputEngine {
             Ok(_) => {}
             Err(WindowInputOutcome::GeometryChanged) if is_release => {
                 geometry_degraded = true;
-                // 几何刷新失败但事件是释放类：键盘直接放行，鼠标使用持键账本降级位置。
+                // Geometry refresh failed but the event is a release: the keyboard is let through
+                // directly, and the mouse uses the held key ledger's degraded position.
                 if matches!(event, Event::Button { .. }) {
                     if let Some(held) = self.held {
                         target.window.rect = held.mapped_rect;
                     } else {
-                        // 无持键记录的鼠标抬起本就无需处理。
+                        // A mouse release without a held key record needs no handling anyway.
                         return WindowInputOutcome::Ignored;
                     }
                 }

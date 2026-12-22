@@ -16,7 +16,7 @@ use nndesk_ui::{
     },
 };
 
-const EXPECTED_PAUSED_BANNER_TEXT: &str = "外部临时验证码与无人值守密码已暂停，仅已授权的受信任设备可连接本机；本机票据仅提供直连地址与节点身份，不包含访问授权";
+const EXPECTED_PAUSED_BANNER_TEXT: &str = "External temporary PINs and the unattended password are paused; only authorized trusted devices can connect to this computer. This computer's ticket only provides the direct address and node identity, with no access authorization";
 
 /// 构造指定字段的后台系统服务状态快照，简化各平台、过渡态与委派激活状态组合测试。
 fn host_service_snapshot(
@@ -52,7 +52,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::PinOnly,
             false,
             LocalAssistCardPresentation {
-                status_tag: "可被接入",
+                status_tag: "Accepting connections",
                 status_tone: LocalAssistStatusTone::Ready,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -67,7 +67,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: false,
                 refresh_pin_disabled: false,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: false,
             },
         ),
@@ -76,7 +76,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::PinOnly,
             true,
             LocalAssistCardPresentation {
-                status_tag: "可被接入",
+                status_tag: "Accepting connections",
                 status_tone: LocalAssistStatusTone::Ready,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -91,7 +91,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: false,
                 refresh_pin_disabled: false,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: false,
             },
         ),
@@ -101,7 +101,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::UnattendedOnly,
             false,
             LocalAssistCardPresentation {
-                status_tag: "待设密码",
+                status_tag: "Password needed",
                 status_tone: LocalAssistStatusTone::Warning,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -116,7 +116,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::GoToSecuritySettings,
-                primary_button_label: "前往安全设置",
+                primary_button_label: "Go to security settings",
                 primary_button_disabled: false,
             },
         ),
@@ -125,7 +125,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::UnattendedOnly,
             true,
             LocalAssistCardPresentation {
-                status_tag: "可被接入",
+                status_tag: "Accepting connections",
                 status_tone: LocalAssistStatusTone::Ready,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -140,7 +140,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyTicketOnly,
-                primary_button_label: "复制协助票据",
+                primary_button_label: "Copy assist ticket",
                 primary_button_disabled: false,
             },
         ),
@@ -150,14 +150,14 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::Both,
             false,
             LocalAssistCardPresentation {
-                status_tag: "可被接入",
+                status_tag: "Accepting connections",
                 status_tone: LocalAssistStatusTone::Ready,
                 host_service_ready: true,
                 host_service_banner_text: None,
                 show_paused_banner: false,
                 paused_banner_text: "",
                 show_temp_pin_block: true,
-                temp_pin_secondary_note: Some("未设无人值守密码"),
+                temp_pin_secondary_note: Some("No unattended password set"),
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
@@ -165,7 +165,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: false,
                 refresh_pin_disabled: false,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: false,
             },
         ),
@@ -174,14 +174,14 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::Both,
             true,
             LocalAssistCardPresentation {
-                status_tag: "可被接入",
+                status_tag: "Accepting connections",
                 status_tone: LocalAssistStatusTone::Ready,
                 host_service_ready: true,
                 host_service_banner_text: None,
                 show_paused_banner: false,
                 paused_banner_text: "",
                 show_temp_pin_block: true,
-                temp_pin_secondary_note: Some("同时支持无人值守密码"),
+                temp_pin_secondary_note: Some("Unattended password also supported"),
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
@@ -189,7 +189,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: false,
                 refresh_pin_disabled: false,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: false,
             },
         ),
@@ -199,7 +199,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::PinOnly,
             false,
             LocalAssistCardPresentation {
-                status_tag: "已暂停",
+                status_tag: "Paused",
                 status_tone: LocalAssistStatusTone::Muted,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -214,7 +214,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: true,
             },
         ),
@@ -223,7 +223,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::PinOnly,
             true,
             LocalAssistCardPresentation {
-                status_tag: "已暂停",
+                status_tag: "Paused",
                 status_tone: LocalAssistStatusTone::Muted,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -238,7 +238,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: true,
             },
         ),
@@ -247,7 +247,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::UnattendedOnly,
             false,
             LocalAssistCardPresentation {
-                status_tag: "已暂停",
+                status_tag: "Paused",
                 status_tone: LocalAssistStatusTone::Muted,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -262,7 +262,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::GoToSecuritySettings,
-                primary_button_label: "前往安全设置",
+                primary_button_label: "Go to security settings",
                 primary_button_disabled: true,
             },
         ),
@@ -271,7 +271,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::UnattendedOnly,
             true,
             LocalAssistCardPresentation {
-                status_tag: "已暂停",
+                status_tag: "Paused",
                 status_tone: LocalAssistStatusTone::Muted,
                 host_service_ready: true,
                 host_service_banner_text: None,
@@ -286,7 +286,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyTicketOnly,
-                primary_button_label: "复制协助票据",
+                primary_button_label: "Copy assist ticket",
                 primary_button_disabled: true,
             },
         ),
@@ -295,14 +295,14 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::Both,
             false,
             LocalAssistCardPresentation {
-                status_tag: "已暂停",
+                status_tag: "Paused",
                 status_tone: LocalAssistStatusTone::Muted,
                 host_service_ready: true,
                 host_service_banner_text: None,
                 show_paused_banner: true,
                 paused_banner_text: EXPECTED_PAUSED_BANNER_TEXT,
                 show_temp_pin_block: true,
-                temp_pin_secondary_note: Some("未设无人值守密码"),
+                temp_pin_secondary_note: Some("No unattended password set"),
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
@@ -310,7 +310,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: true,
             },
         ),
@@ -319,14 +319,14 @@ fn describe_local_assist_card_covers_all_12_combinations() {
             AssistAuthMode::Both,
             true,
             LocalAssistCardPresentation {
-                status_tag: "已暂停",
+                status_tag: "Paused",
                 status_tone: LocalAssistStatusTone::Muted,
                 host_service_ready: true,
                 host_service_banner_text: None,
                 show_paused_banner: true,
                 paused_banner_text: EXPECTED_PAUSED_BANNER_TEXT,
                 show_temp_pin_block: true,
-                temp_pin_secondary_note: Some("同时支持无人值守密码"),
+                temp_pin_secondary_note: Some("Unattended password also supported"),
                 show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
@@ -334,7 +334,7 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
                 primary_action: LocalAssistPrimaryAction::CopyShareBundle,
-                primary_button_label: "复制分享口令",
+                primary_button_label: "Copy share invite",
                 primary_button_disabled: true,
             },
         ),
@@ -543,7 +543,7 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
         true,
         &non_delegated_installed,
     );
-    assert_eq!(local_card.status_tag, "可被接入");
+    assert_eq!(local_card.status_tag, "Accepting connections");
     assert_eq!(local_card.status_tone, LocalAssistStatusTone::Ready);
     assert!(local_card.host_service_ready);
     assert_eq!(local_card.host_service_banner_text, None);
@@ -572,7 +572,7 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
         true,
         &delegated_ready,
     );
-    assert_eq!(ready_card.status_tag, "可被接入");
+    assert_eq!(ready_card.status_tag, "Accepting connections");
     assert_eq!(ready_card.status_tone, LocalAssistStatusTone::Ready);
     assert!(ready_card.host_service_ready);
     assert_eq!(ready_card.host_service_banner_text, None);
@@ -607,8 +607,11 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
         );
         let card =
             describe_local_assist_card(true, AssistAuthMode::PinOnly, false, true, true, &snap);
-        assert_ne!(card.status_tag, "可被接入", "case={name} 禁止虚报可被接入");
-        assert_eq!(card.status_tag, "服务离线", "case={name}");
+        assert_ne!(
+            card.status_tag, "Accepting connections",
+            "case={name} 禁止虚报可被接入"
+        );
+        assert_eq!(card.status_tag, "Service offline", "case={name}");
         assert_eq!(card.status_tone, LocalAssistStatusTone::Warning);
         assert!(!card.host_service_ready);
         assert!(card.host_service_banner_text.is_some());
@@ -641,7 +644,10 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
             true,
             &disconnected_or_rejected,
         );
-        assert_eq!(card.status_tag, "服务断开", "auth_mode={auth_mode:?}");
+        assert_eq!(
+            card.status_tag, "Service disconnected",
+            "auth_mode={auth_mode:?}"
+        );
         assert_eq!(card.status_tone, LocalAssistStatusTone::Warning);
         assert!(!card.host_service_ready);
         assert!(card.host_service_banner_text.is_some());
@@ -686,7 +692,7 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
             true,
             &snap,
         );
-        assert_eq!(card.status_tag, "服务连接中", "case={name}");
+        assert_eq!(card.status_tag, "Connecting to service", "case={name}");
         assert_eq!(card.status_tone, LocalAssistStatusTone::Muted);
         assert!(!card.host_service_ready);
         assert!(card.host_service_banner_text.is_some());
@@ -705,7 +711,7 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
         true,
         &disconnected_or_rejected,
     );
-    assert_eq!(goto_while_offline.status_tag, "服务断开");
+    assert_eq!(goto_while_offline.status_tag, "Service disconnected");
     assert!(goto_while_offline.copy_ticket_disabled);
     assert_eq!(
         goto_while_offline.primary_action,
@@ -722,7 +728,7 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
         true,
         &disconnected_or_rejected,
     );
-    assert_eq!(paused_while_disconnected.status_tag, "已暂停");
+    assert_eq!(paused_while_disconnected.status_tag, "Paused");
     assert!(paused_while_disconnected.show_paused_banner);
     assert_eq!(paused_while_disconnected.host_service_banner_text, None);
     assert!(paused_while_disconnected.copy_ticket_disabled);
@@ -744,10 +750,10 @@ fn paused_access_allows_only_ready_ticket_copy_and_blocks_stale_credentials() {
             ticket_ready,
             &local_ready,
         );
-        assert_eq!(card.status_tag, "已暂停");
+        assert_eq!(card.status_tag, "Paused");
         assert!(card.show_paused_banner);
         assert_eq!(card.paused_banner_text, EXPECTED_PAUSED_BANNER_TEXT);
-        assert!(card.paused_banner_text.contains("不包含访问授权"));
+        assert!(card.paused_banner_text.contains("with no access auth"));
         assert_eq!(card.copy_ticket_disabled, !ticket_ready);
         assert!(card.copy_pin_disabled);
         assert!(card.refresh_pin_disabled);
@@ -756,8 +762,11 @@ fn paused_access_allows_only_ready_ticket_copy_and_blocks_stale_credentials() {
 
     assert_eq!(ticket_copy_guard_rejection_notice(&local_ready), None);
     assert!(copy_guard_rejection_notice(false, &local_ready).is_some());
-    assert!(PAUSED_TICKET_COPY_SUCCESS_NOTICE.contains("仅用于已信任/同账号设备寻址"));
-    assert!(PAUSED_TICKET_COPY_SUCCESS_NOTICE.contains("外部接入当前已暂停"));
+    assert!(
+        PAUSED_TICKET_COPY_SUCCESS_NOTICE
+            .contains("only for addressing trusted/same-account devices")
+    );
+    assert!(PAUSED_TICKET_COPY_SUCCESS_NOTICE.contains("external access is currently paused"));
 
     let delegated_ready = HostServiceStatusSnapshot {
         ipc_online: true,
@@ -804,8 +813,9 @@ fn paused_access_allows_only_ready_ticket_copy_and_blocks_stale_credentials() {
 /// 验证「开机自动启动」设置行描述仅在受支持、已安装、运行中、非启停过渡且委派模式已激活时切换为托管文案。
 #[test]
 fn auto_start_setting_description_distinguishes_running_host_service() {
-    const DELEGATED_DESC: &str = "随系统登录自动启动主控台界面（后台被控已由系统服务常驻托管）";
-    const NORMAL_DESC: &str = "随系统登录自动启动 nnDesk，保持设备在线可连";
+    const DELEGATED_DESC: &str = "Start the console automatically at system login (the background host is kept resident by the system service)";
+    const NORMAL_DESC: &str =
+        "Start nnDesk automatically at system login, keeping the device online and reachable";
 
     let fully_active = host_service_snapshot(true, true, true, true, false, false);
     assert_eq!(

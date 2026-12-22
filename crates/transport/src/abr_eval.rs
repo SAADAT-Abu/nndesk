@@ -1,5 +1,6 @@
-//! `AbrController` 的抗 AWDL 短窗排队延迟信号更新、拥塞等级分类、`IdleHold` 空闲冻结、
-//! 唤醒预热、指数震荡退避与阶梯帧率评估内部实现模块。
+//! Internal implementation of `AbrController`'s AWDL-resistant short-window queueing delay signal
+//! updates, congestion classification, `IdleHold` idle freeze,
+//! wakeup warm-up, exponential oscillation backoff and frame rate ladder evaluation.
 //!
 //! @author kongweiguang
 
@@ -24,14 +25,17 @@ const OSCILLATION_WINDOW: Duration = Duration::from_secs(15);
 const MAX_OSCILLATION_STREAK: u8 = 3;
 const OSCILLATION_RESET_HEALTHY_TICKS: u8 = 24;
 const MAX_BACKOFF_COOLDOWN_TICKS: u8 = 24;
-/// 连续静止达到该拍数（约 1s）后视为拥塞窗口空闲，触发安全上限收敛与唤醒预热。
+/// After this many consecutive still ticks (about 1s) the congestion window is considered idle,
+/// triggering safe cap convergence and wakeup warm-up.
 const BBR_IDLE_DECAY_TICKS: u8 = 4;
-/// 从静止恢复运动后平滑预热的窗口拍数。
+/// Number of ticks of the smooth warm-up window after resuming motion from still.
 const BBR_WARMUP_WINDOW_TICKS: u8 = 3;
 
 impl AbrController {
-    /// 更新平滑丢包率、RTT 一阶差分抖动及 `1s window_min_rtt_ms / 20s baseline_min_rtt_ms`，
-    /// 返回滤除周期性 AWDL 离信道脉冲后的持续排队延迟 `standing_queue_delay_ms`。
+    /// Updates the smoothed loss rate, first-difference RTT jitter and `1s window_min_rtt_ms / 20s
+    /// baseline_min_rtt_ms`,
+    /// returning the standing queueing delay `standing_queue_delay_ms` with periodic AWDL
+    /// off-channel pulses filtered out.
     pub(crate) fn update_rtt_jitter_and_loss(
         &mut self,
         sampled_at: Instant,
@@ -107,8 +111,9 @@ impl AbrController {
         (win_min - base_min).max(0.0)
     }
 
-    /// 结合突发重度丢包止血快通道、短滑动窗口持续排队延迟（`window_min_rtt - baseline_min_rtt`）
-    /// 与真实队列丢帧/流重置判定当前拥塞等级。
+    /// Determines the current congestion level from the fast path for sudden severe loss, the
+    /// standing queueing delay over the short sliding window (`window_min_rtt - baseline_min_rtt`)
+    /// and real queue frame drops/stream resets.
     pub(crate) fn classify_congestion(&self, signals: &CongestionSignals) -> CongestionLevel {
         let is_lan = self.last_path == TransportPathKind::DirectLan;
         let mild_qd = if is_lan {
@@ -157,7 +162,8 @@ impl AbrController {
         }
     }
 
-    /// 记录拥塞退避并计算指数冷却拍数，避免在同一带宽上限附近反复撞墙。
+    /// Records a congestion backoff and computes the exponential cooldown ticks, so it does not
+    /// keep hitting the wall near the same bandwidth cap.
     fn record_congestion_backoff(&mut self, sampled_at: Instant, base_ticks: u8) {
         let entering_new_episode = self.prev_congestion == CongestionLevel::Healthy;
         if entering_new_episode {
@@ -186,7 +192,8 @@ impl AbrController {
         self.cooldown_ticks = self.cooldown_ticks.max(scaled);
     }
 
-    /// 按非对称 AIMD、`IdleHold` 静帧冻结与“仅重度丢包或真实断链才请求 IDR”规则计算目标码率。
+    /// Computes the target bitrate by asymmetric AIMD, the `IdleHold` static frame freeze and the
+    /// rule "only request IDR on severe loss or a real broken link".
     pub(crate) fn compute_target_bitrate(
         &mut self,
         ctx: BitrateEvalCtx<'_>,
@@ -223,8 +230,10 @@ impl AbrController {
                     self.config.severe_decrease_factor
                 };
                 let target = self.current_bitrate_kbps * factor;
-                // 根因修复：当无重度丢包（instant_loss_pct < severe_loss_pct）且 !gop_broken 时，
-                // 严禁因纯排队延迟拥塞主动置 should_request_idr = true（消除拥塞期自残式大帧注入）。
+                // Root-cause fix: when there is no severe loss (instant_loss_pct < severe_loss_pct)
+                // and !gop_broken,
+                // should_request_idr = true must never be set actively for pure queueing delay
+                // congestion (eliminating self-harming large frame injection during congestion).
                 let heavy_loss = signals.instant_loss_pct >= self.config.severe_loss_pct;
                 let should_request_idr =
                     gop_broken || (heavy_loss && self.prev_congestion != CongestionLevel::Severe);
@@ -373,7 +382,8 @@ impl AbrController {
         }
     }
 
-    /// 对目标码率施加单步最大变化比例限制：极端丢包允许快降止血，唤醒预热期限制突升斜率。
+    /// Limits the maximum change ratio per step of the target bitrate: extreme loss allows a fast
+    /// drop, while the warm-up period limits the rise slope.
     pub(crate) fn apply_smoothing_and_slew_limit(
         &self,
         target: f32,
@@ -408,7 +418,8 @@ impl AbrController {
         }
     }
 
-    /// 带滞回门禁地调整目标帧率，并按路径类型与绝对 RTT 严格钳位 `path_max_fps`。
+    /// Adjusts the target frame rate with hysteresis gating, strictly clamping `path_max_fps` by
+    /// path type and absolute RTT.
     pub(crate) fn update_target_fps(
         &mut self,
         congestion: CongestionLevel,

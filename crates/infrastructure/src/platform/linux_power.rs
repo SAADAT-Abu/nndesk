@@ -1,15 +1,24 @@
-//! Linux 宿主机电源控制、PulseAudio/PipeWire 静音控制与**解耦双层防休眠**适配。
+//! Linux host power control, PulseAudio/PipeWire mute control and **decoupled two-layer sleep
+//! inhibition** adapter.
 //!
-//! 治本设计要点：
-//! - **解耦双层防休眠**：System bus `org.freedesktop.login1.Manager.Inhibit("idle:sleep")` 与
+//! Root-cause design points:
+//! - **decoupled two-layer sleep inhibition**: the System bus
+//!   `org.freedesktop.login1.Manager.Inhibit("idle:sleep")` and
 //!   Session bus `org.freedesktop.ScreenSaver` / `org.gnome.SessionManager` /
-//!   `org.freedesktop.PowerManagement.Inhibit` 彼此独立运行、互不拖累——单层失败绝不阻断另一层生效，
-//!   释放时也独立清理、互不遮蔽；
-//! - **长连接保持 Session Cookie**：D-Bus Session bus 的 `ScreenSaver`/`gnome.SessionManager` 抑制
-//!   cookie 绑定于调用方的 D-Bus 唯一连接名，因此通过独立后台线程持活 `zbus::Connection::session()`，
-//!   避免连接过早断开导致防息屏立即失效，并在 `set_inhibited(false)` 或 `Drop` 时调用 `UnInhibit` 后优雅断开；
-//! - **真实能力上报**：`capabilities()` 诚实上报 `supports_privacy_screen = false`、
-//!   `supports_lock_input = false`、`supports_ctrl_alt_del = false` 等，杜绝假开关。
+//!   `org.freedesktop.PowerManagement.Inhibit` run independently without dragging each other down:
+//!   one layer failing never blocks the other from taking effect,
+//!   and they are also cleaned up independently on release without masking each other;
+//! - **a long-lived connection keeps the Session Cookie**: the inhibit cookie of the D-Bus Session
+//!   bus `ScreenSaver`/`gnome.SessionManager`
+//!   is bound to the caller's unique D-Bus connection name, so a separate background thread keeps
+//!   `zbus::Connection::session()` alive,
+//!   preventing the screen-off inhibition from failing at once because the connection dropped too
+//!   early, and calls `UnInhibit` before disconnecting gracefully on `set_inhibited(false)` or
+//!   `Drop`;
+//! - **honest capability reporting**: `capabilities()` honestly reports
+//!   `supports_privacy_screen = false`,
+//!   `supports_lock_input = false`, `supports_ctrl_alt_del = false` and so on, ruling out fake
+//!   switches.
 //!
 //! @author kongweiguang
 
@@ -43,7 +52,8 @@ pub use audio::{
     parse_pactl_muted_output, parse_wpctl_inspect_id, parse_wpctl_muted_output,
 };
 
-/// 构造 Linux 宿主机真实平台能力声明（诚实上报当前支持项与缺失权限）。
+/// Builds the real platform capability declaration of the Linux host (honestly reporting what is
+/// currently supported and which permissions are missing).
 pub fn linux_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCapabilities {
     HostPlatformCapabilities {
         supports_privacy_screen: false,
@@ -63,7 +73,8 @@ pub fn linux_host_capabilities(missing_permissions: Vec<String>) -> HostPlatform
     }
 }
 
-/// 清理传入 D-Bus `Inhibit` 的可读原因字符串，空字符串时提供清晰默认值。
+/// Cleans the readable reason string passed to D-Bus `Inhibit`, providing a clear default for empty
+/// strings.
 pub fn sanitize_linux_inhibit_reason(reason: &str) -> String {
     let cleaned: String = reason
         .chars()
@@ -78,18 +89,21 @@ pub fn sanitize_linux_inhibit_reason(reason: &str) -> String {
     }
 }
 
-/// Session bus 桌面防息屏提供者枚举（按优先级探测回退）。
+/// Enum of Session bus desktop screen-off inhibition providers (probed and fallen back in priority
+/// order).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SessionInhibitProvider {
-    /// `org.freedesktop.ScreenSaver`（KDE / XFCE / 标准桌面环境）。
+    /// `org.freedesktop.ScreenSaver` (KDE / XFCE / standard desktop environments).
     FreeDesktopScreenSaver,
-    /// `org.gnome.SessionManager`（GNOME / Ubuntu Desktop）。
+    /// `org.gnome.SessionManager` (GNOME / Ubuntu Desktop).
     GnomeSessionManager,
-    /// `org.freedesktop.PowerManagement.Inhibit`（MATE / 传统电源管理服务）。
+    /// `org.freedesktop.PowerManagement.Inhibit` (MATE / traditional power management services).
     FreeDesktopPowerManagement,
 }
 
-/// 解耦双层防休眠当前激活状态快照，供监控与自动化测试独立核验两层互不拖累。
+/// Snapshot of the current activation state of the decoupled two-layer sleep inhibition, for
+/// monitoring and automated tests to verify independently that the two layers do not drag each
+/// other down.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DualLayerInhibitStatus {
     pub system_bus_active: bool,
@@ -98,29 +112,35 @@ pub struct DualLayerInhibitStatus {
 }
 
 impl DualLayerInhibitStatus {
-    /// 只要 System bus 或 Session bus 任一层生效，即判定当前处于防休眠保护状态。
+    /// As long as either the System bus or Session bus layer is in effect, sleep protection is
+    /// considered active.
     pub fn is_any_active(&self) -> bool {
         self.system_bus_active || self.session_bus_active
     }
 }
 
-/// Linux 解耦双层防休眠底层后端抽象：生产使用真实 `zbus` D-Bus 实现，测试注入确定性双层模拟桩。
+/// Low-level backend abstraction of Linux decoupled two-layer sleep inhibition: production uses the
+/// real `zbus` D-Bus implementation, and tests inject a deterministic two-layer stub.
 pub trait LinuxSleepInhibitBackend: Send + Sync {
-    /// 在 System bus 上通过 `org.freedesktop.login1.Manager.Inhibit("idle:sleep")` 申请锁文件描述符。
+    /// Requests a lock file descriptor on the System bus through
+    /// `org.freedesktop.login1.Manager.Inhibit("idle:sleep")`.
     fn acquire_system_inhibit(&self, reason: &str) -> Result<(), InfraError>;
 
-    /// 关闭已持有的 System bus `login1` 抑制锁文件描述符。
+    /// Closes the held System bus `login1` inhibit lock file descriptor.
     fn release_system_inhibit(&self) -> Result<(), InfraError>;
 
-    /// 在 Session bus 上按优先级申请 `ScreenSaver` / `gnome.SessionManager` / `PowerManagement` 抑制 cookie。
+    /// Requests the `ScreenSaver` / `gnome.SessionManager` / `PowerManagement` inhibit cookie on
+    /// the Session bus in priority order.
     fn acquire_session_inhibit(&self, reason: &str) -> Result<SessionInhibitProvider, InfraError>;
 
-    /// 释放已持有的 Session bus 抑制 cookie 并优雅关闭会话总线连接。
+    /// Releases the held Session bus inhibit cookie and closes the session bus connection
+    /// gracefully.
     fn release_session_inhibit(&self) -> Result<(), InfraError>;
 }
 
-/// Linux 解耦双层防休眠适配器（`SleepInhibitPort` 实现）：
-/// System bus 与 Session bus 各自独立申请与释放，任何一层不可用均不拖累另一层。
+/// Linux decoupled two-layer sleep inhibition adapter (`SleepInhibitPort` implementation):
+/// the System bus and Session bus each request and release independently, and either layer being
+/// unavailable does not drag down the other.
 pub struct LinuxSleepInhibitor {
     backend: Arc<dyn LinuxSleepInhibitBackend>,
     status: Mutex<DualLayerInhibitStatus>,
@@ -133,7 +153,8 @@ impl Default for LinuxSleepInhibitor {
 }
 
 impl LinuxSleepInhibitor {
-    /// 构造默认 Linux 双层防休眠适配器（Linux 使用真实 `zbus` 后端，非 Linux 返回不支持错误）。
+    /// Builds the default Linux two-layer sleep inhibition adapter (using the real `zbus` backend
+    /// on Linux, returning an unsupported error on non-Linux).
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]
         let backend: Arc<dyn LinuxSleepInhibitBackend> =
@@ -143,7 +164,8 @@ impl LinuxSleepInhibitor {
         Self::with_backend(backend)
     }
 
-    /// 注入自定义双层后端（供跨平台离线单元测试验证解耦降级与 Drop 清理行为）。
+    /// Injects a custom two-layer backend (for cross-platform offline unit tests verifying
+    /// decoupled degradation and Drop cleanup).
     pub fn with_backend(backend: Arc<dyn LinuxSleepInhibitBackend>) -> Self {
         Self {
             backend,
@@ -151,7 +173,8 @@ impl LinuxSleepInhibitor {
         }
     }
 
-    /// 返回当前 System bus 与 Session bus 两层防休眠的独立激活快照。
+    /// Returns independent activation snapshots of the System bus and Session bus sleep inhibition
+    /// layers.
     pub fn layer_status(&self) -> DualLayerInhibitStatus {
         self.status
             .lock()
@@ -161,12 +184,13 @@ impl LinuxSleepInhibitor {
 }
 
 impl SleepInhibitPort for LinuxSleepInhibitor {
-    /// 独立启用或释放 System bus 与 Session bus 两层防休眠；启用时任一层成功即成功，双层均失败才报错。
+    /// Enables or releases the System bus and Session bus layers independently; enabling succeeds
+    /// if either layer succeeds, and only fails when both fail.
     fn set_inhibited(&self, inhibited: bool, reason: &str) -> Result<(), AppError> {
         let mut status = self.status.lock().map_err(|_| {
             AppError::from(InfraError::SystemControl {
                 action: "linux_sleep_inhibit",
-                reason: "Linux 防休眠状态锁已中毒".to_owned(),
+                reason: "The Linux sleep-prevention state lock is poisoned".to_owned(),
             })
         })?;
 
@@ -177,7 +201,7 @@ impl SleepInhibitPort for LinuxSleepInhibitor {
             if !status.system_bus_active {
                 match self.backend.acquire_system_inhibit(&safe_reason) {
                     Ok(()) => status.system_bus_active = true,
-                    Err(err) => failures.push(format!("System bus(login1) 失败：{err}")),
+                    Err(err) => failures.push(format!("System bus (login1) failed: {err}")),
                 }
             }
 
@@ -187,7 +211,7 @@ impl SleepInhibitPort for LinuxSleepInhibitor {
                         status.session_bus_active = true;
                         status.session_provider = Some(provider);
                     }
-                    Err(err) => failures.push(format!("Session bus 失败：{err}")),
+                    Err(err) => failures.push(format!("Session bus failed: {err}")),
                 }
             }
 
@@ -206,18 +230,19 @@ impl SleepInhibitPort for LinuxSleepInhibitor {
             return Err(AppError::from(InfraError::SystemControl {
                 action: "linux_sleep_inhibit",
                 reason: format!(
-                    "Linux System/Session 双层防休眠均不可用：{}",
-                    failures.join("；")
+                    "Neither the Linux system nor session sleep prevention layer is available: {}",
+                    failures.join("; ")
                 ),
             }));
         }
 
-        // 释放阶段：两层严格独立释放，单层失败绝不阻断另一层释放。
+        // Release phase: the two layers are released strictly independently, and one layer failing
+        // never blocks releasing the other.
         let mut failures = Vec::new();
         if status.system_bus_active {
             match self.backend.release_system_inhibit() {
                 Ok(()) => status.system_bus_active = false,
-                Err(err) => failures.push(format!("释放 System bus(login1) 失败：{err}")),
+                Err(err) => failures.push(format!("Failed to release System bus (login1): {err}")),
             }
         }
         if status.session_bus_active {
@@ -226,7 +251,7 @@ impl SleepInhibitPort for LinuxSleepInhibitor {
                     status.session_bus_active = false;
                     status.session_provider = None;
                 }
-                Err(err) => failures.push(format!("释放 Session bus 失败：{err}")),
+                Err(err) => failures.push(format!("Failed to release Session bus: {err}")),
             }
         }
 
@@ -235,12 +260,12 @@ impl SleepInhibitPort for LinuxSleepInhibitor {
         } else {
             Err(AppError::from(InfraError::SystemControl {
                 action: "linux_sleep_inhibit",
-                reason: failures.join("；"),
+                reason: failures.join("; "),
             }))
         }
     }
 
-    /// 返回当前是否至少有一层防休眠处于激活状态。
+    /// Returns whether at least one sleep inhibition layer is currently active.
     fn is_inhibited(&self) -> bool {
         self.status
             .lock()
@@ -250,13 +275,15 @@ impl SleepInhibitPort for LinuxSleepInhibitor {
 }
 
 impl Drop for LinuxSleepInhibitor {
-    /// 销毁时自动释放全部活跃的 System/Session 防休眠锁，避免文件描述符或 D-Bus cookie 泄漏。
+    /// Releases every active System/Session sleep lock automatically on destruction, avoiding
+    /// leaked file descriptors or D-Bus cookies.
     fn drop(&mut self) {
         let _ = self.set_inhibited(false, "drop");
     }
 }
 
-/// 非 Linux 平台默认防休眠占位后端，显式返回不支持错误。
+/// Default sleep inhibition placeholder backend for non-Linux platforms, returning an unsupported
+/// error explicitly.
 #[cfg(not(target_os = "linux"))]
 struct UnsupportedLinuxSleepBackend;
 
@@ -265,7 +292,8 @@ impl LinuxSleepInhibitBackend for UnsupportedLinuxSleepBackend {
     fn acquire_system_inhibit(&self, _reason: &str) -> Result<(), InfraError> {
         Err(InfraError::Unsupported {
             feature: "linux_sleep_inhibit",
-            reason: "当前非 Linux 平台，不支持 login1 System bus 防休眠".to_owned(),
+            reason: "This is not Linux, so login1 System bus sleep prevention is not supported"
+                .to_owned(),
         })
     }
 
@@ -276,7 +304,9 @@ impl LinuxSleepInhibitBackend for UnsupportedLinuxSleepBackend {
     fn acquire_session_inhibit(&self, _reason: &str) -> Result<SessionInhibitProvider, InfraError> {
         Err(InfraError::Unsupported {
             feature: "linux_sleep_inhibit",
-            reason: "当前非 Linux 平台，不支持 D-Bus Session bus 防息屏".to_owned(),
+            reason:
+                "This is not Linux, so D-Bus Session bus screen-off prevention is not supported"
+                    .to_owned(),
         })
     }
 
@@ -285,7 +315,7 @@ impl LinuxSleepInhibitBackend for UnsupportedLinuxSleepBackend {
     }
 }
 
-/// Linux 宿主机电源与外放静音控制适配器（`login1` D-Bus + PipeWire/PulseAudio）。
+/// Linux host power and speaker mute control adapter (`login1` D-Bus + PipeWire/PulseAudio).
 #[derive(Default)]
 pub struct LinuxPowerControl {
     permission_checker: LinuxPermissionChecker,
@@ -293,25 +323,28 @@ pub struct LinuxPowerControl {
 }
 
 impl LinuxPowerControl {
-    /// 构造默认 Linux 电源与音频控制适配器。
+    /// Builds the default Linux power and audio control adapter.
     pub fn new() -> Self {
         Self::default()
     }
 }
 
 impl HostPowerControlPort for LinuxPowerControl {
-    /// 诚实上报 Linux 宿主机支持能力与实时缺失的 Portal/会话权限列表。
+    /// Honestly reports the Linux host's supported capabilities and the live list of missing
+    /// Portal/session permissions.
     fn capabilities(&self) -> HostPlatformCapabilities {
         let perms = self.permission_checker.check_permissions();
         linux_host_capabilities(perms.missing_permissions)
     }
 
-    /// 通过 `org.freedesktop.login1` 执行锁屏、注销、重启与关机；`SendCtrlAltDel` 诚实返回不支持。
+    /// Locks the screen, logs out, reboots and shuts down through `org.freedesktop.login1`;
+    /// `SendCtrlAltDel` honestly returns unsupported.
     fn execute_power_action(&self, action: RemotePowerAction) -> Result<(), AppError> {
         if matches!(action, RemotePowerAction::SendCtrlAltDel) {
             return Err(AppError::from(InfraError::Unsupported {
                 feature: "send_ctrl_alt_del",
-                reason: "Linux 不支持 Windows Ctrl+Alt+Del 安全注意序列".to_owned(),
+                reason: "Linux does not support the Windows Ctrl+Alt+Del secure attention sequence"
+                    .to_owned(),
             }));
         }
         #[cfg(target_os = "linux")]
@@ -329,43 +362,52 @@ impl HostPowerControlPort for LinuxPowerControl {
         {
             Err(AppError::from(InfraError::Unsupported {
                 feature: "linux_power_action",
-                reason: format!("当前非 Linux 平台，无法执行 Linux 电源动作 {action:?}"),
+                reason: format!(
+                    "This is not Linux, so the Linux power action {action:?} cannot run"
+                ),
             }))
         }
     }
 
-    /// Linux 桌面环境无统一安全的被控隐私黑屏接口，诚实拒绝。
+    /// Linux desktop environments have no unified safe controlled privacy black screen interface,
+    /// so it honestly refuses.
     fn set_privacy_screen(&self, _enabled: bool) -> Result<(), AppError> {
         Err(AppError::from(InfraError::Unsupported {
             feature: "privacy_screen",
-            reason: "Linux 暂不支持被控端隐私黑屏保护".to_owned(),
+            reason: "Linux does not support host privacy black-screen protection yet".to_owned(),
         }))
     }
 
-    /// Linux 无跨 X11/Wayland 通用的系统级物理输入锁定接口，诚实拒绝。
+    /// Linux has no system-level physical input lock interface common to X11/Wayland, so it
+    /// honestly refuses.
     fn set_input_locked(&self, _locked: bool) -> Result<(), AppError> {
         Err(AppError::from(InfraError::Unsupported {
             feature: "lock_remote_input",
-            reason: "Linux 暂不支持系统级物理键鼠输入锁定".to_owned(),
+            reason:
+                "Linux does not support system-level physical keyboard and mouse input locking yet"
+                    .to_owned(),
         }))
     }
 
-    /// 通过 PipeWire/PulseAudio/ALSA 切换默认输出静音。
+    /// Toggles default output mute through PipeWire/PulseAudio/ALSA.
     fn set_host_audio_muted(&self, muted: bool) -> Result<(), AppError> {
         self.audio_controller.set_muted(muted)
     }
 
-    /// 断开会话时按保存的后端与 sink 标识恢复精确原静音态。
+    /// On disconnect, restores the exact original mute state from the saved backend and sink
+    /// identifier.
     fn restore_host_audio_state(&self) -> Result<(), AppError> {
         self.audio_controller.restore()
     }
 
-    /// 显式放弃已保存的 Linux 音频基线，防止 Drop 反向恢复用户刻意保留的静音。
+    /// Explicitly gives up the saved Linux audio baseline, so Drop does not reverse a mute the user
+    /// deliberately kept.
     fn discard_saved_audio_state(&self) -> Result<(), AppError> {
         self.audio_controller.discard()
     }
 
-    /// 枚举 `/usr/share/applications` 与 `~/.local/share/applications` 中的 `.desktop` 常用桌面应用。
+    /// Enumerates common `.desktop` desktop apps in `/usr/share/applications` and
+    /// `~/.local/share/applications`.
     fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
         let mut roots = vec![PathBuf::from("/usr/share/applications")];
         if let Some(home) = dirs::home_dir() {
@@ -410,7 +452,7 @@ impl HostPowerControlPort for LinuxPowerControl {
         Ok(apps)
     }
 
-    /// 在 Linux 桌面会话中非阻塞拉起指定可执行文件。
+    /// Launches the given executable non-blockingly in the Linux desktop session.
     fn launch_remote_app(
         &self,
         name: &str,
@@ -427,7 +469,7 @@ impl HostPowerControlPort for LinuxPowerControl {
                 .map_err(|err| {
                     AppError::from(InfraError::SystemControl {
                         action: "launch_remote_app",
-                        reason: format!("Linux 启动应用 {name}（{trimmed}）失败：{err}"),
+                        reason: format!("Linux failed to launch app {name} ({trimmed}): {err}"),
                     })
                 })
         }
@@ -436,13 +478,14 @@ impl HostPowerControlPort for LinuxPowerControl {
             let _ = (name, trimmed, args);
             Err(AppError::from(InfraError::Unsupported {
                 feature: "quick_launch",
-                reason: "当前非 Linux 平台，无法执行 Linux 桌面应用启动".to_owned(),
+                reason: "This is not Linux, so Linux desktop apps cannot be launched".to_owned(),
             }))
         }
     }
 }
 
-/// 从 XDG `.desktop` 文件的 `[Desktop Entry]` 段提取可读名称与首个可执行命令路径，自动跳过隐藏项。
+/// Extracts the readable name and first executable command path from the `[Desktop Entry]` section
+/// of an XDG `.desktop` file, skipping hidden entries automatically.
 fn parse_linux_desktop_entry(content: &str) -> Option<(String, String)> {
     let mut in_main_section = false;
     let mut name: Option<String> = None;
@@ -509,14 +552,16 @@ mod linux_dbus {
     use super::{LinuxSleepInhibitBackend, SessionInhibitProvider};
     use crate::error::InfraError;
 
-    /// Session bus 长驻抑制线程句柄：保持 `zbus::Connection::session()` 存活，释放时发送 `UnInhibit`。
+    /// Handle of the long-lived Session bus inhibition thread: keeps `zbus::Connection::session()`
+    /// alive and sends `UnInhibit` on release.
     struct SessionInhibitWorker {
         stop_tx: Option<mpsc::Sender<()>>,
         join: Option<JoinHandle<Result<(), InfraError>>>,
     }
 
     impl SessionInhibitWorker {
-        /// 通知后台 Session bus 抑制线程调用 `UnInhibit` 并优雅退出。
+        /// Tells the background Session bus inhibition thread to call `UnInhibit` and exit
+        /// gracefully.
         fn stop(&mut self) -> Result<(), InfraError> {
             if let Some(tx) = self.stop_tx.take() {
                 let _ = tx.send(());
@@ -524,14 +569,15 @@ mod linux_dbus {
             if let Some(join) = self.join.take() {
                 return join.join().map_err(|_| InfraError::SystemControl {
                     action: "linux_sleep_inhibit",
-                    reason: "Session bus 防息屏工作线程异常 panic".to_owned(),
+                    reason: "The Session bus screen-off prevention worker thread panicked"
+                        .to_owned(),
                 })?;
             }
             Ok(())
         }
     }
 
-    /// 基于真实 `zbus` 的解耦双层 Linux 防休眠后端。
+    /// Decoupled two-layer Linux sleep inhibition backend based on real `zbus`.
     pub(super) struct ZbusDualLayerInhibitBackend {
         system_fd: Mutex<Option<OwnedFd>>,
         session_worker: Mutex<Option<SessionInhibitWorker>>,
@@ -547,7 +593,8 @@ mod linux_dbus {
     }
 
     impl LinuxSleepInhibitBackend for ZbusDualLayerInhibitBackend {
-        /// 通过 System bus `org.freedesktop.login1.Manager.Inhibit("idle:sleep", ...)` 获取并持有抑制 FD。
+        /// Gets and holds the inhibit FD through the System bus
+        /// `org.freedesktop.login1.Manager.Inhibit("idle:sleep", ...)`.
         fn acquire_system_inhibit(&self, reason: &str) -> Result<(), InfraError> {
             let reason_owned = reason.to_owned();
             let fd = run_dbus_blocking("linux_sleep_inhibit", async move {
@@ -555,7 +602,7 @@ mod linux_dbus {
                     .await
                     .map_err(|err| InfraError::SystemControl {
                         action: "linux_sleep_inhibit",
-                        reason: format!("连接 D-Bus System bus 失败：{err}"),
+                        reason: format!("Failed to connect to the D-Bus System bus: {err}"),
                     })?;
                 let reply = conn
                     .call_method(
@@ -568,7 +615,7 @@ mod linux_dbus {
                     .await
                     .map_err(|err| InfraError::SystemControl {
                         action: "linux_sleep_inhibit",
-                        reason: format!("调用 login1.Manager.Inhibit 失败：{err}"),
+                        reason: format!("Calling login1.Manager.Inhibit failed: {err}"),
                     })?;
                 let zfd: zbus::zvariant::OwnedFd =
                     reply
@@ -576,7 +623,9 @@ mod linux_dbus {
                         .deserialize()
                         .map_err(|err| InfraError::SystemControl {
                             action: "linux_sleep_inhibit",
-                            reason: format!("解析 login1.Manager.Inhibit 返回 FD 失败：{err}"),
+                            reason: format!(
+                                "Failed to parse the FD returned by login1.Manager.Inhibit: {err}"
+                            ),
                         })?;
                 Ok(OwnedFd::from(zfd))
             })?;
@@ -586,26 +635,28 @@ mod linux_dbus {
                 .lock()
                 .map_err(|_| InfraError::SystemControl {
                     action: "linux_sleep_inhibit",
-                    reason: "System bus FD 锁已中毒".to_owned(),
+                    reason: "The System bus FD lock is poisoned".to_owned(),
                 })?;
             *guard = Some(fd);
             Ok(())
         }
 
-        /// 释放持有的 `login1` 抑制 FD（Drop `OwnedFd` 即刻向内核关闭描述符并解除抑制）。
+        /// Releases the held `login1` inhibit FD (dropping the `OwnedFd` closes the descriptor with
+        /// the kernel immediately and lifts the inhibition).
         fn release_system_inhibit(&self) -> Result<(), InfraError> {
             let mut guard = self
                 .system_fd
                 .lock()
                 .map_err(|_| InfraError::SystemControl {
                     action: "linux_sleep_inhibit",
-                    reason: "System bus FD 锁已中毒".to_owned(),
+                    reason: "The System bus FD lock is poisoned".to_owned(),
                 })?;
             let _ = guard.take();
             Ok(())
         }
 
-        /// 启动独立轻量后台线程维持 `zbus::Connection::session()` 存活，并按优先级申请桌面防息屏 cookie。
+        /// Starts a separate lightweight background thread keeping `zbus::Connection::session()`
+        /// alive, requesting the desktop screen-off cookie in priority order.
         fn acquire_session_inhibit(
             &self,
             reason: &str,
@@ -623,7 +674,9 @@ mod linux_dbus {
                         .build()
                         .map_err(|err| InfraError::SystemControl {
                             action: "linux_sleep_inhibit",
-                            reason: format!("创建 D-Bus Session bus 运行时失败：{err}"),
+                            reason: format!(
+                                "Failed to create the D-Bus Session bus runtime: {err}"
+                            ),
                         })?;
 
                     let acquired = rt.block_on(acquire_session_cookie(&reason_owned));
@@ -638,18 +691,21 @@ mod linux_dbus {
                         }
                     };
 
-                    // 阻塞等待释放信号；期间 `conn` 保持打开状态，防止 D-Bus 自动吊销抑制 cookie。
+                    // Blocks waiting for the release signal; meanwhile `conn` stays open so D-Bus
+                    // does not revoke the inhibit cookie automatically.
                     let _ = stop_rx.recv();
                     rt.block_on(release_session_cookie(&conn, provider, cookie))
                 })
                 .map_err(|err| InfraError::SystemControl {
                     action: "linux_sleep_inhibit",
-                    reason: format!("启动 Session bus 防息屏线程失败：{err}"),
+                    reason: format!(
+                        "Failed to start the Session bus screen-off prevention thread: {err}"
+                    ),
                 })?;
 
             let provider = ready_rx.recv().map_err(|_| InfraError::SystemControl {
                 action: "linux_sleep_inhibit",
-                reason: "Session bus 防息屏线程在初始化前异常退出".to_owned(),
+                reason: "The Session bus screen-off prevention thread exited abnormally before initialization".to_owned(),
             })??;
 
             let mut guard = self
@@ -657,7 +713,7 @@ mod linux_dbus {
                 .lock()
                 .map_err(|_| InfraError::SystemControl {
                     action: "linux_sleep_inhibit",
-                    reason: "Session bus 工作线程锁已中毒".to_owned(),
+                    reason: "The Session bus worker thread lock is poisoned".to_owned(),
                 })?;
             *guard = Some(SessionInhibitWorker {
                 stop_tx: Some(stop_tx),
@@ -666,7 +722,7 @@ mod linux_dbus {
             Ok(provider)
         }
 
-        /// 通知后台线程执行 `UnInhibit` 并回收线程。
+        /// Tells the background thread to run `UnInhibit` and reaps the thread.
         fn release_session_inhibit(&self) -> Result<(), InfraError> {
             let mut worker = {
                 let mut guard =
@@ -674,7 +730,7 @@ mod linux_dbus {
                         .lock()
                         .map_err(|_| InfraError::SystemControl {
                             action: "linux_sleep_inhibit",
-                            reason: "Session bus 工作线程锁已中毒".to_owned(),
+                            reason: "The Session bus worker thread lock is poisoned".to_owned(),
                         })?;
                 guard.take()
             };
@@ -685,7 +741,8 @@ mod linux_dbus {
         }
     }
 
-    /// 依次尝试 `ScreenSaver`、`gnome.SessionManager`、`PowerManagement.Inhibit` 获取桌面抑制 cookie。
+    /// Tries `ScreenSaver`, `gnome.SessionManager` and `PowerManagement.Inhibit` in turn to get the
+    /// desktop inhibit cookie.
     async fn acquire_session_cookie(
         reason: &str,
     ) -> Result<(Connection, SessionInhibitProvider, u32), InfraError> {
@@ -693,7 +750,7 @@ mod linux_dbus {
             .await
             .map_err(|err| InfraError::SystemControl {
                 action: "linux_sleep_inhibit",
-                reason: format!("连接 D-Bus Session bus 失败：{err}"),
+                reason: format!("Failed to connect to the D-Bus Session bus: {err}"),
             })?;
 
         let mut errors = Vec::new();
@@ -717,7 +774,7 @@ mod linux_dbus {
             Err(err) => errors.push(format!("ScreenSaver: {err}")),
         }
 
-        // 2. org.gnome.SessionManager（flags = 4 suspend | 8 idle = 12）
+        // 2. org.gnome.SessionManager (flags = 4 suspend | 8 idle = 12)
         match conn
             .call_method(
                 Some("org.gnome.SessionManager"),
@@ -762,13 +819,14 @@ mod linux_dbus {
         Err(InfraError::SystemControl {
             action: "linux_sleep_inhibit",
             reason: format!(
-                "所有 Session bus 防息屏接口均不可用（{}）",
+                "None of the Session bus screen-off prevention interfaces are available ({})",
                 errors.join("; ")
             ),
         })
     }
 
-    /// 向对应的 Session bus 提供者调用配对的 `UnInhibit`/`Uninhibit` 释放抑制 cookie。
+    /// Calls the paired `UnInhibit`/`Uninhibit` on the matching Session bus provider to release the
+    /// inhibit cookie.
     async fn release_session_cookie(
         conn: &Connection,
         provider: SessionInhibitProvider,
@@ -799,24 +857,27 @@ mod linux_dbus {
             .map(|_| ())
             .map_err(|err| InfraError::SystemControl {
                 action: "linux_sleep_inhibit",
-                reason: format!("调用 {iface}.{method}({cookie}) 失败：{err}"),
+                reason: format!("Calling {iface}.{method}({cookie}) failed: {err}"),
             })
     }
 
-    /// 锁定当前用户桌面会话：优先 `org.freedesktop.login1.Session.Lock`，失败回落 `loginctl lock-session`。
+    /// Locks the current user's desktop session: prefers `org.freedesktop.login1.Session.Lock`,
+    /// falling back to `loginctl lock-session` on failure.
     pub(super) fn lock_session() -> Result<(), InfraError> {
         call_login1_current_session_method("lock_screen", "Lock")
             .or_else(|_| run_command_checked("lock_screen", "loginctl", &["lock-session"]))
     }
 
-    /// 注销当前用户桌面会话：优先 `org.freedesktop.login1.Session.Terminate`，失败回落 `loginctl terminate-session`。
+    /// Logs out the current user's desktop session: prefers
+    /// `org.freedesktop.login1.Session.Terminate`, falling back to `loginctl terminate-session` on
+    /// failure.
     pub(super) fn terminate_session() -> Result<(), InfraError> {
         call_login1_current_session_method("sign_out", "Terminate").or_else(|_| {
             let session_id = std::env::var("XDG_SESSION_ID").unwrap_or_default();
             if session_id.trim().is_empty() {
                 Err(InfraError::SystemControl {
                     action: "sign_out",
-                    reason: "无法定位当前 Linux 会话 ID（XDG_SESSION_ID 为空且 login1 解析失败）"
+                    reason: "Cannot locate the current Linux session ID (XDG_SESSION_ID is empty and login1 resolution failed)"
                         .to_owned(),
                 })
             } else {
@@ -829,14 +890,14 @@ mod linux_dbus {
         })
     }
 
-    /// 通过 `org.freedesktop.login1.Manager.Reboot(false)` 执行宿主机重启。
+    /// Reboots the host through `org.freedesktop.login1.Manager.Reboot(false)`.
     pub(super) fn reboot_system() -> Result<(), InfraError> {
         run_dbus_blocking("restart", async {
             let conn = Connection::system()
                 .await
                 .map_err(|err| InfraError::SystemControl {
                     action: "restart",
-                    reason: format!("连接 D-Bus System bus 失败：{err}"),
+                    reason: format!("Failed to connect to the D-Bus System bus: {err}"),
                 })?;
             conn.call_method(
                 Some("org.freedesktop.login1"),
@@ -849,19 +910,19 @@ mod linux_dbus {
             .map(|_| ())
             .map_err(|err| InfraError::SystemControl {
                 action: "restart",
-                reason: format!("调用 login1.Manager.Reboot 失败：{err}"),
+                reason: format!("Calling login1.Manager.Reboot failed: {err}"),
             })
         })
     }
 
-    /// 通过 `org.freedesktop.login1.Manager.PowerOff(false)` 执行宿主机关机。
+    /// Shuts down the host through `org.freedesktop.login1.Manager.PowerOff(false)`.
     pub(super) fn power_off_system() -> Result<(), InfraError> {
         run_dbus_blocking("shutdown", async {
             let conn = Connection::system()
                 .await
                 .map_err(|err| InfraError::SystemControl {
                     action: "shutdown",
-                    reason: format!("连接 D-Bus System bus 失败：{err}"),
+                    reason: format!("Failed to connect to the D-Bus System bus: {err}"),
                 })?;
             conn.call_method(
                 Some("org.freedesktop.login1"),
@@ -874,12 +935,13 @@ mod linux_dbus {
             .map(|_| ())
             .map_err(|err| InfraError::SystemControl {
                 action: "shutdown",
-                reason: format!("调用 login1.Manager.PowerOff 失败：{err}"),
+                reason: format!("Calling login1.Manager.PowerOff failed: {err}"),
             })
         })
     }
 
-    /// 在 `org.freedesktop.login1` 上定位当前会话对象路径并调用指定会话方法（`Lock` / `Terminate`）。
+    /// Locates the current session object path on `org.freedesktop.login1` and calls the given
+    /// session method (`Lock` / `Terminate`).
     fn call_login1_current_session_method(
         action: &'static str,
         method: &'static str,
@@ -895,7 +957,7 @@ mod linux_dbus {
                 .await
                 .map_err(|err| InfraError::SystemControl {
                     action,
-                    reason: format!("连接 D-Bus System bus 失败：{err}"),
+                    reason: format!("Failed to connect to the D-Bus System bus: {err}"),
                 })?;
 
             let session_path: OwnedObjectPath = if let Some(ref sid) = session_id {
@@ -910,14 +972,14 @@ mod linux_dbus {
                     .await
                     .map_err(|err| InfraError::SystemControl {
                         action,
-                        reason: format!("login1.GetSession({sid}) 失败：{err}"),
+                        reason: format!("login1.GetSession({sid}) failed: {err}"),
                     })?;
                 reply
                     .body()
                     .deserialize()
                     .map_err(|err| InfraError::SystemControl {
                         action,
-                        reason: format!("解析 login1 会话路径失败：{err}"),
+                        reason: format!("Failed to parse the login1 session path: {err}"),
                     })?
             } else {
                 let reply = conn
@@ -931,14 +993,14 @@ mod linux_dbus {
                     .await
                     .map_err(|err| InfraError::SystemControl {
                         action,
-                        reason: format!("login1.GetSessionByPID({pid}) 失败：{err}"),
+                        reason: format!("login1.GetSessionByPID({pid}) failed: {err}"),
                     })?;
                 reply
                     .body()
                     .deserialize()
                     .map_err(|err| InfraError::SystemControl {
                         action,
-                        reason: format!("解析 login1 会话路径失败：{err}"),
+                        reason: format!("Failed to parse the login1 session path: {err}"),
                     })?
             };
 
@@ -953,12 +1015,13 @@ mod linux_dbus {
             .map(|_| ())
             .map_err(|err| InfraError::SystemControl {
                 action,
-                reason: format!("调用 login1.Session.{method} 失败：{err}"),
+                reason: format!("Calling login1.Session.{method} failed: {err}"),
             })
         })
     }
 
-    /// 在独立单线程 Tokio 运行时上执行短周期 D-Bus 异步调用，避免在外部已有 Tokio 运行时线程内直接 `block_on` 引发 panic。
+    /// Runs short D-Bus async calls on a separate single-thread Tokio runtime, avoiding a panic
+    /// from calling `block_on` directly inside an existing outer Tokio runtime thread.
     fn run_dbus_blocking<F, T>(action: &'static str, future: F) -> Result<T, InfraError>
     where
         F: Future<Output = Result<T, InfraError>> + Send + 'static,
@@ -972,22 +1035,24 @@ mod linux_dbus {
                     .build()
                     .map_err(|err| InfraError::SystemControl {
                         action,
-                        reason: format!("创建临时 Tokio D-Bus 运行时失败：{err}"),
+                        reason: format!(
+                            "Failed to create the temporary Tokio D-Bus runtime: {err}"
+                        ),
                     })?;
                 rt.block_on(future)
             })
             .map_err(|err| InfraError::SystemControl {
                 action,
-                reason: format!("启动 D-Bus 执行线程失败：{err}"),
+                reason: format!("Failed to start the D-Bus worker thread: {err}"),
             })?;
 
         join.join().map_err(|_| InfraError::SystemControl {
             action,
-            reason: "D-Bus 执行线程异常 panic".to_owned(),
+            reason: "The D-Bus worker thread panicked".to_owned(),
         })?
     }
 
-    /// 执行外部系统命令并检查退出码。
+    /// Runs an external system command and checks the exit code.
     pub(super) fn run_command_checked(
         action: &'static str,
         program: &str,
@@ -999,7 +1064,7 @@ mod linux_dbus {
                 .output()
                 .map_err(|err| InfraError::SystemControl {
                     action,
-                    reason: format!("执行 {program} 失败：{err}"),
+                    reason: format!("Running {program} failed: {err}"),
                 })?;
         if output.status.success() {
             Ok(())
@@ -1008,7 +1073,7 @@ mod linux_dbus {
             Err(InfraError::SystemControl {
                 action,
                 reason: format!(
-                    "执行 {program} 返回非零退出码（{}）：{}",
+                    "{program} returned a non-zero exit code ({}): {}",
                     output.status,
                     stderr.trim()
                 ),

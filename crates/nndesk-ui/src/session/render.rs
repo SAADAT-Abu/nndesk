@@ -37,9 +37,11 @@ pub const fn resolve_escape_disconnect_reason(
         SessionPhase::ResolvingPeer
         | SessionPhase::ConnectingTransport
         | SessionPhase::Authenticating
-        | SessionPhase::NegotiatingStream => Some("用户按 Esc 取消连接"),
-        SessionPhase::Failed => Some("用户按 Esc 关闭失败会话"),
-        SessionPhase::Closed if has_last_error => Some("用户按 Esc 关闭失败会话"),
+        | SessionPhase::NegotiatingStream => Some("User pressed Esc to cancel the connection"),
+        SessionPhase::Failed => Some("User pressed Esc to close the failed session"),
+        SessionPhase::Closed if has_last_error => {
+            Some("User pressed Esc to close the failed session")
+        }
         _ => None,
     }
 }

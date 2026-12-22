@@ -96,7 +96,8 @@ pub fn sanitize_virtual_file_name(raw: &str) -> Result<String, VirtualFileError>
     if raw.contains('\0') || raw.contains('/') || raw.contains('\\') {
         return Err(VirtualFileError::InvalidFileName {
             raw: raw.to_string(),
-            reason: "文件名不得包含 NUL 或路径分隔符（防路径穿越）".to_string(),
+            reason: "File names cannot contain NUL or path separators (path traversal protection)"
+                .to_string(),
         });
     }
     sanitize_single_segment(raw, raw, MAX_VIRTUAL_FILE_NAME_UTF16_UNITS)
@@ -118,7 +119,7 @@ pub fn sanitize_virtual_relative_descriptor_path(
     {
         return Err(VirtualFileError::InvalidFileName {
             raw: raw.to_string(),
-            reason: "目录树相对路径不得为空、包含 NUL 或以分隔符开头/结尾".to_string(),
+            reason: "Directory tree relative paths cannot be empty, contain NUL, or start/end with a separator".to_string(),
         });
     }
 
@@ -129,7 +130,8 @@ pub fn sanitize_virtual_relative_descriptor_path(
     {
         return Err(VirtualFileError::InvalidFileName {
             raw: raw.to_string(),
-            reason: "目录树相对路径严禁携带盘符前缀".to_string(),
+            reason: "Directory tree relative paths must not carry a drive letter prefix"
+                .to_string(),
         });
     }
 
@@ -138,7 +140,7 @@ pub fn sanitize_virtual_relative_descriptor_path(
         if seg.is_empty() || seg.trim() == "." || seg.trim() == ".." {
             return Err(VirtualFileError::InvalidFileName {
                 raw: raw.to_string(),
-                reason: "目录树相对路径不得包含空段或相对回溯段（. / ..）".to_string(),
+                reason: "Directory tree relative paths cannot contain empty segments or relative traversal segments (. / ..)".to_string(),
             });
         }
         clean_segments.push(sanitize_single_segment(
@@ -153,7 +155,7 @@ pub fn sanitize_virtual_relative_descriptor_path(
     if joined.encode_utf16().count() > MAX_VIRTUAL_FILE_NAME_UTF16_UNITS {
         return Err(VirtualFileError::InvalidFileName {
             raw: raw.to_string(),
-            reason: "目录树相对路径总长度超出 Win32 FILEDESCRIPTORW 259 UTF-16 码元上限"
+            reason: "The total directory tree relative path length exceeds the Win32 FILEDESCRIPTORW limit of 259 UTF-16 code units"
                 .to_string(),
         });
     }
@@ -167,7 +169,7 @@ pub fn validate_virtual_file_descriptors(
     if descriptors.is_empty() {
         return Err(VirtualFileError::InvalidFileName {
             raw: String::new(),
-            reason: "虚拟文件列表不能为空".to_string(),
+            reason: "The virtual file list cannot be empty".to_string(),
         });
     }
 
@@ -199,7 +201,8 @@ fn sanitize_single_segment(
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return Err(VirtualFileError::InvalidFileName {
             raw: full_raw.to_string(),
-            reason: "文件名不得为空或相对目录引用（. / ..）".to_string(),
+            reason: "File names cannot be empty or relative directory references (. / ..)"
+                .to_string(),
         });
     }
 
@@ -217,7 +220,7 @@ fn sanitize_single_segment(
     if stripped.is_empty() || stripped == "." || stripped == ".." {
         return Err(VirtualFileError::InvalidFileName {
             raw: full_raw.to_string(),
-            reason: "净化后文件名为空或仅剩句点".to_string(),
+            reason: "The sanitized file name is empty or only dots".to_string(),
         });
     }
 
@@ -232,7 +235,7 @@ fn sanitize_single_segment(
     if candidate.is_empty() || candidate == "." || candidate == ".." {
         return Err(VirtualFileError::InvalidFileName {
             raw: full_raw.to_string(),
-            reason: "截断后文件名为空或非法".to_string(),
+            reason: "The truncated file name is empty or invalid".to_string(),
         });
     }
     Ok(candidate)

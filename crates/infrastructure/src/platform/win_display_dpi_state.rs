@@ -146,13 +146,18 @@ impl PhysicalDpiRecoveryStore {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Ok(PersistedPhysicalDpiState::new());
             }
-            Err(err) => return Err(InfraError::storage_io("读取物理屏 DPI 恢复状态元数据", err)),
+            Err(err) => {
+                return Err(InfraError::storage_io(
+                    "Reading the physical display DPI restore state metadata",
+                    err,
+                ));
+            }
         };
         if metadata.len() > MAX_PHYSICAL_DPI_STATE_BYTES {
             return Err(InfraError::CorruptConfiguration {
                 path: self.state_path.display().to_string(),
                 reason: format!(
-                    "物理屏 DPI 恢复状态文件过大（{} 字节，上限 {} 字节）",
+                    "The physical display DPI restore state file is too large ({} bytes, limit {} bytes)",
                     metadata.len(),
                     MAX_PHYSICAL_DPI_STATE_BYTES
                 ),
@@ -163,18 +168,25 @@ impl PhysicalDpiRecoveryStore {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Ok(PersistedPhysicalDpiState::new());
             }
-            Err(err) => return Err(InfraError::storage_io("读取物理屏 DPI 恢复状态文件", err)),
+            Err(err) => {
+                return Err(InfraError::storage_io(
+                    "Reading the physical display DPI restore state file",
+                    err,
+                ));
+            }
         };
         let parsed: PersistedPhysicalDpiState =
             serde_json::from_str(&raw).map_err(|err| InfraError::CorruptConfiguration {
                 path: self.state_path.display().to_string(),
-                reason: format!("解析物理屏 DPI 恢复状态文件失败：{err}"),
+                reason: format!(
+                    "Failed to parse the physical display DPI restore state file: {err}"
+                ),
             })?;
         if parsed.schema_version != PHYSICAL_DPI_STATE_SCHEMA_VERSION {
             return Err(InfraError::CorruptConfiguration {
                 path: self.state_path.display().to_string(),
                 reason: format!(
-                    "不支持的物理屏 DPI 恢复状态版本 {}（当前支持版本 {}）",
+                    "Unsupported physical display DPI restore state version {} (supported version {})",
                     parsed.schema_version, PHYSICAL_DPI_STATE_SCHEMA_VERSION
                 ),
             });
@@ -192,7 +204,9 @@ impl PhysicalDpiRecoveryStore {
         let bytes =
             serde_json::to_vec_pretty(&normalized).map_err(|err| InfraError::SystemControl {
                 action: "save_physical_dpi_state",
-                reason: format!("序列化物理屏 DPI 恢复状态失败：{err}"),
+                reason: format!(
+                    "Failed to serialize the physical display DPI restore state: {err}"
+                ),
             })?;
         atomic_write_file(&self.state_path, &bytes)
     }
@@ -203,7 +217,10 @@ impl PhysicalDpiRecoveryStore {
         match fs::remove_file(&self.state_path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(InfraError::storage_io("清理物理屏 DPI 恢复状态文件", err)),
+            Err(err) => Err(InfraError::storage_io(
+                "Cleaning up the physical display DPI restore state file",
+                err,
+            )),
         }
     }
 
@@ -368,7 +385,7 @@ impl PhysicalDpiRecoveryStore {
                 }
                 Err(err) => {
                     report.failures.push(format!(
-                        "恢复物理屏 {} 原始 DPI({}%) 失败：{err}",
+                        "Restoring the original DPI ({}%) of physical display {} failed: {err}",
                         entry.device_name, entry.original_scale_percent
                     ));
                 }
@@ -389,13 +406,13 @@ fn validate_device_and_scale(
     if device_name.trim().is_empty() {
         return Err(InfraError::invalid_input(
             "device_name",
-            "显示设备名不能为空",
+            "The display device name cannot be empty",
         ));
     }
     if !WINDOWS_DPI_SCALE_TABLE.contains(&scale_percent) {
         return Err(InfraError::invalid_input(
             field,
-            format!("不支持的系统 DPI 缩放比例 {scale_percent}%"),
+            format!("Unsupported system DPI scaling {scale_percent}%"),
         ));
     }
     Ok(())

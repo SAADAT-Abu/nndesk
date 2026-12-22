@@ -388,21 +388,27 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
 
     let win = settings_shortcut_labels_for_os(DeviceOs::Windows);
     assert_eq!(win.len(), 10);
-    assert!(win.contains(&("打开 / 关闭控制中心", "Ctrl + Alt + M")));
+    assert!(win.contains(&("Open / close control center", "Ctrl + Alt + M")));
     assert!(
         win.iter()
             .any(|(l, k)| l.contains("Ctrl+Alt+Del") && *k == "Ctrl + Alt + End")
     );
-    assert!(win.iter().any(|(l, _)| *l == "隐藏全屏顶部提示条"));
+    assert!(
+        win.iter()
+            .any(|(l, _)| *l == "Hide the full-screen top bar")
+    );
     assert!(win.iter().all(|(l, _)| !l.contains("悬浮球")));
 
     let mac = settings_shortcut_labels_for_os(DeviceOs::MacOs);
-    assert!(mac.contains(&("打开 / 关闭控制中心", "⌃⌥M")));
+    assert!(mac.contains(&("Open / close control center", "⌃⌥M")));
     assert!(
         mac.iter()
             .any(|(l, k)| l.contains("Ctrl+Alt+Del") && *k == "⌃⌥⌫")
     );
-    assert!(mac.iter().any(|(l, _)| *l == "隐藏全屏顶部提示条"));
+    assert!(
+        mac.iter()
+            .any(|(l, _)| *l == "Hide the full-screen top bar")
+    );
 
     let linux = settings_shortcut_labels_for_os(DeviceOs::Linux);
     for (rows, label) in [
@@ -410,9 +416,9 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
         (linux, "Ctrl + Alt + F / F11"),
         (mac, "⌃⌥F / F11"),
     ] {
-        assert!(rows.contains(&("切换独占全屏", label)));
+        assert!(rows.contains(&("Toggle exclusive full screen", label)));
     }
-    assert!(linux.contains(&("打开 / 关闭控制中心", "Ctrl + Alt + M")));
+    assert!(linux.contains(&("Open / close control center", "Ctrl + Alt + M")));
     assert!(
         linux
             .iter()

@@ -349,7 +349,7 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         bridge
             .launch_standalone_app(device.id, missing_id)
             .unwrap_err()
-            .contains("稳定标识")
+            .contains("stable identifier")
     );
     assert!(cmd_rx.is_empty());
     bridge

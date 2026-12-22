@@ -63,7 +63,7 @@ pub(super) fn open_or_focus_file_transfer_window(
         reduce_motion: settings.reduce_motion,
     };
     let bridge = desktop_runtime.ui_bridge();
-    let title = format!("文件传输 · {device_name}");
+    let title = format!("File transfer · {device_name}");
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -142,7 +142,7 @@ pub(super) fn open_or_focus_file_transfer_window(
         }
         Err(err) => {
             desktop_runtime.mark_transfer_window_closed(device_id);
-            warn!(%device_id, "打开独立双栏文件传输窗口失败：{err}");
+            warn!(%device_id, "Failed to open the separate dual-pane file transfer window: {err}");
         }
     }
 }
@@ -208,8 +208,11 @@ pub(super) fn open_remote_session_window(
     }
     let session_title_name = session.device_name();
     let title = match secondary_display_id {
-        Some(did) => format!("{session_title_name} · 显示屏 {} · nnDesk 副屏", did + 1),
-        None => format!("{session_title_name} · nnDesk 远程桌面"),
+        Some(did) => format!(
+            "{session_title_name} · Display {} · nnDesk secondary display",
+            did + 1
+        ),
+        None => format!("{session_title_name} · nnDesk remote desktop"),
     };
     let bridge = DesktopSessionBridge::with_desktop_hooks_and_ui_for_display(
         Arc::clone(&session),
@@ -481,7 +484,7 @@ pub(super) fn open_remote_session_window(
             }
         },
         Err(err) => {
-            warn!("打开远程桌面会话窗口失败：{err}");
+            warn!("Failed to open the remote desktop session window: {err}");
             if let Some(did) = secondary_display_id {
                 let rt_handle = session_for_err.runtime.clone();
                 rt_handle.spawn(async move {

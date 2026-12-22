@@ -1,7 +1,10 @@
-//! macOS `IOSurface` 零拷贝被控端媒体管线运行器（与 `win_vram_host.rs` 对称）：
-//! 串联 `MacSckScreenCapturer::capture_zero_copy`（含 Metal 面积平均缩小与 144Hz 相位抽帧）→
-//! 单槽最新帧投递邮箱（新帧覆写立即 `CFRelease` 旧帧，严防耗尽 ScreenCaptureKit `IOSurface` 缓冲池）→
-//! 独立硬件编码线程 `MacVtZeroCopyEncoder`（实现可取消 **JIT 2ms 第二帧延迟投递**，将排队陈旧度压至 ~0ms）。
+//! macOS `IOSurface` zero-copy host media pipeline runner (symmetric with `win_vram_host.rs`):
+//! chains `MacSckScreenCapturer::capture_zero_copy` (with Metal area-average downscaling and 144Hz
+//! phase decimation) ->
+//! a single-slot latest-frame delivery mailbox (a new frame overwrites and immediately `CFRelease`s
+//! the old one, strictly preventing exhaustion of the ScreenCaptureKit `IOSurface` buffer pool) ->
+//! the dedicated hardware encode thread `MacVtZeroCopyEncoder` (implementing a cancellable **JIT
+//! 2ms second-frame delayed submit**, pressing queue staleness down to ~0ms).
 //!
 //! @author kongweiguang
 
@@ -57,7 +60,8 @@ use crate::{
 };
 
 impl HostMediaRunner {
-    /// 启动 macOS ScreenCaptureKit `IOSurface` → VideoToolbox 零拷贝采集与 JIT 2ms 异步硬编管线运行器。
+    /// Starts the macOS ScreenCaptureKit `IOSurface` -> VideoToolbox zero-copy capture and JIT 2ms
+    /// async hardware encode pipeline runner.
     pub fn spawn_mac_zero_copy(
         codec: VideoCodecKind,
         encoder_config: EncoderConfig,
@@ -75,8 +79,10 @@ impl HostMediaRunner {
         )
     }
 
-    /// 启动带可选跨层发送背压探针的 macOS `IOSurface` 零拷贝采集与 JIT 2ms 异步硬编管线运行器。
-    /// 实际采集显示器 ID 与 runner 共享，只有 SCK 切屏成功才发布新 ID，失败时保留原屏。
+    /// Starts the macOS `IOSurface` zero-copy capture and JIT 2ms async hardware encode pipeline
+    /// runner with an optional cross-layer send backpressure probe.
+    /// The actual capture display ID is shared with the runner; only a successful SCK display
+    /// switch publishes a new ID, keeping the original display on failure.
     pub fn spawn_mac_zero_copy_with_backpressure(
         codec: VideoCodecKind,
         mut encoder_config: EncoderConfig,
@@ -213,7 +219,7 @@ impl HostMediaRunner {
                     }
                     Err(err) => {
                         let _ = ready_tx.send(Err(AppError::Media(format!(
-                            "启动 macOS JIT 硬件编码线程失败：{err}"
+                            "Failed to start the macOS JIT hardware encoding thread: {err}"
                         ))));
                         return;
                     }
@@ -251,7 +257,11 @@ impl HostMediaRunner {
                 mailbox.close_and_drain();
                 let _ = enc_thread.join();
             })
-            .map_err(|err| AppError::Media(format!("启动 macOS 零拷贝采集线程失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to start the macOS zero-copy capture thread: {err}"
+                ))
+            })?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(HostMediaRunner::from_parts(
@@ -281,7 +291,7 @@ impl HostMediaRunner {
             Err(_) => {
                 let _ = join_handle.join();
                 Err(AppError::Media(
-                    "macOS 零拷贝采集线程在初始化完成前意外退出".to_owned(),
+                    "The macOS zero-copy capture thread exited unexpectedly before initialization finished".to_owned(),
                 ))
             }
         }
@@ -313,7 +323,8 @@ struct MacCaptureLoopCtx {
 
 struct MacCaptureLoopState {
     active_cfg: EncoderConfig,
-    /// 局部采集意图；共享实际 ID 只由真实零拷贝帧确认，避免 SCK 静默回退时误报目标屏。
+    /// Local capture intent; the shared actual ID is only confirmed by real zero-copy frames,
+    /// avoiding misreporting the target display when SCK silently falls back.
     active_display_id: u16,
     pending_display_switch: Option<PendingDisplaySwitch>,
     raw_requested_dims: (u32, u32),
@@ -329,8 +340,10 @@ struct MacCaptureLoopState {
     init_scratch: Vec<u8>,
 }
 
-/// 在具体 SCK 适配器上应用模式，并把原生恢复确认转换为强制 runner epoch。
-/// 泛型 `ScreenCapturer` 无法表达“同形态但已恢复”，因此这里不能复用通用提交辅助函数。
+/// Applies the mode on the concrete SCK adapter, converting the native recovery confirmation into a
+/// forced runner epoch.
+/// The generic `ScreenCapturer` cannot express "same mode but recovered", so the generic commit
+/// helper cannot be reused here.
 fn apply_mac_cursor_capture_mode(
     capturer: &mut MacSckScreenCapturer,
     tracker: &mut CursorStateTracker,
@@ -358,7 +371,8 @@ fn apply_mac_cursor_capture_mode(
 }
 
 impl MacCaptureLoopState {
-    /// 进入新 epoch 时释放旧 IOSurface 缓存和待编槽，并重置编码会话与静帧节拍。
+    /// On entering a new epoch the old IOSurface cache and pending encode slot are released, and
+    /// the encode session and still frame pacing reset.
     fn begin_cursor_epoch(&mut self, ctx: &MacCaptureLoopCtx, cursor_capture_epoch: u64) {
         self.cursor_capture_epoch = cursor_capture_epoch;
         self.awaiting_cursor_epoch_frame = true;
@@ -369,7 +383,7 @@ impl MacCaptureLoopState {
         ctx.mailbox.clear_pending_and_reset();
     }
 
-    /// 复位切屏涉及的旧尺寸、IOSurface 缓存、光标与 IDR 状态。
+    /// Resets the old size, IOSurface cache, cursor and IDR state involved in a display switch.
     fn reset_display_switch_state(&mut self, ctx: &MacCaptureLoopCtx) {
         self.captured_dimensions = None;
         ctx.counters.clear_captured_dimensions();
@@ -382,7 +396,8 @@ impl MacCaptureLoopState {
         ctx.mailbox.clear_pending_and_reset();
     }
 
-    /// 确认 SCK 切屏并复位旧显示器状态，共享实际 ID 仍只由后续真实零拷贝帧发布。
+    /// Confirms the SCK display switch and resets the old display state; the shared actual ID is
+    /// still published only by later real zero-copy frames.
     fn confirm_display_switch(
         &mut self,
         ctx: &mut MacCaptureLoopCtx,
@@ -391,7 +406,7 @@ impl MacCaptureLoopState {
         ctx.capturer.select_display(display_id)?;
         if !capturer_display_confirmed(&ctx.capturer, display_id)? {
             return Err(AppError::InvalidState(format!(
-                "macOS 采集器未确认显示器 #{display_id}，保留原实际 ID"
+                "The macOS capturer did not confirm display #{display_id}; keeping the original actual ID"
             )));
         }
         self.active_display_id = display_id;
@@ -399,7 +414,8 @@ impl MacCaptureLoopState {
         Ok(self.active_display_id)
     }
 
-    /// 受确认切屏不依赖可能滞后的拓扑枚举；只选择并复位，实际 ID 留待首个真实零拷贝帧确认。
+    /// A confirmed display switch does not rely on possibly lagging topology enumeration; it only
+    /// selects and resets, leaving the actual ID to be confirmed by the first real zero-copy frame.
     fn prepare_confirmed_display_switch(
         &mut self,
         ctx: &mut MacCaptureLoopCtx,
@@ -410,7 +426,8 @@ impl MacCaptureLoopState {
         Ok(display_id)
     }
 
-    /// 超时或回复失败时恢复上次确认显示器，并清除所有可能属于晚到显示器的待编状态。
+    /// On timeout or reply failure the last confirmed display is restored, clearing all pending
+    /// encode state that may belong to a late display.
     fn rollback_display_switch(
         &mut self,
         ctx: &mut MacCaptureLoopCtx,
@@ -433,13 +450,14 @@ impl MacCaptureLoopState {
             let _ = pending.reply.try_send((
                 pending.command_id,
                 Err(AppError::Timeout(format!(
-                    "确认切屏超时，已恢复显示器 #{previous_display_id}"
+                    "Confirming the display switch timed out; restored display #{previous_display_id}"
                 ))),
             ));
         }
     }
 
-    /// 每轮迭代检查取消与期限，过期时恢复旧显示器并跳过本轮采集。
+    /// Each iteration checks cancellation and the deadline, restoring the old display and skipping
+    /// this round's capture when expired.
     fn rollback_expired_display_switch(&mut self, ctx: &mut MacCaptureLoopCtx) -> bool {
         let Some(pending) = self.pending_display_switch.take() else {
             return false;
@@ -452,7 +470,8 @@ impl MacCaptureLoopState {
         true
     }
 
-    /// 真实帧提交前再次检查终态；只有回复成功才允许该帧进入编码邮箱。
+    /// Checks the terminal state again before committing a real frame; only after a successful
+    /// reply may the frame enter the encode mailbox.
     fn complete_confirmed_display_switch(
         &mut self,
         ctx: &mut MacCaptureLoopCtx,
@@ -480,8 +499,11 @@ impl MacCaptureLoopState {
         true
     }
 
-    /// 处理静态画面周期：按 `StillPacingTracker` 决策触发首帧初始快照 IDR、立即缓存 IDR、30fps 细化或 1~2fps 保活。
-    /// 初始快照必须读取已确认的当前显示器，不能在成功切屏后回退到 `config.initial_display_id`。
+    /// Handles the still picture cycle: per the `StillPacingTracker` decision it triggers the
+    /// first-frame initial snapshot IDR, an immediate cached IDR, 30fps refinement or 1~2fps
+    /// keepalive.
+    /// The initial snapshot must read the confirmed current display, and must not fall back to
+    /// `config.initial_display_id` after a successful display switch.
     fn handle_unchanged_tick(&mut self, ctx: &MacCaptureLoopCtx) {
         if self.awaiting_cursor_epoch_frame {
             return;
@@ -583,8 +605,10 @@ impl MacCaptureLoopState {
     }
 }
 
-/// 采集与静帧保活循环：预算暂停时仍处理命令并清空待编单槽，恢复后强制 IDR。
-/// 暂停保留真实桌面静帧；切屏候选只改局部意图，真实零拷贝帧才发布实际显示器 ID。
+/// Capture and still frame keepalive loop: while paused by budget it still handles commands and
+/// clears the pending encode slot, forcing an IDR after resume.
+/// A pause keeps the real desktop still frame; display switch candidates only change the local
+/// intent, and only real zero-copy frames publish the actual display ID.
 fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
     let mut st = MacCaptureLoopState {
         active_cfg: ctx.initial_encoder_cfg.clone(),
@@ -751,7 +775,8 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
             continue;
         }
         if ctx.capturer.take_cursor_recovery_confirmation() {
-            // 恢复/替换确认先于本帧标记处理：同形态也必须清缓存并等待全新 epoch 的编码帧。
+            // Recovery/replacement confirmations are handled before this frame's marking: even the
+            // same mode must clear caches and wait for encoded frames of a brand-new epoch.
             let next_frame_seq = ctx.counters.next_frame_seq.load(Ordering::Acquire).max(1);
             let epoch = ctx
                 .cursor_mode
@@ -795,7 +820,8 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                 if !st.complete_confirmed_display_switch(&mut ctx, frame.display_id) {
                     continue;
                 }
-                // 采集线程先完成 epoch 命令再捕获，当前 IOSurface 因而属于最新代次。
+                // The capture thread finishes epoch commands before capturing, so the current
+                // IOSurface belongs to the latest generation.
                 st.awaiting_cursor_epoch_frame = false;
                 let frame_epoch = st.cursor_capture_epoch;
                 let display_changed = st.active_display_id != frame.display_id;
@@ -838,7 +864,9 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                     ctx.mailbox.request_idr();
                     st.pending_idr_reencode = false;
                 }
-                // 静帧缓存覆写时旧 `StillZeroCopyCache` 自动析构 `CFRelease`，全管线仅保留最新 1 帧缓存副本。
+                // When the still frame cache is overwritten the old `StillZeroCopyCache` is dropped
+                // automatically with `CFRelease`, so the whole pipeline keeps only 1 latest cached
+                // frame copy.
                 st.still_cache = Some(StillZeroCopyCache {
                     pixel_buffer: frame.pixel_buffer.clone(),
                     display_id: frame.display_id,
@@ -861,7 +889,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
             Err(err) => {
                 error!(error = %err, "macOS 零拷贝采集发生不可恢复错误，终止媒体线程");
                 let _ = ctx.fatal_exit.send(Some(
-                    "被控端屏幕采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查屏幕录制权限或系统显示状态"
+                    "The host screen capture hit an unrecoverable error and cannot keep sharing the screen. Please reconnect; if the problem persists, check the screen recording permission or system display state"
                         .to_owned(),
                 ));
                 break;

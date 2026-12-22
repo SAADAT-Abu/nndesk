@@ -46,7 +46,7 @@ where
 {
     if is_real_gui_thread() {
         return Err(E::from(
-            "内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".to_owned(),
+            "Internal safety block: synchronously waiting on network or disk I/O on the GPUI main render thread is forbidden".to_owned(),
         ));
     }
     let (tx, rx) = mpsc::sync_channel(1);
@@ -55,9 +55,11 @@ where
     });
     match rx.recv_timeout(timeout) {
         Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(E::from("等待后台异步操作响应超时".to_owned())),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(E::from(
+            "Timed out waiting for the background async operation response".to_owned(),
+        )),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err(E::from("后台异步运行时已关闭".to_owned()))
+            Err(E::from("The background async runtime is closed".to_owned()))
         }
     }
 }
@@ -83,7 +85,12 @@ fn wait_and_retry_service_ipc(
             svc_attempt.retry_connect_await().await.map(|_| ())
         }) {
             Ok(()) => return Ok(svc.is_online()),
-            Err(err) if err.starts_with("内部安全拦截：") => return Err(err),
+            Err(err)
+                if err.starts_with("内部安全拦截：")
+                    || err.starts_with("Internal safety block: ") =>
+            {
+                return Err(err);
+            }
             Err(_) => {
                 if svc.is_online() {
                     return Ok(true);
@@ -189,8 +196,9 @@ pub fn probe_host_service_snapshot_with_ipc(
     if !cfg!(windows) {
         return Ok(HostServiceStatusSnapshot::default());
     }
-    let state = query_windows_service_status(NNDESK_SERVICE_NAME)
-        .map_err(|err| format!("查询 Windows 后台系统服务状态失败：{err}"))?;
+    let state = query_windows_service_status(NNDESK_SERVICE_NAME).map_err(|err| {
+        format!("Failed to query the Windows background system service status: {err}")
+    })?;
     Ok(map_host_service_state_to_snapshot_with_ipc(
         state,
         delegated_active,
@@ -248,7 +256,9 @@ impl DesktopUiBridge {
             .send(WindowCommand::OpenConsolePortForwardDrawer {
                 device_id: Some(device_id),
             })
-            .map_err(|err| format!("发送打开端口映射抽屉指令失败：{err}"))
+            .map_err(|err| {
+                format!("Failed to send the command to open the port forwarding drawer: {err}")
+            })
     }
 
     /// 向主窗口事件循环投递打开指定设备独立文件传输窗口指令。
@@ -256,7 +266,9 @@ impl DesktopUiBridge {
         self.runtime
             .window_command_sender()
             .send(WindowCommand::OpenFileTransferWindow { device_id })
-            .map_err(|err| format!("发送打开文件传输窗口指令失败：{err}"))
+            .map_err(|err| {
+                format!("Failed to send the command to open the file transfer window: {err}")
+            })
     }
 
     /// 受控 UAC 提权安装并启动 Windows 后台系统服务，回读 SCM 确认运行后自动重启桌面端切入服务委派模式；
@@ -286,7 +298,7 @@ impl DesktopUiBridge {
                 .cached_host_service_status
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = current;
-            return Ok("后台系统服务正在停用，请稍候…".to_owned());
+            return Ok("The background system service is being disabled, please wait…".to_owned());
         }
         if current.starting {
             *self
@@ -294,7 +306,7 @@ impl DesktopUiBridge {
                 .cached_host_service_status
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = current;
-            return Ok("后台系统服务正在启动，请稍候…".to_owned());
+            return Ok("The background system service is starting, please wait…".to_owned());
         }
         if current.running && !delegated && !is_isolated_runtime() {
             *self
@@ -303,10 +315,10 @@ impl DesktopUiBridge {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = current;
             if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
-                return Ok("后台系统服务已就绪，正在重启应用切换至服务托管模式…".to_owned());
+                return Ok("The background system service is ready; restarting the app to switch to service hosting mode…".to_owned());
             }
             return Err(
-                "后台系统服务已在运行，但自动重启未成功；请手动重启 nnDesk 以切换至服务托管模式"
+                "The background system service is already running, but the automatic restart did not succeed. Please restart nnDesk manually to switch to service hosting mode"
                     .to_owned(),
             );
         }
@@ -337,10 +349,10 @@ impl DesktopUiBridge {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = current.clone();
                 if retry_ipc_online {
-                    return Ok("后台系统服务已启用并运行".to_owned());
+                    return Ok("The background system service is enabled and running".to_owned());
                 }
                 return Err(
-                    "后台系统服务正在运行，但控制管道连接尚未就绪，请点击「重试连接」或稍后再试"
+                    "The background system service is running, but the control pipe connection is not ready yet. Click “Retry connection” or try again later"
                         .to_owned(),
                 );
             }
@@ -349,17 +361,21 @@ impl DesktopUiBridge {
                 .cached_host_service_status
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = current;
-            return Ok("后台系统服务已启用并运行".to_owned());
+            return Ok("The background system service is enabled and running".to_owned());
         }
         launch_elevated_host_driver_setup(DriverSetupAction::InstallHostService)
-            .map_err(|err| format!("启用后台系统服务失败：{err}"))?;
+            .map_err(|err| format!("Failed to enable the background system service: {err}"))?;
         let ipc_online = self
             .runtime
             .service_host
             .as_ref()
             .is_some_and(|svc| svc.is_online());
-        let mut fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online)
-            .map_err(|err| format!("启用后查询后台系统服务状态失败：{err}"))?;
+        let mut fresh =
+            probe_host_service_snapshot_with_ipc(delegated, ipc_online).map_err(|err| {
+                format!(
+                    "Failed to query the background system service status after enabling: {err}"
+                )
+            })?;
         if delegated
             && fresh.running
             && !fresh.starting
@@ -390,22 +406,22 @@ impl DesktopUiBridge {
 
         if !fresh.running {
             return Err(
-                "后台系统服务未能进入运行态，请检查系统事件日志或以管理员身份重试".to_owned(),
+                "The background system service did not reach the running state. Please check the system event log or retry as an administrator".to_owned(),
             );
         }
         if fresh.starting {
-            return Ok("后台系统服务正在启动，请稍候…".to_owned());
+            return Ok("The background system service is starting, please wait…".to_owned());
         }
         if !delegated && !is_isolated_runtime() {
             if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
-                return Ok("后台系统服务已启用，正在重启应用切换至服务托管模式…".to_owned());
+                return Ok("The background system service is enabled; restarting the app to switch to service hosting mode…".to_owned());
             }
             return Err(
-                "后台系统服务已启用，但自动重启未成功；请手动重启 nnDesk 以切换至服务托管模式"
+                "The background system service is enabled, but the automatic restart did not succeed. Please restart nnDesk manually to switch to service hosting mode"
                     .to_owned(),
             );
         }
-        Ok("后台系统服务已启用并运行".to_owned())
+        Ok("The background system service is enabled and running".to_owned())
     }
 
     /// 协调持久化用户硬件编解码偏好并同步本机与后台系统服务，串行等待服务侧完成重测与快照更新。
@@ -420,7 +436,9 @@ impl DesktopUiBridge {
         self.runtime
             .persist_hardware_codec_preference(enabled)
             .map_err(|err| {
-                HardwareCodecSettingError::local(format!("保存硬件编解码加速偏好失败：{err}"))
+                HardwareCodecSettingError::local(format!(
+                    "Failed to save the hardware encoding acceleration preference: {err}"
+                ))
             })?;
         let _local = self.runtime.apply_local_hardware_codec_toggle(enabled);
         let service_result = if let Some(svc) = self.runtime.service_host.clone() {
@@ -441,7 +459,7 @@ impl DesktopUiBridge {
                         && let Err(err) = svc.await_hardware_codec_probe_await().await
                     {
                         tracing::warn!(
-                            "等待后台系统服务在途硬件编解码探测收敛未完成（保持已收敛偏好）：{err}"
+                            "Waiting for the background system service in-flight hardware codec probe to converge did not finish (keeping the converged preference): {err}"
                         );
                     }
                     Ok::<(), String>(())
@@ -459,7 +477,9 @@ impl DesktopUiBridge {
             Ok(()) => Ok(self.runtime.hardware_codec_status()),
             Err((revision, err)) => Err(HardwareCodecSettingError::service(
                 revision,
-                format!("已保存本机设置，但同步后台系统服务硬件编解码开关失败：{err}"),
+                format!(
+                    "Local settings were saved, but syncing the hardware encoding switch to the background system service failed: {err}"
+                ),
             )),
         }
     }
@@ -491,7 +511,7 @@ impl DesktopUiBridge {
             Err(err) => {
                 let _ = local_status;
                 Err(format!(
-                    "本机重新检测已完成，但后台系统服务重新检测硬件编解码失败：{err}"
+                    "Local redetection finished, but the background system service failed to detect hardware codecs again: {err}"
                 ))
             }
         }
@@ -533,7 +553,9 @@ impl DesktopUiBridge {
                     .unwrap_or_else(|p| p.into_inner()) = fresh.clone();
             }
             Err(err) => {
-                warn!("重试连接后回读 SCM 服务状态失败，保留已有状态：{err}");
+                warn!(
+                    "Failed to read back the SCM service status after retrying the connection; keeping the existing status: {err}"
+                );
             }
         }
         let _ = self
@@ -555,15 +577,16 @@ impl DesktopUiBridge {
         let current = probe_host_service_snapshot_with_ipc(delegated, ipc_online)?;
         if current.installed {
             launch_elevated_host_driver_setup(DriverSetupAction::UninstallHostService)
-                .map_err(|err| format!("停用后台系统服务失败：{err}"))?;
+                .map_err(|err| format!("Failed to disable the background system service: {err}"))?;
         }
         let ipc_online = self
             .runtime
             .service_host
             .as_ref()
             .is_some_and(|svc| svc.is_online());
-        let fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online)
-            .map_err(|err| format!("停用后查询后台系统服务状态失败：{err}"))?;
+        let fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online).map_err(|err| {
+            format!("Failed to query the background system service status after disabling: {err}")
+        })?;
         *self
             .runtime
             .cached_host_service_status
@@ -571,7 +594,7 @@ impl DesktopUiBridge {
             .unwrap_or_else(|p| p.into_inner()) = fresh.clone();
 
         if fresh.running || fresh.stopping {
-            return Err("后台系统服务仍在停止中或未能停止，请稍后重试".to_owned());
+            return Err("The background system service is still stopping or could not stop. Please retry later".to_owned());
         }
         if let Some(ref svc) = self.runtime.service_host {
             svc.transition_connected_online(false);
@@ -582,13 +605,13 @@ impl DesktopUiBridge {
         }
         if self.runtime.is_service_delegated() && !is_isolated_runtime() {
             if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
-                return Ok("后台系统服务已停用，正在重启应用切换回普通模式…".to_owned());
+                return Ok("The background system service is disabled; restarting the app to switch back to normal mode…".to_owned());
             }
             return Err(
-                "后台系统服务已停用，但自动重启未成功；请手动重启 nnDesk 以切回普通模式".to_owned(),
+                "The background system service is disabled, but the automatic restart did not succeed. Please restart nnDesk manually to switch back to normal mode".to_owned(),
             );
         }
-        Ok("后台系统服务已停用".to_owned())
+        Ok("The background system service is disabled".to_owned())
     }
 }
 
@@ -647,15 +670,15 @@ pub(crate) fn schedule_self_relaunch_and_quit(
         {
             Ok(_) => {
                 if window_cmd_tx.send(WindowCommand::QuitApplication).is_ok() {
-                    info!(exe = %exe_path.display(), "已安排桌面端延迟自重启以完成服务托管模式切换");
+                    info!(exe = %exe_path.display(), "Scheduled a deferred desktop self-restart to finish switching to service hosting mode");
                     true
                 } else {
-                    warn!("桌面端窗口命令通道已关闭，无法触发自动退出重启，请手动重启 nnDesk");
+                    warn!("The desktop window command channel is closed, so the automatic exit and restart cannot be triggered. Please restart nnDesk manually");
                     false
                 }
             }
             Err(err) => {
-                warn!("安排桌面端自动重启失败，请手动重启 nnDesk：{err}");
+                warn!("Failed to schedule the desktop automatic restart. Please restart nnDesk manually: {err}");
                 false
             }
         }

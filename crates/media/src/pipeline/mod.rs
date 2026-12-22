@@ -1,5 +1,7 @@
-//! 高优先级独立 OS 媒体线程运行器模块：桥接同步采集/编解码与异步传输/渲染层，
-//! 零阻塞投递并严格遵循 `ShutdownDeadline` 优雅退出与资源回收。
+//! Module of high priority dedicated OS media thread runners: bridges synchronous capture/codec
+//! with the async transport/render layers,
+//! delivering without blocking and strictly following `ShutdownDeadline` for graceful exit and
+//! resource reclamation.
 //!
 //! @author kongweiguang
 
@@ -60,35 +62,37 @@ pub use viewer_runner::{
     ViewerIdrNeededCallback, ViewerMediaRunner, ViewerMediaStats,
 };
 
-/// 被控端可选编码背压探针钩子：当下游网络发送队列拥塞时返回 `true`，提示采集环暂缓冗余 P 帧编码。
+/// Optional host encode backpressure probe hook: returns `true` when the downstream network send
+/// queue is congested, hinting the capture loop to defer redundant P frame encoding.
 #[derive(Clone)]
 pub struct HostEncodeBackpressureHook(Arc<dyn Fn() -> bool + Send + Sync>);
 
 impl fmt::Debug for HostEncodeBackpressureHook {
-    /// 输出背压探测钩子的简短调试摘要，避免闭包无法自动派生 `Debug`。
+    /// Prints a short debug summary of the backpressure probe hook, since closures cannot derive
+    /// `Debug` automatically.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("HostEncodeBackpressureHook(..)")
     }
 }
 
 impl HostEncodeBackpressureHook {
-    /// 由任意线程安全布尔探测闭包构造背压钩子。
+    /// Builds a backpressure hook from any thread-safe boolean probe closure.
     pub fn new(probe: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self(Arc::new(probe))
     }
 
-    /// 由共享 `AtomicBool` 标志位构造零分配背压钩子。
+    /// Builds a zero-allocation backpressure hook from a shared `AtomicBool` flag.
     pub fn from_atomic_flag(flag: Arc<AtomicBool>) -> Self {
         Self::new(move || flag.load(Ordering::Acquire))
     }
 
-    /// 查询当前下游发送通道是否处于背压拥塞状态。
+    /// Queries whether the downstream send channel is currently congested by backpressure.
     pub fn is_backpressured(&self) -> bool {
         (self.0)()
     }
 }
 
-/// 被控端媒体管线启动参数。
+/// Host media pipeline startup parameters.
 #[derive(Clone, Debug)]
 pub struct HostMediaConfig {
     pub initial_display_id: u16,
@@ -96,18 +100,23 @@ pub struct HostMediaConfig {
     pub capture_timeout_ms: u32,
     pub encoded_queue_depth: usize,
     pub cursor_queue_depth: usize,
-    /// 采集线程启动及热切换时请求的光标合成形态；实际降级结果以运行器确认值为准。
+    /// Cursor compositing mode requested at capture thread startup and hot switches; the actual
+    /// degraded result is whatever the runner confirms.
     pub cursor_capture_mode: CursorCaptureMode,
-    /// 首帧序号（默认 `1`）；热重建 `HostMediaRunner` 时延续旧实例的 `next_frame_seq()` 防止序号倒退。
+    /// First frame sequence (default `1`); when `HostMediaRunner` is hot rebuilt it continues the
+    /// old instance's `next_frame_seq()` so the sequence never goes backwards.
     pub initial_frame_seq: u64,
-    /// 画面细化收敛后的静态保活重复 P 帧间隔（默认 `750ms` ≈ `1.33fps`）。
+    /// Interval of static keepalive repeat P frames after the picture refinement converges (default
+    /// `750ms` ~ `1.33fps`).
     pub keepalive_interval: Duration,
-    /// 可选下游发送背压抑制钩子（供传输层 `VideoSendBackpressureToken` 或测试注入接入）。
+    /// Optional downstream send backpressure suppression hook (for the transport layer's
+    /// `VideoSendBackpressureToken` or test injection).
     pub backpressure_hook: Option<HostEncodeBackpressureHook>,
 }
 
 impl Default for HostMediaConfig {
-    /// 构建 60fps、16ms 采集超时与 750ms 静态保活周期的默认被控端媒体配置。
+    /// Builds the default host media config with 60fps, a 16ms capture timeout and a 750ms static
+    /// keepalive period.
     fn default() -> Self {
         Self {
             initial_display_id: 0,
@@ -124,43 +133,47 @@ impl Default for HostMediaConfig {
 }
 
 impl HostMediaConfig {
-    /// 设置启动时请求的光标采集形态；后端不支持时由 `set_cursor_capture_mode` 返回真实降级值。
+    /// Sets the cursor capture mode requested at startup; when the backend does not support it
+    /// `set_cursor_capture_mode` returns the real degraded value.
     pub fn with_cursor_capture_mode(mut self, mode: CursorCaptureMode) -> Self {
         self.cursor_capture_mode = mode;
         self
     }
 
-    /// 指定起始帧序号（下限钳制为 `1`），用于跨媒体运行器热重建保持单调递增序列号。
+    /// Sets the starting frame sequence (clamped to at least `1`), keeping a monotonically
+    /// increasing sequence across media runner hot rebuilds.
     pub fn with_initial_frame_seq(mut self, seq: u64) -> Self {
         self.initial_frame_seq = seq.max(1);
         self
     }
 
-    /// 自定义静态画面细化完成后的保活脉冲周期（供集成与回归测试确定性缩短保活节拍）。
+    /// Customizes the keepalive pulse period after static picture refinement completes (for
+    /// integration and regression tests to shorten the keepalive cadence deterministically).
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
         self.keepalive_interval = interval;
         self
     }
 
-    /// 挂载自定义下游发送背压抑制探测钩子。
+    /// Mounts a custom downstream send backpressure suppression probe hook.
     pub fn with_backpressure_hook(mut self, hook: HostEncodeBackpressureHook) -> Self {
         self.backpressure_hook = Some(hook);
         self
     }
 
-    /// 挂载基于共享 `AtomicBool` 的下游发送背压标志。
+    /// Mounts a downstream send backpressure flag based on a shared `AtomicBool`.
     pub fn with_backpressure_flag(self, flag: Arc<AtomicBool>) -> Self {
         self.with_backpressure_hook(HostEncodeBackpressureHook::from_atomic_flag(flag))
     }
 
-    /// 挂载传输层共享 `VideoSendBackpressureToken` 无锁背压令牌。
+    /// Mounts the transport layer's shared lock-free `VideoSendBackpressureToken` backpressure
+    /// token.
     pub fn with_backpressure_token(self, token: VideoSendBackpressureToken) -> Self {
         self.with_backpressure_hook(HostEncodeBackpressureHook::new(move || {
             token.is_backpressured()
         }))
     }
 
-    /// 查询当前配置是否触发下游发送背压抑制。
+    /// Queries whether the current config triggers downstream send backpressure suppression.
     pub fn is_backpressured(&self) -> bool {
         self.backpressure_hook
             .as_ref()
@@ -168,23 +181,27 @@ impl HostMediaConfig {
     }
 }
 
-/// 异步控制层向被控端媒体线程下发的热更新指令。
+/// Hot update instructions the async control layer sends to the host media thread.
 #[derive(Clone, Debug)]
 pub enum HostPipelineCommand {
     RequestIdr,
     Reconfigure(EncoderConfig),
     SwitchDisplay(u16),
-    /// 带独立命令 ID 和有界回复通道的确认切屏，避免快速命令互相冒领完成状态。
+    /// Confirmed display switch with its own command ID and bounded reply channel, so rapid
+    /// commands cannot claim each other's completion.
     SwitchDisplayConfirmed {
         command_id: u64,
         display_id: u16,
         reply: crossbeam_channel::Sender<(u64, Result<u16, AppError>)>,
-        /// 与调用方共享的绝对期限；媒体线程不得在期限后提交晚到帧。
+        /// Absolute deadline shared with the caller; the media thread must not commit late frames
+        /// after it.
         deadline: Instant,
-        /// 调用方超时或放弃等待时置位，唤醒媒体线程回滚到上次确认显示器。
+        /// Set when the caller times out or gives up waiting, waking the media thread to roll back
+        /// to the last confirmed display.
         cancelled: Arc<AtomicBool>,
     },
-    /// 在采集线程内应用光标形态，仅当前命令的回复通道接收真实结果或结构化错误。
+    /// Applies the cursor mode on the capture thread; only the current command's reply channel
+    /// receives the real result or a structured error.
     SetCursorCaptureMode {
         command_id: u64,
         mode: CursorCaptureMode,
@@ -193,22 +210,26 @@ pub enum HostPipelineCommand {
     Stop,
 }
 
-/// 等待真实帧确认的切屏命令；回复通道始终属于单个 command_id，超时或取代不会串台。
+/// Display switch command waiting for real frame confirmation; the reply channel always belongs to
+/// a single command_id, so timeouts or supersession never cross wires.
 pub(crate) struct PendingDisplaySwitch {
     pub(crate) command_id: u64,
     pub(crate) reply: crossbeam_channel::Sender<(u64, Result<u16, AppError>)>,
-    /// 发起切换前最后一个真实帧确认的显示器，超时后必须恢复到该 ID。
+    /// The display confirmed by the last real frame before the switch started, which must be
+    /// restored after a timeout.
     pub(crate) previous_display_id: u16,
     pub(crate) deadline: Instant,
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
-/// 查询确认等待是否已被调用方取消或已超过绝对期限。
+/// Queries whether the confirmation wait has been cancelled by the caller or has passed the
+/// absolute deadline.
 pub(crate) fn is_pending_display_switch_expired(pending: &PendingDisplaySwitch) -> bool {
     pending.cancelled.load(Ordering::Acquire) || Instant::now() >= pending.deadline
 }
 
-/// 根据采集器选择结果注册等待真实帧的命令；立即返回值只代表选择成功，不作为最终实际 ID。
+/// Registers the command waiting for a real frame from the capturer selection result; the immediate
+/// return value only means selection succeeded and is not the final actual ID.
 pub(crate) fn register_pending_display_switch(
     slot: &mut Option<PendingDisplaySwitch>,
     pending: PendingDisplaySwitch,
@@ -225,29 +246,32 @@ pub(crate) fn register_pending_display_switch(
     }
 }
 
-/// 主动取代旧切屏等待时只向旧命令自己的通道返回错误，绝不复用或转发其回复句柄。
+/// When actively superseding an old display switch wait, an error is returned only on the old
+/// command's own channel, never reusing or forwarding its reply handle.
 pub(crate) fn cancel_pending_display_switch(slot: &mut Option<PendingDisplaySwitch>) {
     if let Some(pending) = slot.take() {
         let _ = pending.reply.try_send((
             pending.command_id,
             Err(AppError::InvalidState(
-                "显示器切换已被后续命令取代".to_owned(),
+                "The display switch was superseded by a later command".to_owned(),
             )),
         ));
     }
 }
 
-/// Windows 高精度多媒体定时器 RAII 守卫（`timeBeginPeriod(1)` / `timeEndPeriod(1)`）：
-/// - Windows 默认调度时钟粒度为 `15.625ms`，未开启 1ms 粒度时 `thread::sleep(2..=4ms)` 实际休眠 `15.6ms`，
-///   直接拖慢采集步进与首帧响应；
-/// - 仅在活跃媒体线程生命周期内持有，线程退出析构时严格配对 `timeEndPeriod(1)` 归还系统节电时钟。
+/// Windows high precision multimedia timer RAII guard (`timeBeginPeriod(1)` / `timeEndPeriod(1)`):
+/// - the default Windows scheduler clock granularity is `15.625ms`, and without 1ms granularity
+///   `thread::sleep(2..=4ms)` actually sleeps `15.6ms`,
+///   directly slowing capture stepping and first frame response;
+/// - it is only held during the active media thread lifetime, strictly paired with
+///   `timeEndPeriod(1)` on thread exit drop to give back the system power-saving clock.
 pub struct HighResTimerGuard {
     #[cfg(windows)]
     active: bool,
 }
 
 impl HighResTimerGuard {
-    /// 请求 1ms 系统定时器分辨率（非 Windows 平台为空操作）。
+    /// Requests a 1ms system timer resolution (a no-op on non-Windows platforms).
     pub fn acquire() -> Self {
         #[cfg(windows)]
         {
@@ -256,7 +280,8 @@ impl HighResTimerGuard {
             unsafe extern "system" {
                 fn timeBeginPeriod(uperiod: u32) -> u32;
             }
-            // SAFETY: Win32 多媒体定时器标准 API，仅在返回 `TIMERR_NOERROR` 时标记以便 Drop 配对释放。
+            // SAFETY: standard Win32 multimedia timer API, marked only on `TIMERR_NOERROR` so Drop
+            // releases it in a pair.
             let ok = unsafe { timeBeginPeriod(1) == TIMERR_NOERROR };
             Self { active: ok }
         }
@@ -268,7 +293,7 @@ impl HighResTimerGuard {
 }
 
 impl Drop for HighResTimerGuard {
-    /// 线程退出时配对归还 `timeEndPeriod(1)` 系统时钟分辨率。
+    /// Gives back the `timeEndPeriod(1)` system clock resolution in a pair on thread exit.
     fn drop(&mut self) {
         #[cfg(windows)]
         if self.active {
@@ -276,7 +301,8 @@ impl Drop for HighResTimerGuard {
             unsafe extern "system" {
                 fn timeEndPeriod(uperiod: u32) -> u32;
             }
-            // SAFETY: 与 `timeBeginPeriod(1)` 严格成对释放，避免长期占用系统全局高精度时钟。
+            // SAFETY: strictly released in a pair with `timeBeginPeriod(1)`, avoiding holding the
+            // system-wide high precision clock long term.
             unsafe {
                 let _ = timeEndPeriod(1);
             }
@@ -284,7 +310,8 @@ impl Drop for HighResTimerGuard {
     }
 }
 
-/// 将当前媒体专用 OS 线程提升至高于普通优先级，并在 Windows 上初始化该线程专属的 COM 多线程套间。
+/// Raises the current dedicated media OS thread above normal priority, and on Windows initializes
+/// that thread's own COM multithreaded apartment.
 pub fn elevate_current_thread_priority() {
     #[cfg(windows)]
     {
@@ -292,14 +319,16 @@ pub fn elevate_current_thread_priority() {
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
         };
         let _ = crate::codec::win_mf_common::ensure_thread_com_initialized();
-        // SAFETY: 仅调整当前线程调度优先级，无内存或句柄生命周期风险。
+        // SAFETY: only adjusts the current thread's scheduling priority, with no memory or handle
+        // lifetime risk.
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
 }
 
-/// 在给定 `ShutdownDeadline` 预算内有界等待 OS 线程退出；若超时保留句柄供后续重试回收。
+/// Waits boundedly for the OS thread to exit within the given `ShutdownDeadline` budget; on timeout
+/// the handle is kept for a later reclaim retry.
 pub(crate) fn join_with_deadline(
     handle_slot: &mut Option<JoinHandle<()>>,
     deadline: ShutdownDeadline,
@@ -318,16 +347,16 @@ pub(crate) fn join_with_deadline(
 
         let millis = deadline.remaining().as_millis().saturating_add(1);
         let timeout = millis.min(u128::from(u32::MAX - 1)) as u32;
-        // SAFETY: JoinHandle 保持所有权，等待期间系统句柄有效。
+        // SAFETY: the JoinHandle keeps ownership, so the system handle stays valid during the wait.
         let result = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), timeout) };
         if result == WAIT_TIMEOUT {
             return Err(AppError::Timeout(format!(
-                "媒体线程 {thread_label} 未能在关闭截止时间内退出"
+                "Media thread {thread_label} did not exit within the shutdown deadline"
             )));
         }
         if result != WAIT_OBJECT_0 {
             return Err(AppError::Internal(format!(
-                "等待媒体线程 {thread_label} 退出失败：{result:?}"
+                "Waiting for media thread {thread_label} to exit failed: {result:?}"
             )));
         }
     }
@@ -335,7 +364,7 @@ pub(crate) fn join_with_deadline(
     while !handle.is_finished() {
         if deadline.is_expired() {
             return Err(AppError::Timeout(format!(
-                "媒体线程 {thread_label} 未能在关闭截止时间内退出"
+                "Media thread {thread_label} did not exit within the shutdown deadline"
             )));
         }
         let step = deadline.remaining().min(Duration::from_millis(5));
@@ -346,9 +375,11 @@ pub(crate) fn join_with_deadline(
         }
     }
     if let Some(finished) = handle_slot.take() {
-        finished
-            .join()
-            .map_err(|_| AppError::Internal(format!("媒体线程 {thread_label} 异常 panic 退出")))?;
+        finished.join().map_err(|_| {
+            AppError::Internal(format!(
+                "Media thread {thread_label} exited with an abnormal panic"
+            ))
+        })?;
     }
     Ok(())
 }

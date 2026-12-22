@@ -83,7 +83,7 @@ pub(super) fn sync_incoming_host_banner(
         // 同时 `_opaqueRectForWindowMoveWhenInTitlebar` 仍按 `app_owns_titlebar_drag` 返回全视图，
         // `performWindowDragWithEvent:` 与 `is_movable` 保持生效；Windows/Linux 保持原 `Some(...)` 不变。
         titlebar: (!cfg!(target_os = "macos")).then(|| TitlebarOptions {
-            title: Some("nnDesk · 正在被远控".into()),
+            title: Some("nnDesk · being controlled".into()),
             appears_transparent: true,
             ..Default::default()
         }),
@@ -165,7 +165,9 @@ pub(super) fn sync_incoming_host_banner(
             registry.borrow_mut().controlled_banner = Some((any_handle, entity.downgrade()));
         }
         Err(err) => {
-            warn!("打开桌面「本机被控中」置顶胶囊窗失败：{err}");
+            warn!(
+                "Failed to open the desktop “This computer is being controlled” pinned capsule window: {err}"
+            );
         }
     }
 }

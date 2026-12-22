@@ -1,12 +1,17 @@
-//! Windows 系统内置 `d3dcompiler_47.dll` 统一安全加载与 HLSL → DXBC 编译工具模块。
+//! Windows module for unified safe loading of the system's built-in `d3dcompiler_47.dll` and HLSL
+//! -> DXBC compilation.
 //!
-//! 设计原因与安全取舍：
-//! - 统一收口 `capture/win_dxgi_hdr.rs`、`codec/win_d3d11_shader.rs` 与 `codec/win_d3d11_ayuv_shader.rs`
-//!   三处重复的 `D3DCompile` 动态加载逻辑，消除三份平行 FFI 声明与维护漂移；
-//! - 强制使用 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 仅从系统目录加载内置 DLL，
-//!   根治旧版 `LoadLibraryW` 受当前工作目录劫持的风险；
-//! - 统一以 `D3DCOMPILE_OPTIMIZATION_LEVEL3` 编译并将输出 `ID3DBlob` 立即交由 RAII 句柄接管释放，
-//!   同时进程级 `OnceLock` 缓存符号入口实现零重复加载开销。
+//! Design and security trade-offs:
+//! - unifies the three duplicated `D3DCompile` dynamic loading paths of `capture/win_dxgi_hdr.rs`,
+//!   `codec/win_d3d11_shader.rs` and `codec/win_d3d11_ayuv_shader.rs`,
+//!   removing three parallel FFI declarations and their maintenance drift;
+//! - forces `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` to load the built-in DLL only from
+//!   the system directory,
+//!   fixing at the root the risk of the old `LoadLibraryW` being hijacked through the current
+//!   working directory;
+//! - compiles uniformly with `D3DCOMPILE_OPTIMIZATION_LEVEL3` and hands the output `ID3DBlob`
+//!   immediately to a RAII handle for release,
+//!   while a process-wide `OnceLock` caches the symbol entry for zero repeated loading cost.
 //!
 //! @author kongweiguang
 
@@ -21,13 +26,15 @@ use windows::{
     core::{HRESULT, Interface},
 };
 
-/// 仅从 System32 搜索加载系统内置 DLL，防止工作目录劫持。
+/// Searches only System32 to load the system's built-in DLL, preventing working directory
+/// hijacking.
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
-/// Win32 `D3DCOMPILE_OPTIMIZATION_LEVEL3`：对全屏像素着色器启用最高级指令优化。
+/// Win32 `D3DCOMPILE_OPTIMIZATION_LEVEL3`: enables the highest level of instruction optimization
+/// for full-screen pixel shaders.
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
 
-/// 编译完成的（顶点着色器, 像素着色器）DXBC 字节码缓存对。
+/// Cached pair of compiled (vertex shader, pixel shader) DXBC bytecode.
 pub(crate) type CompiledShaderPair = (Vec<u8>, Vec<u8>);
 
 type FnD3DCompile = unsafe extern "system" fn(
@@ -54,14 +61,16 @@ unsafe extern "system" {
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
 }
 
-/// 进程级缓存 `d3dcompiler_47.dll` 的 `D3DCompile` 函数入口。
+/// Process-wide cache of the `D3DCompile` function entry of `d3dcompiler_47.dll`.
 static D3D_COMPILE_FN: OnceLock<Result<FnD3DCompile, String>> = OnceLock::new();
 
-/// 从 System32 动态加载并进程级缓存 `d3dcompiler_47.dll` 导出的 `D3DCompile` 符号。
+/// Dynamically loads from System32 and caches process-wide the `D3DCompile` symbol exported by
+/// `d3dcompiler_47.dll`.
 fn load_d3d_compile() -> Result<FnD3DCompile, String> {
     let cached = D3D_COMPILE_FN.get_or_init(|| {
         let dll_name: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
-        // SAFETY: 仅从 System32 搜索加载系统内置 `d3dcompiler_47.dll`，常驻进程无需卸载。
+        // SAFETY: loads the system's built-in `d3dcompiler_47.dll` searching only System32; it
+        // stays resident and needs no unloading.
         let module = unsafe {
             LoadLibraryExW(
                 dll_name.as_ptr(),
@@ -70,25 +79,27 @@ fn load_d3d_compile() -> Result<FnD3DCompile, String> {
             )
         };
         if module.is_null() {
-            return Err("无法从 System32 加载 d3dcompiler_47.dll".to_owned());
+            return Err("Cannot load d3dcompiler_47.dll from System32".to_owned());
         }
-        // SAFETY: 查询标准导出函数 `D3DCompile`。
+        // SAFETY: queries the standard exported function `D3DCompile`.
         let sym = unsafe { GetProcAddress(module, c"D3DCompile".as_ptr()) };
         if sym.is_null() {
-            return Err("d3dcompiler_47.dll 未导出 D3DCompile".to_owned());
+            return Err("d3dcompiler_47.dll does not export D3DCompile".to_owned());
         }
-        // SAFETY: 函数签名严格匹配 Win32 `D3DCompile`。
+        // SAFETY: the function signature strictly matches Win32 `D3DCompile`.
         Ok(unsafe { std::mem::transmute::<*const c_void, FnD3DCompile>(sym) })
     });
     cached.clone()
 }
 
-/// 调用 `D3DCompile` 将单段内联 HLSL 源码编译为 DXBC 字节码并立即释放底层 `ID3DBlob`。
+/// Calls `D3DCompile` to compile a single inline HLSL source into DXBC bytecode and releases the
+/// underlying `ID3DBlob` immediately.
 pub(crate) fn compile_hlsl(source: &str, entry: &CStr, target: &CStr) -> Result<Vec<u8>, String> {
     let compile = load_d3d_compile()?;
     let mut code_raw: *mut c_void = ptr::null_mut();
     let mut err_raw: *mut c_void = ptr::null_mut();
-    // SAFETY: 传入有效源码切片与 NUL 结尾入口/目标串，返回 COM 指针立即移交 RAII `ID3DBlob`。
+    // SAFETY: passes a valid source slice and NUL-terminated entry/target strings, and the returned
+    // COM pointer is handed over to the RAII `ID3DBlob` immediately.
     let hr = unsafe {
         compile(
             source.as_ptr().cast(),
@@ -104,16 +115,16 @@ pub(crate) fn compile_hlsl(source: &str, entry: &CStr, target: &CStr) -> Result<
             &mut err_raw,
         )
     };
-    // SAFETY: `D3DCompile` 输出的非空指针均为有效 `ID3DBlob` COM 对象。
+    // SAFETY: every non-null pointer output by `D3DCompile` is a valid `ID3DBlob` COM object.
     let err_blob = (!err_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(err_raw) });
-    // SAFETY: `D3DCompile` 输出的非空指针均为有效 `ID3DBlob` COM 对象。
+    // SAFETY: every non-null pointer output by `D3DCompile` is a valid `ID3DBlob` COM object.
     let code_blob = (!code_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(code_raw) });
 
     if hr.is_err() {
         let diag = err_blob
             .as_ref()
             .map(|blob| {
-                // SAFETY: 读取 `ID3DBlob` 诊断缓冲区内容。
+                // SAFETY: reads the contents of the `ID3DBlob` diagnostics buffer.
                 unsafe {
                     let ptr = blob.GetBufferPointer().cast::<u8>();
                     let len = blob.GetBufferSize();
@@ -126,17 +137,19 @@ pub(crate) fn compile_hlsl(source: &str, entry: &CStr, target: &CStr) -> Result<
             })
             .unwrap_or_default();
         return Err(format!(
-            "HLSL({entry:?}/{target:?}) 编译失败：{hr:?} {diag}"
+            "HLSL({entry:?}/{target:?}) compilation failed: {hr:?} {diag}"
         ));
     }
 
-    let blob = code_blob.ok_or_else(|| "D3DCompile 成功但未返回字节码 Blob".to_owned())?;
-    // SAFETY: 读取编译成功的 DXBC 字节切片并拷贝为自有 `Vec<u8>`。
+    let blob =
+        code_blob.ok_or_else(|| "D3DCompile succeeded but returned no bytecode blob".to_owned())?;
+    // SAFETY: reads the successfully compiled DXBC byte slice and copies it into an owned
+    // `Vec<u8>`.
     unsafe {
         let ptr = blob.GetBufferPointer().cast::<u8>();
         let len = blob.GetBufferSize();
         if ptr.is_null() || len == 0 {
-            return Err("D3DCompile 返回空字节码缓冲区".to_owned());
+            return Err("D3DCompile returned an empty bytecode buffer".to_owned());
         }
         Ok(std::slice::from_raw_parts(ptr, len).to_vec())
     }

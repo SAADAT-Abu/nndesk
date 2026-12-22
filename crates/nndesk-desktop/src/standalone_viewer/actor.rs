@@ -60,7 +60,7 @@ impl Actor {
                     let (status, retry) = match error {
                         connection::ConnectError::UpgradeRequired => (
                             Status::UpgradeRequired {
-                                message: "请确认远端已升级，并在已登录的 Windows 桌面运行 nnDesk。"
+                                message: "Please make sure the remote has been upgraded and nnDesk is running on a signed-in Windows desktop."
                                     .into(),
                             },
                             false,
@@ -134,7 +134,7 @@ impl Actor {
                 }
             }
             if let Err(error) = self.request_icons(&transport).await {
-                tracing::warn!(%error, "请求单应用图标失败");
+                tracing::warn!(%error, "Failed to request the single app icon");
                 failure = true;
             }
             let mut retry = failure;
@@ -186,7 +186,7 @@ impl Actor {
                                         for item in windows.into_iter().filter(|_| matches!(status, AppLaunchStatus::Attached | AppLaunchStatus::StartedAndAttached)) {
                                             self.detached_windows.insert(item.window_id);
                                             if let Err(error) = send_control(&transport, &ControlMessage::AppWindowCommand { window_id: item.window_id, generation: item.generation, command: nndesk_protocol::RemoteAppWindowCommand::Detach }).await {
-                                                tracing::warn!(%error, "撤销迟到的单应用绑定失败");
+                                                tracing::warn!(%error, "Failed to revoke the late single app binding");
                                                 retry = true;
                                                 break;
                                             }
@@ -248,7 +248,7 @@ impl Actor {
                                     for shell in self.windows.keys().copied().collect::<Vec<_>>() { self.publish(shell); }
                                 }
                                 ControlMessage::AuthResult { accepted: false, reason, .. } => {
-                                    let message = reason.unwrap_or_else(|| "远端拒绝授权".into());
+                                    let message = reason.unwrap_or_else(|| "The remote refused authorization".into());
                                     self.end_revoked(message);
                                     revoked = true;
                                     break;
@@ -289,7 +289,7 @@ impl Actor {
             }
             if attempt >= 3 {
                 self.publish_connection_status(Status::Failed {
-                    message: "重连次数已用尽，请重试".into(),
+                    message: "Reconnection attempts exhausted. Please retry".into(),
                 });
                 if self.wait_retry().await {
                     attempt = 0;

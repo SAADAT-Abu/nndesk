@@ -340,7 +340,16 @@ fn rename_local_device_and_offline_hero_contract_work() {
 
     assert_eq!(
         HERO_ACTION_LABELS,
-        ["文件传输", "远程终端", "端口映射", "电源与运维"]
+        [
+            "File transfer",
+            "Remote terminal",
+            "Port forwarding",
+            "Power & maintenance"
+        ]
     );
-    assert!(OFFLINE_HERO_ACTION_NOTE.contains("离线"));
+    assert!(
+        OFFLINE_HERO_ACTION_NOTE.contains("offline"),
+        "{}",
+        OFFLINE_HERO_ACTION_NOTE
+    );
 }

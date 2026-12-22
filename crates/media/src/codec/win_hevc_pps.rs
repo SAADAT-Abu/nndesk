@@ -1,4 +1,6 @@
-//! 纯标准库（跨平台无 `cfg(windows)`）HEVC 量化矩阵 `HevcScalingList` 与图像参数集 `HevcPps`（含 RExt 4:4:4 扩展）解析。
+//! Pure standard library (cross-platform, no `cfg(windows)`) parsing of the HEVC quantization
+//! matrix `HevcScalingList` and picture parameter set `HevcPps` (including the RExt 4:4:4
+//! extension).
 //!
 //! @author kongweiguang
 
@@ -17,7 +19,8 @@ const DEFAULT_INTER_64: [u8; 64] = [
     28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
 ];
 
-/// HEVC 量化矩阵（7.3.4，右上对角扫描序，直接对齐 `DXVA_Qmatrix_HEVC`）。
+/// HEVC quantization matrix (7.3.4, up-right diagonal scan order, aligned directly with
+/// `DXVA_Qmatrix_HEVC`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HevcScalingList {
     pub lists: [[[u8; 64]; 6]; 4],
@@ -25,7 +28,7 @@ pub struct HevcScalingList {
 }
 
 impl HevcScalingList {
-    /// 返回规范默认量化矩阵集合（Table 7-5 / 7-6）。
+    /// Returns the spec default quantization matrix set (Table 7-5 / 7-6).
     pub fn defaults() -> Self {
         let mut s = Self {
             lists: [[[16; 64]; 6]; 4],
@@ -39,7 +42,7 @@ impl HevcScalingList {
         s
     }
 
-    /// 解析 `scaling_list_data()`（7.3.4）。
+    /// Parses `scaling_list_data()` (7.3.4).
     pub fn parse(r: &mut BitReader<'_>) -> Result<Self, AppError> {
         let mut s = Self::defaults();
         for size in 0..4 {
@@ -52,7 +55,7 @@ impl HevcScalingList {
                 if !r.flag()? {
                     let delta = (r.ue_max(5)? as usize) * step;
                     if delta > m {
-                        return Err(syntax_err("非法 scaling_list 预测差值"));
+                        return Err(syntax_err("Invalid scaling_list prediction delta"));
                     } else if delta > 0 {
                         s.lists[size][m] = s.lists[size][m - delta];
                         if size > 1 {
@@ -79,7 +82,7 @@ impl HevcScalingList {
     }
 }
 
-/// PPS Range Extension（7.3.2.3.2）扩展字段。
+/// PPS Range Extension (7.3.2.3.2) extension fields.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HevcPpsRangeExt {
     pub log2_max_transform_skip_block_size_minus2: u8,
@@ -93,7 +96,8 @@ pub struct HevcPpsRangeExt {
 }
 
 impl HevcPpsRangeExt {
-    /// 解析 `pps_range_extension`（7.3.2.3.2），提取 4:4:4 跨分量预测与色度 QP 偏移表。
+    /// Parses `pps_range_extension` (7.3.2.3.2), extracting the 4:4:4 cross-component prediction
+    /// and chroma QP offset tables.
     fn parse(r: &mut BitReader<'_>, tskip: bool) -> Result<Self, AppError> {
         let mut ext = Self::default();
         if tskip {
@@ -118,7 +122,8 @@ impl HevcPpsRangeExt {
     }
 }
 
-/// HEVC 图像参数集 `PPS`（含 Tiles / WPP / 预打包 DXVA 标志位与 RExt 扩展）。
+/// HEVC picture parameter set `PPS` (including Tiles / WPP / prepacked DXVA flag bits and the RExt
+/// extension).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HevcPps {
     pub id: u8,
@@ -139,10 +144,10 @@ pub struct HevcPps {
 }
 
 impl HevcPps {
-    /// 解析完整 PPS NAL（含 2 字节 NAL 头）。
+    /// Parses a complete PPS NAL (including the 2-byte NAL header).
     pub fn parse(nal: &[u8]) -> Result<Self, AppError> {
         let rb = unescape_rbsp(
-            nal.get(2..).ok_or_else(|| syntax_err("PPS 过短"))?,
+            nal.get(2..).ok_or_else(|| syntax_err("PPS too short"))?,
             usize::MAX,
         );
         let (mut r, mut p) = (BitReader::new(&rb), Self::default());
@@ -221,22 +226,22 @@ impl HevcPps {
         Ok(p)
     }
 
-    /// 是否允许依赖 Slice Segment。
+    /// Whether dependent slice segments are allowed.
     pub const fn dependent_slice_segments_enabled(&self) -> bool {
         ((self.pps_tool_flags >> 20) & 1) != 0
     }
 
-    /// Slice 头中是否存在 `pic_output_flag`。
+    /// Whether `pic_output_flag` is present in the slice header.
     pub const fn output_flag_present(&self) -> bool {
         ((self.pps_tool_flags >> 21) & 1) != 0
     }
 
-    /// Slice 头额外保留比特数 `num_extra_slice_header_bits`。
+    /// Number of extra reserved bits in the slice header `num_extra_slice_header_bits`.
     pub const fn num_extra_slice_header_bits(&self) -> u8 {
         ((self.pps_tool_flags >> 22) & 0x7) as u8
     }
 
-    /// 是否开启 Tiles 分区。
+    /// Whether Tiles partitioning is enabled.
     pub const fn tiles_enabled(&self) -> bool {
         ((self.pps_pic_prop_flags >> 7) & 1) != 0
     }

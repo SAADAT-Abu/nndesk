@@ -339,7 +339,7 @@ pub(super) async fn spawn_decoder_runner_blocking(
                 Ok::<_, AppError>((backend.is_hardware(), runner))
             }
             Err(err) => {
-                tracing::warn!(?codec, "初始视频解码器创建失败，切换为按首包懒启动：{err}");
+                tracing::warn!(?codec, "Failed to create the initial video decoder; switching to lazy start on the first packet: {err}");
                 let runner = ViewerMediaRunner::spawn_lazy(
                     prefer_hw,
                     VIEWER_DECODE_QUEUE_DEPTH,
@@ -350,7 +350,7 @@ pub(super) async fn spawn_decoder_runner_blocking(
         }
     })
     .await
-    .map_err(|err| AppError::Media(format!("后台初始化视频解码器线程异常：{err}")))?
+    .map_err(|err| AppError::Media(format!("The background video decoder initialization thread failed: {err}")))?
 }
 
 /// 单帧投递至独立副屏从属解码器的参数包。

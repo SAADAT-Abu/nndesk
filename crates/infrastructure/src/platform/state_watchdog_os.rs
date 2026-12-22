@@ -73,9 +73,9 @@ pub(super) fn spawn_watchdog_child(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| InfraError::storage_io("拉起 --state-watchdog 守护子进程", err))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        InfraError::storage_io("Spawning the --state-watchdog daemon child process", err)
+    })?;
     let stdin_pipe = child.stdin.take();
     Ok(WatchdogChildHandle { child, stdin_pipe })
 }

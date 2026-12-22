@@ -17,18 +17,20 @@ pub(super) fn external_disable_subtitle(status: &HardwareCodecStatusSnapshot) ->
             status.hw_decoder,
         ) {
             (true, HardwareCodecSource::HostService, _, true) => {
-                "本机硬件解码可用，后台编码受策略禁用（只读）"
+                "Local hardware decoding available; background encoding is disabled by policy (read-only)"
             }
             (true, HardwareCodecSource::HostService, _, false) => {
-                "后台编码受策略禁用，当前使用软件编解码"
+                "Background encoding is disabled by policy; software encoding is in use"
             }
             (true, HardwareCodecSource::Local, true, _) => {
-                "本机解码受策略禁用，后台硬件编码可用（只读）"
+                "Local decoding is disabled by policy; background hardware encoding is available (read-only)"
             }
             (true, HardwareCodecSource::Both, _, _) => {
-                "本机与后台系统服务均受策略禁用，当前使用软件编解码"
+                "Both this computer and the background system service are disabled by policy; software encoding is in use"
             }
-            _ => "硬件编解码已受外部管理策略禁用，当前使用软件编解码",
+            _ => {
+                "Hardware encoding is disabled by an external management policy; software encoding is in use"
+            }
         };
     }
     match (
@@ -38,18 +40,20 @@ pub(super) fn external_disable_subtitle(status: &HardwareCodecStatusSnapshot) ->
         status.hw_decoder,
     ) {
         (true, HardwareCodecSource::HostService, _, true) => {
-            "后台系统服务已被外部禁用，本机硬件解码可用（只读）"
+            "The background system service has been disabled externally; local hardware decoding is available (read-only)"
         }
         (true, HardwareCodecSource::HostService, _, false) => {
-            "后台系统服务已被启动参数或环境变量禁用，当前使用软件编解码"
+            "The background system service has been disabled by a launch argument or environment variable; software encoding is in use"
         }
         (true, HardwareCodecSource::Local, true, _) => {
-            "本机已被启动参数或环境变量禁用，后台硬件编码可用（只读）"
+            "This computer has been disabled by a launch argument or environment variable; background hardware encoding is available (read-only)"
         }
         (true, HardwareCodecSource::Both, _, _) => {
-            "本机与后台系统服务均被外部禁用，当前使用软件编解码"
+            "Both this computer and the background system service are disabled externally; software encoding is in use"
         }
-        _ => "已由启动参数或环境变量（NNDESK_DISABLE_HW_CODEC）禁用，当前使用软件编解码",
+        _ => {
+            "Disabled by a launch argument or environment variable (NNDESK_DISABLE_HW_CODEC); software encoding is in use"
+        }
     }
 }
 
@@ -57,15 +61,15 @@ pub(super) fn external_disable_subtitle(status: &HardwareCodecStatusSnapshot) ->
 pub(super) fn platform_unsupported_subtitle(status: &HardwareCodecStatusSnapshot) -> &'static str {
     match (status.service_delegated, status.source, status.hw_decoder) {
         (true, HardwareCodecSource::HostService, true) => {
-            "后台服务所在平台暂不支持硬件编码，本机硬件解码可用（软编 / 硬解）"
+            "The background service platform does not support hardware encoding yet; local hardware decoding is available (software encode / hardware decode)"
         }
         (true, HardwareCodecSource::HostService, false) => {
-            "后台服务所在平台暂不支持硬件编码，当前使用软件编解码"
+            "The background service platform does not support hardware encoding yet; software encoding is in use"
         }
         (true, HardwareCodecSource::Local, _) if status.hw_encoder => {
-            "本机平台暂不支持硬件解码，后台硬件编码可用（硬编 / 软解）"
+            "This platform does not support hardware decoding yet; background hardware encoding is available (hardware encode / software decode)"
         }
-        _ => "当前平台暂不支持硬件编解码，当前使用软件编解码",
+        _ => "This platform does not support hardware encoding yet; software encoding is in use",
     }
 }
 
@@ -82,58 +86,59 @@ pub fn describe_hardware_codec_outcome_notice(
     if status.service_delegated && !status.service_connected {
         return (
             NoticeKind::Info,
-            "本机检测已完成，后台系统服务尚未连接".to_owned(),
+            "Local detection finished; the background system service is not connected yet"
+                .to_owned(),
         );
     }
     if status.service_delegated && status.service_legacy_no_codec_dto {
         let text = if status.hw_decoder {
-            "后台系统服务版本无法报告硬件编码能力，本机硬件解码可用"
+            "The background system service version cannot report hardware encoding capability; local hardware decoding is available"
         } else {
-            "后台系统服务版本无法报告硬件编码能力，本机暂用软件解码"
+            "The background system service version cannot report hardware encoding capability; software decoding is used locally for now"
         };
         return (NoticeKind::Info, text.to_owned());
     }
     match status.mode {
         HardwareCodecMode::Active => match (status.hw_encoder, status.hw_decoder) {
-            (true, true) => (NoticeKind::Success, "硬件编解码加速已就绪".to_owned()),
+            (true, true) => (NoticeKind::Success, "Hardware encoding acceleration ready".to_owned()),
             (false, true) => (
                 NoticeKind::Info,
                 if status.service_delegated {
-                    "硬件加速部分可用：后台暂用软件编码，本机硬件解码可用"
+                    "Hardware acceleration partly available: the background uses software encoding for now, local hardware decoding is available"
                 } else {
-                    "硬件加速部分可用：本机硬件解码可用，编码暂用软件"
+                    "Hardware acceleration partly available: local hardware decoding is available, encoding uses software for now"
                 }
                 .to_owned(),
             ),
             (true, false) => (
                 NoticeKind::Info,
                 if status.service_delegated {
-                    "硬件加速部分可用：后台硬件编码可用，本机暂用软件解码"
+                    "Hardware acceleration partly available: background hardware encoding is available, software decoding is used locally for now"
                 } else {
-                    "硬件加速部分可用：硬件编码可用，本机暂用软件解码"
+                    "Hardware acceleration partly available: hardware encoding is available, software decoding is used locally for now"
                 }
                 .to_owned(),
             ),
             (false, false) => (
                 NoticeKind::Info,
-                "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),
+                "No usable GPU hardware codec detected; software encoding is in use".to_owned(),
             ),
         },
         HardwareCodecMode::DriverFaultFallback => {
             let code = status
                 .fault_code_hex
                 .as_deref()
-                .map(|c| format!("（{c}）"))
+                .map(|c| format!(" ({c})"))
                 .unwrap_or_default();
             let text = match status.source {
                 HardwareCodecSource::HostService => {
-                    format!("后台系统服务检测到显卡驱动异常{code}，已切换软件编码防崩溃")
+                    format!("The background system service detected a graphics driver fault{code}; switched to software encoding to prevent crashes")
                 }
                 HardwareCodecSource::Both => {
-                    format!("本机与后台系统服务均检测到显卡驱动异常{code}，已保持软件编解码防崩溃")
+                    format!("Both this computer and the background system service detected a graphics driver fault{code}; software encoding is kept to prevent crashes")
                 }
                 HardwareCodecSource::Local => {
-                    format!("显卡驱动仍存在异常{code}，已保持软件编解码防崩溃")
+                    format!("The graphics driver still has a fault{code}; software encoding is kept to prevent crashes")
                 }
             };
             (NoticeKind::Error, text)
@@ -141,13 +146,13 @@ pub fn describe_hardware_codec_outcome_notice(
         HardwareCodecMode::ProbeUnavailable => {
             let text = match status.source {
                 HardwareCodecSource::HostService => {
-                    "后台系统服务硬件编解码检测暂时未完成，当前暂用软件编码"
+                    "Hardware encoding detection by the background system service has not finished yet; software encoding is used for now"
                 }
                 HardwareCodecSource::Both => {
-                    "本机与后台系统服务硬件编解码检测暂时未完成，当前暂用软件编解码"
+                    "Hardware encoding detection by this computer and the background system service has not finished yet; software encoding is used for now"
                 }
                 HardwareCodecSource::Local => {
-                    "硬件编解码检测暂时未完成，当前暂用软件编解码，可稍后重新检测"
+                    "Hardware encoding detection has not finished yet; software encoding is used for now. You can detect again later"
                 }
             };
             (NoticeKind::Info, text.to_owned())
@@ -158,30 +163,30 @@ pub fn describe_hardware_codec_outcome_notice(
         ),
         HardwareCodecMode::NoHardwareDetected => (
             NoticeKind::Info,
-            "未检测到可用 GPU 硬件编解码器，当前使用软件编解码".to_owned(),
+            "No usable GPU hardware codec detected; software encoding is in use".to_owned(),
         ),
         HardwareCodecMode::DisabledByUser => {
-            (NoticeKind::Info, "当前保持软件编解码模式".to_owned())
+            (NoticeKind::Info, "Staying in software encoding mode".to_owned())
         }
         HardwareCodecMode::DisabledByPolicy => {
             let text = if status.service_delegated {
                 match (status.source, status.hw_encoder, status.hw_decoder) {
                     (HardwareCodecSource::HostService, _, true) => {
-                        "硬件加速部分受限：本机硬件解码可用，后台编码受策略禁用"
+                        "Hardware acceleration partly limited: local hardware decoding is available, background encoding is disabled by policy"
                     }
                     (HardwareCodecSource::Local, true, _) => {
-                        "硬件加速部分受限：本机解码受策略禁用，后台硬件编码可用"
+                        "Hardware acceleration partly limited: local decoding is disabled by policy, background hardware encoding is available"
                     }
                     (HardwareCodecSource::Both, _, _) => {
-                        "本机与后台系统服务均受策略禁用，当前使用软件编解码"
+                        "Both this computer and the background system service are disabled by policy; software encoding is in use"
                     }
                     (HardwareCodecSource::HostService, _, false) => {
-                        "后台编码受策略禁用，当前使用软件编解码"
+                        "Background encoding is disabled by policy; software encoding is in use"
                     }
-                    _ => "硬件编解码已受外部管理策略禁用，当前使用软件编解码",
+                    _ => "Hardware encoding is disabled by an external management policy; software encoding is in use",
                 }
             } else {
-                "硬件编解码已受外部管理策略禁用，当前使用软件编解码"
+                "Hardware encoding is disabled by an external management policy; software encoding is in use"
             };
             (NoticeKind::Info, text.to_owned())
         }
@@ -189,21 +194,21 @@ pub fn describe_hardware_codec_outcome_notice(
             let text = if status.service_delegated {
                 match (status.source, status.hw_encoder, status.hw_decoder) {
                     (HardwareCodecSource::HostService, _, true) => {
-                        "硬件加速部分受限：后台系统服务已被外部禁用，本机硬件解码可用"
+                        "Hardware acceleration partly limited: the background system service has been disabled externally, local hardware decoding is available"
                     }
                     (HardwareCodecSource::Local, true, _) => {
-                        "硬件加速部分受限：本机已被外部禁用，后台硬件编码可用"
+                        "Hardware acceleration partly limited: this computer has been disabled externally, background hardware encoding is available"
                     }
                     (HardwareCodecSource::Both, _, _) => {
-                        "本机与后台系统服务均已被外部禁用，当前使用软件编解码"
+                        "Both this computer and the background system service have been disabled externally; software encoding is in use"
                     }
                     (HardwareCodecSource::HostService, _, false) => {
-                        "后台系统服务已被外部禁用，当前使用软件编码"
+                        "The background system service has been disabled externally; software encoding is in use"
                     }
-                    _ => "硬件编解码加速已被启动参数或环境变量禁用，当前使用软件编解码",
+                    _ => "Hardware encoding acceleration has been disabled by a launch argument or environment variable; software encoding is in use",
                 }
             } else {
-                "硬件编解码加速已被启动参数或环境变量禁用，当前使用软件编解码"
+                "Hardware encoding acceleration has been disabled by a launch argument or environment variable; software encoding is in use"
             };
             (NoticeKind::Info, text.to_owned())
         }

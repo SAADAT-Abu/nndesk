@@ -1,4 +1,5 @@
-//! Plane 3 低优先级批量流协议：文件分块续传与 BLAKE3 校验、端口映射隧道与最多 5 个命名持久化终端会话帧。
+//! Plane 3 low-priority bulk stream protocol: resumable chunked file transfer with BLAKE3
+//! verification, port mapping tunnels and frames for up to 5 named persistent terminal sessions.
 //!
 //! @author kongweiguang
 
@@ -11,13 +12,16 @@ use uuid::Uuid;
 
 use crate::error::ProtocolError;
 
-/// Plane 3 单条批量流帧上限（8 MiB），覆盖最大 4 MiB 文件分块与 `1MB` 终端回放块。
+/// Size cap for a single Plane 3 bulk stream frame (8 MiB), covering the largest 4 MiB file chunk
+/// and `1MB` terminal replay blocks.
 pub const MAX_BULK_FRAME_BYTES: usize = 8 * 1024 * 1024;
-/// 双向虚拟文件按需拉流的默认滑动请求窗口大小（8 MiB），防止慢速消费端阻塞流或无界读取占满发送缓冲。
+/// Default sliding request window (8 MiB) for on-demand bidirectional virtual file streaming, so a
+/// slow consumer cannot block the stream and unbounded reads cannot fill the send buffer.
 pub const DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
-/// Plane 3 独立 Bi-Stream 的业务子通道标识，写入流首字节以便接收端路由分发。
+/// Business subchannel tag of a standalone Plane 3 bi-stream, written as the first byte so the
+/// receiver can route it.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum BulkChannelKind {
@@ -28,7 +32,7 @@ pub enum BulkChannelKind {
 }
 
 impl BulkChannelKind {
-    /// 从单字节首部解析批量流类型，拒绝未知子通道。
+    /// Parses the bulk stream type from the single-byte header, rejecting unknown subchannels.
     pub fn from_byte(byte: u8) -> Result<Self, ProtocolError> {
         match byte {
             1 => Ok(Self::FileTransfer),
@@ -43,7 +47,7 @@ impl BulkChannelKind {
     }
 }
 
-/// 远端文件浏览器条目类型，区分盘符/根目录、文件夹与普通文件。
+/// Remote file browser entry type, distinguishing drives/roots, folders and regular files.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum RemoteFsEntryKind {
     Drive,
@@ -51,7 +55,7 @@ pub enum RemoteFsEntryKind {
     File,
 }
 
-/// 远端文件浏览器单条目录项元数据。
+/// Metadata of a single directory entry in the remote file browser.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteFsEntry {
     pub name: String,
@@ -61,7 +65,8 @@ pub struct RemoteFsEntry {
     pub modified_unix_secs: i64,
 }
 
-/// 远端文件浏览器请求/响应帧：列盘符与快捷目录、列目录内容、新建文件夹。
+/// Remote file browser request/response frames: list drives and shortcut folders, list directory
+/// contents, create a folder.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileBrowserFrame {
     ListRoots,
@@ -85,7 +90,7 @@ pub enum FileBrowserFrame {
     },
 }
 
-/// 文件传输分块、断点续传与 BLAKE3 完整性校验帧。
+/// Frames for chunked file transfer, resume, and BLAKE3 integrity verification.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileTransferFrame {
     Offer {
@@ -126,8 +131,10 @@ pub enum FileTransferFrame {
         remote_path: String,
         resume_offset: u64,
     },
-    /// 窗口化按需流范围请求（`FEAT_BIDIR_VIRTUAL_FILE_TREE` 协商后启用，单次默认请求 `8 MiB` 窗口）：
-    /// 发送端从 `offset` 起最多发送 `max_bytes` 字节后即发出本窗口 `Complete`，配合接收端滑动续窗与即时 `Cancel`。
+    /// Windowed on-demand stream range request (enabled after negotiating
+    /// `FEAT_BIDIR_VIRTUAL_FILE_TREE`, default window `8 MiB` per request):
+    /// the sender sends at most `max_bytes` starting at `offset`, then emits this window's
+    /// `Complete`, working with the receiver's sliding window renewal and immediate `Cancel`.
     StreamRangeRequest {
         transfer_id: TransferId,
         remote_path: String,
@@ -136,7 +143,7 @@ pub enum FileTransferFrame {
     },
 }
 
-/// 端口映射隧道多路复用帧。
+/// Multiplexed port mapping tunnel frames.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PortForwardFrame {
     Open {
@@ -161,17 +168,20 @@ pub enum PortForwardFrame {
     },
 }
 
-/// v3 命名持久化远端终端交互帧（支持最多 5 个命名持久 PTY 会话、历史回放与热附着）。
+/// v3 named persistent remote terminal frames (up to 5 named persistent PTY sessions, history
+/// replay and hot attach).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RemoteTerminalFrame {
-    /// 查询被控端当前全部命名持久化终端会话。
+    /// Queries all named persistent terminal sessions currently on the host.
     ListSessions,
-    /// 返回被控端当前持久化终端会话列表及最大配额（默认 5 个）。
+    /// Returns the host's current persistent terminal session list and the maximum quota (default
+    /// 5).
     SessionsListed {
         sessions: Vec<TerminalSessionInfo>,
         max_sessions: u8,
     },
-    /// 新建命名持久化终端会话（`shell` 为空时由被控端自动探测 `pwsh` -> `powershell` -> `cmd` / 登录 Shell）。
+    /// Creates a named persistent terminal session (when `shell` is empty the host auto-detects
+    /// `pwsh` -> `powershell` -> `cmd` / the login shell).
     Open {
         session_id: String,
         name: String,
@@ -179,34 +189,36 @@ pub enum RemoteTerminalFrame {
         rows: u16,
         cols: u16,
     },
-    /// 重连附着既有持久化终端会话，触发 `1MB` 环形历史回放与两阶段重绘。
+    /// Reattaches to an existing persistent terminal session, triggering the `1MB` ring history
+    /// replay and two-phase redraw.
     Attach {
         session_id: String,
         rows: u16,
         cols: u16,
     },
-    /// 重命名指定持久化终端会话标签。
+    /// Renames the label of a persistent terminal session.
     Rename {
         session_id: String,
         new_name: String,
     },
-    /// 销毁并终止指定持久化终端会话。
+    /// Destroys and terminates a persistent terminal session.
     Kill { session_id: String },
-    /// 向指定终端会话写入标准输入字节流。
+    /// Writes stdin bytes to a terminal session.
     Stdin { session_id: String, data: Vec<u8> },
-    /// 终端输出字节块（`is_replay = true` 表示附着时的历史环形缓冲回放数据）。
+    /// Terminal output byte block (`is_replay = true` means history ring buffer replay data sent on
+    /// attach).
     Stdout {
         session_id: String,
         is_replay: bool,
         data: Vec<u8>,
     },
-    /// 调整指定终端会话视口行列数。
+    /// Adjusts the viewport rows and columns of a terminal session.
     Resize {
         session_id: String,
         rows: u16,
         cols: u16,
     },
-    /// 终端子进程退出或操作失败回执。
+    /// Receipt for a terminal child process exit or a failed operation.
     Exit {
         session_id: String,
         exit_code: i32,
@@ -215,14 +227,15 @@ pub enum RemoteTerminalFrame {
 }
 
 impl RemoteTerminalFrame {
-    /// 校验终端帧中的会话数上限、非空标识与合法行列尺寸边界。
+    /// Validates the session count cap, non-empty identifiers and legal row/column bounds in
+    /// terminal frames.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
             Self::SessionsListed { sessions, .. } => {
                 if sessions.len() > MAX_PERSISTENT_TERMINAL_SESSIONS {
                     return Err(ProtocolError::InvalidPayload {
                         reason: format!(
-                            "持久化终端会话列表超出上限 {}：实际 {}",
+                            "The persistent terminal session list exceeds the limit {}: actual {}",
                             MAX_PERSISTENT_TERMINAL_SESSIONS,
                             sessions.len()
                         ),
@@ -244,7 +257,7 @@ impl RemoteTerminalFrame {
             } => {
                 if session_id.trim().is_empty() || name.trim().is_empty() {
                     return Err(ProtocolError::InvalidPayload {
-                        reason: "终端 Open 会话 ID 与名称均不能为空".to_owned(),
+                        reason: "The terminal Open session ID and name cannot be empty".to_owned(),
                     });
                 }
                 validate_terminal_dimensions(*rows, *cols).map_err(|err| {
@@ -265,7 +278,7 @@ impl RemoteTerminalFrame {
             } => {
                 if session_id.trim().is_empty() {
                     return Err(ProtocolError::InvalidPayload {
-                        reason: "终端会话 ID 不能为空".to_owned(),
+                        reason: "The terminal session ID cannot be empty".to_owned(),
                     });
                 }
                 validate_terminal_dimensions(*rows, *cols).map_err(|err| {
@@ -279,7 +292,8 @@ impl RemoteTerminalFrame {
                 new_name,
             } if session_id.trim().is_empty() || new_name.trim().is_empty() => {
                 return Err(ProtocolError::InvalidPayload {
-                    reason: "终端 Rename 会话 ID 与新名称均不能为空".to_owned(),
+                    reason: "The terminal Rename session ID and new name cannot be empty"
+                        .to_owned(),
                 });
             }
             _ => {}
@@ -288,7 +302,7 @@ impl RemoteTerminalFrame {
     }
 }
 
-/// Plane 3 统一批量流消息封包。
+/// Unified Plane 3 bulk stream message envelope.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BulkFrame {
     FileTransfer(FileTransferFrame),
@@ -297,12 +311,13 @@ pub enum BulkFrame {
     FileBrowser(FileBrowserFrame),
 }
 
-/// 计算任意字节片段的 BLAKE3 32 字节摘要，供文件传输 Offer 与接收端校验共用。
+/// Computes the 32-byte BLAKE3 digest of any byte slice, shared by the file transfer Offer and
+/// receiver verification.
 pub fn compute_blake3(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
 }
 
-/// 将 `BulkFrame` 编码为 4 字节大端长度前缀 + `postcard` 负载。
+/// Encodes a `BulkFrame` as a 4-byte big-endian length prefix + `postcard` payload.
 pub fn encode_bulk_frame(frame: &BulkFrame) -> Result<Vec<u8>, ProtocolError> {
     if let BulkFrame::RemoteTerminal(term) = frame {
         term.validate()?;
@@ -321,13 +336,13 @@ pub fn encode_bulk_frame(frame: &BulkFrame) -> Result<Vec<u8>, ProtocolError> {
     Ok(framed)
 }
 
-/// 从完整单帧字节切片解码 `BulkFrame`。
+/// Decodes a `BulkFrame` from a complete single-frame byte slice.
 pub fn decode_bulk_frame(bytes: &[u8]) -> Result<BulkFrame, ProtocolError> {
     match try_decode_bulk_frame(bytes)? {
         Some((frame, consumed)) if consumed == bytes.len() => Ok(frame),
         Some((_, consumed)) => Err(ProtocolError::InvalidPayload {
             reason: format!(
-                "批量流帧存在多余尾随字节：已消费 {consumed}，总长 {}",
+                "The bulk stream frame has extra trailing bytes: consumed {consumed}, total length {}",
                 bytes.len()
             ),
         }),
@@ -344,7 +359,8 @@ pub fn decode_bulk_frame(bytes: &[u8]) -> Result<BulkFrame, ProtocolError> {
     }
 }
 
-/// 流式尝试解码单条 `BulkFrame`，半包返回 `Ok(None)`，超限长度立刻拒绝。
+/// Streaming attempt to decode a single `BulkFrame`: a partial frame returns `Ok(None)` and an
+/// oversized length is rejected immediately.
 pub fn try_decode_bulk_frame(bytes: &[u8]) -> Result<Option<(BulkFrame, usize)>, ProtocolError> {
     if bytes.len() < LENGTH_PREFIX_BYTES {
         return Ok(None);

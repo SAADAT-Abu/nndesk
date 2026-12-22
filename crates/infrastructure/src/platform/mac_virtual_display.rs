@@ -1,9 +1,12 @@
-//! macOS `CGVirtualDisplay` 动态反射 HiDPI 虚拟显示器规格规划与 `VirtualDisplayDriverBackend` 实现。
+//! macOS `CGVirtualDisplay` dynamic reflection HiDPI virtual display spec planning and the
+//! `VirtualDisplayDriverBackend` implementation.
 //!
-//! 设计说明：
-//! - 跨平台公开 `MacVirtualDisplaySpec::resolve` 与 `is_macos_placeholder_display`，确保在所有平台上均可对
-//!   `>= 175%` / `> 3440x1800` 的 220 PPI HiDPI 单逻辑点模式锁定与序列号去重逻辑执行确定性单测；
-//! - 运行时通过 `NSClassFromString` + `respondsToSelector:` 严格校验系统支持度，不支持时如实返回 `InfraError::Unsupported`。
+//! Design notes:
+//! - `MacVirtualDisplaySpec::resolve` and `is_macos_placeholder_display` are public cross-platform,
+//!   so the 220 PPI HiDPI single logical point mode locking for `>= 175%` / `> 3440x1800`
+//!   and the serial number dedup logic can be unit tested deterministically on every platform;
+//! - at runtime, system support is strictly checked through `NSClassFromString` +
+//!   `respondsToSelector:`, and `InfraError::Unsupported` is returned faithfully when unsupported.
 //!
 //! @author kongweiguang
 
@@ -25,13 +28,15 @@ use crate::{
     },
 };
 
-/// NNDesk macOS 虚拟显示器的私有非 PnP 厂商标识（`'NN'`），用于精确区分真实物理显示器。
+/// Private non-PnP vendor identifier (`'NN'`) of NNDesk macOS virtual displays, used to tell them
+/// exactly apart from real physical displays.
 pub const MAC_VIRTUAL_DISPLAY_VENDOR_ID: u32 = 0x4E4E;
 
-/// macOS 在无任何物理显示器连接时由 WindowServer 挂载的默认无头占位屏 Vendor ID（`'unkn'`）。
+/// Vendor ID (`'unkn'`) of the default headless placeholder display WindowServer mounts on macOS
+/// when no physical display is connected.
 pub const MAC_PLACEHOLDER_VENDOR_ID: u32 = 0x756E_6B6E;
 
-/// macOS 无头占位屏 Model ID（`'virt'`）。
+/// Model ID (`'virt'`) of the macOS headless placeholder display.
 pub const MAC_PLACEHOLDER_MODEL_ID: u32 = 0x7669_7274;
 
 #[cfg(target_os = "macos")]
@@ -53,12 +58,13 @@ unsafe extern "C" {
     fn nndesk_mac_vd_destroy(raw_handle: *mut c_void);
 }
 
-/// 判定给定 CoreGraphics 显示器的 `(vendor_id, model_id)` 是否属于 macOS 无显示器时的系统占位屏。
+/// Returns whether the `(vendor_id, model_id)` of a given CoreGraphics display is the macOS system
+/// placeholder display used when there is no display.
 pub const fn is_macos_placeholder_display(vendor_id: u32, model_id: u32) -> bool {
     vendor_id == MAC_PLACEHOLDER_VENDOR_ID && model_id == MAC_PLACEHOLDER_MODEL_ID
 }
 
-/// 经动态 HiDPI 与偶数像素归一化后的 macOS `CGVirtualDisplay` 创建规格。
+/// macOS `CGVirtualDisplay` creation spec after dynamic HiDPI and even pixel normalization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacVirtualDisplaySpec {
     pub pixel_width: u32,
@@ -68,11 +74,14 @@ pub struct MacVirtualDisplaySpec {
 }
 
 impl MacVirtualDisplaySpec {
-    /// 根据控制端屏幕 `(width, height, scale_percent)`、请求流尺寸与目标帧率计算最优 macOS 虚拟屏规格。
+    /// Computes the best macOS virtual display spec from the controller screen's
+    /// `(width, height, scale_percent)`, the requested stream size and the target frame rate.
     ///
-    /// 关键 HiDPI 规则：
-    /// - 当控制端缩放 `>= 175%`（且半尺寸 `>= 960x540`）或超高清分辨率（`w > 3440 || h > 1800` 且 `h / 2 >= 600`）时，
-    ///   自动开启 `hidpi = true`（220 PPI，单逻辑点模式为 `pixel / 2`），确保 Retina 文字锐利且不因 macOS 1x 限制丢模式。
+    /// Key HiDPI rule:
+    /// - when the controller scaling is `>= 175%` (with a half size `>= 960x540`) or the resolution
+    ///   is ultra high definition (`w > 3440 || h > 1800` with `h / 2 >= 600`),
+    ///   `hidpi = true` is enabled automatically (220 PPI, single logical point mode of
+    ///   `pixel / 2`), keeping Retina text sharp without losing modes to the macOS 1x limit.
     pub fn resolve(
         viewer_screen: Option<(u32, u32, u16)>,
         requested_stream: (u32, u32),
@@ -119,7 +128,7 @@ impl MacVirtualDisplaySpec {
         }
     }
 
-    /// 返回锁定写入 `CGVirtualDisplayMode` 的逻辑点宽度。
+    /// Returns the logical point width locked into `CGVirtualDisplayMode`.
     pub const fn logical_width(self) -> u32 {
         if self.hidpi {
             self.pixel_width / 2
@@ -128,7 +137,7 @@ impl MacVirtualDisplaySpec {
         }
     }
 
-    /// 返回锁定写入 `CGVirtualDisplayMode` 的逻辑点高度。
+    /// Returns the logical point height locked into `CGVirtualDisplayMode`.
     pub const fn logical_height(self) -> u32 {
         if self.hidpi {
             self.pixel_height / 2
@@ -137,12 +146,14 @@ impl MacVirtualDisplaySpec {
         }
     }
 
-    /// 返回虚拟面板等效像素密度（HiDPI 为 220 PPI，标准 1x 为 110 PPI）。
+    /// Returns the equivalent pixel density of the virtual panel (220 PPI for HiDPI, 110 PPI for
+    /// standard 1x).
     pub const fn panel_ppi(self) -> f64 {
         if self.hidpi { 220.0 } else { 110.0 }
     }
 
-    /// 生成绑定分辨率、HiDPI 与刷新率档位的确定性序列号，防止 WindowServer 将旧分辨率偏好错配到新规格。
+    /// Generates a deterministic serial number bound to the resolution, HiDPI and refresh rate
+    /// tier, so WindowServer does not mismatch old resolution preferences to the new spec.
     pub const fn deterministic_serial(self) -> u32 {
         let hz_bits: u32 = if self.refresh_hz > 120 {
             2
@@ -159,11 +170,12 @@ impl MacVirtualDisplaySpec {
     }
 }
 
-/// 探测当前宿主运行时是否真实支持 macOS `CGVirtualDisplay`。
+/// Probes whether the current host runtime really supports macOS `CGVirtualDisplay`.
 pub fn is_mac_virtual_display_supported() -> bool {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: 纯 Objective-C 类与选择器只读反射探测，无全局状态修改。
+        // SAFETY: pure read-only reflection probe of Objective-C classes and selectors, without
+        // modifying global state.
         unsafe { nndesk_mac_vd_is_supported() }
     }
     #[cfg(not(target_os = "macos"))]
@@ -176,22 +188,24 @@ pub fn is_mac_virtual_display_supported() -> bool {
 struct OwnedCgVirtualDisplayPtr(*mut c_void);
 
 #[cfg(target_os = "macos")]
-// SAFETY: `CGVirtualDisplay` 实例内部绑定串行 GCD 队列且仅在互斥锁保护下创建和销毁。
+// SAFETY: a `CGVirtualDisplay` instance internally binds a serial GCD queue and is only created and
+// destroyed under mutex protection.
 unsafe impl Send for OwnedCgVirtualDisplayPtr {}
 
 #[cfg(target_os = "macos")]
 impl Drop for OwnedCgVirtualDisplayPtr {
-    /// 释放 Objective-C `CGVirtualDisplay` 强引用，触发 WindowServer 即时拔除虚拟屏幕。
+    /// Releases the strong reference to the Objective-C `CGVirtualDisplay`, making WindowServer
+    /// unplug the virtual screen immediately.
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: 归还 `__bridge_retained` 引用以卸载虚拟屏。
+            // SAFETY: returns the `__bridge_retained` reference to unload the virtual screen.
             unsafe { nndesk_mac_vd_destroy(self.0) };
             self.0 = std::ptr::null_mut();
         }
     }
 }
 
-/// 基于 macOS `CGVirtualDisplay` 动态反射的虚拟显示器驱动后端。
+/// Virtual display driver backend based on macOS `CGVirtualDisplay` dynamic reflection.
 #[derive(Default)]
 pub struct MacVirtualDisplayBackend {
     #[cfg(target_os = "macos")]
@@ -201,12 +215,13 @@ pub struct MacVirtualDisplayBackend {
 }
 
 impl MacVirtualDisplayBackend {
-    /// 构造默认 macOS 虚拟显示器后端。
+    /// Builds the default macOS virtual display backend.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 更新当前远控客户端屏幕缩放比例提示（例如 `200` 表示 200% Retina），供下次建屏决策 HiDPI。
+    /// Updates the remote control client's screen scale hint (for example `200` means 200% Retina),
+    /// for the HiDPI decision when creating the next screen.
     pub fn set_viewer_scale_hint_percent(&self, scale_percent: u16) {
         #[cfg(target_os = "macos")]
         if let Ok(mut guard) = self.viewer_scale_hint_pct.lock() {
@@ -218,7 +233,8 @@ impl MacVirtualDisplayBackend {
 }
 
 impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
-    /// 枚举当前 macOS 在线真实物理屏幕（过滤无头占位屏）与本进程托管的 `CGVirtualDisplay`。
+    /// Enumerates the real physical screens currently online on macOS (filtering out headless
+    /// placeholder displays) and the `CGVirtualDisplay`s this process manages.
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         #[cfg(target_os = "macos")]
         {
@@ -257,7 +273,8 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
         }
     }
 
-    /// 采集当前 macOS 在线物理与虚拟显示器的拓扑快照。
+    /// Collects the topology snapshot of the physical and virtual displays currently online on
+    /// macOS.
     fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
         let adapters = self.enumerate_adapters()?;
         Ok(DisplayTopologySnapshot {
@@ -281,7 +298,8 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
         })
     }
 
-    /// 按请求规格反射创建 macOS `CGVirtualDisplay` 虚拟屏幕。
+    /// Creates a macOS `CGVirtualDisplay` virtual screen through reflection with the requested
+    /// spec.
     fn create_virtual_display(
         &self,
         spec: VirtualDisplaySpec,
@@ -295,7 +313,8 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
         Ok(handle)
     }
 
-    /// 在指定槽位按动态 HiDPI 规格反射创建 macOS `CGVirtualDisplay` 并在无头时提升为主屏。
+    /// Creates a macOS `CGVirtualDisplay` through reflection in the given slot with the dynamic
+    /// HiDPI spec, promoting it to the primary display when headless.
     fn create_virtual_display_in_slot(
         &self,
         slot: u8,
@@ -308,7 +327,7 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
             let _ = (slot, spec, mode);
             Err(InfraError::Unsupported {
                 feature: "mac_virtual_display",
-                reason: "当前非 macOS 平台，无法调用 CGVirtualDisplay 创建虚拟屏幕".to_owned(),
+                reason: "This is not macOS, so CGVirtualDisplay cannot be used to create a virtual display".to_owned(),
             })
         }
         #[cfg(target_os = "macos")]
@@ -316,7 +335,7 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
             if !is_mac_virtual_display_supported() {
                 return Err(InfraError::Unsupported {
                     feature: "mac_virtual_display",
-                    reason: "当前 macOS 系统运行时不支持 CGVirtualDisplay 动态反射接口".to_owned(),
+                    reason: "The current macOS runtime does not support the CGVirtualDisplay dynamic reflection interface".to_owned(),
                 });
             }
             let scale_pct = self
@@ -329,12 +348,13 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
                 (spec.width, spec.height),
                 spec.refresh_hz,
             );
-            let c_name = CString::new(format!("nnDesk 虚拟屏幕 #{}", slot + 1))
+            let c_name = CString::new(format!("nnDesk virtual display #{}", slot + 1))
                 .unwrap_or_else(|_| CString::new("nnDesk Virtual Display").expect("valid cstr"));
             let mut cg_display_id = 0u32;
             let mut actual_hz = 0u32;
             let make_primary = mode != VirtualDisplayMountMode::Extended;
-            // SAFETY: 参数经边界校验且 `c_name` 以 NUL 结尾，返回指针由 `OwnedCgVirtualDisplayPtr` 托管释放。
+            // SAFETY: the parameters are bounds checked and `c_name` is NUL-terminated, and the
+            // returned pointer is managed and released by `OwnedCgVirtualDisplayPtr`.
             let raw_ptr = unsafe {
                 nndesk_mac_vd_create(
                     c_name.as_ptr(),
@@ -352,7 +372,7 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
             if raw_ptr.is_null() || cg_display_id == 0 {
                 return Err(InfraError::VirtualDisplay {
                     reason: format!(
-                        "macOS CGVirtualDisplay 创建失败（{}x{} @{}Hz, HiDPI={}）",
+                        "Failed to create the macOS CGVirtualDisplay ({}x{} @{}Hz, HiDPI={})",
                         resolved.pixel_width,
                         resolved.pixel_height,
                         resolved.refresh_hz,
@@ -367,7 +387,7 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
                 self.active_displays
                     .lock()
                     .map_err(|_| InfraError::VirtualDisplay {
-                        reason: "macOS 虚拟屏状态锁已中毒".to_owned(),
+                        reason: "The macOS virtual display state lock is poisoned".to_owned(),
                     })?;
             guard.insert(
                 handle_id,
@@ -383,7 +403,7 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
         }
     }
 
-    /// 从托管表中移除并释放对应的 `CGVirtualDisplay` 实例。
+    /// Removes the matching `CGVirtualDisplay` instance from the managed table and releases it.
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
         #[cfg(target_os = "macos")]
         {
@@ -391,7 +411,7 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
                 self.active_displays
                     .lock()
                     .map_err(|_| InfraError::VirtualDisplay {
-                        reason: "macOS 虚拟屏状态锁已中毒".to_owned(),
+                        reason: "The macOS virtual display state lock is poisoned".to_owned(),
                     })?;
             let _removed = guard.remove(&handle.display_id);
             Ok(())

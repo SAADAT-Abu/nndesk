@@ -41,7 +41,7 @@ pub fn render(
     let target_name = target_device_id
         .and_then(|id| view.devices.iter().find(|item| item.id == id))
         .map(|device| device.name.clone())
-        .unwrap_or_else(|| "当前设备".to_owned());
+        .unwrap_or_else(|| "Current device".to_owned());
 
     let visible_transfers: Vec<&TransferProgressItem> = view
         .transfers
@@ -68,9 +68,9 @@ pub fn render(
         list = list.child(empty_state(
             theme,
             IconName::FolderOpen,
-            "暂无文件传输任务",
+            "No file transfer tasks",
             Some(SharedString::from(
-                "点击下方“发送文件”或直接将文件拖入远程桌面窗口，大文件全程流式断点续传",
+                "Click “Send files” below or drag files into the remote desktop window; large files stream with resumable transfers throughout",
             )),
         ));
     } else {
@@ -128,7 +128,7 @@ pub fn render(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme.foreground)
                                 .truncate()
-                                .child(format!("文件传输 · {target_name}")),
+                                .child(format!("File transfer · {target_name}")),
                         )
                         .child(
                             div()
@@ -140,7 +140,7 @@ pub fn render(
                                         Button::new("file-drawer-clear-finished")
                                             .ghost()
                                             .xsmall()
-                                            .label("清除已完结")
+                                            .label("Clear finished")
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 let bridge = Arc::clone(&view.bridge);
                                                 cx.spawn(async move |this, cx| {
@@ -184,7 +184,7 @@ pub fn render(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("独立低优先级 QUIC 流式传输与增量 BLAKE3 校验，绝不阻塞远控画面与键鼠输入。"),
+                        .child("Separate low-priority QUIC streaming transfers with incremental BLAKE3 verification, never blocking the remote view or keyboard and mouse input."),
                 )
                 .child(list)
                 .child(
@@ -200,9 +200,9 @@ pub fn render(
                                 .disabled(upload_busy)
                                 .icon(IconName::Upload)
                                 .label(if upload_busy {
-                                    "正在建立传输通道…"
+                                    "Establishing the transfer channel…"
                                 } else {
-                                    "发送文件…"
+                                    "Send files…"
                                 })
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     if view.file_upload_busy {
@@ -211,7 +211,7 @@ pub fn render(
                                     let Some(device_id) = target_device_id else {
                                         view.show_notice(
                                             NoticeKind::Error,
-                                            "请先选择目标设备再发起文件传输",
+                                            "Please select a target device before starting a file transfer",
                                             cx,
                                         );
                                         return;
@@ -222,7 +222,7 @@ pub fn render(
                                         files: true,
                                         directories: false,
                                         multiple: true,
-                                        prompt: Some(SharedString::from("选择要发送至远端的文件")),
+                                        prompt: Some(SharedString::from("Choose files to send to the remote")),
                                     });
                                     cx.spawn(async move |this, cx| {
                                         let Ok(Ok(Some(paths))) = prompt.await else {
@@ -263,7 +263,7 @@ pub fn render(
                                                     view.transfers = transfers;
                                                     view.show_notice(
                                                         NoticeKind::Success,
-                                                        format!("已加入 {count} 项流式文件发送队列"),
+                                                        format!("Added {count} items to the streaming file send queue"),
                                                         cx,
                                                     );
                                                 }
@@ -278,7 +278,7 @@ pub fn render(
                         )
                         .child(
                             Button::new("file-drawer-collapse")
-                                .label("收起")
+                                .label("Collapse")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.close_file_drawer(cx);
                                 })),

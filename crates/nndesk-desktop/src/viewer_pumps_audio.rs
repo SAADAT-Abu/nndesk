@@ -139,7 +139,7 @@ fn spawn_split(
                         context.selected_device = next_dev;
                         if let Some(p) = context.player.as_mut() {
                             if let Err(err) = p.select_device(context.selected_device.as_deref()) {
-                                warn!("热切换本地播放输出声卡失败，将在下包重建：{err}");
+                                warn!("Failed to hot switch the local playback output sound card; it will be rebuilt on the next packet: {err}");
                                 context.player = None;
                                 context.last_open_attempt = None;
                             }

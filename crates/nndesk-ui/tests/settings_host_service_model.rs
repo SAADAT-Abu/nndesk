@@ -41,7 +41,7 @@ fn service_status(
 fn healthy_delegated_online_row_shows_running_status_and_subtle_disable_action() {
     let status = service_status(true, true, true, true, true, false);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "运行中");
+    assert_eq!(row.status_label, "Running");
     assert_eq!(row.tone, HostServiceTone::Success);
     assert!(
         row.action.is_none(),
@@ -51,8 +51,8 @@ fn healthy_delegated_online_row_shows_running_status_and_subtle_disable_action()
         row.secondary_action,
         Some(HostServiceActionPresentation {
             kind: HostServiceActionKind::Disable,
-            label: "停用…",
-            busy_label: "停用中…",
+            label: "Disable…",
+            busy_label: "Disabling…",
             primary: false,
             disabled: false,
         })
@@ -71,7 +71,7 @@ fn healthy_delegated_online_row_shows_running_status_and_subtle_disable_action()
 fn starting_row_shows_progress_without_action_buttons() {
     let status = service_status(true, true, true, true, false, true);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "启动中…");
+    assert_eq!(row.status_label, "Starting…");
     assert_eq!(row.tone, HostServiceTone::Muted);
     assert!(row.action.is_none());
     assert!(row.secondary_action.is_none());
@@ -79,7 +79,7 @@ fn starting_row_shows_progress_without_action_buttons() {
     // 已确认 Running 且委派在线才能展示健康「运行中」，StartPending 绝不提前冒充已就绪。
     let running = service_status(true, true, true, true, true, false);
     let running_row = describe_host_service_setting(&running, None).expect("Windows 支持行应可见");
-    assert_eq!(running_row.status_label, "运行中");
+    assert_eq!(running_row.status_label, "Running");
     assert_ne!(row.status_label, running_row.status_label);
 }
 
@@ -89,7 +89,7 @@ fn stopping_row_shows_progress_without_action_buttons() {
     let mut status = service_status(true, true, true, true, true, false);
     status.stopping = true;
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "停用中…");
+    assert_eq!(row.status_label, "Disabling…");
     assert_eq!(row.tone, HostServiceTone::Muted);
     assert!(row.action.is_none());
     assert!(row.secondary_action.is_none());
@@ -100,19 +100,19 @@ fn failed_ipc_connection_shows_error_status_with_retry_connect_action() {
     let mut status = service_status(true, true, true, true, false, false);
     status.ipc_connection_failed = true;
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "连接异常");
+    assert_eq!(row.status_label, "Connection error");
     assert_eq!(row.tone, HostServiceTone::Warning);
     let action = row.action.expect("连接异常必须提供重试连接按钮");
     assert_eq!(action.kind, HostServiceActionKind::RetryConnect);
-    assert_eq!(action.label, "重试连接");
+    assert_eq!(action.label, "Retry connection");
     assert!(!action.primary);
     assert!(!action.disabled);
     assert_eq!(
         row.secondary_action,
         Some(HostServiceActionPresentation {
             kind: HostServiceActionKind::Disable,
-            label: "停用…",
-            busy_label: "停用中…",
+            label: "Disable…",
+            busy_label: "Disabling…",
             primary: false,
             disabled: false,
         })
@@ -120,7 +120,7 @@ fn failed_ipc_connection_shows_error_status_with_retry_connect_action() {
 
     let busy = describe_host_service_setting(&status, Some(HostServiceActionKind::RetryConnect))
         .expect("Windows 支持行应可见");
-    assert_eq!(busy.status_label, "连接异常");
+    assert_eq!(busy.status_label, "Connection error");
     assert!(busy.action.expect("忙碌期保留按钮").disabled);
     assert!(
         busy.secondary_action
@@ -134,11 +134,11 @@ fn failed_ipc_connection_shows_error_status_with_retry_connect_action() {
 fn delegated_but_offline_row_offers_subtle_retry_connect_action() {
     let status = service_status(true, true, true, true, false, false);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "连接中…");
+    assert_eq!(row.status_label, "Connecting…");
     assert_eq!(row.tone, HostServiceTone::Muted);
     let action = row.action.expect("离线委派态必须提供重试连接按钮");
     assert_eq!(action.kind, HostServiceActionKind::RetryConnect);
-    assert_eq!(action.label, "重试连接");
+    assert_eq!(action.label, "Retry connection");
     assert!(!action.primary, "重试连接应为克制 ghost 按钮");
     assert!(!action.disabled);
     assert!(
@@ -157,20 +157,20 @@ fn delegated_but_offline_row_offers_subtle_retry_connect_action() {
 fn running_but_not_delegated_row_prompts_restart_to_take_effect() {
     let status = service_status(true, true, true, false, false, false);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "需重启生效");
+    assert_eq!(row.status_label, "Restart required");
     assert_eq!(row.tone, HostServiceTone::Warning);
     let action = row.action.expect("需重启生效必须提供主按钮");
     assert_eq!(action.kind, HostServiceActionKind::Enable);
-    assert_eq!(action.label, "重启生效");
-    assert_eq!(action.busy_label, "重启中…");
+    assert_eq!(action.label, "Restart to apply");
+    assert_eq!(action.busy_label, "Restarting…");
     assert!(action.primary);
     assert!(!action.disabled);
     assert_eq!(
         row.secondary_action,
         Some(HostServiceActionPresentation {
             kind: HostServiceActionKind::Disable,
-            label: "停用…",
-            busy_label: "停用中…",
+            label: "Disable…",
+            busy_label: "Disabling…",
             primary: false,
             disabled: false,
         })
@@ -180,7 +180,7 @@ fn running_but_not_delegated_row_prompts_restart_to_take_effect() {
         .expect("Windows 支持行应可见");
     let busy_action = busy.action.expect("忙碌期保留重启生效主按钮");
     assert!(busy_action.disabled);
-    assert_eq!(busy_action.busy_label, "重启中…");
+    assert_eq!(busy_action.busy_label, "Restarting…");
     let busy_secondary = busy
         .secondary_action
         .expect("忙碌期保留次级停用按钮并同步禁用");
@@ -192,18 +192,18 @@ fn running_but_not_delegated_row_prompts_restart_to_take_effect() {
 fn installed_stopped_row_offers_primary_start_service_button() {
     let status = service_status(true, true, false, false, false, false);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "已停止");
+    assert_eq!(row.status_label, "Stopped");
     assert_eq!(row.tone, HostServiceTone::Warning);
     let action = row.action.expect("已停止态应提供启动服务按钮");
     assert_eq!(action.kind, HostServiceActionKind::Enable);
-    assert_eq!(action.label, "启动服务");
+    assert_eq!(action.label, "Start service");
     assert!(action.primary);
 
     let busy = describe_host_service_setting(&status, Some(HostServiceActionKind::Enable))
         .expect("Windows 支持行应可见");
     let busy_action = busy.action.expect("忙碌期保留按钮以显示禁用态");
     assert!(busy_action.disabled);
-    assert_eq!(busy_action.busy_label, "启动中…");
+    assert_eq!(busy_action.busy_label, "Starting…");
     assert!(row.secondary_action.is_none());
 }
 
@@ -212,18 +212,18 @@ fn installed_stopped_row_offers_primary_start_service_button() {
 fn installed_stopped_while_delegated_offers_start_and_disable_actions() {
     let status = service_status(true, true, false, true, false, false);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "已停止");
+    assert_eq!(row.status_label, "Stopped");
     assert_eq!(row.tone, HostServiceTone::Warning);
     let action = row.action.expect("已停止态应提供启动服务按钮");
     assert_eq!(action.kind, HostServiceActionKind::Enable);
-    assert_eq!(action.label, "启动服务");
+    assert_eq!(action.label, "Start service");
     assert!(action.primary);
     assert_eq!(
         row.secondary_action,
         Some(HostServiceActionPresentation {
             kind: HostServiceActionKind::Disable,
-            label: "停用…",
-            busy_label: "停用中…",
+            label: "Disable…",
+            busy_label: "Disabling…",
             primary: false,
             disabled: false,
         })
@@ -235,14 +235,14 @@ fn installed_stopped_while_delegated_offers_start_and_disable_actions() {
 fn uninstalled_while_delegated_prompts_switch_back_to_normal_mode() {
     let status = service_status(true, false, false, true, false, false);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "已卸载（需重启）");
+    assert_eq!(row.status_label, "Uninstalled (restart required)");
     assert_eq!(row.tone, HostServiceTone::Warning);
     assert_eq!(
         row.action,
         Some(HostServiceActionPresentation {
             kind: HostServiceActionKind::Disable,
-            label: "切回普通模式",
-            busy_label: "切换中…",
+            label: "Switch back to normal mode",
+            busy_label: "Switching…",
             primary: true,
             disabled: false,
         })
@@ -253,18 +253,18 @@ fn uninstalled_while_delegated_prompts_switch_back_to_normal_mode() {
         .expect("Windows 支持行应可见");
     let busy_action = busy.action.expect("忙碌期保留切回普通模式按钮");
     assert!(busy_action.disabled);
-    assert_eq!(busy_action.busy_label, "切换中…");
+    assert_eq!(busy_action.busy_label, "Switching…");
 }
 
 #[test]
 fn not_installed_row_offers_primary_enable_system_service_button() {
     let status = service_status(true, false, false, false, false, false);
     let row = describe_host_service_setting(&status, None).expect("Windows 支持行应可见");
-    assert_eq!(row.status_label, "未安装");
+    assert_eq!(row.status_label, "Not installed");
     assert_eq!(row.tone, HostServiceTone::Muted);
     let action = row.action.expect("未安装态应提供启用系统服务按钮");
     assert_eq!(action.kind, HostServiceActionKind::Enable);
-    assert_eq!(action.label, "启用系统服务");
+    assert_eq!(action.label, "Enable system service");
     assert!(action.primary);
 }
 

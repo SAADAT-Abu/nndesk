@@ -1,4 +1,5 @@
-//! 主副屏共享连接预算的低码率多屏分摊回归测试。
+//! Regression tests for splitting a low bitrate across multiple displays with the connection budget
+//! shared by the primary and secondary displays.
 //!
 //! @author kongweiguang
 
@@ -28,7 +29,8 @@ use nndesk_media::{
 };
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 
-/// 构造固定格式的测试连接总预算配置，便于只观察 `apply_share` 的份额与帧率同步结果。
+/// Builds a fixed-format test connection total budget config, so only the share and frame rate sync
+/// results of `apply_share` are observed.
 fn budget_config(bitrate_kbps: u32, target_fps: u16) -> EncoderConfig {
     EncoderConfig {
         width: 1920,
@@ -41,7 +43,8 @@ fn budget_config(bitrate_kbps: u32, target_fps: u16) -> EncoderConfig {
     }
 }
 
-/// 低总预算分给多屏时，每屏份额必须按预算均分且总和严格不超过连接总量。
+/// When a low total budget is split across several displays, each display's share must be split
+/// evenly by budget and the sum must strictly not exceed the connection total.
 #[test]
 fn multi_display_share_never_exceeds_low_total_budget() {
     for (total_kbps, streams) in [(320u32, 2usize), (320, 3), (320, 5), (512, 5)] {
@@ -69,7 +72,8 @@ fn multi_display_share_never_exceeds_low_total_budget() {
     }
 }
 
-/// 编码侧预算示例必须与领域活跃流计划一致，暂停流不参与码率求和。
+/// The encode side budget example must match the domain active stream plan, and paused streams do
+/// not take part in the bitrate sum.
 #[test]
 fn encoder_budget_examples_use_only_active_streams() {
     for (total_kbps, streams, active_streams, expected_per_stream) in [
@@ -98,7 +102,8 @@ fn encoder_budget_examples_use_only_active_streams() {
     }
 }
 
-/// 零总预算仍表示未设置目标，不能被正数地板误当作已配置码率。
+/// A zero total budget still means no target is set, and must not be mistaken by a positive floor
+/// for a configured bitrate.
 #[test]
 fn zero_total_budget_keeps_unset_target() {
     let base = budget_config(0, 30);
@@ -112,7 +117,8 @@ fn zero_total_budget_keeps_unset_target() {
     assert_eq!(cfg.target_fps, 30);
 }
 
-/// 极端低预算没有活跃副屏份额时，启动配置必须标记为待暂停，不能把 0 误交给编码器后抬到 64 kbps。
+/// When an extremely low budget leaves no active secondary display share, the startup config must
+/// be marked pending pause, not hand 0 to the encoder to be raised to 64 kbps.
 #[test]
 fn subordinate_share_marks_paused_streams_on_extreme_budget() {
     let four_active = plan_display_budgets(256, 5, 60);
@@ -136,7 +142,8 @@ fn subordinate_share_marks_paused_streams_on_extreme_budget() {
         assert_eq!(subordinate.target_fps, 60);
     }
 
-    // 单屏调用仍按主屏独占全额预算与目标帧率。
+    // A single-display call still gives the primary display the full budget and target frame rate
+    // exclusively.
     let base = budget_config(100, 60);
     let budget = StreamBudget::new(
         Arc::new(Mutex::new(None::<HostMediaRunner>)),
@@ -148,7 +155,7 @@ fn subordinate_share_marks_paused_streams_on_extreme_budget() {
     assert_eq!(single.target_fps, 60);
 }
 
-/// 构造暂停测试使用的最小 BGRA 帧，避免真实采集设备依赖。
+/// Builds a minimal BGRA frame for pause tests, avoiding dependence on real capture devices.
 fn pause_test_frame() -> CapturedFrame {
     let width = 64;
     let height = 64;
@@ -166,30 +173,32 @@ fn pause_test_frame() -> CapturedFrame {
     }
 }
 
-/// 每次调用均返回运动帧并计数，用于证明 paused 期间采集循环确实停止。
+/// Returns a motion frame on every call and counts it, to prove the capture loop really stops while
+/// paused.
 struct PauseTestCapturer {
     calls: Arc<AtomicUsize>,
 }
 
 impl ScreenCapturer for PauseTestCapturer {
-    /// 返回单个虚拟显示器，满足运行器启动时的拓扑查询。
+    /// Returns a single virtual display, satisfying the runner's topology query at startup.
     fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
         Ok(vec![DisplayInfo::default()])
     }
 
-    /// 接受测试切屏命令而不访问真实显示设备。
+    /// Accepts test display switch commands without accessing real display devices.
     fn select_display(&mut self, _display_id: u16) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// 计数并返回一帧运动画面，暂停后调用次数必须保持不变。
+    /// Counts and returns one motion frame; after pausing the call count must stay unchanged.
     fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(CaptureOutcome::Frame(pause_test_frame()))
     }
 }
 
-/// 第一次切屏可注入失败的采集器，同时记录真实尝试次数，避免测试只断言命令尚未执行。
+/// A capturer that can inject a failure on the first display switch while recording the real
+/// attempt count, so the test does not just assert the command has not run yet.
 struct SwitchTestCapturer {
     active_display_id: u16,
     fail_next_switch: Arc<AtomicBool>,
@@ -197,7 +206,8 @@ struct SwitchTestCapturer {
 }
 
 impl ScreenCapturer for SwitchTestCapturer {
-    /// 返回初始显示器和目标显示器 4，满足成功切换后的拓扑确认。
+    /// Returns the initial display and target display 4, satisfying the topology confirmation after
+    /// a successful switch.
     fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
         Ok(vec![
             DisplayInfo::default(),
@@ -208,7 +218,8 @@ impl ScreenCapturer for SwitchTestCapturer {
         ])
     }
 
-    /// 首次目标 4 返回错误且不改内部 ID，后续相同目标成功并更新内部 ID。
+    /// The first target 4 returns an error without changing the internal ID, and later the same
+    /// target succeeds and updates the internal ID.
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
         let should_fail = display_id == 4 && self.fail_next_switch.swap(false, Ordering::SeqCst);
         let result = if should_fail {
@@ -221,7 +232,8 @@ impl ScreenCapturer for SwitchTestCapturer {
         result
     }
 
-    /// 返回带当前内部显示器 ID 的帧，方便同时核对采集侧与共享原子状态。
+    /// Returns frames carrying the current internal display ID, making it easy to check the capture
+    /// side and the shared atomic state together.
     fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         let mut frame = pause_test_frame();
         frame.display_id = self.active_display_id;
@@ -229,7 +241,8 @@ impl ScreenCapturer for SwitchTestCapturer {
     }
 }
 
-/// `select_display` 返回成功但持续输出 0 帧的采集器，用于验证真实帧最终纠偏。
+/// A capturer where `select_display` returns success but keeps outputting display 0 frames, for
+/// verifying real frames finally correct it.
 struct SilentFallbackCapturer {
     switch_attempts: Arc<AtomicUsize>,
     capture_epoch: Arc<AtomicUsize>,
@@ -239,7 +252,8 @@ struct SilentFallbackCapturer {
 }
 
 impl ScreenCapturer for SilentFallbackCapturer {
-    /// 拓扑中包含 0 和 4 但不包含 8，分别验证真实帧纠偏与缺失目标拒绝。
+    /// The topology contains 0 and 4 but not 8, verifying real frame correction and rejection of a
+    /// missing target respectively.
     fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
         Ok(vec![
             DisplayInfo::default(),
@@ -250,7 +264,8 @@ impl ScreenCapturer for SilentFallbackCapturer {
         ])
     }
 
-    /// 返回成功但不改变实际输出屏，并在返回后阻塞下一帧直至测试放行。
+    /// Returns success without changing the actual output display, and after returning blocks the
+    /// next frame until the test releases it.
     fn select_display(&mut self, _display_id: u16) -> Result<(), AppError> {
         self.switch_attempts.fetch_add(1, Ordering::SeqCst);
         self.epoch_at_switch
@@ -259,7 +274,8 @@ impl ScreenCapturer for SilentFallbackCapturer {
         Ok(())
     }
 
-    /// 始终输出 display_id = 0；切换后的首帧可由测试精确控制何时放行。
+    /// Always outputs display_id = 0; the test can control exactly when the first frame after the
+    /// switch is released.
     fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         self.capture_epoch.fetch_add(1, Ordering::SeqCst);
         if self.block_capture.load(Ordering::SeqCst) {
@@ -273,23 +289,25 @@ impl ScreenCapturer for SilentFallbackCapturer {
     }
 }
 
-/// 首帧提供自定义桌面像素、之后持续静止的采集器，用于暂停恢复像素回归。
+/// A capturer that provides custom desktop pixels on the first frame and stays still afterwards,
+/// for the pause/resume pixel regression.
 struct StillPixelCapturer {
     sent_real_frame: bool,
 }
 
 impl ScreenCapturer for StillPixelCapturer {
-    /// 返回初始显示器，满足 runner 启动查询。
+    /// Returns the initial display, satisfying the runner startup query.
     fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
         Ok(vec![DisplayInfo::default()])
     }
 
-    /// 接受测试切屏而不访问真实设备。
+    /// Accepts test display switches without accessing real devices.
     fn select_display(&mut self, _display_id: u16) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// 第一次返回全 `0xAB` 真实桌面，之后持续 `Unchanged`，强制恢复路径重编缓存静帧。
+    /// Returns a real desktop of all `0xAB` the first time, then keeps returning `Unchanged`,
+    /// forcing the resume path to re-encode the cached still frame.
     fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         if self.sent_real_frame {
             return Ok(CaptureOutcome::Unchanged);
@@ -303,7 +321,7 @@ impl ScreenCapturer for StillPixelCapturer {
 
 type RecordedFrame = (bool, Vec<u8>);
 
-/// 记录每次编码输入像素与关键帧标记的模拟编码器。
+/// Simulated encoder recording the input pixels and keyframe marker of every encode.
 struct PixelRecordingEncoder {
     keyframe_pending: bool,
     frames: Arc<Mutex<Vec<RecordedFrame>>>,
@@ -311,17 +329,18 @@ struct PixelRecordingEncoder {
 }
 
 impl VideoEncoder for PixelRecordingEncoder {
-    /// 声明测试码流为 H.264。
+    /// Declares the test bitstream as H.264.
     fn kind(&self) -> VideoCodecKind {
         VideoCodecKind::H264
     }
 
-    /// 测试替身不使用硬件编码。
+    /// The test double does not use hardware encoding.
     fn is_hardware(&self) -> bool {
         false
     }
 
-    /// 记录真实热重配，像素回归可在暂停期间确认色彩命令已经落地。
+    /// Records real hot reconfigurations, so the pixel regression can confirm the color command
+    /// already landed during the pause.
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         self.reconfigurations
             .lock()
@@ -330,12 +349,13 @@ impl VideoEncoder for PixelRecordingEncoder {
         Ok(())
     }
 
-    /// 记录恢复时请求的 IDR。
+    /// Records the IDR requested on resume.
     fn request_keyframe(&mut self) {
         self.keyframe_pending = true;
     }
 
-    /// 在输出最小 Annex-B 帧前保存完整输入像素，供断言真实桌面而非占位块。
+    /// Saves the full input pixels before outputting a minimal Annex-B frame, for asserting the
+    /// real desktop rather than a placeholder block.
     fn encode(
         &mut self,
         frame: &CapturedFrame,
@@ -362,7 +382,8 @@ impl VideoEncoder for PixelRecordingEncoder {
     }
 }
 
-/// 记录关键帧请求与编码次数，并输出可被分包逻辑识别的最小 Annex-B 访问单元。
+/// Records keyframe requests and encode counts, outputting a minimal Annex-B access unit the
+/// packetizing logic can recognize.
 struct PauseTestEncoder {
     keyframe_pending: bool,
     keyframe_requests: Arc<AtomicUsize>,
@@ -371,29 +392,30 @@ struct PauseTestEncoder {
 }
 
 impl VideoEncoder for PauseTestEncoder {
-    /// 声明测试码流为 H.264。
+    /// Declares the test bitstream as H.264.
     fn kind(&self) -> VideoCodecKind {
         VideoCodecKind::H264
     }
 
-    /// 测试替身不使用硬件编码。
+    /// The test double does not use hardware encoding.
     fn is_hardware(&self) -> bool {
         false
     }
 
-    /// 接受热重配命令并计数，供主屏替换缓存失效回归观察真实媒体线程是否收到配置。
+    /// Accepts and counts hot reconfiguration commands, for the primary display replacement cache
+    /// invalidation regression to observe whether the real media thread received the config.
     fn reconfigure(&mut self, _cfg: &EncoderConfig) -> Result<(), AppError> {
         self.reconfigure_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    /// 记录请求并标记下一帧为 IDR，供恢复断言使用。
+    /// Records the request and marks the next frame as an IDR, for the resume assertions.
     fn request_keyframe(&mut self) {
         self.keyframe_pending = true;
         self.keyframe_requests.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// 计数编码调用并按 pending 标志输出 IDR 或 P 帧。
+    /// Counts encode calls and outputs an IDR or P frame per the pending flag.
     fn encode(
         &mut self,
         _frame: &CapturedFrame,
@@ -417,12 +439,14 @@ impl VideoEncoder for PauseTestEncoder {
     }
 }
 
-/// 启动预算分配测试用的真实媒体 runner，队列容量留足本次重配命令，避免无关背压干扰断言。
+/// Starts a real media runner for the budget allocation tests, with enough queue capacity for this
+/// reconfiguration command so unrelated backpressure does not interfere with assertions.
 fn spawn_budget_test_runner(display_id: u16) -> HostMediaRunner {
     spawn_budget_test_runner_with_reconfigure_counter(display_id, Arc::new(AtomicUsize::new(0)))
 }
 
-/// 启动可观察重配次数的真实 runner；计数器由测试持有，避免只验证命令入队而未验证编码器执行。
+/// Starts a real runner whose reconfiguration count can be observed; the test holds the counter, so
+/// it verifies the encoder ran it and not just that the command was queued.
 fn spawn_budget_test_runner_with_reconfigure_counter(
     display_id: u16,
     reconfigure_calls: Arc<AtomicUsize>,
@@ -449,7 +473,8 @@ fn spawn_budget_test_runner_with_reconfigure_counter(
     .expect("启动预算分配测试媒体运行器")
 }
 
-/// `select_display` 失败不得发布目标屏；只有后续同一目标真实成功后，共享 ID 才从 0 变为 4。
+/// A failed `select_display` must not publish the target display; only after the same target later
+/// really succeeds does the shared ID change from 0 to 4.
 #[test]
 fn select_display_failure_preserves_active_display_id_until_success() {
     let fail_next_switch = Arc::new(AtomicBool::new(true));
@@ -508,7 +533,8 @@ fn select_display_failure_preserves_active_display_id_until_success() {
         .expect("停止切屏确认测试运行器");
 }
 
-/// 采集器对切屏返回 `Ok(())` 但尚未输出目标帧时，共享 ID 全程不得提前发布目标屏。
+/// While the capturer returns `Ok(())` for the switch but has not output a target frame yet, the
+/// shared ID must never publish the target display early.
 #[test]
 fn silent_display_fallback_never_publishes_unconfirmed_target() {
     let switch_attempts = Arc::new(AtomicUsize::new(0));
@@ -594,7 +620,8 @@ fn silent_display_fallback_never_publishes_unconfirmed_target() {
         .expect("停止静默回退测试运行器");
 }
 
-/// 预算暂停不得清空真实桌面静帧；持续 Unchanged 恢复后，IDR 仍必须携带原始 `0xAB` 像素。
+/// A budget pause must not clear the real desktop still frame; after resuming with continuous
+/// Unchanged, the IDR must still carry the original `0xAB` pixels.
 #[test]
 fn budget_resume_reencodes_real_desktop_pixels_not_placeholder() {
     let frames = Arc::new(Mutex::new(Vec::new()));
@@ -663,7 +690,9 @@ fn budget_resume_reencodes_real_desktop_pixels_not_placeholder() {
         .expect("停止静帧像素测试运行器");
 }
 
-/// 真实主屏 ID 不参与副屏排序时，权威快照仍必须主屏置首，并在 256 kbps 下精确暂停第 4 个副屏。
+/// When the real primary display ID is not part of the secondary display ordering, the
+/// authoritative snapshot must still put the primary first and pause exactly the 4th secondary
+/// display at 256 kbps.
 #[test]
 fn rebalance_with_primary_returns_ordered_authoritative_assignment() {
     let base = budget_config(256, 60);
@@ -692,7 +721,8 @@ fn rebalance_with_primary_returns_ordered_authoritative_assignment() {
     assert_eq!(configs[3].bitrate_kbps, 0);
 }
 
-/// 计划活跃副屏的 reconfigure 失败也必须进入 paused，且同一 ID 在返回列表中只能出现一次。
+/// A failed reconfigure of a planned active secondary display must also enter paused, and the same
+/// ID may appear only once in the returned list.
 #[test]
 fn rebalance_with_primary_records_reconfigure_failure_as_paused() {
     let base = budget_config(320, 60);
@@ -722,7 +752,8 @@ fn rebalance_with_primary_records_reconfigure_failure_as_paused() {
     assert!(runner.is_budget_paused());
 }
 
-/// 旧主屏缓存即使与新主屏目标配置相同也必须失效，否则替换后的实例永远收不到已有份额。
+/// The old primary display cache must be invalidated even when it matches the new primary's target
+/// config, or the replacement instance would never receive the existing share.
 #[test]
 fn invalidate_applied_reconfigures_replacement_primary_with_cached_share() {
     let primary = Arc::new(Mutex::new(None::<HostMediaRunner>));
@@ -778,7 +809,8 @@ fn invalidate_applied_reconfigures_replacement_primary_with_cached_share() {
     }
 }
 
-/// paused 期间不得采集、编码或输出保活帧；恢复后必须产生新 IDR 而非继续旧 P 帧链。
+/// While paused there must be no capture, encoding or keepalive output; after resuming a new IDR
+/// must be produced instead of continuing the old P frame chain.
 #[test]
 fn budget_pause_stops_frames_and_resume_requests_idr() {
     let capture_calls = Arc::new(AtomicUsize::new(0));
@@ -848,7 +880,8 @@ fn budget_pause_stops_frames_and_resume_requests_idr() {
         .expect("停止暂停测试媒体运行器");
 }
 
-/// 待重建副屏在计划阶段排除后，其余合格副屏获得活跃名额，且多轮重配不会恢复它。
+/// After a secondary display pending rebuild is excluded at planning, the remaining eligible
+/// secondary displays get the active slots, and multiple reconfiguration rounds do not restore it.
 #[test]
 fn ineligible_secondary_never_recovers_and_active_budget_is_reallocated() {
     let budget = StreamBudget::new(
@@ -883,7 +916,8 @@ fn ineligible_secondary_never_recovers_and_active_budget_is_reallocated() {
     }
 }
 
-/// 暂停期间仅改变 Chroma/位深时必须保留真实 BGRA 静帧，恢复 IDR 不得退化成暗色占位帧。
+/// When only Chroma/bit depth changes during a pause, the real BGRA still frame must be kept, and
+/// the resume IDR must not degrade into a dark placeholder frame.
 #[test]
 fn color_reconfigure_while_paused_preserves_real_desktop_pixels() {
     let frames = Arc::new(Mutex::new(Vec::new()));
@@ -994,7 +1028,8 @@ fn color_reconfigure_while_paused_preserves_real_desktop_pixels() {
         .expect("停止色彩重配静帧测试运行器");
 }
 
-/// 首帧编码可阻塞的测试编码器，后续调用输出不同标记，以便精确识别跨代次旧 IDR。
+/// Test encoder whose first frame encode can block, with later calls outputting a different marker,
+/// to precisely recognize an old IDR across generations.
 struct BlockingFirstEncoder {
     entered: Arc<AtomicBool>,
     release: Arc<(Mutex<bool>, Condvar)>,
@@ -1002,25 +1037,28 @@ struct BlockingFirstEncoder {
 }
 
 impl VideoEncoder for BlockingFirstEncoder {
-    /// 测试码流声明为 H.264。
+    /// Declares the test bitstream as H.264.
     fn kind(&self) -> VideoCodecKind {
         VideoCodecKind::H264
     }
 
-    /// 测试替身不声明硬件加速。
+    /// The test double does not declare hardware acceleration.
     fn is_hardware(&self) -> bool {
         false
     }
 
-    /// 测试不关注热重配，保持编码阻塞语义不变。
+    /// The test does not care about hot reconfiguration, keeping the encode blocking semantics
+    /// unchanged.
     fn reconfigure(&mut self, _cfg: &EncoderConfig) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// 所有测试包均为 IDR，恢复干净包也必须满足关键帧断言。
+    /// Every test packet is an IDR, and clean resume packets must also satisfy the keyframe
+    /// assertion.
     fn request_keyframe(&mut self) {}
 
-    /// 首次调用阻塞至测试放行，旧包标记 1，后续新代次包标记 2。
+    /// The first call blocks until the test releases it, marking the old packet 1 and later new
+    /// generation packets 2.
     fn encode(
         &mut self,
         _frame: &CapturedFrame,
@@ -1047,11 +1085,12 @@ impl VideoEncoder for BlockingFirstEncoder {
     }
 }
 
-/// panic 时也放行阻塞编码，避免测试进程滞留媒体线程。
+/// Releases the blocked encode even on panic, so the media thread does not linger in the test
+/// process.
 struct ReleaseFirstEncodeOnDrop(Arc<(Mutex<bool>, Condvar)>);
 
 impl Drop for ReleaseFirstEncodeOnDrop {
-    /// 无论断言结果如何都唤醒首帧编码。
+    /// Wakes the first frame encode whatever the assertion result.
     fn drop(&mut self) {
         let (lock, changed) = &*self.0;
         *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
@@ -1059,7 +1098,8 @@ impl Drop for ReleaseFirstEncodeOnDrop {
     }
 }
 
-/// 跨暂停恢复边界的在途旧 IDR 必须在 dispatch 前丢弃，输出队列首包只能是新代次干净 IDR。
+/// An in-flight old IDR crossing a pause/resume boundary must be dropped before dispatch, so the
+/// first packet in the output queue can only be a clean new generation IDR.
 #[test]
 fn in_flight_idr_is_dropped_across_budget_generation_boundary() {
     let entered = Arc::new(AtomicBool::new(false));
@@ -1121,7 +1161,8 @@ fn in_flight_idr_is_dropped_across_budget_generation_boundary() {
         .expect("停止跨代次阻塞编码测试运行器");
 }
 
-/// 编码完成后、提交前发生 pause/resume 时，旧代次不得发送 IDR 或预留帧序号。
+/// When pause/resume happens after encoding completes and before commit, the old generation must
+/// not send the IDR or reserve a frame sequence.
 #[test]
 fn commit_if_generation_rejects_stale_idr_after_pause_resume() {
     let gate = HostBudgetGate {
@@ -1139,7 +1180,8 @@ fn commit_if_generation_rejects_stale_idr_after_pause_resume() {
     let worker_next_seq = Arc::clone(&next_frame_seq);
     let worker = thread::spawn(move || {
         let mut frame_seq = 7u64;
-        // 编码完成仅表示产物已准备好；正式提交必须等待主线程完成并发转换。
+        // Encode completion only means the product is ready; the formal commit must wait for the
+        // main thread to finish the concurrent transition.
         encode_done_tx.send(()).expect("通知编码完成");
         allow_commit_rx.recv().expect("等待提交放行");
         let outcome = worker_gate.commit_if_generation(expected_generation, || {
@@ -1175,7 +1217,8 @@ fn commit_if_generation_rejects_stale_idr_after_pause_resume() {
     assert_eq!(gate.generation(), expected_generation + 1);
     assert_eq!(gate.min_active_seq.load(Ordering::Acquire), 7);
 
-    // 新代次对照提交必须成功，避免测试因通道或头部构造本身失效而假绿。
+    // The new generation control commit must succeed, so the test cannot pass falsely because the
+    // channel or header construction itself broke.
     let mut current_seq = frame_seq;
     let current_generation = gate.generation();
     let current_next_seq = Arc::clone(&next_frame_seq);

@@ -1,23 +1,27 @@
-//! H.264 / HEVC Annex-B 与 AVCC/HVCC 双向比特流解析、参数集提取/剥离/变更检测与截断流防御：
-//! 准确识别 IDR 关键帧，在硬件编码器未随 IDR 重复输出 SPS/PPS/VPS 时自动前置补齐，
-//! 并为 macOS VideoToolbox（AVCC/HVCC）与跨平台线缆协议（Annex-B）提供零歧义无损互转。
+//! H.264 / HEVC Annex-B and AVCC/HVCC bidirectional bitstream parsing, parameter set
+//! extraction/stripping/change detection and truncated stream defense:
+//! accurately recognizes IDR keyframes, automatically prepending SPS/PPS/VPS when the hardware
+//! encoder did not repeat them with an IDR,
+//! and provides unambiguous lossless conversion between macOS VideoToolbox (AVCC/HVCC) and the
+//! cross-platform wire protocol (Annex-B).
 //!
 //! @author kongweiguang
 
 use nndesk_application::AppError;
 use nndesk_domain::VideoCodecKind;
 
-/// 标准 4 字节 Annex-B 起始码（`00 00 00 01`）。
+/// Standard 4-byte Annex-B start code (`00 00 00 01`).
 pub const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
-/// 单个 Annex-B NAL 单元切片视图（`with_start_code` 包含起始码，`body` 紧随起始码之后）。
+/// Slice view of a single Annex-B NAL unit (`with_start_code` includes the start code, `body`
+/// follows right after it).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AnnexBNal<'a> {
     pub with_start_code: &'a [u8],
     pub body: &'a [u8],
 }
 
-/// 单个编码访问单元的 NAL 语义扫描摘要。
+/// NAL semantic scan summary of a single coded access unit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AccessUnitSummary {
     pub has_idr: bool,
@@ -26,20 +30,25 @@ pub struct AccessUnitSummary {
     pub has_vps: bool,
 }
 
-/// 参数集提取与变更检测结果，供解码端判断是否需要重建 `CMVideoFormatDescription` / 解码会话。
+/// Parameter set extraction and change detection result, for the decoder to decide whether
+/// `CMVideoFormatDescription` / the decode session needs rebuilding.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ParameterSetUpdate {
     pub summary: AccessUnitSummary,
-    /// 本帧中至少有一个 VPS/SPS/PPS 的裸载荷相对缓存发生了字节级变化。
+    /// At least one VPS/SPS/PPS raw payload in this frame changed byte-wise relative to the cache.
     pub changed: bool,
-    /// 当前缓存是否已齐备解码所需的全部参数集（H.264 为 SPS+PPS；HEVC 为 VPS+SPS+PPS）。
+    /// Whether the current cache already holds every parameter set needed for decoding (SPS+PPS for
+    /// H.264; VPS+SPS+PPS for HEVC).
     pub complete: bool,
-    /// 剥离参数集后实际写入 AVCC/HVCC 缓冲的非参数集 NAL 单元数量。
+    /// Number of non-parameter-set NAL units actually written into the AVCC/HVCC buffer after
+    /// stripping parameter sets.
     pub vcl_nal_count: usize,
 }
 
-/// 参数集缓存器：持续捕获最新 VPS/SPS/PPS（同时保存裸 NAL 载荷与标准 4 字节起始码封装），
-/// 支持 IDR 自动前置注入、裸参数集变更检测及 Annex-B → AVCC/HVCC 剥离转换。
+/// Parameter set cache: continuously captures the latest VPS/SPS/PPS (storing both the raw NAL
+/// payload and the standard 4-byte start code encapsulation),
+/// supporting automatic IDR prepend injection, raw parameter set change detection and Annex-B ->
+/// AVCC/HVCC stripping conversion.
 #[derive(Clone, Debug, Default)]
 pub struct ParameterSetCache {
     vps: Option<Vec<u8>>,
@@ -48,34 +57,36 @@ pub struct ParameterSetCache {
 }
 
 impl ParameterSetCache {
-    /// 创建空参数集缓存。
+    /// Creates an empty parameter set cache.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 清空已缓存的参数集（用于重配分辨率、切屏或切换编码器时）。
+    /// Clears the cached parameter sets (for resolution reconfiguration, display switches or
+    /// encoder switches).
     pub fn clear(&mut self) {
         self.vps = None;
         self.sps = None;
         self.pps = None;
     }
 
-    /// 返回最新缓存的裸 VPS 载荷（不含起始码，供 HEVC `CMVideoFormatDescription` 创建）。
+    /// Returns the latest cached raw VPS payload (without start code, for creating the HEVC
+    /// `CMVideoFormatDescription`).
     pub fn raw_vps(&self) -> Option<&[u8]> {
         self.vps.as_deref().map(strip_leading_start_code)
     }
 
-    /// 返回最新缓存的裸 SPS 载荷（不含起始码）。
+    /// Returns the latest cached raw SPS payload (without start code).
     pub fn raw_sps(&self) -> Option<&[u8]> {
         self.sps.as_deref().map(strip_leading_start_code)
     }
 
-    /// 返回最新缓存的裸 PPS 载荷（不含起始码）。
+    /// Returns the latest cached raw PPS payload (without start code).
     pub fn raw_pps(&self) -> Option<&[u8]> {
         self.pps.as_deref().map(strip_leading_start_code)
     }
 
-    /// 判断当前缓存是否已凑齐指定编码标准所需的全套参数集。
+    /// Returns whether the current cache has the full set of parameter sets the given codec needs.
     pub fn has_complete_sets(&self, codec: VideoCodecKind) -> bool {
         match codec {
             VideoCodecKind::H264 => self.sps.is_some() && self.pps.is_some(),
@@ -84,7 +95,8 @@ impl ParameterSetCache {
         }
     }
 
-    /// 导出已缓存的全套 Annex-B 参数集字节流（HEVC: VPS+SPS+PPS；H.264: SPS+PPS），供解码器原地重建后即时预热。
+    /// Exports the full cached Annex-B parameter set byte stream (HEVC: VPS+SPS+PPS; H.264:
+    /// SPS+PPS), for the decoder to warm up immediately after an in-place rebuild.
     pub fn to_annex_b_parameter_sets(&self, codec: VideoCodecKind) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.has_complete_sets(codec) {
@@ -104,12 +116,14 @@ impl ParameterSetCache {
         out
     }
 
-    /// 扫描单帧 Annex-B 比特流，更新最新参数集缓存并返回关键帧与参数集存在标记。
+    /// Scans a single frame's Annex-B bitstream, updating the latest parameter set cache and
+    /// returning keyframe and parameter set presence flags.
     pub fn inspect_and_update(&mut self, codec: VideoCodecKind, data: &[u8]) -> AccessUnitSummary {
         self.inspect_and_track_changes(codec, data).0
     }
 
-    /// 扫描单帧 Annex-B 比特流，按裸 NAL 载荷字节比较参数集是否发生变化（忽略 3/4 字节起始码差异）。
+    /// Scans a single frame's Annex-B bitstream, comparing parameter sets for changes by raw NAL
+    /// payload bytes (ignoring 3/4-byte start code differences).
     pub fn inspect_and_track_changes(
         &mut self,
         codec: VideoCodecKind,
@@ -156,8 +170,11 @@ impl ParameterSetCache {
         (summary, changed)
     }
 
-    /// 扫描 Annex-B 帧：提取并追踪 VPS/SPS/PPS 变更，将剥离参数集后的其余 NAL 转为 4 字节大端长度前缀 AVCC/HVCC 写入 `out_avcc`。
-    /// 若编码长度溢出则回滚 `out_avcc` 返回错误，保证解码管线不消费半截脏帧。
+    /// Scans an Annex-B frame: extracts and tracks VPS/SPS/PPS changes, converting the remaining
+    /// NALs after stripping parameter sets into 4-byte big-endian length-prefixed AVCC/HVCC written
+    /// to `out_avcc`.
+    /// If the encoded length overflows it rolls back `out_avcc` and returns an error, so the decode
+    /// pipeline never consumes a half-written dirty frame.
     pub fn extract_and_strip_to_avcc(
         &mut self,
         codec: VideoCodecKind,
@@ -222,7 +239,7 @@ impl ParameterSetCache {
             let Ok(nal_len) = u32::try_from(nal.body.len()) else {
                 out_avcc.truncate(orig_len);
                 return Err(AppError::Media(format!(
-                    "单个 NAL 长度 {} 超过 AVCC/HVCC 32 位上限",
+                    "The single NAL length {} exceeds the AVCC/HVCC 32-bit limit",
                     nal.body.len()
                 )));
             };
@@ -239,11 +256,14 @@ impl ParameterSetCache {
         })
     }
 
-    /// 若当前帧为 IDR，则按编码标准规范顺序（H.264: `SPS, PPS`；HEVC: `VPS, SPS, PPS`）
-    /// 重排并补齐缺失参数集，再拼接全部非参数集载荷。
+    /// If the current frame is an IDR, it reorders and fills in missing parameter sets in the
+    /// codec's canonical order (H.264: `SPS, PPS`; HEVC: `VPS, SPS, PPS`),
+    /// then appends every non-parameter-set payload.
     ///
-    /// 根因约束：历史实现仅在缺失槽位前追加，若 IDR 已内联 SPS 却缺 PPS，会把 PPS 插到
-    /// SPS 之前破坏 Annex-B 严格参数集顺序；此处统一重建规范序列，保证已存在与缓存补齐都严格有序。
+    /// Root-cause constraint: the old implementation only appended in front of missing slots, so if
+    /// an IDR inlined SPS but lacked PPS, PPS was inserted
+    /// before SPS, breaking the strict Annex-B parameter set order; here the canonical sequence is
+    /// rebuilt uniformly, keeping both existing and cache-filled sets strictly ordered.
     pub fn ensure_parameter_sets_on_idr(
         &self,
         codec: VideoCodecKind,
@@ -257,7 +277,8 @@ impl ParameterSetCache {
         if nals.is_empty() {
             return;
         }
-        // 已经完整且有序的 IDR 必须逐字节保持不变，避免无意义重写吞掉空 NAL 或尾部填充。
+        // An IDR that is already complete and ordered must stay byte-for-byte unchanged, avoiding
+        // pointless rewrites that swallow empty NALs or trailing padding.
         if has_canonical_complete_parameter_sets(codec, &nals) {
             return;
         }
@@ -292,11 +313,13 @@ impl ParameterSetCache {
             }
         }
         let mut canonical = Vec::with_capacity(out.len());
-        // AUD 属于访问单元前缀，必须留在参数集之前；后续 AUD 则按普通载荷保留相对顺序。
+        // AUD is an access unit prefix and must stay before the parameter sets; later AUDs keep
+        // their relative order as ordinary payload.
         for aud in leading_aud {
             canonical.extend_from_slice(aud);
         }
-        // 同类型参数集可能合法出现多份（例如多套 SPS/PPS），重排只能改变组间顺序，绝不能丢包。
+        // Parameter sets of the same type may legally appear several times (e.g. several SPS/PPS
+        // sets), so reordering may only change the order between groups and must never drop any.
         if codec == VideoCodecKind::Hevc {
             if existing_vps.is_empty() {
                 if let Some(vps) = self.vps.as_deref() {
@@ -333,7 +356,8 @@ impl ParameterSetCache {
     }
 }
 
-/// 读取单个裸 NAL 载荷的语法类型号（H.264 低 5 位；HEVC bit `[6..1]`）。
+/// Reads the syntax type number of a single raw NAL payload (low 5 bits for H.264; bits `[6..1]`
+/// for HEVC).
 pub const fn nal_unit_type(codec: VideoCodecKind, nal_body: &[u8]) -> Option<u8> {
     if nal_body.is_empty() {
         return None;
@@ -345,7 +369,7 @@ pub const fn nal_unit_type(codec: VideoCodecKind, nal_body: &[u8]) -> Option<u8>
     }
 }
 
-/// 判断裸 NAL 是否为 Access Unit Delimiter（H.264 type 9；HEVC type 35）。
+/// Returns whether a raw NAL is an Access Unit Delimiter (H.264 type 9; HEVC type 35).
 fn is_access_unit_delimiter(codec: VideoCodecKind, nal_body: &[u8]) -> bool {
     matches!(
         (codec, nal_unit_type(codec, nal_body)),
@@ -353,7 +377,8 @@ fn is_access_unit_delimiter(codec: VideoCodecKind, nal_body: &[u8]) -> bool {
     )
 }
 
-/// 判断 IDR 是否已携带完整参数集且组内、组间顺序均规范；此类帧无需重写。
+/// Returns whether an IDR already carries complete parameter sets in canonical order within and
+/// between groups; such frames need no rewrite.
 fn has_canonical_complete_parameter_sets(codec: VideoCodecKind, nals: &[AnnexBNal<'_>]) -> bool {
     let mut last_rank = 0u8;
     let mut payload_started = false;
@@ -405,7 +430,7 @@ fn has_canonical_complete_parameter_sets(codec: VideoCodecKind, nals: &[AnnexBNa
     }
 }
 
-/// 判断给定裸 NAL 载荷是否属于参数集（H.264 SPS/PPS；HEVC VPS/SPS/PPS）。
+/// Returns whether a given raw NAL payload is a parameter set (H.264 SPS/PPS; HEVC VPS/SPS/PPS).
 pub const fn is_parameter_set_nal(codec: VideoCodecKind, nal_body: &[u8]) -> bool {
     matches!(
         (codec, nal_unit_type(codec, nal_body)),
@@ -413,7 +438,8 @@ pub const fn is_parameter_set_nal(codec: VideoCodecKind, nal_body: &[u8]) -> boo
     )
 }
 
-/// 判断给定裸 NAL 载荷是否属于随机访问关键帧（H.264 IDR=5；HEVC IDR/CRA=19..=21）。
+/// Returns whether a given raw NAL payload is a random access keyframe (H.264 IDR=5; HEVC
+/// IDR/CRA=19..=21).
 pub const fn is_idr_nal(codec: VideoCodecKind, nal_body: &[u8]) -> bool {
     matches!(
         (codec, nal_unit_type(codec, nal_body)),
@@ -421,9 +447,11 @@ pub const fn is_idr_nal(codec: VideoCodecKind, nal_body: &[u8]) -> bool {
     )
 }
 
-/// 校验新编码器世代的首个访问单元是否可独立解码。
-/// 设计约束：不能复用历史参数集缓存，必须在本访问单元内同时携带
-/// H.264 SPS+PPS+IDR 或 HEVC VPS+SPS+PPS+IDR/IRAP，避免 WebCodecs 等客户端无法初始化。
+/// Checks whether the first access unit of a new encoder generation is independently decodable.
+/// Design constraint: the historical parameter set cache cannot be reused, so this access unit must
+/// itself carry
+/// H.264 SPS+PPS+IDR or HEVC VPS+SPS+PPS+IDR/IRAP, otherwise clients such as WebCodecs cannot
+/// initialize.
 pub fn is_complete_random_access_unit(codec: VideoCodecKind, data: &[u8]) -> bool {
     let mut cache = ParameterSetCache::new();
     let summary = cache.inspect_and_update(codec, data);
@@ -436,13 +464,14 @@ pub fn is_complete_random_access_unit(codec: VideoCodecKind, data: &[u8]) -> boo
     }
 }
 
-/// 判断给定 Annex-B 比特流中是否包含 IDR 关键帧。
+/// Returns whether a given Annex-B bitstream contains an IDR keyframe.
 pub fn contains_idr(codec: VideoCodecKind, data: &[u8]) -> bool {
     let mut cache = ParameterSetCache::new();
     cache.inspect_and_update(codec, data).has_idr
 }
 
-/// 将 Annex-B 字节流拆分为各个 NAL 单元视图（同时兼容 3 字节 `00 00 01` 与 4 字节 `00 00 00 01` 起始码）。
+/// Splits an Annex-B byte stream into views of each NAL unit (handling both the 3-byte `00 00 01`
+/// and 4-byte `00 00 00 01` start codes).
 pub fn iter_annex_b_nals(data: &[u8]) -> Vec<AnnexBNal<'_>> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
@@ -480,8 +509,10 @@ pub fn iter_annex_b_nals(data: &[u8]) -> Vec<AnnexBNal<'_>> {
     nals
 }
 
-/// 将 Annex-B 字节流转换为 4 字节大端长度前缀的 AVCC/HVCC 字节流并追加到 `out`；
-/// 可通过 `strip_param_sets_for` 按编解码器剥离内联 VPS/SPS/PPS，返回写入的 NAL 数量。
+/// Converts an Annex-B byte stream into a 4-byte big-endian length-prefixed AVCC/HVCC byte stream
+/// appended to `out`;
+/// `strip_param_sets_for` can strip inline VPS/SPS/PPS per codec, returning the number of NALs
+/// written.
 pub fn annex_b_to_length_prefixed(
     annex_b: &[u8],
     strip_param_sets_for: Option<VideoCodecKind>,
@@ -501,7 +532,7 @@ pub fn annex_b_to_length_prefixed(
         let Ok(len_u32) = u32::try_from(nal.body.len()) else {
             out.truncate(orig_len);
             return Err(AppError::Media(format!(
-                "Annex-B NAL 长度 {} 溢出 AVCC 4 字节长度字段",
+                "The Annex-B NAL length {} overflows the AVCC 4-byte length field",
                 nal.body.len()
             )));
         };
@@ -512,7 +543,8 @@ pub fn annex_b_to_length_prefixed(
     Ok(written)
 }
 
-/// 零拷贝解析 AVCC/HVCC 长度前缀字节流为裸 NAL 切片列表，严格防御截断、零长与非法长度字段宽度。
+/// Zero-copy parses a length-prefixed AVCC/HVCC byte stream into a list of raw NAL slices, strictly
+/// defending against truncation, zero lengths and illegal length field widths.
 pub fn iter_length_prefixed_nals(
     avcc: &[u8],
     nal_length_size: usize,
@@ -522,11 +554,13 @@ pub fn iter_length_prefixed_nals(
     let mut offset = 0usize;
     while offset < avcc.len() {
         let Some(len_end) = offset.checked_add(nal_length_size) else {
-            return Err(AppError::Media("AVCC/HVCC 长度偏移溢出".to_owned()));
+            return Err(AppError::Media(
+                "AVCC/HVCC length offset overflowed".to_owned(),
+            ));
         };
         if len_end > avcc.len() {
             return Err(AppError::Media(format!(
-                "AVCC/HVCC 长度前缀截断：offset={offset}, need={nal_length_size}, total={}",
+                "AVCC/HVCC length prefix truncated: offset={offset}, need={nal_length_size}, total={}",
                 avcc.len()
             )));
         }
@@ -534,15 +568,17 @@ pub fn iter_length_prefixed_nals(
         offset = len_end;
         if nal_len == 0 {
             return Err(AppError::Media(format!(
-                "AVCC/HVCC 包含非法零长度 NAL（offset={offset}）"
+                "AVCC/HVCC contains an illegal zero-length NAL (offset={offset})"
             )));
         }
         let Some(payload_end) = offset.checked_add(nal_len) else {
-            return Err(AppError::Media("AVCC/HVCC NAL 载荷偏移溢出".to_owned()));
+            return Err(AppError::Media(
+                "AVCC/HVCC NAL payload offset overflowed".to_owned(),
+            ));
         };
         if payload_end > avcc.len() {
             return Err(AppError::Media(format!(
-                "AVCC/HVCC NAL 载荷截断：declared={nal_len}, remaining={}",
+                "AVCC/HVCC NAL payload truncated: declared={nal_len}, remaining={}",
                 avcc.len() - offset
             )));
         }
@@ -552,8 +588,10 @@ pub fn iter_length_prefixed_nals(
     Ok(nals)
 }
 
-/// 将 AVCC/HVCC（支持 1/2/4 字节长度前缀）无损转换为 4 字节起始码 Annex-B 并追加至 `out`；
-/// 遇到任何截断或畸形 NAL 时完整回滚 `out` 到调用前长度，杜绝残留半截脏数据。
+/// Converts AVCC/HVCC (supporting 1/2/4-byte length prefixes) losslessly into 4-byte start code
+/// Annex-B appended to `out`;
+/// on any truncated or malformed NAL it rolls `out` back fully to its length before the call,
+/// leaving no half-written dirty data.
 pub fn length_prefixed_to_annex_b(
     avcc: &[u8],
     nal_length_size: usize,
@@ -579,8 +617,10 @@ pub fn length_prefixed_to_annex_b(
     Ok(nals.len())
 }
 
-/// 将 VideoToolbox 输出的参数集列表（仅在 `is_idr` 时按原顺序前置，保证 HEVC 为 VPS→SPS→PPS、H.264 为 SPS→PPS）
-/// 与 AVCC/HVCC 载荷合并封装为标准 Annex-B 帧写入 `out`；失败时原子回滚 `out`。
+/// Merges the parameter set list output by VideoToolbox (prepended in original order only when
+/// `is_idr`, keeping VPS->SPS->PPS for HEVC and SPS->PPS for H.264)
+/// with the AVCC/HVCC payload into a standard Annex-B frame written to `out`; on failure `out` is
+/// rolled back atomically.
 pub fn append_vt_sample_to_annex_b(
     param_sets: &[&[u8]],
     avcc: &[u8],
@@ -593,7 +633,9 @@ pub fn append_vt_sample_to_annex_b(
         for ps in param_sets {
             if ps.is_empty() {
                 out.truncate(orig_len);
-                return Err(AppError::Media("VideoToolbox 参数集为空".to_owned()));
+                return Err(AppError::Media(
+                    "The VideoToolbox parameter set is empty".to_owned(),
+                ));
             }
             out.extend_from_slice(&ANNEX_B_START_CODE);
             out.extend_from_slice(ps);
@@ -608,7 +650,8 @@ pub fn append_vt_sample_to_annex_b(
     }
 }
 
-/// 更新单个参数集槽位，统一标准化为 4 字节起始码存储，并返回裸载荷是否发生实质变更。
+/// Updates a single parameter set slot, normalized uniformly to 4-byte start code storage,
+/// returning whether the raw payload materially changed.
 fn update_cached_nal(slot: &mut Option<Vec<u8>>, body: &[u8]) -> bool {
     if slot
         .as_deref()
@@ -623,7 +666,8 @@ fn update_cached_nal(slot: &mut Option<Vec<u8>>, body: &[u8]) -> bool {
     true
 }
 
-/// 剥离单条缓存参数集前缀的 3 字节或 4 字节 Annex-B 起始码，返回裸 NAL 载荷。
+/// Strips the 3-byte or 4-byte Annex-B start code prefix of a single cached parameter set,
+/// returning the raw NAL payload.
 fn strip_leading_start_code(bytes: &[u8]) -> &[u8] {
     if bytes.starts_with(&ANNEX_B_START_CODE) {
         &bytes[4..]
@@ -634,18 +678,19 @@ fn strip_leading_start_code(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// 校验 AVCC/HVCC NAL 长度字段字节宽度（ISO/IEC 14496-15 仅允许 1、2 或 4 字节）。
+/// Validates the byte width of the AVCC/HVCC NAL length field (ISO/IEC 14496-15 only allows 1, 2 or
+/// 4 bytes).
 fn validate_nal_length_size(nal_length_size: usize) -> Result<(), AppError> {
     if matches!(nal_length_size, 1 | 2 | 4) {
         Ok(())
     } else {
         Err(AppError::Media(format!(
-            "不支持的 AVCC/HVCC NAL 长度字段宽度：{nal_length_size}（仅支持 1/2/4）"
+            "Unsupported AVCC/HVCC NAL length field width: {nal_length_size} (only 1/2/4 supported)"
         )))
     }
 }
 
-/// 以大端字节序读取 1/2/4 字节长度字段。
+/// Reads a 1/2/4-byte length field in big-endian byte order.
 fn read_be_length(bytes: &[u8]) -> usize {
     bytes
         .iter()

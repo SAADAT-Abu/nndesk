@@ -1,7 +1,10 @@
-//! 纯标准库（无 `cfg(windows)`）HEVC DXVA2 / D3D11VA 硬解参数结构与打包器：
-//! 以 `#[repr(C, packed(1))]` 精确映射 `dxva.h` 中的 `DXVA_PicParams_HEVC`（232B）、
-//! `DXVA_PicParams_HEVC_Rext`（253B，含 bit6/bit7 对调）、`DXVA_Qmatrix_HEVC`（1000B）、
-//! `DXVA_Slice_HEVC_Short`（10B）以及 128 字节尾部零填充的 Short Slice 比特流拼装。
+//! Pure standard library (no `cfg(windows)`) HEVC DXVA2 / D3D11VA hardware decode parameter structs
+//! and packer:
+//! maps `DXVA_PicParams_HEVC` (232B) from `dxva.h` exactly with `#[repr(C, packed(1))]`,
+//! along with `DXVA_PicParams_HEVC_Rext` (253B, including the bit6/bit7 swap), `DXVA_Qmatrix_HEVC`
+//! (1000B),
+//! `DXVA_Slice_HEVC_Short` (10B) and Short Slice bitstream assembly with 128-byte trailing zero
+//! padding.
 //!
 //! @author kongweiguang
 
@@ -14,7 +17,7 @@ use crate::codec::{
     win_hevc_syntax::{HevcPps, HevcScalingList, HevcSps, is_hevc_idr, is_hevc_irap, pack_bits},
 };
 
-/// `dxva.h` `DXVA_PicParams_HEVC`（严格 232 字节 1 字节对齐打包）。
+/// `dxva.h` `DXVA_PicParams_HEVC` (strictly 232 bytes, packed with 1-byte alignment).
 #[repr(C, packed(1))]
 #[derive(Clone, Copy, Debug)]
 pub struct DxvaPicParamsHevc {
@@ -61,7 +64,8 @@ pub struct DxvaPicParamsHevc {
     pub status_report_feedback_number: u32,
 }
 
-/// `dxva.h` `DXVA_PicParams_HEVC_Rext`（严格 253 字节，`dwRangeExtensionFlags` 在 C 头中实为 `USHORT`）。
+/// `dxva.h` `DXVA_PicParams_HEVC_Rext` (strictly 253 bytes; `dwRangeExtensionFlags` is actually a
+/// `USHORT` in the C header).
 #[repr(C, packed(1))]
 #[derive(Clone, Copy, Debug)]
 pub struct DxvaPicParamsHevcRext {
@@ -77,7 +81,7 @@ pub struct DxvaPicParamsHevcRext {
     pub reserved_bits9: u16,
 }
 
-/// `dxva.h` `DXVA_Qmatrix_HEVC`（严格 1000 字节，右上对角扫描序）。
+/// `dxva.h` `DXVA_Qmatrix_HEVC` (strictly 1000 bytes, up-right diagonal scan order).
 #[repr(C, packed(1))]
 #[derive(Clone, Copy, Debug)]
 pub struct DxvaQmatrixHevc {
@@ -89,7 +93,7 @@ pub struct DxvaQmatrixHevc {
     pub dc_coefs_32x32: [u8; 2],
 }
 
-/// `dxva.h` `DXVA_Slice_HEVC_Short`（严格 10 字节）。
+/// `dxva.h` `DXVA_Slice_HEVC_Short` (strictly 10 bytes).
 #[repr(C, packed(1))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DxvaSliceHevcShort {
@@ -103,14 +107,17 @@ const _: () = assert!(size_of::<DxvaPicParamsHevcRext>() == 253);
 const _: () = assert!(size_of::<DxvaQmatrixHevc>() == 1000);
 const _: () = assert!(size_of::<DxvaSliceHevcShort>() == 10);
 
-/// 将任意 POD DXVA 结构体零拷贝映射为只读字节切片以提交至 `GetDecoderBuffer`。
+/// Maps any POD DXVA struct zero-copy into a read-only byte slice for submission to
+/// `GetDecoderBuffer`.
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) fn dxva_struct_bytes<T: Copy>(value: &T) -> &[u8] {
-    // SAFETY: 本模块所有 DXVA 结构体均为 `#[repr(C, packed(1))]` 无填充字节 POD。
+    // SAFETY: every DXVA struct in this module is a `#[repr(C, packed(1))]` POD with no padding
+    // bytes.
     unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
-/// 根据当前图像 SPS / PPS / Slice Header / DPB 引用集构造 232B `DxvaPicParamsHevc`。
+/// Builds the 232B `DxvaPicParamsHevc` from the current picture's SPS / PPS / Slice Header / DPB
+/// reference set.
 pub fn build_dxva_pic_params_main(
     sps: &HevcSps,
     pps: &HevcPps,
@@ -120,7 +127,8 @@ pub fn build_dxva_pic_params_main(
     curr_surface: usize,
     feedback_number: u32,
 ) -> DxvaPicParamsHevc {
-    // SAFETY: 全字段 POD 结构体先零初始化再逐项赋值，确保所有 `reserved_*` 恒为 0。
+    // SAFETY: the all-POD struct is zero-initialized before assigning each field, ensuring every
+    // `reserved_*` stays 0.
     let mut pp: DxvaPicParamsHevc = unsafe { std::mem::zeroed() };
     let h = sps.cb_tb_hierarchy;
     pp.pic_width_in_min_cbs_y = (sps.coded_width >> h[0]) as u16;
@@ -193,13 +201,15 @@ pub fn build_dxva_pic_params_main(
     pp
 }
 
-/// 在 232B `DxvaPicParamsHevc` 基础上构造 253B RExt 4:4:4 `DxvaPicParamsHevcRext`（含 bit6/bit7 对调）。
+/// Builds the 253B RExt 4:4:4 `DxvaPicParamsHevcRext` on top of the 232B `DxvaPicParamsHevc`
+/// (including the bit6/bit7 swap).
 pub fn build_dxva_pic_params_rext(
     base: DxvaPicParamsHevc,
     sps: &HevcSps,
     pps: &HevcPps,
 ) -> DxvaPicParamsHevcRext {
-    // SAFETY: POD 结构体零初始化后写入基础结构与 RExt 扩展字段。
+    // SAFETY: the POD struct is zero-initialized before writing the base struct and RExt extension
+    // fields.
     let mut ext: DxvaPicParamsHevcRext = unsafe { std::mem::zeroed() };
     ext.base = base;
     let mut flags = sps.range_ext.map_or(0u16, |sr| sr.to_dxva_low9_flags());
@@ -219,9 +229,9 @@ pub fn build_dxva_pic_params_rext(
     ext
 }
 
-/// 将 `HevcScalingList` 转换为 1000B `DxvaQmatrixHevc`。
+/// Converts `HevcScalingList` into the 1000B `DxvaQmatrixHevc`.
 pub fn build_dxva_qmatrix(sl: &HevcScalingList) -> DxvaQmatrixHevc {
-    // SAFETY: 全字节数组 POD 结构体零初始化后逐矩阵填充。
+    // SAFETY: the all-byte-array POD struct is zero-initialized before filling each matrix.
     let mut q: DxvaQmatrixHevc = unsafe { std::mem::zeroed() };
     for m in 0..6 {
         q.lists_4x4[m].copy_from_slice(&sl.lists[0][m][..16]);
@@ -236,20 +246,23 @@ pub fn build_dxva_qmatrix(sl: &HevcScalingList) -> DxvaQmatrixHevc {
     q
 }
 
-/// 将一帧的所有 VCL Slice NAL 以 3 字节起始码 `[0, 0, 1]` 拼装至 `dst_buf`，并在尾部做 128 字节对齐零填充。
+/// Assembles every VCL Slice NAL of a frame into `dst_buf` with the 3-byte start code `[0, 0, 1]`,
+/// zero-padding the tail to 128-byte alignment.
 pub fn pack_dxva_hevc_bitstream_and_slices(
     slices: &[&[u8]],
     dst_buf: &mut [u8],
 ) -> Result<(usize, Vec<DxvaSliceHevcShort>), AppError> {
     if slices.is_empty() {
-        return Err(AppError::Media("HEVC 帧不包含任何 VCL Slice".to_owned()));
+        return Err(AppError::Media(
+            "The HEVC frame contains no VCL slice".to_owned(),
+        ));
     }
     let raw_total: usize = slices.iter().map(|s| s.len() + 3).sum();
     let pad = (128 - (raw_total % 128)) % 128;
     let aligned_total = raw_total + pad;
     if aligned_total > dst_buf.len() {
         return Err(AppError::Media(format!(
-            "D3D11VA Bitstream 缓冲区不足：需要 {aligned_total}B，上限 {}B",
+            "The D3D11VA bitstream buffer is insufficient: needs {aligned_total}B, limit {}B",
             dst_buf.len()
         )));
     }
@@ -275,7 +288,8 @@ pub fn pack_dxva_hevc_bitstream_and_slices(
     Ok((off, ctl))
 }
 
-/// 将 PPS 非均匀 Tile 宽/高数组填充至 DXVA 固定数组，并自动补全最后一个隐式 Tile 尺寸。
+/// Fills the PPS non-uniform tile width/height arrays into the fixed DXVA arrays, completing the
+/// size of the last implicit tile automatically.
 fn fill_tile_sizes(dst: &mut [u16], coded: &[u16], total_ctbs: u32) {
     let mut used = 0u32;
     for (d, &c) in dst.iter_mut().zip(coded.iter()) {
@@ -287,7 +301,8 @@ fn fill_tile_sizes(dst: &mut [u16], coded: &[u16], total_ctbs: u32) {
     }
 }
 
-/// 将参考帧集 `RefPicList` 槽位索引序列打包为 8 字节 DXVA 数组（未用槽位填 `0xFF`）。
+/// Packs the `RefPicList` slot index sequence of the reference set into an 8-byte DXVA array
+/// (unused slots filled with `0xFF`).
 fn pack_rps_indices(indices: &[usize]) -> [u8; 8] {
     let mut out = [0xFFu8; 8];
     for (dst, &idx) in out.iter_mut().zip(indices.iter()) {

@@ -1,14 +1,24 @@
-//! 硬件编解码全局策略门控、显卡驱动异常自动熔断持久化与零驱动加载 GPU 指纹自愈引擎。
+//! Global hardware codec policy gate, automatic persisted circuit breaking on GPU driver faults,
+//! and a self-healing engine based on GPU fingerprints that load no drivers.
 //!
-//! 设计原因与约束：
-//! - Windows 下第三方显卡驱动（如老版 AMD `amdxc64.dll` / `amdh265enc64.dll` 或被虚拟显示适配器干扰的
-//!   D3D11/MFT 驱动）可能抛出原生 SEH 硬件异常（如 `0xC0000094` 整数除零、`0xC0000005` 访问违例），
-//!   Rust `Result` / `catch_unwind` 无法拦截，一旦在主进程或系统服务内触发就会造成启动即崩或服务崩溃循环；
-//! - 本模块作为进程内唯一策略事实源，统一裁决环境变量（`NNDESK_DISABLE_HW_CODEC`）、CLI 参数
-//!   （`--disable-hw-codec`）、用户持久化开关与驱动异常熔断态，同时向 `probe_local_codecs`、
-//!   `EncoderFactory::create` 与 `DecoderFactory::create` 生效，杜绝「启动没崩、连接再崩」的二次崩溃；
-//! - 熔断记录绑定纯只读注册表提取的 GPU 驱动版本指纹（零 D3D11/DXGI/驱动 DLL 加载）：同驱动免重复踩雷，
-//!   用户更新显卡驱动导致指纹变化时自动失效并重新安全探测。
+//! Design and constraints:
+//! - on Windows third-party GPU drivers (such as old AMD `amdxc64.dll` / `amdh265enc64.dll`, or
+//!   D3D11/MFT drivers disturbed by
+//!   virtual display adapters) may raise native SEH hardware exceptions (such as `0xC0000094`
+//!   integer divide by zero, `0xC0000005` access violation),
+//!   which Rust `Result` / `catch_unwind` cannot intercept; once triggered in the main process or
+//!   system service they cause a crash at startup or a service crash loop;
+//! - this module is the single in-process policy source of truth, deciding uniformly between the
+//!   environment variable (`NNDESK_DISABLE_HW_CODEC`), the CLI argument
+//!   (`--disable-hw-codec`), the user's persisted switch and the driver fault circuit breaker
+//!   state, applied at once to `probe_local_codecs`,
+//!   `EncoderFactory::create` and `DecoderFactory::create`, preventing the secondary crash of "no
+//!   crash at startup, crash on connect";
+//! - the circuit breaker record is bound to a GPU driver version fingerprint extracted from the
+//!   registry read-only (zero D3D11/DXGI/driver DLL loading): the same driver does not step on the
+//!   same mine again,
+//!   and when the user updates the GPU driver and the fingerprint changes it expires automatically
+//!   and is probed again safely.
 //!
 //! @author kongweiguang
 
@@ -31,14 +41,16 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// 显式禁用全部硬件编解码探测与创建的环境变量名（值为 `1`/`true`/`yes`/`on` 时生效）。
+/// Environment variable name that explicitly disables all hardware codec probing and creation
+/// (effective when the value is `1`/`true`/`yes`/`on`).
 pub const DISABLE_HW_CODEC_ENV_VAR: &str = "NNDESK_DISABLE_HW_CODEC";
 
-/// 持久化于数据根目录的显卡驱动异常熔断文件名。
+/// File name of the GPU driver fault circuit breaker persisted in the data root.
 pub const HW_CODEC_GUARD_FILENAME: &str = "hw_codec_guard.json";
 
-/// 在编译期比较操作系统名称，避免 `const fn` 依赖尚未稳定的 `str` 常量相等比较。
-/// 仅用于平台能力判断，不参与任何运行时 I/O。
+/// Compares OS names at compile time, so the `const fn` does not depend on the not yet stable `str`
+/// const equality comparison.
+/// Only used for platform capability decisions, with no runtime I/O.
 const fn os_name_eq(actual: &str, expected: &str) -> bool {
     let actual = actual.as_bytes();
     let expected = expected.as_bytes();
@@ -55,70 +67,85 @@ const fn os_name_eq(actual: &str, expected: &str) -> bool {
     true
 }
 
-/// 返回指定操作系统是否已有可调用的 GPU 硬件编解码后端。
-/// Linux 当前仅提供 OpenH264 软件编解码，VA-API/NVENC/NVDEC 尚未实现，因此必须明确返回 `false`。
+/// Returns whether the given OS already has a callable GPU hardware codec backend.
+/// Linux currently only provides OpenH264 software codecs, and VA-API/NVENC/NVDEC are not
+/// implemented yet, so it must explicitly return `false`.
 pub const fn platform_supports_hardware_codecs_for_os(target_os: &str) -> bool {
     os_name_eq(target_os, "windows") || os_name_eq(target_os, "macos")
 }
 
-/// 返回当前编译目标是否支持 GPU 硬件编解码探测与创建。
+/// Returns whether the current compile target supports GPU hardware codec probing and creation.
 pub const fn platform_supports_hardware_codecs() -> bool {
     cfg!(any(windows, target_os = "macos"))
 }
 
-/// 记录一次隔离探针捕获到的显卡驱动异常（崩溃或超时），用于免重蹈覆辙与驱动升级自愈。
+/// Records a GPU driver fault (crash or timeout) caught by an isolated probe, used to avoid
+/// repeating it and to self-heal on driver upgrades.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HardwareCodecFaultRecord {
-    /// 探针子进程原始退出码（超时被强杀或无法获取时为 `None`）。
+    /// Raw exit code of the probe child process (`None` when killed on timeout or unavailable).
     pub exit_code: Option<i32>,
-    /// 标准化十六进制异常码展示（如 `0xC0000094`），便于排查定位。
+    /// Normalized hex exception code display (such as `0xC0000094`), for troubleshooting.
     pub exit_code_hex: Option<String>,
-    /// 崩溃前子进程上报的最后探测阶段（如 `mf_hevc_encoder_format`）。
+    /// The last probe stage the child process reported before crashing (such as
+    /// `mf_hevc_encoder_format`).
     pub stage: String,
-    /// 面向日志与设置页的简明中文故障原因摘要。
+    /// Concise failure reason summary for logs and the settings page.
     pub reason: String,
-    /// 触发故障时的本机 GPU 驱动版本指纹；驱动更新导致指纹变更时自动解除熔断。
+    /// The local GPU driver version fingerprint when the fault was triggered; when a driver update
+    /// changes the fingerprint the circuit breaker is lifted automatically.
     pub gpu_fingerprint: String,
-    /// 记录生成的 Unix 秒级时间戳。
+    /// Unix timestamp in seconds when the record was produced.
     pub recorded_at_unix: u64,
 }
 
-/// 本机硬件编解码加速当前的运行态分类，供桌面端与系统服务向 UI 诚实呈现状态与恢复动作。
+/// Classification of the current runtime state of local hardware codec acceleration, so the desktop
+/// app and system service can honestly show the state and recovery actions in the UI.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum HardwareCodecGuardState {
-    /// 硬件编解码加速处于活跃可用状态。
+    /// Hardware codec acceleration is active and usable.
     Active { hw_encoder: bool, hw_decoder: bool },
-    /// 允许硬件编解码但本机未探测到可用硬件编解码器，自动使用软件编解码。
+    /// Hardware codecs are allowed but no usable hardware codec was detected on this machine, so
+    /// software codecs are used automatically.
     SoftwareOnlyNoHardware,
-    /// 当前操作系统尚未实现 GPU 硬件编解码后端，不是「没检测到 GPU」或驱动故障。
+    /// The current OS has no GPU hardware codec backend implemented yet; this is not "no GPU
+    /// detected" or a driver fault.
     PlatformUnsupported,
-    /// 通过环境变量 `NNDESK_DISABLE_HW_CODEC` 强制禁用硬件编解码。
+    /// Hardware codecs are forcibly disabled through the `NNDESK_DISABLE_HW_CODEC` environment
+    /// variable.
     DisabledByEnv,
-    /// 通过命令行参数 `--disable-hw-codec` 强制禁用硬件编解码。
+    /// Hardware codecs are forcibly disabled through the `--disable-hw-codec` command-line
+    /// argument.
     DisabledByCli,
-    /// 通过启动配置或外部管理策略禁用，需与 Env/Cli 分开呈现。
+    /// Disabled through the startup config or an external management policy, which must be shown
+    /// separately from Env/Cli.
     DisabledByPolicy,
-    /// 用户在设置中主动关闭硬件编解码加速。
+    /// The user turned off hardware codec acceleration in settings.
     DisabledByUser,
-    /// 隔离探针捕获显卡驱动异常，已自动熔断降级至 OpenH264 软件编解码。
+    /// An isolated probe caught a GPU driver fault, so the circuit breaker tripped automatically
+    /// and degraded to OpenH264 software codecs.
     TrippedByDriverFault(HardwareCodecFaultRecord),
-    /// 隔离探针本次因超时、子进程启动失败或输出解析异常等临时因素未完成判定，
-    /// 仅在当前进程内临时降级至软件编解码，不落盘、下次启动自动重测。
+    /// This isolated probe did not reach a verdict because of temporary factors such as a timeout,
+    /// a failed child process start or an output parsing error,
+    /// so it degrades to software codecs only temporarily within the current process, without
+    /// writing to disk, and retests automatically on next startup.
     ProbeUnavailable { stage: String, reason: String },
 }
 
 impl HardwareCodecGuardState {
-    /// 返回是否因显卡驱动异常触发的自动保护降级态。
+    /// Returns whether this is the automatic protective degradation state triggered by a GPU driver
+    /// fault.
     pub fn is_driver_fault_tripped(&self) -> bool {
         matches!(self, Self::TrippedByDriverFault(_))
     }
 
-    /// 返回是否处于进程内临时探测未完成降级态。
+    /// Returns whether this is the in-process temporary probe-incomplete degradation state.
     pub fn is_probe_unavailable(&self) -> bool {
         matches!(self, Self::ProbeUnavailable { .. })
     }
 
-    /// 若当前处于驱动异常自动熔断态，返回故障详情记录。
+    /// If currently in the automatic driver fault circuit breaker state, returns the fault detail
+    /// record.
     pub fn fault_record(&self) -> Option<&HardwareCodecFaultRecord> {
         match self {
             Self::TrippedByDriverFault(record) => Some(record),
@@ -126,7 +153,8 @@ impl HardwareCodecGuardState {
         }
     }
 
-    /// 返回是否被启动参数或环境变量外部锁定为禁用（此时设置页开关置灰只读，避免误导）。
+    /// Returns whether disabling is locked externally by startup arguments or the environment
+    /// variable (the settings page switch is then greyed out read-only, avoiding confusion).
     pub fn is_externally_forced_disabled(&self) -> bool {
         matches!(
             self,
@@ -135,8 +163,10 @@ impl HardwareCodecGuardState {
     }
 }
 
-/// 纯函数按统一优先级解析有效护盾状态，便于在任意开发主机上穷举测试其他平台分支。
-/// `DisabledByPolicy` 等显式策略也可由底层快照携带；平台不支持绝不能覆盖 Env/Cli/Policy/User 禁用。
+/// Pure function resolving the effective shield state by the unified priority, so the other
+/// platform branches can be tested exhaustively on any development host.
+/// Explicit policies such as `DisabledByPolicy` can also be carried by the underlying snapshot;
+/// platform lack of support must never override Env/Cli/Policy/User disabling.
 pub fn resolve_effective_guard_state(
     env_disabled: bool,
     cli_disabled: bool,
@@ -169,13 +199,15 @@ static HW_CODEC_DRIVER_FAULT_TRIPPED: AtomicBool = AtomicBool::new(false);
 static HW_CODEC_PROBE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static UNDERLYING_GUARD_STATE: OnceLock<Mutex<HardwareCodecGuardState>> = OnceLock::new();
 
-/// 访问进程级底层探测/故障状态槽（不包含环境、CLI 与用户开关等策略覆盖）。
+/// Accesses the process-wide underlying probe/fault state slot (excluding policy overrides such as
+/// the environment, CLI and user switch).
 fn guard_state_slot() -> &'static Mutex<HardwareCodecGuardState> {
     UNDERLYING_GUARD_STATE
         .get_or_init(|| Mutex::new(HardwareCodecGuardState::SoftwareOnlyNoHardware))
 }
 
-/// 原子写入底层探测/故障状态并同步对应门控标志，确保策略覆盖切换时底层诊断不丢失。
+/// Writes the underlying probe/fault state atomically and syncs the matching gate flags, so
+/// underlying diagnostics are not lost when policy overrides switch.
 fn set_underlying_guard_state(state: HardwareCodecGuardState) {
     let (fault_tripped, probe_unavailable) = match &state {
         HardwareCodecGuardState::TrippedByDriverFault(_) => (true, false),
@@ -187,7 +219,8 @@ fn set_underlying_guard_state(state: HardwareCodecGuardState) {
     *guard_state_slot().lock().unwrap_or_else(|p| p.into_inner()) = state;
 }
 
-/// 纯函数解析布尔型环境变量值（`1`/`true`/`yes`/`on` 视为开启禁用）。
+/// Pure function parsing a boolean environment variable value (`1`/`true`/`yes`/`on` mean disabling
+/// is on).
 pub fn parse_truthy_env_flag(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -195,36 +228,43 @@ pub fn parse_truthy_env_flag(raw: &str) -> bool {
     )
 }
 
-/// 判断当前进程是否通过 `NNDESK_DISABLE_HW_CODEC` 环境变量强制禁用硬件编解码。
+/// Returns whether the current process forcibly disables hardware codecs through the
+/// `NNDESK_DISABLE_HW_CODEC` environment variable.
 pub fn is_hardware_codec_disabled_by_env() -> bool {
     env::var(DISABLE_HW_CODEC_ENV_VAR)
         .ok()
         .is_some_and(|raw| parse_truthy_env_flag(&raw))
 }
 
-/// 设置命令行 `--disable-hw-codec` 强制禁用标记（启动入口早退前或参数解析后立即写入）。
-/// 设计约束：策略覆盖只更新独立标志位，绝不覆盖底层探测/故障槽，恢复后仍可呈现真实诊断。
+/// Sets the command-line `--disable-hw-codec` forced disable flag (written right before the startup
+/// entry returns early or right after argument parsing).
+/// Design constraint: policy overrides only update a separate flag and never overwrite the
+/// underlying probe/fault slot, so the real diagnosis can still be shown after recovery.
 pub fn set_hardware_codec_disabled_by_cli(disabled: bool) {
     HW_CODEC_DISABLED_BY_CLI.store(disabled, Ordering::SeqCst);
 }
 
-/// 返回当前进程是否由命令行 `--disable-hw-codec` 强制禁用硬件编解码。
+/// Returns whether the current process forcibly disables hardware codecs through the command-line
+/// `--disable-hw-codec`.
 pub fn is_hardware_codec_disabled_by_cli() -> bool {
     HW_CODEC_DISABLED_BY_CLI.load(Ordering::SeqCst)
 }
 
-/// 更新用户持久化的「硬件编解码加速」开关状态，即时对后续编解码探测与工厂创建生效。
-/// 设计约束：用户策略覆盖与底层探测/故障态分离，重新开启后可立即恢复原有 ProbeUnavailable 诊断。
+/// Updates the user's persisted "hardware codec acceleration" switch state, taking effect
+/// immediately for later codec probing and factory creation.
+/// Design constraint: the user policy override is separate from the underlying probe/fault state,
+/// so turning it back on immediately restores the original ProbeUnavailable diagnosis.
 pub fn set_hardware_codec_user_enabled(enabled: bool) {
     HW_CODEC_USER_ENABLED.store(enabled, Ordering::SeqCst);
 }
 
-/// 返回当前用户偏好的「硬件编解码加速」开关值（默认为 `true`）。
+/// Returns the user's current "hardware codec acceleration" switch preference (default `true`).
 pub fn is_hardware_codec_user_enabled() -> bool {
     HW_CODEC_USER_ENABLED.load(Ordering::SeqCst)
 }
 
-/// 更新进程内显卡驱动异常自动熔断状态；传入 `None` 表示解除熔断并同步清除临时探测失败门控。
+/// Updates the in-process automatic GPU driver fault circuit breaker state; passing `None` lifts
+/// the circuit breaker and also clears the temporary probe failure gate.
 pub fn set_hardware_codec_driver_fault(record: Option<HardwareCodecFaultRecord>) {
     match record {
         Some(fault) => {
@@ -245,12 +285,14 @@ pub fn set_hardware_codec_driver_fault(record: Option<HardwareCodecFaultRecord>)
     }
 }
 
-/// 标记当前进程因临时探测失败而暂时禁用硬件编解码（不写 `hw_codec_guard.json`，成功重测即解除）。
+/// Marks the current process as temporarily disabling hardware codecs after a temporary probe
+/// failure (without writing `hw_codec_guard.json`, lifted by a successful retest).
 pub fn set_hardware_codec_probe_unavailable(stage: String, reason: String) {
     set_underlying_guard_state(HardwareCodecGuardState::ProbeUnavailable { stage, reason });
 }
 
-/// 清除当前进程的临时探测不可用门控；后续硬件编解码是否可用仍由持久熔断与环境/用户开关决定。
+/// Clears the current process's temporary probe unavailable gate; whether hardware codecs are then
+/// usable is still decided by the persisted circuit breaker and the environment/user switches.
 pub fn clear_hardware_codec_probe_unavailable() {
     HW_CODEC_PROBE_UNAVAILABLE.store(false, Ordering::SeqCst);
     let mut slot = guard_state_slot().lock().unwrap_or_else(|p| p.into_inner());
@@ -259,7 +301,8 @@ pub fn clear_hardware_codec_probe_unavailable() {
     }
 }
 
-/// 返回当前进程内仍处于熔断态的底层驱动异常记录（供强制重测在磁盘持久化失败时仍保留保护）。
+/// Returns the underlying driver fault record still in the circuit breaker state in the current
+/// process (so a forced retest keeps protection even when disk persistence fails).
 pub(crate) fn in_memory_driver_fault_record() -> Option<HardwareCodecFaultRecord> {
     match &*guard_state_slot().lock().unwrap_or_else(|p| p.into_inner()) {
         HardwareCodecGuardState::TrippedByDriverFault(record) => Some(record.clone()),
@@ -267,18 +310,21 @@ pub(crate) fn in_memory_driver_fault_record() -> Option<HardwareCodecFaultRecord
     }
 }
 
-/// 返回当前进程是否处于临时探测不可用门控态。
+/// Returns whether the current process is in the temporary probe unavailable gate state.
 pub fn is_hardware_codec_probe_unavailable() -> bool {
     HW_CODEC_PROBE_UNAVAILABLE.load(Ordering::SeqCst)
 }
 
-/// 返回当前进程是否处于显卡驱动异常自动熔断保护态。
+/// Returns whether the current process is in the automatic GPU driver fault circuit breaker
+/// protection state.
 pub fn is_hardware_codec_driver_fault_tripped() -> bool {
     HW_CODEC_DRIVER_FAULT_TRIPPED.load(Ordering::SeqCst)
 }
 
-/// 进程级策略与故障门控：仅检查环境变量、CLI、用户偏好、驱动熔断与临时探测失败。
-/// 平台能力由探测入口和编解码器工厂边界单独裁决，避免污染纯策略与合成报告逻辑。
+/// Process-wide policy and fault gate: only checks the environment variable, CLI, user preference,
+/// driver circuit breaker and temporary probe failure.
+/// Platform capability is decided separately at the probe entry and codec factory boundaries,
+/// keeping it out of the pure policy and composite report logic.
 pub fn is_hardware_codec_allowed() -> bool {
     !is_hardware_codec_disabled_by_env()
         && !is_hardware_codec_disabled_by_cli()
@@ -287,11 +333,14 @@ pub fn is_hardware_codec_allowed() -> bool {
         && !is_hardware_codec_probe_unavailable()
 }
 
-/// 当进程级硬件编解码护盾禁止启用硬件加速时，返回面向用户的清晰中文拒绝原因；放行时返回 `None`。
-/// 供被控端处理远端 `SetHardwareCodec(true)` 时诚实回执，避免底层强落软编却假回报成功。
+/// When the process-wide hardware codec shield forbids enabling hardware acceleration, returns a
+/// clear user-facing refusal reason; returns `None` when allowed.
+/// Lets the host acknowledge a remote `SetHardwareCodec(true)` honestly, instead of silently
+/// falling back to software encoding while reporting success.
 pub fn hardware_codec_block_reason() -> Option<String> {
     let state = current_guard_state_snapshot();
-    // 策略门控与平台能力分属不同边界；平台不支持即使策略放行也必须诚实拒绝硬件创建。
+    // The policy gate and platform capability belong to different boundaries; when the platform is
+    // unsupported, hardware creation must be refused honestly even if policy allows it.
     if is_hardware_codec_allowed()
         && !matches!(&state, HardwareCodecGuardState::PlatformUnsupported)
     {
@@ -299,42 +348,44 @@ pub fn hardware_codec_block_reason() -> Option<String> {
     }
     match state {
         HardwareCodecGuardState::DisabledByEnv => {
-            Some("被控端已通过环境变量（NNDESK_DISABLE_HW_CODEC）禁用硬件编解码".to_owned())
+            Some("The host disabled hardware encoding through an environment variable (NNDESK_DISABLE_HW_CODEC)".to_owned())
         }
         HardwareCodecGuardState::DisabledByCli => {
-            Some("被控端已通过启动参数（--disable-hw-codec）禁用硬件编解码".to_owned())
+            Some("The host disabled hardware encoding through a launch argument (--disable-hw-codec)".to_owned())
         }
         HardwareCodecGuardState::DisabledByPolicy => {
-            Some("被控端已通过启动配置或外部管理策略禁用硬件编码".to_owned())
+            Some("The host disabled hardware encoding through its launch config or an external management policy".to_owned())
         }
         HardwareCodecGuardState::DisabledByUser => {
-            Some("被控端已在「设置 → 常规」关闭硬件编解码加速".to_owned())
+            Some("The host turned off hardware encoding acceleration in “Settings → General”".to_owned())
         }
         HardwareCodecGuardState::PlatformUnsupported => {
-            Some("被控端当前平台暂不支持 GPU 硬件编解码，当前使用 OpenH264 软件编解码".to_owned())
+            Some("The host platform does not support GPU hardware encoding yet; using OpenH264 software encoding".to_owned())
         }
         HardwareCodecGuardState::TrippedByDriverFault(fault) => {
             let code = fault
                 .exit_code_hex
                 .as_deref()
-                .map(|c| format!("（{c}）"))
+                .map(|c| format!(" ({c})"))
                 .unwrap_or_default();
             Some(format!(
-                "被控端显卡驱动异常{code}，已启用软件编解码防崩溃保护，请更新驱动后重新检测"
+                "The host graphics driver has a fault{code}; software encoding crash protection is on. Update the driver and detect again"
             ))
         }
         HardwareCodecGuardState::ProbeUnavailable { stage, reason } => Some(format!(
-            "被控端硬件编解码探测暂时未完成（{stage}）：{reason}，已临时使用软件编解码，请点击「重新检测」重试"
+            "Host hardware codec detection has not finished yet ({stage}): {reason}; using software encoding for now. Click “Detect again” to retry"
         )),
         HardwareCodecGuardState::Active { .. }
         | HardwareCodecGuardState::SoftwareOnlyNoHardware => {
-            Some("被控端当前硬件编解码不可用，已保持软件编解码".to_owned())
+            Some("Hardware encoding is currently unavailable on the host; staying on software encoding".to_owned())
         }
     }
 }
 
-/// 更新进程级底层探测/故障状态快照，供桌面端设置页与诊断面板直接读取。
-/// 设计约束：策略覆盖态（环境/CLI/用户禁用）不写入底层槽，避免覆盖后丢失真实探测诊断。
+/// Updates the process-wide underlying probe/fault state snapshot, read directly by the desktop
+/// settings page and diagnostics panel.
+/// Design constraint: policy override states (environment/CLI/user disabling) are not written into
+/// the underlying slot, so the real probe diagnosis is not lost after an override.
 pub fn set_guard_state_snapshot(state: HardwareCodecGuardState) {
     match state {
         HardwareCodecGuardState::DisabledByEnv
@@ -345,7 +396,8 @@ pub fn set_guard_state_snapshot(state: HardwareCodecGuardState) {
     }
 }
 
-/// 读取当前进程级硬件编解码护盾运行态快照，显式禁用优先于平台能力与底层探测/故障态。
+/// Reads the current process-wide hardware codec shield runtime snapshot; explicit disabling takes
+/// priority over platform capability and the underlying probe/fault state.
 pub fn current_guard_state_snapshot() -> HardwareCodecGuardState {
     let underlying = guard_state_slot()
         .lock()
@@ -360,26 +412,29 @@ pub fn current_guard_state_snapshot() -> HardwareCodecGuardState {
     )
 }
 
-/// 将进程原始退出码格式化为标准无符号 32 位十六进制字符串（如 `-1073741676 -> "0xC0000094"`）。
+/// Formats the raw process exit code as a standard unsigned 32-bit hex string (such as
+/// `-1073741676 -> "0xC0000094"`).
 pub fn format_exit_code_hex(code: i32) -> String {
     format!("0x{:08X}", code as u32)
 }
 
-/// 根据常见 Windows NTSTATUS / POSIX 异常退出码给出简明可读故障标签。
+/// Gives a concise readable fault label for common Windows NTSTATUS / POSIX abnormal exit codes.
 pub fn describe_probe_exit_code(code: i32) -> String {
     let hex = format_exit_code_hex(code);
     match code as u32 {
-        0xC000_0094 => format!("{hex}（显卡驱动整数除零异常）"),
-        0xC000_0005 => format!("{hex}（显卡驱动非法内存访问）"),
-        0xC000_001D => format!("{hex}（非法指令异常）"),
-        0xC000_00FD => format!("{hex}（栈溢出异常）"),
-        0xC000_0409 => format!("{hex}（栈缓冲区安全中止）"),
-        _ => format!("退出码 {hex}"),
+        0xC000_0094 => format!("{hex} (graphics driver integer divide-by-zero exception)"),
+        0xC000_0005 => format!("{hex} (graphics driver illegal memory access)"),
+        0xC000_001D => format!("{hex} (illegal instruction exception)"),
+        0xC000_00FD => format!("{hex} (stack overflow exception)"),
+        0xC000_0409 => format!("{hex} (stack buffer security abort)"),
+        _ => format!("exit code {hex}"),
     }
 }
 
-/// 仅当子进程以原生硬件异常/信号等真实崩溃方式退出时返回 `true`；
-/// 超时无退出码、普通错误退出码（0/1）与命令未找到（127）一律归为可自愈的临时探测失败。
+/// Returns `true` only when the child process exited through a real crash such as a native hardware
+/// exception/signal;
+/// timeouts without an exit code, ordinary error exit codes (0/1) and command not found (127) all
+/// count as self-healing temporary probe failures.
 pub fn is_genuine_native_crash_exit_code(exit_code: Option<i32>) -> bool {
     let Some(code) = exit_code else {
         return false;
@@ -390,8 +445,11 @@ pub fn is_genuine_native_crash_exit_code(exit_code: Option<i32>) -> bool {
     #[cfg(windows)]
     {
         let unsigned = code as u32;
-        // 仅匹配明确的 Windows 原生硬件/运行时异常码，避免将 exit(-1)、缺 DLL、DLL 初始化失败、
-        // Ctrl-C 或普通错误退出误判为永久驱动崩溃；历史误判记录因此可在同指纹下自动清理自愈。
+        // Only explicit Windows native hardware/runtime exception codes are matched, so exit(-1), a
+        // missing DLL, DLL initialization failure,
+        // Ctrl-C or ordinary error exits are not misjudged as permanent driver crashes;
+        // historically misjudged records can thus be cleaned up and self-heal under the same
+        // fingerprint.
         matches!(
             unsigned,
             0xC000_0005 // STATUS_ACCESS_VIOLATION
@@ -408,19 +466,25 @@ pub fn is_genuine_native_crash_exit_code(exit_code: Option<i32>) -> bool {
     }
     #[cfg(not(windows))]
     {
-        // `run_probe_subprocess` 将 Unix 信号终止编码为 `-(sig as i32)`；仅负值代表真实原生崩溃，
-        // 普通数字退出码（含 shell 风格 128+sig）不作为永久熔断依据。
+        // `run_probe_subprocess` encodes Unix signal termination as `-(sig as i32)`; only negative
+        // values represent real native crashes,
+        // and ordinary numeric exit codes (including shell-style 128+sig) are not grounds for a
+        // permanent circuit break.
         code < 0
     }
 }
 
-/// 判断持久化熔断记录是否来自真实原生崩溃（用于拒绝历史超时/普通错误落盘的旧记录）。
+/// Returns whether a persisted circuit breaker record comes from a real native crash (used to
+/// reject old records persisted from historical timeouts/ordinary errors).
 pub fn is_genuine_native_crash_record(record: &HardwareCodecFaultRecord) -> bool {
     is_genuine_native_crash_exit_code(record.exit_code)
 }
 
-/// 判断已落盘的驱动异常熔断记录对当前 GPU 指纹是否仍然有效：
-/// 仅真实原生崩溃退出且指纹非空一致时才复用熔断；历史超时/零退出码等旧记录即使指纹一致也自动失效并清理。
+/// Returns whether a persisted driver fault circuit breaker record is still valid for the current
+/// GPU fingerprint:
+/// the circuit break is reused only for a real native crash exit with a matching non-empty
+/// fingerprint; old records from historical timeouts/zero exit codes expire and are cleaned up
+/// automatically even when the fingerprint matches.
 pub fn should_reuse_driver_fault_record(
     record: &HardwareCodecFaultRecord,
     current_fingerprint: &str,
@@ -433,18 +497,23 @@ pub fn should_reuse_driver_fault_record(
     !saved.is_empty() && saved == current
 }
 
-/// 返回当前 Unix 秒级时间戳（系统时钟回退时安全兜底为 0）。
+/// Returns the current Unix timestamp in seconds (falling back safely to 0 when the system clock
+/// goes backwards).
 pub fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-/// 为 DXGI 硬件适配器候选打分：严格剔除软件光栅化器、Microsoft Basic Render、虚拟显示器驱动及零 VendorId 占位适配器；
-/// 在有效真实硬件 GPU 中按「命中目标厂商 > 已知三大硬件 GPU 厂商（NVIDIA/AMD/Intel）> 专用显存容量」排序。
+/// Scores DXGI hardware adapter candidates: strictly excludes software rasterizers, Microsoft Basic
+/// Render, virtual display drivers and placeholder adapters with zero VendorId;
+/// among valid real hardware GPUs it sorts by "matches the target vendor > known big three hardware
+/// GPU vendors (NVIDIA/AMD/Intel) > dedicated video memory size".
 ///
-/// 设计原因：解决宿主机挂载 GameViewer / Virtual Display Driver 等间接虚拟显示适配器时，
-/// `D3D11CreateDevice(None, HARDWARE)` 或 `idx = 0` 误选虚拟适配器进而干扰视频编解码初始化的底层缺陷。
+/// Design: fixes the underlying defect where, with indirect virtual display adapters such as
+/// GameViewer / Virtual Display Driver attached to the host,
+/// `D3D11CreateDevice(None, HARDWARE)` or `idx = 0` wrongly picked the virtual adapter and
+/// disturbed video codec initialization.
 pub fn score_dxgi_hardware_adapter_candidate(
     vendor_id: u32,
     device_id: u32,
@@ -471,16 +540,18 @@ pub fn score_dxgi_hardware_adapter_candidate(
     if matches!(vendor_id, 0x10DE | 0x1002 | 0x8086) {
         score += 1u64 << 56;
     }
-    // 将专用显存（MiB 粒度）折入低位，确保多真 GPU 环境下优先选独显/大显存硬件适配器。
+    // Folds dedicated video memory (at MiB granularity) into the low bits, so in multi-GPU
+    // environments discrete/large-memory hardware adapters are preferred.
     let vram_mib = (dedicated_vram_bytes as u64) / (1024 * 1024);
     score = score.saturating_add(vram_mib.min((1u64 << 40) - 1));
     Some(score)
 }
 
-/// 零显卡驱动 DLL 加载地获取本机 GPU 驱动版本指纹：
-/// - Windows 直接只读扫描显示适配器注册表类键 `{4d36e968-e325-11ce-bfc1-08002be10318}` 下的
-///   `DriverDesc` / `DriverVersion` / `DriverDate`，绝不加载 `d3d11.dll`/`dxgi.dll`/`amdxc64.dll`；
-/// - 其他平台返回稳定平台标识。
+/// Gets the local GPU driver version fingerprint without loading any GPU driver DLLs:
+/// - Windows scans `DriverDesc` / `DriverVersion` / `DriverDate` under the display adapter registry
+///   class key `{4d36e968-e325-11ce-bfc1-08002be10318}`
+///   read-only, never loading `d3d11.dll`/`dxgi.dll`/`amdxc64.dll`;
+/// - other platforms return a stable platform identifier.
 pub fn current_gpu_driver_fingerprint() -> String {
     #[cfg(windows)]
     {
@@ -492,7 +563,8 @@ pub fn current_gpu_driver_fingerprint() -> String {
     }
 }
 
-/// 只读扫描 Windows 注册表显示适配器类键构造稳定 GPU 驱动版本指纹（100% 不触碰任何显卡用户态驱动 DLL）。
+/// Builds a stable GPU driver version fingerprint by scanning the Windows registry display adapter
+/// class key read-only (never touching any GPU user-mode driver DLL).
 #[cfg(windows)]
 fn read_windows_display_driver_fingerprint_from_registry() -> String {
     use windows::{
@@ -554,7 +626,8 @@ fn read_windows_display_driver_fingerprint_from_registry() -> String {
 
     let wide_class = to_wide_null(CLASS_SUBKEY);
     let mut root_key = HKEY::default();
-    // SAFETY: 仅以 `KEY_READ` 只读打开 HKLM 标准显示驱动类键并在末尾 `RegCloseKey`。
+    // SAFETY: only opens the standard HKLM display driver class key read-only with `KEY_READ`, with
+    // `RegCloseKey` at the end.
     let opened = unsafe {
         RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
@@ -573,7 +646,8 @@ fn read_windows_display_driver_fingerprint_from_registry() -> String {
     loop {
         let mut name_buf = [0u16; 64];
         let mut name_len = name_buf.len() as u32;
-        // SAFETY: 枚举子键名并仅处理 4 位数字实例键（如 `0000`、`0001`）。
+        // SAFETY: enumerates subkey names and only handles 4-digit numeric instance keys (such as
+        // `0000`, `0001`).
         let res = unsafe {
             RegEnumKeyExW(
                 root_key,
@@ -596,7 +670,8 @@ fn read_windows_display_driver_fingerprint_from_registry() -> String {
         }
         let wide_sub = to_wide_null(&sub_name);
         let mut child_key = HKEY::default();
-        // SAFETY: 以只读权限打开显示驱动实例子键读取描述/版本/日期并立即关闭。
+        // SAFETY: opens the display driver instance subkey read-only to read the
+        // description/version/date, closing it immediately.
         if unsafe {
             RegOpenKeyExW(
                 root_key,

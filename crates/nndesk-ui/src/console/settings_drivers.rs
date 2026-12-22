@@ -145,7 +145,7 @@ pub fn build_display_driver_select_items(
     if has_ready {
         items.push(DriverSelectItem::enabled(
             DRIVER_AUTO_VALUE,
-            "自动选择（推荐）",
+            "Automatic (recommended)",
         ));
     }
     for opt in &summary.available_drivers {
@@ -153,13 +153,13 @@ pub fn build_display_driver_select_items(
             items.push(DriverSelectItem::enabled(opt.id.clone(), opt.label.clone()));
         } else {
             let suffix = if has_ready {
-                "权限受限 · 已回退"
+                "Permission limited · fell back"
             } else {
-                "权限受限 · 需修复"
+                "Permission limited · needs repair"
             };
             items.push(DriverSelectItem::disabled_item(
                 opt.id.clone(),
-                format!("{}（{suffix}）", opt.label),
+                format!("{} ({suffix})", opt.label),
             ));
         }
     }
@@ -204,7 +204,7 @@ pub fn build_audio_driver_select_items(
     let mut items = Vec::with_capacity(summary.available_drivers.len() + 2);
     items.push(DriverSelectItem::enabled(
         DRIVER_AUTO_VALUE,
-        "自动选择（推荐）",
+        "Automatic (recommended)",
     ));
     for opt in &summary.available_drivers {
         if opt.ready {
@@ -266,13 +266,13 @@ fn format_offline_display_pref_label(pref: &str) -> String {
         "parsec_vdd" => "Parsec Virtual Display Adapter",
         "amyuni_usbmmidd_v2" => "Amyuni Virtual Display (usbmmidd_v2)",
         "sudo_vda" => "SudoVDA Virtual Display",
-        "gameviewer_vdd" => "第三方 IddCx 虚拟显示器驱动",
-        "oray_vdd" => "第三方虚拟显示器驱动",
+        "gameviewer_vdd" => "Third-party IddCx virtual display driver",
+        "oray_vdd" => "Third-party virtual display driver",
         "nndesk_idd" => "NNDesk Virtual Display (IddCx)",
-        "third_party_vdd" => "第三方虚拟显示器驱动",
+        "third_party_vdd" => "Third-party virtual display driver",
         _ => pref.trim(),
     };
-    format!("{readable}（已离线 · 已回退）")
+    format!("{readable} (offline · fell back)")
 }
 
 /// 将已离线的虚拟声卡首选标识翻译为人类可读的下拉回退占位文案，屏蔽原始 Windows COM GUID。
@@ -286,9 +286,9 @@ fn format_offline_audio_pref_label(pref: &str) -> String {
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() || matches!(c, '-' | '{' | '}' | '.' | '_'));
     if looks_like_raw_id || stripped.is_empty() {
-        "原选虚拟声卡（已离线 · 已回退）".to_owned()
+        "Previously selected virtual sound card (offline · fell back)".to_owned()
     } else {
-        format!("{stripped}（已离线 · 已回退）")
+        format!("{stripped} (offline · fell back)")
     }
 }
 
@@ -299,40 +299,47 @@ pub fn format_virtual_display_status(summary: &VirtualDisplayDriverSummary) -> S
     match summary.readiness {
         DriverReadiness::Ready => {
             if !detail.is_empty()
-                && (detail.starts_with("当前生效") || detail.starts_with("原选驱动"))
+                && (detail.starts_with("当前生效")
+                    || detail.starts_with("原选驱动")
+                    || detail.starts_with("In effect")
+                    || detail.starts_with("The previously selected driver"))
             {
                 detail.to_owned()
-            } else if !label.is_empty() && !label.starts_with("已就绪") {
-                format!("已就绪 · {label}")
+            } else if !label.is_empty()
+                && !label.starts_with("已就绪")
+                && !label.starts_with("Ready")
+            {
+                format!("Ready · {label}")
             } else if !detail.is_empty() {
                 detail.to_owned()
             } else {
-                "已就绪".to_owned()
+                "Ready".to_owned()
             }
         }
         DriverReadiness::NeedsInstall => {
             if detail.is_empty() {
-                "未安装 · 启用后可使用独占虚拟屏与无头远控".to_owned()
-            } else if detail.starts_with("未安装") {
+                "Not installed · enables dedicated virtual displays and headless remote control"
+                    .to_owned()
+            } else if detail.starts_with("未安装") || detail.starts_with("Not installed") {
                 detail.to_owned()
             } else {
-                format!("未安装 · {detail}")
+                format!("Not installed · {detail}")
             }
         }
         DriverReadiness::ActionAvailable => {
             if !detail.is_empty() {
                 detail.to_owned()
             } else if !label.is_empty() {
-                format!("可修复 · {label}")
+                format!("Repairable · {label}")
             } else {
-                "可一键安装或修复虚拟显示器驱动".to_owned()
+                "The virtual display driver can be installed or repaired with one click".to_owned()
             }
         }
         DriverReadiness::Unsupported => {
             if !detail.is_empty() {
                 detail.to_owned()
             } else {
-                "当前平台暂不支持内置虚拟显示器驱动".to_owned()
+                "This platform does not support the built-in virtual display driver".to_owned()
             }
         }
     }
@@ -349,42 +356,52 @@ pub fn format_virtual_audio_status(summary: &VirtualAudioDriverSummary) -> Strin
                 if detail.starts_with("已就绪")
                     || detail.starts_with("当前生效")
                     || detail.starts_with("原选声卡")
+                    || detail.starts_with("Ready")
+                    || detail.starts_with("In effect")
+                    || detail.starts_with("The previously selected sound card")
                 {
                     detail.to_owned()
                 } else {
-                    format!("已就绪 · {detail}")
+                    format!("Ready · {detail}")
                 }
-            } else if !label.is_empty() && !label.starts_with("已就绪") {
-                format!("已就绪 · {label}")
+            } else if !label.is_empty()
+                && !label.starts_with("已就绪")
+                && !label.starts_with("Ready")
+            {
+                format!("Ready · {label}")
             } else if !label.is_empty() {
                 label.to_owned()
             } else {
-                "已就绪".to_owned()
+                "Ready".to_owned()
             }
         }
         DriverReadiness::ActionAvailable => {
             if !detail.is_empty() {
                 detail.to_owned()
             } else if summary.can_enable_steam_audio {
-                "检测到本机 Steam 驱动 · 可一键启用虚拟声卡".to_owned()
+                "Steam driver detected on this computer · the virtual sound card can be enabled with one click".to_owned()
             } else {
-                "可一键启用虚拟麦克风驱动".to_owned()
+                "The virtual microphone driver can be enabled with one click".to_owned()
             }
         }
         DriverReadiness::NeedsInstall => {
             if detail.is_empty() {
-                "未配置 · 仅可使用扬声器对讲".to_owned()
-            } else if detail.starts_with("未配置") || detail.starts_with("未安装") {
+                "Not configured · speaker-only voice chat available".to_owned()
+            } else if detail.starts_with("未配置")
+                || detail.starts_with("未安装")
+                || detail.starts_with("Not configured")
+                || detail.starts_with("Not installed")
+            {
                 detail.to_owned()
             } else {
-                format!("未配置 · {detail}")
+                format!("Not configured · {detail}")
             }
         }
         DriverReadiness::Unsupported => {
             if !detail.is_empty() {
                 detail.to_owned()
             } else {
-                "当前平台暂不支持虚拟麦克风驱动管理".to_owned()
+                "This platform does not support virtual microphone driver management".to_owned()
             }
         }
     }

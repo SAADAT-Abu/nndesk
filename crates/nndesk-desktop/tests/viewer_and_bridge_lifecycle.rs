@@ -130,7 +130,7 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
         capabilities: h264_software_caps(),
         displays: vec![nndesk_application::DisplayDescriptor {
             id: 0,
-            name: "显示器 1".to_owned(),
+            name: "Display 1".to_owned(),
             model_name: None,
             width: 1280,
             height: 720,

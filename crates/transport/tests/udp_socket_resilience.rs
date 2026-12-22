@@ -1,4 +1,5 @@
-//! 在回环接口验证实际的接收队列与跳数选项，避免依赖公网可达性。
+//! Verifies the actual receive queue and hop count options on the loopback interface, avoiding a
+//! dependency on public reachability.
 //!
 //! @author kongweiguang
 
@@ -11,7 +12,8 @@ use std::{
 };
 use tokio::{net::UdpSocket, time::timeout};
 
-/// 先向已释放的端口发包，再从活跃端口回包，要求首次接收即可成功。
+/// First send to a released port, then reply from an active port, requiring the first receive to
+/// succeed.
 #[tokio::test]
 async fn closed_loopback_port_does_not_poison_next_receive() -> io::Result<()> {
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -27,7 +29,7 @@ async fn closed_loopback_port_does_not_poison_next_receive() -> io::Result<()> {
     Ok(())
 }
 
-/// 允许下一次接收恢复，仅对约定的瞬时错误重试。
+/// Allows the next receive to recover, retrying only on the agreed transient errors.
 #[test]
 fn transient_errors_exclude_permanent_failures() {
     for kind in [
@@ -50,7 +52,8 @@ fn transient_errors_exclude_permanent_failures() {
     }
 }
 
-/// 逐地址族读回内核跳数，确认非法值不改变现有设置且探测后可以还原。
+/// Reads back the kernel hop count per address family, confirming illegal values do not change the
+/// existing setting and it can be restored after probing.
 #[tokio::test]
 async fn unicast_hop_limits_can_be_restored() -> io::Result<()> {
     for addr in [
@@ -86,8 +89,10 @@ async fn unicast_hop_limits_can_be_restored() -> io::Result<()> {
             assert!(!try_set_low_ttl(&socket, invalid));
             assert_eq!(hops()?, 255);
         }
-        // macOS/BSD 上新建 IPv6 套接字的 `IPV6_UNICAST_HOPS` 默认返回内核哨兵值（-1/0），
-        // 并非 `1..=255` 显式跳数；与生产 `oob_punch_engine` 一致回退恢复到 64。
+        // On macOS/BSD, `IPV6_UNICAST_HOPS` of a newly created IPv6 socket returns a kernel
+        // sentinel value (-1/0) by default,
+        // not an explicit `1..=255` hop count; consistent with production `oob_punch_engine`, it
+        // falls back to restoring 64.
         let restore_ttl = if (1..=255).contains(&original) {
             original
         } else {

@@ -37,7 +37,7 @@ impl WinHostAudioMute {
             if recovery_pending {
                 return Err(InfraError::SystemControl {
                     action: "host_audio_mute",
-                    reason: "Windows 音频恢复基线缺失，无法完成挂起恢复".to_owned(),
+                    reason: "The Windows audio restore baseline is missing, so the suspend restore cannot finish".to_owned(),
                 });
             }
             return Ok(());
@@ -186,7 +186,7 @@ impl WinHostAudioMute {
     fn lock(&self) -> Result<MutexGuard<'_, HostAudioState>, InfraError> {
         self.state.lock().map_err(|_| InfraError::SystemControl {
             action: "state_lock",
-            reason: "系统控制音频状态锁已中毒".to_owned(),
+            reason: "The system control audio state lock is poisoned".to_owned(),
         })
     }
 
@@ -196,7 +196,7 @@ impl WinHostAudioMute {
             .lock()
             .map_err(|_| InfraError::SystemControl {
                 action: "state_lock",
-                reason: "系统控制音频操作锁已中毒".to_owned(),
+                reason: "The system control audio operation lock is poisoned".to_owned(),
             })
     }
 }

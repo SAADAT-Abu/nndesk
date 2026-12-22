@@ -1,8 +1,10 @@
-//! `nndesk-media` 构建脚本：在 macOS 上编译 Objective-C ScreenCaptureKit 与 Metal 面积平均缩小桥接层并链接系统框架。
+//! `nndesk-media` build script: on macOS compiles the Objective-C ScreenCaptureKit and Metal
+//! area-average downscale bridge and links the system frameworks.
 //!
 //! @author kongweiguang
 
-/// 构建入口：注册桥接源码变更追踪，仅在 macOS 目标下编译 `.m` 桥接源码并输出 Framework 链接指令。
+/// Build entry: registers change tracking for the bridge sources, and only for macOS targets
+/// compiles the `.m` bridge sources and emits framework link directives.
 fn main() {
     println!("cargo:rerun-if-changed=src/capture/mac_sck_bridge_common.h");
     println!("cargo:rerun-if-changed=src/capture/mac_sck_display.m");
@@ -11,7 +13,8 @@ fn main() {
     compile_macos_bridge_if_needed();
 }
 
-/// 在启用 `desktop` 特性且以 macOS 为目标构建时，通过 `cc` 以 ARC 模式编译 Objective-C + Metal 桥接并声明系统框架链接。
+/// When the `desktop` feature is enabled and the target is macOS, compiles the Objective-C + Metal
+/// bridge with `cc` in ARC mode and declares the system framework links.
 #[cfg(target_os = "macos")]
 fn compile_macos_bridge_if_needed() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
@@ -44,6 +47,7 @@ fn compile_macos_bridge_if_needed() {
     }
 }
 
-/// 非 macOS 宿主无需编译 Objective-C 桥接，保持 Windows / Linux 构建零副作用。
+/// Non-macOS hosts need not compile the Objective-C bridge, keeping Windows / Linux builds free of
+/// side effects.
 #[cfg(not(target_os = "macos"))]
 fn compile_macos_bridge_if_needed() {}

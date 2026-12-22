@@ -27,16 +27,25 @@ use crate::{runtime::WindowCommand, win_key_hook::KeyboardCaptureMode};
 /// 将手动重连失败转换为面向用户的可读中文原因，避免把内部状态前缀或中继预检提示包成嵌套技术错误。
 fn format_manual_reconnect_failure(err: &AppError) -> String {
     match err {
-        AppError::InvalidState(message) if message.contains("中继") => message.clone(),
+        AppError::InvalidState(message)
+            if message.contains("中继") || message.to_lowercase().contains("relay") =>
+        {
+            message.clone()
+        }
         AppError::Transport(message)
             if matches!(
                 message.as_str(),
-                "用户取消连接" | "用户取消重连" | "会话已关闭"
+                "用户取消连接"
+                    | "用户取消重连"
+                    | "会话已关闭"
+                    | "User cancelled the connection"
+                    | "User cancelled the reconnection"
+                    | "Session closed"
             ) =>
         {
             message.clone()
         }
-        other => format!("重新连接失败：{other}"),
+        other => format!("Reconnection failed: {other}"),
     }
 }
 
@@ -88,7 +97,9 @@ impl SessionCommandBridge for DesktopSessionBridge {
                 let _ = self.input_sequence.mark_overflow();
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err("可靠输入发送通道已关闭".to_owned()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err("The reliable input send channel is closed".to_owned())
+            }
         }
     }
 
@@ -102,7 +113,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.runtime.spawn(async move {
             if let Err(err) = orch.switch_display(display_id).await {
                 session.release_unused_expected_video_display(display_id);
-                warn!(display_id, "切换远端显示器失败：{err}");
+                warn!(display_id, "Failed to switch the remote display: {err}");
             }
         });
         Ok(())
@@ -200,7 +211,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.runtime.spawn(async move {
             if let Err(err) = sess.orchestrator.update_profile_hot(profile).await {
                 sess.clear_optimistic_profile();
-                warn!("热切换串流画质档位失败：{err}");
+                warn!("Failed to hot switch the streaming quality preset: {err}");
             }
         });
         Ok(())
@@ -212,7 +223,10 @@ impl SessionCommandBridge for DesktopSessionBridge {
         let sess = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
             if let Err(err) = sess.apply_force_relay(enabled).await {
-                warn!(enabled, "切换会话安全中转路径失败：{err}");
+                warn!(
+                    enabled,
+                    "Failed to switch the session secure relay path: {err}"
+                );
             }
         });
         Ok(())
@@ -236,7 +250,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
                 None => orch.request_idr(reason).await,
             };
             if let Err(err) = res {
-                warn!("请求远端 IDR 关键帧失败：{err}");
+                warn!("Failed to request a remote IDR key frame: {err}");
             }
         });
         Ok(())
@@ -304,7 +318,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         let tx = self
             .window_cmd_tx
             .as_ref()
-            .ok_or("当前会话未挂载主控制台窗口")?;
+            .ok_or("The current session has no main console window mounted")?;
         let _ = tx.send(WindowCommand::OpenFileTransferWindow {
             device_id: self.session.effective_device_id(),
         });
@@ -315,7 +329,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         let tx = self
             .window_cmd_tx
             .as_ref()
-            .ok_or("当前会话未挂载主控制台窗口")?;
+            .ok_or("The current session has no main console window mounted")?;
         let _ = tx.send(WindowCommand::OpenConsolePortForwardDrawer {
             device_id: Some(self.session.effective_device_id()),
         });
@@ -326,7 +340,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         let tx = self
             .window_cmd_tx
             .as_ref()
-            .ok_or("当前会话未挂载主控制台窗口")?;
+            .ok_or("The current session has no main console window mounted")?;
         let _ = tx.send(WindowCommand::OpenTerminalWindow {
             device_id: self.session.effective_device_id(),
         });
@@ -352,7 +366,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
                 .reconnect_and_restart("user requested reconnect", deadline)
                 .await
             {
-                warn!("主控端手动重连失败：{err}");
+                warn!("Controller manual reconnection failed: {err}");
                 *reconnect_error.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(format_manual_reconnect_failure(&err));
                 session.notify_all_session_windows();

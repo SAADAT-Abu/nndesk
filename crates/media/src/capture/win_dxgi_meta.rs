@@ -1,4 +1,5 @@
-//! Windows DXGI Desktop Duplication 脏区矩形与硬件光标位置/位图形状增量提取辅助子模块。
+//! Windows DXGI Desktop Duplication helper submodule for extracting dirty rects and incremental
+//! hardware cursor position/bitmap shape.
 //!
 //! @author kongweiguang
 
@@ -26,10 +27,12 @@ use crate::capture::{
     win_dxgi_enum::query_os_cursor_snapshot,
 };
 
-/// 硬件指针位图格式转换函数签名（供颜色/单色/掩码三类指针统一分派）。
+/// Signature of the hardware pointer bitmap format conversion function (for uniform dispatch of
+/// color/monochrome/masked pointers).
 type PointerConverterFn = fn(&[u8], u32, u32, u32, u16, u16, bool) -> Option<CursorShapeUpdate>;
 
-/// DXGI 脏区与硬件光标增量提取器（复用内部暂存缓冲消除每帧堆分配）。
+/// DXGI dirty rect and incremental hardware cursor extractor (reuses internal scratch buffers to
+/// remove per-frame heap allocation).
 pub(crate) struct DxgiMetadataExtractor {
     dirty_rect_buf: Vec<RECT>,
     pointer_shape_buf: Vec<u8>,
@@ -44,7 +47,7 @@ pub(crate) struct DxgiMetadataExtractor {
 }
 
 impl DxgiMetadataExtractor {
-    /// 创建带预分配缓冲区的 DXGI 帧元数据提取器。
+    /// Creates a DXGI frame metadata extractor with preallocated buffers.
     pub(crate) fn new() -> Self {
         Self {
             dirty_rect_buf: Vec::with_capacity(64),
@@ -60,7 +63,8 @@ impl DxgiMetadataExtractor {
         }
     }
 
-    /// 切屏或重建桌面复制会话时重置旧显示器形状、热点与位置历史。
+    /// Resets the old display's shape, hotspot and position history when switching displays or
+    /// rebuilding the desktop duplication session.
     pub(crate) fn reset_for_display_change(&mut self) {
         self.last_cursor_visible = false;
         self.last_cursor_pos = (0, 0);
@@ -71,7 +75,8 @@ impl DxgiMetadataExtractor {
         self.pending_cursor = None;
     }
 
-    /// 启用或抑制光标元数据；重新启用时强制同步一次缓存形状，Excluded 期间不产生任何观察。
+    /// Enables or suppresses cursor metadata; re-enabling forces one sync of the cached shape, and
+    /// no observations are produced while Excluded.
     pub(crate) fn set_cursor_capture_enabled(&mut self, enabled: bool) {
         if self.cursor_capture_enabled == enabled {
             return;
@@ -85,7 +90,8 @@ impl DxgiMetadataExtractor {
         }
     }
 
-    /// 取出当前累积待发送的光标增量；排除模式下同时清理可能残留的旧状态。
+    /// Takes the cursor delta currently accumulated for sending; in excluded mode it also clears
+    /// any possibly leftover old state.
     pub(crate) fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
         if !self.cursor_capture_enabled {
             self.pending_cursor = None;
@@ -94,7 +100,8 @@ impl DxgiMetadataExtractor {
         self.pending_cursor.take()
     }
 
-    /// 结合 Win32 `GetCursorInfo` 实时快照裁决光标在当前显示器内的真实可见性与相对坐标。
+    /// Uses the live Win32 `GetCursorInfo` snapshot to decide the cursor's real visibility and
+    /// relative coordinates within the current display.
     fn check_cursor_visibility(
         &self,
         mouse_updated: bool,
@@ -115,7 +122,8 @@ impl DxgiMetadataExtractor {
         })
     }
 
-    /// 合并最新光标状态到待发增量槽；显隐变化或模式恢复必须携带形状身份，不能被形状去重吞掉。
+    /// Merges the latest cursor state into the pending delta slot; visibility changes or mode
+    /// recovery must carry the shape identity and cannot be swallowed by shape dedup.
     fn push_cursor_delta(
         &mut self,
         visible: bool,
@@ -147,7 +155,7 @@ impl DxgiMetadataExtractor {
         ));
     }
 
-    /// `WAIT_TIMEOUT` 时轻量轮询 Win32 `GetCursorInfo` 光标增量。
+    /// Lightweight polling of Win32 `GetCursorInfo` cursor deltas on `WAIT_TIMEOUT`.
     pub(crate) fn poll_os_cursor_on_timeout(&mut self, display_info: &DisplayInfo) {
         if !self.cursor_capture_enabled {
             self.pending_cursor = None;
@@ -163,7 +171,7 @@ impl DxgiMetadataExtractor {
         }
     }
 
-    /// 提取当前帧硬件光标位置、可见性及形状增量。
+    /// Extracts the current frame's hardware cursor position, visibility and shape delta.
     pub(crate) fn update_cursor(
         &mut self,
         duplication: &IDXGIOutputDuplication,
@@ -174,7 +182,8 @@ impl DxgiMetadataExtractor {
             self.pending_cursor = None;
             return;
         }
-        // 先读取同帧形状以获得原始热点，再把 DXGI 位图左上角原点归一化为 Win32 热点坐标。
+        // Reads the same frame's shape first to get the raw hotspot, then normalizes the top-left
+        // origin of the DXGI bitmap to Win32 hotspot coordinates.
         let shape = (info.PointerShapeBufferSize != 0)
             .then(|| self.extract_pointer_shape(duplication, info))
             .flatten();
@@ -196,7 +205,8 @@ impl DxgiMetadataExtractor {
         self.push_cursor_delta(vis, pos, shape);
     }
 
-    /// 从当前 DXGI 帧读取硬件光标原始位图并转换为去重后的 RGBA 形状增量。
+    /// Reads the raw hardware cursor bitmap from the current DXGI frame and converts it into a
+    /// deduplicated RGBA shape delta.
     fn extract_pointer_shape(
         &mut self,
         duplication: &IDXGIOutputDuplication,
@@ -207,7 +217,8 @@ impl DxgiMetadataExtractor {
             self.pointer_shape_buf.resize(size, 0);
         }
         let (mut req_size, mut si) = (0u32, DXGI_OUTDUPL_POINTER_SHAPE_INFO::default());
-        // SAFETY: 仅在持有当前帧期间调用 `GetFramePointerShape`，缓冲区长度充足。
+        // SAFETY: `GetFramePointerShape` is only called while holding the current frame, with a
+        // large enough buffer.
         unsafe {
             duplication
                 .GetFramePointerShape(
@@ -220,7 +231,8 @@ impl DxgiMetadataExtractor {
         }
         let hx = u16::try_from(si.HotSpot.x.max(0)).unwrap_or(0);
         let hy = u16::try_from(si.HotSpot.y.max(0)).unwrap_or(0);
-        // 光标坐标矫正必须使用驱动原始热点，不能使用 XOR Halo 外扩后 +1 的协议位图热点。
+        // Cursor coordinate correction must use the driver's raw hotspot, not the protocol bitmap
+        // hotspot offset +1 after the XOR halo expansion.
         self.last_pointer_hotspot = (i32::from(hx), i32::from(hy));
         let raw = &self.pointer_shape_buf[..size.min(req_size as usize)];
         let converter: PointerConverterFn = match si.Type {
@@ -250,9 +262,11 @@ impl DxgiMetadataExtractor {
         changed.then_some(converted)
     }
 
-    /// 提取原始桌面坐标中的脏区，并统一变换到 upright 帧坐标。
+    /// Extracts dirty rects in raw desktop coordinates and transforms them uniformly into upright
+    /// frame coordinates.
     ///
-    /// 裁剪始终使用旋转前宽高，避免竖屏下把横向源矩形误裁到交换后的目标边界。
+    /// Clipping always uses the pre-rotation width and height, so a landscape source rect is not
+    /// clipped wrongly against the swapped target bounds on portrait displays.
     pub(crate) fn extract_dirty_rects(
         &mut self,
         duplication: &IDXGIOutputDuplication,
@@ -272,7 +286,7 @@ impl DxgiMetadataExtractor {
         }
         let mut required_bytes = 0u32;
         let buf_bytes = (self.dirty_rect_buf.len() * rect_size) as u32;
-        // SAFETY: 仅在 `AcquireNextFrame` 持有帧期间查询脏区。
+        // SAFETY: dirty rects are only queried while `AcquireNextFrame` holds the frame.
         let res = unsafe {
             duplication.GetFrameDirtyRects(
                 buf_bytes,

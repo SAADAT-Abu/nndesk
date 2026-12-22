@@ -144,7 +144,7 @@ mod win_sta {
             // SAFETY: 在 STA 线程上初始化 OLE 并在 `Drop` 中严格配对反初始化。
             unsafe { OleInitialize(None) }.map_err(|err| InfraError::Clipboard {
                 reason: format!(
-                    "初始化 Windows OLE STA 线程失败（请在 UI 主线程或专用 STA 线程调用，避免 MTA 线程）：{err}"
+                    "Failed to initialize the Windows OLE STA thread (call it on the UI main thread or a dedicated STA thread, not an MTA thread): {err}"
                 ),
             })?;
             Ok(Self)
@@ -233,7 +233,9 @@ impl VirtualFileClipboardSession {
                 // SAFETY: 仅在确认当前剪贴板仍由本对象持有时置空 OLE 剪贴板。
                 unsafe { windows::Win32::System::Ole::OleSetClipboard(None) }.map_err(|err| {
                     InfraError::Clipboard {
-                        reason: format!("清理 Windows OLE 虚拟文件剪贴板失败：{err}"),
+                        reason: format!(
+                            "Failed to clean up the Windows OLE virtual file clipboard: {err}"
+                        ),
                     }
                 })?;
                 if let Some(seq) =
@@ -249,7 +251,8 @@ impl VirtualFileClipboardSession {
         {
             Err(InfraError::Unsupported {
                 feature: "win_virtual_file_clipboard",
-                reason: "仅 Windows 平台支持 OLE 虚拟文件剪贴板直粘".to_string(),
+                reason: "Only Windows supports direct paste through the OLE virtual file clipboard"
+                    .to_string(),
             })
         }
     }
@@ -285,7 +288,7 @@ pub fn place_virtual_files_on_clipboard(
         // SAFETY: 当前线程已由 `sta_guard` 确认为有效 OLE STA 线程，`data_object` 为合法双虚表 COM 对象。
         unsafe { windows::Win32::System::Ole::OleSetClipboard(&data_object) }.map_err(|err| {
             InfraError::Clipboard {
-                reason: format!("通过 OleSetClipboard 注册虚拟文件失败：{err}"),
+                reason: format!("Failed to register virtual files through OleSetClipboard: {err}"),
             }
         })?;
 
@@ -308,7 +311,8 @@ pub fn place_virtual_files_on_clipboard(
         let _ = (files, source);
         Err(InfraError::Unsupported {
             feature: "win_virtual_file_clipboard",
-            reason: "仅 Windows 平台支持通过 OleSetClipboard 投放虚拟文件".to_string(),
+            reason: "Only Windows supports placing virtual files through OleSetClipboard"
+                .to_string(),
         })
     }
 }
@@ -359,7 +363,7 @@ pub fn begin_virtual_file_drag_out(
 
         Err(InfraError::Clipboard {
             reason: format!(
-                "Windows DoDragDrop 虚拟文件拖出失败（HRESULT=0x{:08X}）",
+                "Windows DoDragDrop virtual file drag-out failed (HRESULT=0x{:08X})",
                 hr.0 as u32
             ),
         })
@@ -370,7 +374,7 @@ pub fn begin_virtual_file_drag_out(
         let _ = (files, source, cancel_flag);
         Err(InfraError::Unsupported {
             feature: "win_virtual_file_drag_out",
-            reason: "仅 Windows 平台支持 DoDragDrop 虚拟文件边缘拖出".to_string(),
+            reason: "Only Windows supports DoDragDrop virtual file edge drag-out".to_string(),
         })
     }
 }

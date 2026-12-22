@@ -1,8 +1,12 @@
-//! 主控端麦克风实时声学回声消除引擎（基于纯 Rust WebRTC `sonora` + `sonora-aec3`）：
-//! 1. `AudioRenderReferenceTap`：在本地 `CpalAudioPlayer` 的实时输出回调中以零锁、零堆分配方式旁路捕获
-//!    送往物理扬声器的远端参考音频流；
-//! 2. `MicrophoneAecProcessor`：以 48kHz 10ms（480 samples）标准帧驱动三频带 QMF WebRTC AEC3、
-//!    高通滤波与轻度降噪，彻底消除用户外放不戴耳机开麦时的扬声器回声与啸叫。
+//! Real-time acoustic echo cancellation engine for the viewer's microphone (based on pure Rust
+//! WebRTC `sonora` + `sonora-aec3`):
+//! 1. `AudioRenderReferenceTap`: in the real-time output callback of the local `CpalAudioPlayer`,
+//!    captures on the side, lock-free and with zero heap allocation,
+//!    the far-end reference audio stream sent to the physical speakers;
+//! 2. `MicrophoneAecProcessor`: drives three-band QMF WebRTC AEC3 with standard 48kHz 10ms (480
+//!    samples) frames,
+//!    plus high-pass filtering and light noise suppression, fully removing speaker echo and howling
+//!    when the user plays out loud without headphones with the mic on.
 //!
 //! @author kongweiguang
 
@@ -25,23 +29,28 @@ use crate::audio::{
     ring_buffer::{LockFreeAudioRingBuffer, SpscConsumer, SpscProducer},
 };
 
-/// 远端播放参考流无锁环形缓冲容量（32768 个单声道样本 ≈ 680ms @ 48kHz，吸收采集/播放启动抖动）。
+/// Capacity of the lock-free ring buffer for the far-end playback reference (32768 mono samples ~=
+/// 680ms @ 48kHz, absorbing capture/playback startup jitter).
 const RENDER_TAP_CAPACITY_SAMPLES: usize = 32_768;
-/// 当参考缓冲积压超过 120ms（5760 样本）时快进消费陈旧参考帧，确保参考信号与当前声卡发声时刻对齐。
+/// When the reference buffer backlog exceeds 120ms (5760 samples), stale reference frames are
+/// skipped so the reference signal aligns with the moment the sound card actually plays.
 const MAX_RENDER_LAG_SAMPLES_48K: usize = OPUS_FRAME_SAMPLES_PER_CHANNEL * 12;
 
-/// 进程级默认主控端扬声器参考流旁路中心（供同进程 `CpalAudioPlayer` 与 `CpalMicrophoneCapturer` 自动零配置桥接，
-/// 同时也支持组合根或单测创建独立 `Arc<AudioRenderReferenceTap>` 显式隔离绑定）。
+/// Process-wide default viewer speaker reference tap hub (for zero-config automatic bridging of
+/// `CpalAudioPlayer` and `CpalMicrophoneCapturer` in the same process,
+/// while also letting the composition root or unit tests create a separate
+/// `Arc<AudioRenderReferenceTap>` for explicitly isolated binding).
 static DEFAULT_PLAYBACK_REFERENCE_TAP: OnceLock<Arc<AudioRenderReferenceTap>> = OnceLock::new();
 
-/// 获取进程级默认的主控端远端播放参考音频旁路句柄。
+/// Gets the process-wide default far-end playback reference audio tap handle of the viewer.
 pub fn default_playback_reference_tap() -> Arc<AudioRenderReferenceTap> {
     Arc::clone(
         DEFAULT_PLAYBACK_REFERENCE_TAP.get_or_init(|| Arc::new(AudioRenderReferenceTap::new())),
     )
 }
 
-/// 本地播放远端音频的无锁旁路采集点（连接 `CpalAudioPlayer` 输出回调 -> `MicrophoneAecProcessor` 参考输入）。
+/// Lock-free tap point of locally played far-end audio (connecting the `CpalAudioPlayer` output
+/// callback -> `MicrophoneAecProcessor` reference input).
 pub struct AudioRenderReferenceTap {
     producer: Mutex<Option<SpscProducer>>,
     consumer: Mutex<Option<SpscConsumer>>,
@@ -57,7 +66,7 @@ impl Default for AudioRenderReferenceTap {
 }
 
 impl AudioRenderReferenceTap {
-    /// 创建独立的远端播放参考音频无锁旁路缓冲。
+    /// Creates a separate lock-free tap buffer for far-end playback reference audio.
     pub fn new() -> Self {
         let (producer, consumer) =
             LockFreeAudioRingBuffer::with_min_capacity(RENDER_TAP_CAPACITY_SAMPLES).split();
@@ -70,7 +79,8 @@ impl AudioRenderReferenceTap {
         }
     }
 
-    /// 通知播放端已切换输出声卡或采样率，唤醒订阅侧 `MicrophoneAecProcessor` 自动重置参考延迟对齐状态。
+    /// Notifies that the player switched output sound card or sample rate, waking the subscribing
+    /// `MicrophoneAecProcessor` to reset its reference delay alignment automatically.
     pub fn notify_render_device_changed(&self, new_sample_rate: u32) {
         if new_sample_rate > 0 {
             self.sample_rate.store(new_sample_rate, Ordering::Release);
@@ -78,12 +88,13 @@ impl AudioRenderReferenceTap {
         self.device_epoch.fetch_add(1, Ordering::Release);
     }
 
-    /// 返回当前输出设备切换代数。
+    /// Returns the current output device switch generation.
     pub fn device_epoch(&self) -> u64 {
         self.device_epoch.load(Ordering::Acquire)
     }
 
-    /// 交接唯一实时参考生产者；仅播放器/渲染器构造期调用，回调内不持锁。
+    /// Hands over the single real-time reference producer; called only while constructing the
+    /// player/renderer, holding no lock in the callback.
     pub fn take_producer(&self) -> Option<SpscProducer> {
         self.producer
             .lock()
@@ -91,7 +102,7 @@ impl AudioRenderReferenceTap {
             .take()
     }
 
-    /// 交接唯一 AEC 参考消费者；仅处理器构造期调用。
+    /// Hands over the single AEC reference consumer; called only while constructing the processor.
     pub fn take_consumer(&self) -> Option<SpscConsumer> {
         self.consumer
             .lock()
@@ -99,7 +110,8 @@ impl AudioRenderReferenceTap {
             .take()
     }
 
-    /// 设备重绑后归还生产者，允许下一个播放会话复用同一个参考 tap。
+    /// Returns the producer after a device rebind, letting the next playback session reuse the same
+    /// reference tap.
     pub fn release_producer(&self, producer: SpscProducer) {
         let mut slot = self.producer.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
@@ -107,7 +119,8 @@ impl AudioRenderReferenceTap {
         }
     }
 
-    /// 处理器销毁后归还消费者，避免重复重绑时泄漏端点。
+    /// Returns the consumer after the processor is destroyed, so repeated rebinds do not leak
+    /// endpoints.
     pub fn release_consumer(&self, consumer: SpscConsumer) {
         let mut slot = self.consumer.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
@@ -115,7 +128,8 @@ impl AudioRenderReferenceTap {
         }
     }
 
-    /// 实时回调只更新原子采样率并读取订阅状态，返回是否需要写参考样本。
+    /// The real-time callback only updates the atomic sample rate and reads the subscription state,
+    /// returning whether reference samples need to be written.
     pub fn prepare_render(&self, sample_rate: u32) -> bool {
         if sample_rate > 0 {
             self.sample_rate.store(sample_rate, Ordering::Relaxed);
@@ -123,18 +137,20 @@ impl AudioRenderReferenceTap {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// 标记当前是否有活跃麦克风回声消除器正在订阅参考音频（无麦克风开启时播放回调跳过拷贝零开销）。
+    /// Marks whether an active microphone echo canceller is currently subscribing to the reference
+    /// audio (with no mic open, the playback callback skips the copy at zero cost).
     pub fn set_subscriber_active(&self, active: bool) {
         self.active.store(active, Ordering::Release);
     }
 
-    /// 返回最近一次播放回调上报的采样率。
+    /// Returns the sample rate last reported by the playback callback.
     pub fn current_sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Relaxed).max(8_000)
     }
 }
 
-/// 基于 WebRTC AEC3（`sonora` + `sonora-aec3`）的 48kHz 10ms 实时麦克风回声消除处理器。
+/// Real-time 48kHz 10ms microphone echo cancellation processor based on WebRTC AEC3 (`sonora` +
+/// `sonora-aec3`).
 pub struct MicrophoneAecProcessor {
     apm: AudioProcessing,
     reference_tap: Option<Arc<AudioRenderReferenceTap>>,
@@ -150,7 +166,8 @@ pub struct MicrophoneAecProcessor {
 }
 
 impl MicrophoneAecProcessor {
-    /// 创建绑定可选远端播放参考旁路句柄的 WebRTC AEC3 处理器（采样率 48kHz，单声道 10ms = 480 samples）。
+    /// Creates a WebRTC AEC3 processor bound to an optional far-end playback reference tap handle
+    /// (48kHz sample rate, mono 10ms = 480 samples).
     pub fn new(reference_tap: Option<Arc<AudioRenderReferenceTap>>) -> Self {
         let observed_render_epoch = reference_tap.as_ref().map_or(0, |tap| tap.device_epoch());
         let reference_consumer = reference_tap.as_ref().and_then(|tap| tap.take_consumer());
@@ -196,7 +213,8 @@ impl MicrophoneAecProcessor {
         }
     }
 
-    /// 在麦克风或本地扬声器发生设备热切换后重置参考队列、重采样相位与 AEC3 自适应延迟滤波器。
+    /// Resets the reference queue, resampling phase and AEC3 adaptive delay filter after a
+    /// microphone or local speaker device hot switch.
     pub fn reset_for_device_change(&mut self) {
         if let Some(consumer) = self.reference_consumer.as_mut() {
             self.raw_render_scratch.clear();
@@ -213,11 +231,12 @@ impl MicrophoneAecProcessor {
         self.apm.initialize(cfg, cfg, cfg, cfg);
     }
 
-    /// 显式喂入一帧已知为 48kHz 单声道 10ms（480 samples）的远端参考信号（供离线回声消除单测与精确管线调用）。
+    /// Explicitly feeds one far-end reference frame known to be 48kHz mono 10ms (480 samples) (for
+    /// offline echo cancellation unit tests and precise pipeline calls).
     pub fn feed_render_frame_48k_mono(&mut self, render_480: &[f32]) -> Result<(), AppError> {
         if render_480.len() != OPUS_FRAME_SAMPLES_PER_CHANNEL {
             return Err(AppError::Media(format!(
-                "AEC3 参考帧必须为 {} 个样本，实际 {}",
+                "The AEC3 reference frame must have {} samples, actual {}",
                 OPUS_FRAME_SAMPLES_PER_CHANNEL,
                 render_480.len()
             )));
@@ -227,10 +246,15 @@ impl MicrophoneAecProcessor {
         let mut dst_channels: [&mut [f32]; 1] = [&mut self.render_frame_out];
         self.apm
             .process_render_f32(&src_channels, &mut dst_channels)
-            .map_err(|err| AppError::Media(format!("AEC3 处理远端参考帧失败：{err}")))
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "AEC3 failed to process the far-end reference frame: {err}"
+                ))
+            })
     }
 
-    /// 拉取 `AudioRenderReferenceTap` 中的最新扬声器输出信号，并处理一帧 48kHz 单声道 10ms（480 samples）近端麦克风音频。
+    /// Pulls the latest speaker output signal from `AudioRenderReferenceTap` and processes one
+    /// 48kHz mono 10ms (480 samples) frame of near-end microphone audio.
     pub fn process_capture_frame_48k_mono(
         &mut self,
         capture_480: &[f32],
@@ -238,7 +262,7 @@ impl MicrophoneAecProcessor {
     ) -> Result<(), AppError> {
         if capture_480.len() != OPUS_FRAME_SAMPLES_PER_CHANNEL {
             return Err(AppError::Media(format!(
-                "AEC3 麦克风帧必须为 {} 个样本，实际 {}",
+                "The AEC3 microphone frame must have {} samples, actual {}",
                 OPUS_FRAME_SAMPLES_PER_CHANNEL,
                 capture_480.len()
             )));
@@ -252,7 +276,11 @@ impl MicrophoneAecProcessor {
             let mut dst_channels: [&mut [f32]; 1] = [&mut self.capture_frame_out];
             self.apm
                 .process_capture_f32(&src_channels, &mut dst_channels)
-                .map_err(|err| AppError::Media(format!("AEC3 处理麦克风采集帧失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!(
+                        "AEC3 failed to process the microphone capture frame: {err}"
+                    ))
+                })?;
         }
 
         out.clear();
@@ -267,12 +295,14 @@ impl MicrophoneAecProcessor {
         Ok(())
     }
 
-    /// 返回底层 WebRTC 音频处理统计（含回声回波损耗增强 ERLE 与延迟估计，供质量监控与单测断言）。
+    /// Returns the underlying WebRTC audio processing statistics (including echo return loss
+    /// enhancement ERLE and delay estimates, for quality monitoring and unit test assertions).
     pub fn statistics(&self) -> sonora::AudioProcessingStats {
         self.apm.statistics().clone()
     }
 
-    /// 从绑定的 `AudioRenderReferenceTap` 同步拉取远端播放样本并按 10ms 帧喂入 `process_render_f32`。
+    /// Synchronously pulls far-end playback samples from the bound `AudioRenderReferenceTap` and
+    /// feeds them into `process_render_f32` in 10ms frames.
     fn pump_reference_tap_before_capture(&mut self) -> Result<(), AppError> {
         let Some(tap_arc) = self.reference_tap.clone() else {
             return Ok(());
@@ -296,7 +326,8 @@ impl MicrophoneAecProcessor {
                 .extend_from_slice(&self.resampled_render_scratch);
         }
 
-        // 若播放端突发灌入过多历史样本，丢弃超龄头部样本保持参考信号实时对齐。
+        // If the player suddenly pours in too many historical samples, over-age head samples are
+        // dropped to keep the reference signal aligned in real time.
         if self.render_48k_fifo.len() > MAX_RENDER_LAG_SAMPLES_48K {
             let excess = self.render_48k_fifo.len() - OPUS_FRAME_SAMPLES_PER_CHANNEL * 2;
             let aligned =
@@ -304,17 +335,19 @@ impl MicrophoneAecProcessor {
             self.render_48k_fifo.drain(..aligned);
         }
 
-        // 严格按 1:1 帧率步进消费 10ms（480 样本）参考帧，吸收声卡 20ms 块回调抖动，
-        // 杜绝一次喂多帧、下一拍插假零帧导致 AEC3 参考时间轴撕裂。
+        // Consumes 10ms (480 sample) reference frames stepping strictly 1:1 with the frame rate,
+        // absorbing the sound card's 20ms block callback jitter,
+        // so feeding several frames at once and inserting fake zero frames on the next tick cannot
+        // tear the AEC3 reference timeline.
         if self.render_48k_fifo.len() >= OPUS_FRAME_SAMPLES_PER_CHANNEL {
             self.render_frame_in
                 .copy_from_slice(&self.render_48k_fifo[..OPUS_FRAME_SAMPLES_PER_CHANNEL]);
             self.render_48k_fifo.drain(..OPUS_FRAME_SAMPLES_PER_CHANNEL);
             let src: [&[f32]; 1] = [&self.render_frame_in];
             let mut dst: [&mut [f32]; 1] = [&mut self.render_frame_out];
-            self.apm
-                .process_render_f32(&src, &mut dst)
-                .map_err(|err| AppError::Media(format!("AEC3 同步参考帧失败：{err}")))?;
+            self.apm.process_render_f32(&src, &mut dst).map_err(|err| {
+                AppError::Media(format!("AEC3 failed to sync the reference frame: {err}"))
+            })?;
         } else {
             self.render_frame_in.fill(0.0);
             let src: [&[f32]; 1] = [&self.render_frame_in];

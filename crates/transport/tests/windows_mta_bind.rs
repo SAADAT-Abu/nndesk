@@ -1,4 +1,5 @@
-//! 真实网络监测与短命 COM 线程并发时，Iroh 绑定必须保持可回收。
+//! When real network monitoring runs concurrently with short-lived COM threads, the Iroh bind must
+//! stay reclaimable.
 //! @author kongweiguang
 
 #![cfg(windows)]
@@ -14,7 +15,8 @@ use std::{
 };
 use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
-/// 将可能死锁的真实网络绑定隔离在可终止子进程，确保回归失败不会挂住整套测试。
+/// Isolates the potentially deadlocking real network bind in a killable child process, so a
+/// regression failure cannot hang the whole test suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_bind_survives_short_lived_com_apartments() {
     const CHILD: &str = "NNDESK_MTA_BIND_TEST_CHILD";
@@ -43,7 +45,8 @@ async fn concurrent_bind_survives_short_lived_com_apartments() {
     let worker = std::thread::spawn(move || {
         worker_barrier.wait();
         while worker_running.load(Ordering::Acquire) {
-            // SAFETY: 当前线程独立初始化 COM，成功时在同一线程配对释放。
+            // SAFETY: the current thread initializes COM independently, and on success releases it
+            // in matching pairs on the same thread.
             let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
             assert!(result >= 0, "初始化测试 COM MTA 失败：{result:#x}");
             unsafe { CoUninitialize() };

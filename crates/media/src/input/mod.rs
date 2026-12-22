@@ -1,4 +1,5 @@
-//! 跨平台键鼠输入注入抽象、多显示器虚拟桌面坐标精确映射、扫描码解码与光标状态去重追踪器。
+//! Cross-platform keyboard/mouse input injection abstraction, exact multi-display virtual desktop
+//! coordinate mapping, scancode decoding and cursor state dedup tracker.
 //!
 //! @author kongweiguang
 
@@ -19,8 +20,10 @@ pub mod win_sendinput_worker;
 #[cfg(windows)]
 pub mod win_window_input;
 
-/// NNDesk 自注入键鼠事件的 `dwExtraInfo` 魔数标识（`"NNDS"` = `0x4E4E_4453`），
-/// 供本地低级键鼠钩子（如 Windows `WH_KEYBOARD_LL`）识别并放行本进程注入事件，防止钩子自环回。
+/// `dwExtraInfo` magic marker of NNDesk self-injected keyboard/mouse events (`"NNDS"` =
+/// `0x4E4E_4453`),
+/// letting local low-level keyboard/mouse hooks (such as Windows `WH_KEYBOARD_LL`) recognize and
+/// pass this process's injected events, preventing hook loopback.
 pub use nndesk_application::ports::media::NNDESK_INJECTED_EXTRA_INFO;
 
 use nndesk_application::{
@@ -29,7 +32,8 @@ use nndesk_application::{
 };
 use nndesk_protocol::CursorShapeUpdate;
 
-/// 单个显示器在操作系统虚拟桌面坐标系中的矩形区域（支持负坐标左/上扩展屏）。
+/// A single display's rect within the OS virtual desktop coordinate system (supporting extended
+/// displays to the left/top with negative coordinates).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopRect {
     pub left: i32,
@@ -39,7 +43,7 @@ pub struct DesktopRect {
 }
 
 impl DesktopRect {
-    /// 由 `DisplayInfo` 构造桌面矩形区域。
+    /// Builds the desktop rect from `DisplayInfo`.
     pub const fn from_display(info: &DisplayInfo) -> Self {
         Self {
             left: info.x,
@@ -50,7 +54,8 @@ impl DesktopRect {
     }
 }
 
-/// 操作系统整个虚拟桌面边界（对应 Win32 `SM_XVIRTUALSCREEN` / `SM_YVIRTUALSCREEN` / 宽高）。
+/// The bounds of the whole OS virtual desktop (matching Win32 `SM_XVIRTUALSCREEN` /
+/// `SM_YVIRTUALSCREEN` / width/height).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VirtualDesktopBounds {
     pub left: i32,
@@ -59,11 +64,15 @@ pub struct VirtualDesktopBounds {
     pub height: u32,
 }
 
-/// 校验输入注入器缓存的多屏拓扑联合外接矩形是否与操作系统实时虚拟桌面边界完全一致。
+/// Checks whether the combined bounding rect of the multi-display topology cached by the input
+/// injector exactly matches the OS live virtual desktop bounds.
 ///
-/// 根因修复：当虚拟显示器（如 MttVDD）发生静默分辨率回退（如 3456×2234 回落至 1920×1080）或用户在
-/// 系统设置中修改分辨率时，实时 `GetSystemMetrics(SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN)` 会立即变化，
-/// 而注入器缓存的 `DisplayInfo` 若未同步则必然触发本函数返回 `false`，驱动按需无感自愈刷新。
+/// Root-cause fix: when a virtual display (such as MttVDD) silently falls back in resolution (such
+/// as 3456x2234 falling back to 1920x1080) or the user
+/// changes the resolution in system settings, the live
+/// `GetSystemMetrics(SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN)` changes immediately,
+/// and if the injector's cached `DisplayInfo` was not synced this function inevitably returns
+/// `false`, driving a transparent on-demand self-healing refresh.
 pub fn cached_topology_matches_virtual_desktop(
     displays: &std::collections::HashMap<u16, DesktopRect>,
     vdesk: VirtualDesktopBounds,
@@ -94,12 +103,16 @@ pub fn cached_topology_matches_virtual_desktop(
         && (max_bottom - min_top) == i64::from(vdesk.height)
 }
 
-/// 结合实时虚拟桌面边界解析目标显示器矩形，防止残留的过大/越界缓存尺寸引发鼠标比例漂移。
+/// Resolves the target display rect together with the live virtual desktop bounds, so leftover
+/// oversized/out-of-bounds cached sizes cannot cause mouse ratio drift.
 ///
-/// 约束说明：
-/// - 诊断快照可能只剩一个已知目标，不能把扩屏后的整个桌面当作该目标；
-/// - 若目标屏缓存矩形超出实时 `vdesk` 边界（例如刷新暂未完成时仍持有旧的 3456×2234），
-///   按 `vdesk` 交集钳制宽高，杜绝绝对鼠标映射出现 1.8x~2.06x 线性外溢漂移。
+/// Constraints:
+/// - a diagnostics snapshot may hold only one known target, so the whole desktop after extending
+///   displays must not be treated as that target;
+/// - if the target display's cached rect exceeds the live `vdesk` bounds (for example still holding
+///   the old 3456x2234 while a refresh has not finished),
+///   width and height are clamped by the intersection with `vdesk`, preventing a 1.8x~2.06x linear
+///   overflow drift in absolute mouse mapping.
 pub fn resolve_display_rect_aligned(
     displays: &std::collections::HashMap<u16, DesktopRect>,
     primary_display_id: Option<u16>,
@@ -147,19 +160,28 @@ pub fn resolve_display_rect_aligned(
     }
 }
 
-/// 单个已缓存显示器的稳定设备名与桌面几何，用于按稳定设备身份核对延迟到达的定位输入。
+/// A single cached display's stable device name and desktop geometry, for checking late-arriving
+/// positioned input by stable device identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CachedDisplayTarget {
     device_name: String,
     rect: Option<DesktopRect>,
 }
 
-/// 面向定位输入的安全显示器拓扑缓存：
-/// - 广播快照只更新几何和诊断信息。会话内曾指向多个设备的编号没有可用的输入代际，必须隔离至重连；
-/// - 自愈核对（`reconcile_live_displays`）严格按稳定 `device_name` 原地更新既有 `display_id` 的矩形，
-///   被拔除的屏幕立即清除矩形，保留设备名以便原屏恢复，同时置位 `needs_resync` 通知上层重新广播拓扑；
-/// - 单屏尺寸刷新（`update_target_rect`）可在虚拟桌面总边界不变（如副屏高度缩小）时即时校正该屏坐标；
-/// - `resolve_input_target` 在编号缺失或对应设备已消失时返回 `None` 并置位 `needs_resync`，暂停本次定位输入绝不回退主屏。
+/// Safe display topology cache for positioned input:
+/// - broadcast snapshots only update geometry and diagnostics. A number that pointed at several
+///   devices within a session has no usable input generation and must be isolated until reconnect;
+/// - self-healing reconciliation (`reconcile_live_displays`) updates the rect of an existing
+///   `display_id` in place strictly by stable `device_name`,
+///   clearing the rect of an unplugged screen immediately while keeping the device name so the
+///   original screen can recover, and setting `needs_resync` to tell the upper layer to rebroadcast
+///   the topology;
+/// - a single-display size refresh (`update_target_rect`) can correct that display's coordinates
+///   immediately when the virtual desktop's total bounds are unchanged (such as a secondary display
+///   shrinking in height);
+/// - `resolve_input_target` returns `None` and sets `needs_resync` when the number is missing or
+///   its device has disappeared, pausing this positioned input and never falling back to the
+///   primary display.
 #[derive(Clone, Debug, Default)]
 pub struct DisplayInputTopologyCache {
     targets: std::collections::HashMap<u16, CachedDisplayTarget>,
@@ -169,7 +191,8 @@ pub struct DisplayInputTopologyCache {
 }
 
 impl DisplayInputTopologyCache {
-    /// 两条广播路径都在发送前调用。失败、重发和本地发送成功均不能排除旧输入，故冲突记为不可逆的 None。
+    /// Both broadcast paths call this before sending. Failure, retransmission and a successful
+    /// local send cannot rule out old input, so a conflict is recorded as an irreversible None.
     pub fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
         self.targets.clear();
         self.primary_display_id = None;
@@ -201,7 +224,9 @@ impl DisplayInputTopologyCache {
         }
     }
 
-    /// 实时枚举只能改变已发布设备的可用性，不能增删绑定。短暂漏枚举后仅同名且唯一的原屏可恢复。
+    /// Live enumeration can only change the availability of published devices, never adding or
+    /// removing bindings. After a brief missed enumeration only a same-named unique original
+    /// display can recover.
     pub fn reconcile_live_displays(&mut self, live_displays: &[DisplayInfo]) {
         self.needs_resync |= live_displays.len() != self.targets.len();
         let mut primary = None;
@@ -226,7 +251,8 @@ impl DisplayInputTopologyCache {
         });
     }
 
-    /// 单屏几何只允许更新在线目标，离线绑定必须经完整的唯一身份核验后才能重新启用。
+    /// Single-display geometry may only update online targets; an offline binding must pass full
+    /// unique identity verification before being re-enabled.
     pub fn update_target_rect(&mut self, display_id: u16, live_rect: DesktopRect) -> bool {
         let Some(rect) = self
             .targets
@@ -243,7 +269,8 @@ impl DisplayInputTopologyCache {
         true
     }
 
-    /// 查询指定 `display_id` 对应的稳定设备名（供单屏快速 `EnumDisplaySettingsExW` 核验使用）。
+    /// Looks up the stable device name of the given `display_id` (for the fast single-display
+    /// `EnumDisplaySettingsExW` check).
     pub fn device_name(&self, display_id: u16) -> Option<&str> {
         self.targets
             .get(&display_id)
@@ -251,34 +278,38 @@ impl DisplayInputTopologyCache {
             .filter(|name| !name.trim().is_empty())
     }
 
-    /// 已经发生身份冲突的编号无法通过重复探测恢复，避免每次移动反复发起重同步。
+    /// A number that already had an identity conflict cannot recover through repeated probing, so
+    /// every move does not re-trigger resync.
     fn ambiguous(&self, display_id: u16) -> bool {
         self.published_names
             .get(&display_id)
             .is_some_and(Option::is_none)
     }
 
-    /// 只返回在线矩形，避免调用方将离线身份记录误作有效几何。
+    /// Only returns online rects, so callers do not mistake offline identity records for valid
+    /// geometry.
     pub fn display_rect(&self, display_id: u16) -> Option<DesktopRect> {
         self.targets.get(&display_id).and_then(|entry| entry.rect)
     }
 
-    /// 返回当前解析出的主显示器编号。
+    /// Returns the currently resolved primary display number.
     pub fn primary_display_id(&self) -> Option<u16> {
         self.primary_display_id
     }
 
-    /// 返回当前是否已标记需要由上层重新枚举并广播最新 `DisplayTopology`。
+    /// Returns whether it is currently marked as needing the upper layer to re-enumerate and
+    /// broadcast the latest `DisplayTopology`.
     pub fn needs_resync(&self) -> bool {
         self.needs_resync
     }
 
-    /// 消费并重置 `needs_resync` 标志。
+    /// Consumes and resets the `needs_resync` flag.
     pub fn take_needs_resync(&mut self) -> bool {
         std::mem::replace(&mut self.needs_resync, false)
     }
 
-    /// 离线设备仍保留身份，但不能参与联合桌面边界计算。
+    /// Offline devices keep their identity but cannot take part in the combined desktop bounds
+    /// computation.
     pub fn rects_map(&self) -> std::collections::HashMap<u16, DesktopRect> {
         self.targets
             .iter()
@@ -286,12 +317,14 @@ impl DisplayInputTopologyCache {
             .collect()
     }
 
-    /// 判断当前缓存联合边界是否与实时虚拟桌面一致。
+    /// Returns whether the current cached combined bounds match the live virtual desktop.
     pub fn matches_virtual_desktop(&self, vdesk: VirtualDesktopBounds) -> bool {
         cached_topology_matches_virtual_desktop(&self.rects_map(), vdesk)
     }
 
-    /// 缓存可能只含在线设备的子集，不能据此推断单屏。矩形越界时等待重新核验，避免裁切改变坐标比例。
+    /// The cache may hold only a subset of online devices, so a single display cannot be inferred
+    /// from it. When a rect is out of bounds it waits for re-verification, so clipping cannot
+    /// change the coordinate ratio.
     pub fn resolve_input_target(
         &mut self,
         display_id: u16,
@@ -324,7 +357,8 @@ impl DisplayInputTopologyCache {
     }
 }
 
-/// 空名、重复名或重复编号均不能用于唯一寻址，禁止依赖枚举顺序选中第一块屏。
+/// Empty names, duplicate names or duplicate numbers cannot be used for unique addressing, so
+/// picking the first display by enumeration order is forbidden.
 fn unique_display(displays: &[DisplayInfo], target: &DisplayInfo) -> bool {
     !target.name.trim().is_empty()
         && displays
@@ -336,8 +370,10 @@ fn unique_display(displays: &[DisplayInfo], target: &DisplayInfo) -> bool {
             == 1
 }
 
-/// 将目标显示器内的归一化绝对坐标（`0..=65535`）精确映射到全虚拟桌面绝对坐标（`0..=65535`），
-/// 彻底兼容任意多屏排列（包含位于主屏左侧或上方的负坐标显示器）。
+/// Maps normalized absolute coordinates within the target display (`0..=65535`) exactly to whole
+/// virtual desktop absolute coordinates (`0..=65535`),
+/// fully handling any multi-display arrangement (including displays with negative coordinates to
+/// the left of or above the primary).
 pub fn map_normalized_to_virtual_desktop(
     display: DesktopRect,
     virtual_desktop: VirtualDesktopBounds,
@@ -367,14 +403,16 @@ pub fn map_normalized_to_virtual_desktop(
     (vx, vy)
 }
 
-/// 解析后的硬件扫描码与扩展键标志（供 `SendInput` `KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY` 使用）。
+/// Resolved hardware scancode and extended key flag (for `SendInput`
+/// `KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct HardwareScancode {
     pub code: u16,
     pub extended: bool,
 }
 
-/// 解析协议层传入的 `scancode`（兼容 `0xE0xx` / `0xE1xx` 扩展前缀及常见 USB HID Usage 兜底）。
+/// Resolves the `scancode` passed from the protocol layer (handling `0xE0xx` / `0xE1xx` extended
+/// prefixes with a fallback for common USB HID Usages).
 pub fn decode_hardware_scancode(scancode: u32, hid_usage: Option<u16>) -> Option<HardwareScancode> {
     if scancode != 0 {
         let prefix = (scancode >> 8) & 0xFF;
@@ -390,7 +428,7 @@ pub fn decode_hardware_scancode(scancode: u32, hid_usage: Option<u16>) -> Option
     hid_usage.and_then(hid_usage_to_ps2_scancode)
 }
 
-/// 将常用 USB HID Keyboard Usage ID（Usage Page 0x07）映射为 Windows PS/2 Set-1 扫描码。
+/// Maps common USB HID Keyboard Usage IDs (Usage Page 0x07) to Windows PS/2 Set-1 scancodes.
 pub const fn hid_usage_to_ps2_scancode(usage: u16) -> Option<HardwareScancode> {
     let (code, extended) = match usage {
         0x04 => (0x1E, false), // A
@@ -522,7 +560,8 @@ pub const fn hid_usage_to_ps2_scancode(usage: u16) -> Option<HardwareScancode> {
     Some(HardwareScancode { code, extended })
 }
 
-/// 光标状态追踪去重器：过滤完全重复的位置/可见性/形状上报，减少无意义的 Plane 0 广播。
+/// Cursor state tracking deduplicator: filters out fully repeated position/visibility/shape
+/// reports, reducing pointless Plane 0 broadcasts.
 #[derive(Clone, Debug, Default)]
 pub struct CursorStateTracker {
     last_pos: Option<(i32, i32)>,
@@ -532,12 +571,14 @@ pub struct CursorStateTracker {
 }
 
 impl CursorStateTracker {
-    /// 创建空白光标追踪去重器。
+    /// Creates a blank cursor tracking deduplicator.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 过滤完全重复状态，但可见性变化独立于形状去重；同形状隐藏/恢复时补回缓存位图与正确可见标志。
+    /// Filters fully repeated state, but visibility changes are independent of shape dedup;
+    /// hiding/restoring the same shape sends back the cached bitmap with the correct visibility
+    /// flag.
     pub fn filter_delta(&mut self, mut info: CursorInfo) -> Option<CursorInfo> {
         let pos_changed = self.last_pos != Some((info.x, info.y));
         let vis_changed = self.last_visible != Some(info.visible);
@@ -557,7 +598,7 @@ impl CursorStateTracker {
                 shape.visible = info.visible;
             }
         } else if !shape_changed {
-            // 纯位置更新不重复传输已经交付的位图。
+            // Pure position updates do not retransmit a bitmap already delivered.
             info.shape_update = None;
         }
         if let Some(shape) = &info.shape_update {
@@ -569,7 +610,8 @@ impl CursorStateTracker {
         Some(info)
     }
 
-    /// 重置历史缓存，用于新会话或切屏时强制同步当前光标。
+    /// Resets the history cache, forcing a sync of the current cursor for a new session or display
+    /// switch.
     pub fn reset(&mut self) {
         self.last_pos = None;
         self.last_visible = None;
@@ -578,11 +620,12 @@ impl CursorStateTracker {
     }
 }
 
-/// 输入注入器工厂：按当前平台构造原生 `InputInjector`（Windows `SendInput` / macOS `CGEvent` / Linux Wayland Portal 或 uinput / X11 XTest）。
+/// Input injector factory: builds the native `InputInjector` for the current platform (Windows
+/// `SendInput` / macOS `CGEvent` / Linux Wayland Portal or uinput / X11 XTest).
 pub struct InputInjectorFactory;
 
 impl InputInjectorFactory {
-    /// 按给定显示器拓扑构造键鼠输入注入器。
+    /// Builds the keyboard/mouse input injector from the given display topology.
     pub fn create(displays: Vec<DisplayInfo>) -> Result<Box<dyn InputInjector>, AppError> {
         #[cfg(windows)]
         {
@@ -626,13 +669,15 @@ impl InputInjectorFactory {
         {
             let _ = displays;
             Ok(Box::new(stub::StubInputInjector::new(
-                "当前平台尚未实现原生键鼠输入注入器",
+                "This platform has no native keyboard and mouse input injector yet",
             )))
         }
     }
 
-    /// 生产 Windows 路径的具体注入器构造入口：固定绑定进程共享 WinSendInputWorker，
-    /// 供组合根与回归测试验证 SendInput 与 BlockInput 同线程。
+    /// Concrete injector construction entry for the production Windows path: always binds the
+    /// process-shared WinSendInputWorker,
+    /// letting the composition root and regression tests verify that SendInput and BlockInput run
+    /// on the same thread.
     #[cfg(windows)]
     pub fn create_windows_sendinput_injector(
         displays: Vec<DisplayInfo>,
@@ -642,8 +687,9 @@ impl InputInjectorFactory {
         ))
     }
 
-    /// 绑定已建立的 Wayland Portal 联合会话构造输入注入器：
-    /// 若当前进程具备 `/dev/uinput` 权限则优先启用零弹窗内核注入，否则复用同一 `RemoteDesktop` 会话句柄。
+    /// Builds the input injector bound to an established Wayland Portal combined session:
+    /// if the current process has `/dev/uinput` permission the prompt-free kernel injection is
+    /// enabled first, otherwise the same `RemoteDesktop` session handle is reused.
     #[cfg(target_os = "linux")]
     pub fn create_for_wayland_session(
         session: std::sync::Arc<crate::capture::linux_wayland::WaylandPortalSharedSession>,

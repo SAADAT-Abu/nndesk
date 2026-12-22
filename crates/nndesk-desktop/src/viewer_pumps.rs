@@ -102,8 +102,10 @@ pub(super) fn video_stream_termination_reason(
 ) -> Option<String> {
     match result {
         Ok(Some(_)) => None,
-        Ok(None) => Some("远端已停止发送画面，连接已中断".to_owned()),
-        Err(err) => Some(format!("接收远端画面失败：{err}")),
+        Ok(None) => {
+            Some("The remote stopped sending video; the connection was interrupted".to_owned())
+        }
+        Err(err) => Some(format!("Failed to receive the remote video: {err}")),
     }
 }
 
@@ -112,14 +114,16 @@ pub(crate) async fn start_viewer_pipelines(
     session: &Arc<LiveViewerSession>,
     snapshot: &ViewerSessionSnapshot,
 ) -> Result<ActiveViewerPipelines, AppError> {
-    let transport = session
-        .orchestrator
-        .active_transport()
-        .ok_or_else(|| AppError::InvalidState("会话建链后缺少活跃传输句柄".to_owned()))?;
-    let negotiated = snapshot
-        .negotiated
-        .clone()
-        .ok_or_else(|| AppError::InvalidState("会话建链后缺少流协商参数".to_owned()))?;
+    let transport = session.orchestrator.active_transport().ok_or_else(|| {
+        AppError::InvalidState(
+            "No active transport handle after the session link was established".to_owned(),
+        )
+    })?;
+    let negotiated = snapshot.negotiated.clone().ok_or_else(|| {
+        AppError::InvalidState(
+            "No stream negotiation parameters after the session link was established".to_owned(),
+        )
+    })?;
 
     let cancel = CancellationToken::new();
     let idr_dispatcher = IdrRequestDispatcher::new();
@@ -447,7 +451,7 @@ pub(crate) async fn start_viewer_pipelines(
                             last_audio_drop_report = dropped_now;
                             tracing::debug!(
                                 dropped_audio_frames = dropped_now,
-                                "主控端音频帧队列满载，已丢弃最旧陈旧帧以保留最新音频"
+                                "The controller audio frame queue is full; dropped the oldest stale frame to keep the latest audio"
                             );
                         }
                     }
@@ -514,7 +518,7 @@ pub(crate) async fn start_viewer_pipelines(
                                 let paths = match sc.poll_changed_files_since(&mut cursor) {
                                     Ok(paths) => paths,
                                     Err(error) => {
-                                        tracing::warn!(%error, "读取主控端剪贴板文件失败，等待下一轮重试");
+                                        tracing::warn!(%error, "Failed to read the controller clipboard file; waiting for the next round to retry");
                                         None
                                     }
                                 };
@@ -554,7 +558,7 @@ pub(crate) async fn start_viewer_pipelines(
                                     // 超限载荷必须在入队前拦截：让异步组帧失败会把整条轮询链路打死。
                                     tracing::warn!(
                                         bytes = nndesk_application::clipboard_payload_len(&payload),
-                                        "主控端剪贴板载荷超过单帧预算，本轮跳过同步"
+                                        "The controller clipboard payload exceeds the single frame budget; skipping sync this round"
                                     );
                                     last_polled_seq = seq_before;
                                     continue;
@@ -593,7 +597,7 @@ pub(crate) async fn start_viewer_pipelines(
                                 }
                             }
                             Err(error) => {
-                                tracing::warn!(%error, "读取主控端剪贴板失败，等待下一轮重试");
+                                tracing::warn!(%error, "Failed to read the controller clipboard; waiting for the next round to retry");
                             }
                         }
                     }
@@ -655,7 +659,7 @@ async fn send_clipboard_control(
     let (outcome, error) =
         nndesk_application::deliver_clipboard_control(transport.as_ref(), cancel, message).await;
     if let Some(error) = error {
-        tracing::warn!(%error, action, "剪贴板控制帧投递失败，保留轮询等待下一拍重试");
+        tracing::warn!(%error, action, "Failed to deliver the clipboard control frame; keeping the poll to retry next tick");
     }
     outcome
 }

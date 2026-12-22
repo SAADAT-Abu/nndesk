@@ -63,9 +63,9 @@ pub(crate) fn render_network_tab(
     let server_card = panel_card(theme)
         .child(section_header(
             theme,
-            "自建服务器（nnDesk Server）",
+            "Self-hosted server (nnDesk Server)",
             Some(SharedString::from(
-                "可选配置；不填仍支持局域网与 P2P 票据直连",
+                "Optional; LAN and P2P ticket direct connections still work when empty",
             )),
         ))
         .child(
@@ -82,15 +82,15 @@ pub(crate) fn render_network_tab(
                 .child(
                     Button::new("settings-save-server-url")
                         .small()
-                        .label("保存地址")
+                        .label("Save address")
                         .on_click(cx.listener(|view, _, _, cx| {
                             let url = view.server_url_input.read(cx).value().trim().to_owned();
                             if view.commit_ui_prefs_change(|p| p.server_url = url.clone(), cx) {
                                 view.account_snapshot.server_url = url;
-                                view.show_notice(NoticeKind::Success, "已保存自建服务器地址", cx);
+                                view.show_notice(NoticeKind::Success, "Self-hosted server address saved", cx);
                             } else if let Some(err) = view.last_settings_error().map(str::to_owned)
                             {
-                                view.show_notice(NoticeKind::Error, format!("保存失败：{err}"), cx);
+                                view.show_notice(NoticeKind::Error, format!("Save failed: {err}"), cx);
                             }
                         })),
                 )
@@ -100,9 +100,9 @@ pub(crate) fn render_network_tab(
                         .small()
                         .disabled(probe_busy)
                         .label(if probe_busy {
-                            "探测中…"
+                            "Probing…"
                         } else {
-                            "测试连通性"
+                            "Test connectivity"
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.server_probe_busy {
@@ -134,7 +134,7 @@ pub(crate) fn render_network_tab(
                                             view.server_probe_note = Some((
                                                 true,
                                                 format!(
-                                                    "连通正常 · 延迟 {} ms · {}{port_suffix}",
+                                                    "Connected · latency {} ms · {}{port_suffix}",
                                                     probe.latency_ms, probe.relay_status
                                                 ),
                                             ));
@@ -171,9 +171,9 @@ pub(crate) fn render_network_tab(
             if candidate_relay_active {
                 let active_label = match candidate_quic_port {
                     Some(port) => {
-                        format!("已启用该自建中继：{relay_url}（UDP {port} P2P 打洞就绪）")
+                        format!("Enabled this self-hosted relay: {relay_url} (UDP {port} P2P hole punching ready)")
                     }
-                    None => format!("已启用该自建中继：{relay_url}"),
+                    None => format!("Enabled this self-hosted relay: {relay_url}"),
                 };
                 card.child(
                     div()
@@ -188,8 +188,8 @@ pub(crate) fn render_network_tab(
             } else {
                 let relay_for_click = relay_url.clone();
                 let desc = match candidate_quic_port {
-                    Some(port) => format!("检测到可用自建中继：{relay_url}（UDP {port}）"),
-                    None => format!("检测到可用自建中继：{relay_url}"),
+                    Some(port) => format!("Usable self-hosted relay detected: {relay_url} (UDP {port})"),
+                    None => format!("Usable self-hosted relay detected: {relay_url}"),
                 };
                 card.child(
                     div()
@@ -218,9 +218,9 @@ pub(crate) fn render_network_tab(
                                 .xsmall()
                                 .disabled(relay_busy)
                                 .label(if relay_busy {
-                                    "切换中…"
+                                    "Switching…"
                                 } else {
-                                    "切换至该自建中继"
+                                    "Switch to this self-hosted relay"
                                 })
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.apply_custom_relay_async(
@@ -235,10 +235,10 @@ pub(crate) fn render_network_tab(
         });
 
     let relay_card = panel_card(theme)
-        .child(section_header(theme, "P2P 传输与中继策略", None))
+        .child(section_header(theme, "P2P transport & relay policy", None))
         .child(setting_row(
-            "Iroh 中继策略",
-            "优先 UDP 打洞直连，仅穿透失败时自动走端到端加密中继",
+            "Iroh relay policy",
+            "Prefers UDP hole punching for direct connections, falling back to an end-to-end encrypted relay automatically only when traversal fails",
             true,
             theme,
             div()
@@ -248,7 +248,7 @@ pub(crate) fn render_network_tab(
                 .gap(px(6.0))
                 .child(choice_button(
                     "settings-relay-n0",
-                    "默认公共中继 N0",
+                    "Default public relay N0",
                     !is_custom_relay && matches!(relay_policy, RelayPolicy::DefaultN0),
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -262,7 +262,7 @@ pub(crate) fn render_network_tab(
                 ))
                 .child(choice_button(
                     "settings-relay-custom",
-                    "自建私有中继",
+                    "Self-hosted private relay",
                     is_custom_relay,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -271,7 +271,7 @@ pub(crate) fn render_network_tab(
                         if urls.is_empty() {
                             view.settings_save_error = None;
                             view.settings_status_note =
-                                Some("请输入自建 iroh-relay 地址并点击“应用地址”保存".to_owned());
+                                Some("Please enter a self-hosted iroh-relay address and click “Apply address” to save".to_owned());
                             cx.notify();
                         } else {
                             view.commit_settings_change(
@@ -284,7 +284,7 @@ pub(crate) fn render_network_tab(
                 ))
                 .child(choice_button(
                     "settings-relay-off",
-                    "仅局域网直连",
+                    "LAN direct only",
                     !is_custom_relay && matches!(relay_policy, RelayPolicy::Disabled),
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -316,7 +316,7 @@ pub(crate) fn render_network_tab(
                     .child(
                         Button::new("settings-apply-custom-relay")
                             .small()
-                            .label("应用地址")
+                            .label("Apply address")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 let urls =
                                     parse_relay_urls(&view.custom_relay_input.read(cx).value());
@@ -330,8 +330,8 @@ pub(crate) fn render_network_tab(
             )
         })
         .child(setting_row(
-            "局域网 mDNS 自动发现",
-            "同子网自动探测其他 nnDesk 设备；仅在开启「允许外部设备接入」时对外广播本机",
+            "LAN mDNS auto discovery",
+            "Detects other nnDesk devices on the same subnet automatically; this computer is only advertised when “Allow external device access” is on",
             false,
             theme,
             Switch::new("settings-mdns-switch")

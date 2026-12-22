@@ -36,9 +36,9 @@ impl LocalNodeStatus {
     pub fn ready_direct(endpoint_id: EndpointIdentity) -> Self {
         Self {
             ready: true,
-            path_summary: "P2P 就绪 · 直连优先".to_owned(),
+            path_summary: "P2P ready · direct first".to_owned(),
             detail_tooltip: format!(
-                "点击复制本机 EndpointId：{}（优先 UDP 直连，失败回退加密中继）",
+                "Click to copy this computer's EndpointId: {} (UDP direct first, falling back to an encrypted relay)",
                 endpoint_id.as_str()
             ),
             endpoint_id,
@@ -102,7 +102,7 @@ impl Default for AccountSessionSnapshot {
             signed_in: false,
             username: None,
             server_url: String::new(),
-            sync_summary: "未登录（纯局域网 / P2P 模式运行）".to_owned(),
+            sync_summary: "Not signed in (running in LAN / P2P only mode)".to_owned(),
             last_synced_at: None,
             advertised_relay_url: None,
             relay_quic_port: None,
@@ -361,8 +361,8 @@ impl Default for VirtualDisplayDriverSummary {
     fn default() -> Self {
         Self {
             readiness: DriverReadiness::NeedsInstall,
-            driver_label: "未安装".to_owned(),
-            detail: "启用后可使用独占虚拟屏与无头远控".to_owned(),
+            driver_label: "Not installed".to_owned(),
+            detail: "Enables dedicated virtual displays and headless remote control".to_owned(),
             can_install_bundled: false,
             download_url: Some(
                 "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
@@ -391,8 +391,8 @@ impl Default for VirtualAudioDriverSummary {
     fn default() -> Self {
         Self {
             readiness: DriverReadiness::NeedsInstall,
-            driver_label: "未配置".to_owned(),
-            detail: "仅可使用扬声器对讲".to_owned(),
+            driver_label: "Not configured".to_owned(),
+            detail: "Speaker-only voice chat available".to_owned(),
             can_enable_steam_audio: false,
             vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
             available_drivers: Vec::new(),

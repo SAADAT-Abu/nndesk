@@ -1,6 +1,6 @@
 /**
  * @file crates/media/src/capture/mac_sck_bridge_common.h
- * @brief macOS ScreenCaptureKit 桥接内部共享结构体、CoreGraphics 显示器度量与全局防窥排除注册表声明。
+ * @brief Declarations of the macOS ScreenCaptureKit bridge's internal shared structs, CoreGraphics display metrics and the global privacy exclusion registry.
  *
  * @author kongweiguang
  */
@@ -22,7 +22,8 @@
 
 typedef struct NNDeskMacDisplayInfo {
   uint32_t cg_display_id;
-  /// `CGDisplayVendorNumber`，供采集层按驱动厂商号精确识别 NNDesk 自有虚拟屏。
+  /// `CGDisplayVendorNumber`, letting the capture layer recognize NNDesk's own virtual displays
+  /// exactly by driver vendor ID.
   uint32_t vendor_id;
   uint32_t pixel_width;
   uint32_t pixel_height;
@@ -57,38 +58,45 @@ typedef struct NNDeskSckFrameResult {
 - (uint64_t)applyExcludedWindowNumbers:(NSArray<NSNumber *> *)windowNumbers;
 @end
 
-/// 查询指定显示器的逻辑点边界、对齐偶数物理像素分辨率与物理刷新率。
+/// Queries the given display's logical point bounds, even-aligned physical pixel resolution and
+/// physical refresh rate.
 void nndesk_query_display_metrics(CGDirectDisplayID display_id,
                                   CGRect *out_bounds,
                                   uint32_t *out_pixel_w,
                                   uint32_t *out_pixel_h,
                                   uint16_t *out_hz);
 
-/// 计算 `SCStreamConfiguration.minimumFrameInterval`（高刷分数区间返回 `kCMTimeZero`）。
+/// Computes `SCStreamConfiguration.minimumFrameInterval` (returning `kCMTimeZero` in the high
+/// refresh fractional range).
 CMTime nndesk_compute_min_frame_interval(int32_t target_fps, uint16_t display_hz);
 
-/// 同步拉取 `SCShareableContent` 快照并输出错误码（`-3801` 对应 TCC 屏幕录制权限拒绝）。
+/// Synchronously fetches an `SCShareableContent` snapshot and outputs the error code (`-3801` means
+/// the TCC screen recording permission was denied).
 SCShareableContent *nndesk_copy_shareable_content(NSInteger *out_err) API_AVAILABLE(macos(12.3));
 
-/// 构造排除指定 `CGWindowID` 列表的 `SCContentFilter` 并输出命中窗口数。
+/// Builds an `SCContentFilter` excluding the given `CGWindowID` list and outputs the number of
+/// windows hit.
 SCContentFilter *nndesk_build_content_filter_excluding(SCDisplay *display,
                                                        SCShareableContent *content,
                                                        NSArray<NSNumber *> *win_nums,
                                                        NSUInteger *matched_out)
     API_AVAILABLE(macos(12.3));
 
-/// 采样当前全局光标相对目标显示器的物理像素坐标与可见性并写入 `out_result`。
+/// Samples the current global cursor's physical pixel coordinates and visibility relative to the
+/// target display and writes them into `out_result`.
 void nndesk_fill_frame_cursor_metrics(CGDirectDisplayID display_id,
                                       NNDeskSckFrameResult *out_result);
 
-/// 将新建采集器注册到全局弱引用表并返回当前全局排除窗口列表与代数。
+/// Registers a newly created capturer in the global weak reference table and returns the current
+/// global excluded window list and generation.
 NSArray<NSNumber *> *nndesk_register_capturer_and_copy_excluded(id<NNDeskSckFilterTarget> capturer,
                                                                 uint64_t *out_epoch);
 
-/// 单调递增分配下一个防窥窗口过滤器生效代数 `filter_epoch`（永不为 `0`）。
+/// Allocates the next privacy window filter effective generation `filter_epoch` monotonically
+/// (never `0`).
 uint64_t nndesk_next_filter_epoch(void);
 
-/// 读取当前全局最新生效的防窥排除窗口代数。
+/// Reads the currently effective global privacy exclusion window generation.
 uint64_t nndesk_global_active_filter_epoch(void);
 
 #endif

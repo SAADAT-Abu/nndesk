@@ -108,7 +108,7 @@ fn render_pane_header(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
                     .flex_shrink_0()
-                    .child("本机"),
+                    .child("This computer"),
             )
             .child(
                 div()
@@ -138,7 +138,7 @@ fn render_pane_header(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.primary_foreground)
                     .flex_shrink_0()
-                    .child("远端"),
+                    .child("Remote"),
             )
             .child(
                 div()
@@ -170,7 +170,7 @@ fn render_pane_header(
                     .primary()
                     .small()
                     .disabled(!can_send)
-                    .label("发送 →")
+                    .label("Send →")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.send_selected_from(FilePaneSide::Local, cx);
                     })),
@@ -182,7 +182,7 @@ fn render_pane_header(
                     .primary()
                     .small()
                     .disabled(!can_send)
-                    .label("← 发送")
+                    .label("← Send")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.send_selected_from(FilePaneSide::Remote, cx);
                     })),
@@ -339,7 +339,7 @@ fn render_quick_jump_menu(
             SharedString::from(format!("ft-{prefix}-jump-root")),
             theme,
             IconName::Monitor,
-            "此电脑",
+            "This PC",
             None,
             false,
             false,
@@ -431,7 +431,7 @@ fn render_new_folder_bar(
                 .primary()
                 .xsmall()
                 .disabled(busy)
-                .label(if busy { "创建中…" } else { "创建" })
+                .label(if busy { "Creating…" } else { "Create" })
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.submit_new_folder(side, cx);
                 })),
@@ -441,7 +441,7 @@ fn render_new_folder_bar(
                 .ghost()
                 .xsmall()
                 .disabled(busy)
-                .label("取消")
+                .label("Cancel")
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.cancel_new_folder(side, window, cx);
                 })),

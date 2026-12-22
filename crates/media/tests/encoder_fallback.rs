@@ -1,4 +1,5 @@
-//! 共享编码器候选策略回归测试：验证 Issue #27 的候选顺序、资源释放、取消与协商原因。
+//! Shared encoder candidate policy regression tests: verifies the Issue #27 candidate order,
+//! resource release, cancellation and negotiation reasons.
 #![cfg(feature = "desktop")]
 //!
 //! @author kongweiguang
@@ -23,7 +24,8 @@ use nndesk_media::{
 
 static GUARD_LOCK: Mutex<()> = Mutex::new(());
 
-/// 测试用编码器：记录被选配置与档次提示，并按需模拟可输出的 H.264/HEVC 帧。
+/// Test encoder: records the selected config and profile hint, and simulates outputting H.264/HEVC
+/// frames on demand.
 struct FakeEncoder {
     codec: VideoCodecKind,
     hardware: bool,
@@ -140,7 +142,8 @@ fn dummy_frame() -> CapturedFrame {
     }
 }
 
-/// HEVC 硬件不可用时按顺序尝试 H.264 硬件，成功后不得再触碰 OpenH264。
+/// When HEVC hardware is unavailable, H.264 hardware is tried in order, and after success OpenH264
+/// must not be touched.
 #[test]
 fn hevc_init_failure_falls_back_to_h264_hardware() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -171,7 +174,8 @@ fn hevc_init_failure_falls_back_to_h264_hardware() {
     assert_eq!(attempts.lock().unwrap().as_slice(), ["Hevc/HW", "H264/HW"]);
 }
 
-/// 两路硬件编码均失败时落到 OpenH264 软件兜底并产出可用包，且有效格式强制 4:2:0 8-bit。
+/// When both hardware encode paths fail it lands on the OpenH264 software fallback and produces
+/// usable packets, with the effective format forced to 4:2:0 8-bit.
 #[test]
 fn hevc_and_h264_hardware_failure_falls_back_to_openh264() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -217,7 +221,8 @@ fn hevc_and_h264_hardware_failure_falls_back_to_openh264() {
     assert_eq!(out, vec![0, 0, 0, 1, 0x65]);
 }
 
-/// HEVC 4:4:4/HDR 高级配置失败后先重试同标准基线，再做跨编码回退，并修正有效色彩。
+/// After an HEVC 4:4:4/HDR advanced config fails it first retries the same standard's baseline,
+/// then falls back across codecs, correcting the effective color.
 #[test]
 fn hevc_444_failure_retries_hevc_420_before_h264() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -262,7 +267,8 @@ fn hevc_444_failure_retries_hevc_420_before_h264() {
     assert!(reason.contains("4:2:0 8-bit"));
 }
 
-/// HEVC Main10 失败后切换到 HEVC 8-bit 基线，有效位深为 Bit8 且 HDR 标志清除。
+/// After HEVC Main10 fails it switches to the HEVC 8-bit baseline, with an effective bit depth of
+/// Bit8 and the HDR flag cleared.
 #[test]
 fn hevc_main10_failure_clears_hdr_and_depth() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -297,7 +303,8 @@ fn hevc_main10_failure_clears_hdr_and_depth() {
     assert!(!meta.is_hdr10);
 }
 
-/// AV1 尚无可用后端时直接回退到双方互认的 H.264，不产生终端失败。
+/// When AV1 has no usable backend yet it falls back directly to H.264 mutually supported by both
+/// sides, without a terminal failure.
 #[test]
 fn unsupported_av1_falls_back_to_mutually_supported_h264() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -328,7 +335,8 @@ fn unsupported_av1_falls_back_to_mutually_supported_h264() {
     assert_eq!(attempts.lock().unwrap().as_slice(), ["H264/HW"]);
 }
 
-/// 硬件守护关闭时候选规划与选择都绝不能调用任何硬件构造路径。
+/// With the hardware guard off, neither candidate planning nor selection may call any hardware
+/// construction path.
 #[test]
 fn hardware_guard_skips_every_hardware_constructor() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -356,7 +364,8 @@ fn hardware_guard_skips_every_hardware_constructor() {
     set_hardware_codec_user_enabled(true);
 }
 
-/// 对端仅支持受限基线时，每个 H.264 候选都携带 ConstrainedBaseline 档次提示。
+/// When the peer only supports constrained baseline, every H.264 candidate carries the
+/// ConstrainedBaseline profile hint.
 #[test]
 fn fallback_respects_peer_constrained_baseline() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -375,7 +384,8 @@ fn fallback_respects_peer_constrained_baseline() {
     }
 }
 
-/// 对端完全不含 H.264 时不能悄悄违背能力交集，必须返回有限次尝试后的受控错误。
+/// When the peer has no H.264 at all, the capability intersection must not be quietly violated, and
+/// a controlled error must be returned after a limited number of attempts.
 #[test]
 fn fallback_requires_peer_codec_support() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -397,7 +407,8 @@ fn fallback_requires_peer_codec_support() {
     assert!(attempts.lock().unwrap().is_empty());
 }
 
-/// 候选返回的编码器与策略不符时必须先析构释放，再尝试下一候选以遵守单硬件会话上限。
+/// When a candidate returns an encoder not matching the policy it must be dropped and released
+/// first, before trying the next candidate, to respect the single hardware session limit.
 #[test]
 fn failed_encoder_released_before_next_candidate() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -470,7 +481,8 @@ fn failed_encoder_released_before_next_candidate() {
     assert_eq!(active.load(Ordering::SeqCst), 1);
 }
 
-/// 候选全部耗尽时只尝试有限次并返回一条包含请求信息的可操作错误。
+/// When every candidate is exhausted it tries only a limited number of times and returns one
+/// actionable error containing the request information.
 #[test]
 fn all_candidates_exhausted_returns_terminal_error() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -488,11 +500,11 @@ fn all_candidates_exhausted_returns_terminal_error() {
         None,
     );
     let err = result.err().expect("all candidates must fail");
-    assert!(err.to_string().contains("共尝试 3 个候选"));
+    assert!(err.to_string().contains("tried 3 candidates"));
     assert_eq!(attempts.lock().unwrap().len(), 3);
 }
 
-/// 启动已取消后不得再为任何剩余候选申请资源。
+/// After startup is cancelled, no resources may be requested for any remaining candidate.
 #[test]
 fn cancelled_start_does_not_attempt_remaining_candidates() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -517,7 +529,8 @@ fn cancelled_start_does_not_attempt_remaining_candidates() {
     assert_eq!(attempts.lock().unwrap().len(), 1);
 }
 
-/// 权威生效格式写入协商时，启动降级与运行期恢复各自只追加一条推荐中文提示并去重。
+/// When the authoritative effective format is written into the negotiation, startup degradation and
+/// runtime recovery each append only one recommended user-facing hint, deduplicated.
 #[test]
 fn effective_format_negotiation_has_one_concise_reason() {
     let base = nndesk_protocol::StreamNegotiation {
@@ -551,7 +564,7 @@ fn effective_format_negotiation_has_one_concise_reason() {
     assert_eq!(startup.selected_codec, VideoCodecKind::H264);
     assert_eq!(
         startup.adjustment_reasons,
-        vec!["硬件编码暂不可用，已自动切换至 H.264 软件编码。".to_owned()]
+        vec!["Hardware encoding is temporarily unavailable; switched to H.264 software encoding automatically.".to_owned()]
     );
     let recovered = nndesk_media::apply_effective_format_to_negotiation(
         &base,
@@ -563,7 +576,7 @@ fn effective_format_negotiation_has_one_concise_reason() {
     );
     assert_eq!(
         recovered.adjustment_reasons,
-        vec!["视频编码已自动恢复，当前使用 H.264。".to_owned()]
+        vec!["Video encoding recovered automatically; now using H.264.".to_owned()]
     );
     let repeated = nndesk_media::apply_effective_format_to_negotiation(
         &recovered,
@@ -576,7 +589,8 @@ fn effective_format_negotiation_has_one_concise_reason() {
     assert_eq!(repeated.adjustment_reasons, recovered.adjustment_reasons);
 }
 
-/// 规划视图必须保持请求格式 → 同标准基线 → H.264 硬件 → OpenH264 的严格顺序。
+/// The planning view must keep the strict order of requested format -> same-standard baseline ->
+/// H.264 hardware -> OpenH264.
 #[test]
 fn planned_candidates_keep_documented_fallback_order() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());

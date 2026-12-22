@@ -1,4 +1,5 @@
-//! 远程会话聚合根与显式状态机：封装合法状态转移表、单调代次防串扰与权限热切守卫。
+//! Remote session aggregate root and explicit state machine: encapsulates the legal transition
+//! table, monotonic generations against cross-talk, and permission hot-switch guards.
 //!
 //! @author kongweiguang
 
@@ -17,15 +18,16 @@ use crate::{
     error::DomainError,
 };
 
-/// 自动重连次数默认上限，避免认证失败或远端永久离线时无限循环重试。
+/// Default cap on automatic reconnect attempts, avoiding endless retries when authentication fails
+/// or the peer is permanently offline.
 pub const DEFAULT_MAX_RECONNECT_ATTEMPTS: u32 = 10;
 
-/// 单次远程桌面会话的唯一标识。
+/// Unique identifier of a single remote desktop session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct SessionId(pub Uuid);
 
 impl SessionId {
-    /// 生成新的会话唯一标识。
+    /// Generates a new unique session identifier.
     pub fn new() -> Self {
         Self(Uuid::new_v4())
     }
@@ -43,25 +45,27 @@ impl fmt::Display for SessionId {
     }
 }
 
-/// 单调递增会话代次：所有异步回执、解码帧、输入事件与重连回调必须校验代次，拒绝迟到结果覆盖新会话。
+/// Monotonically increasing session generation: every async receipt, decoded frame, input event and
+/// reconnect callback must check it, so late results cannot overwrite a new session.
 #[derive(
     Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
 )]
 pub struct SessionGeneration(pub u64);
 
 impl SessionGeneration {
-    /// 返回下一个单调递增的代次值，使用饱和加法避免极端溢出回绕。
+    /// Returns the next monotonic generation value, using saturating addition to avoid wraparound
+    /// on extreme overflow.
     pub fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
 
-    /// 判断传入代次是否与当前活跃代次完全匹配。
+    /// Returns whether the given generation exactly matches the current active generation.
     pub fn is_current(self, candidate: Self) -> bool {
         self == candidate
     }
 }
 
-/// 远程桌面会话生命周期显式阶段。
+/// Explicit lifecycle phases of a remote desktop session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SessionPhase {
     Idle,
@@ -77,7 +81,8 @@ pub enum SessionPhase {
 }
 
 impl SessionPhase {
-    /// 判断是否允许从当前阶段合法转移至目标阶段，所有状态跳转必须经过此单一真值表。
+    /// Returns whether a transition from the current phase to the target is legal; every state
+    /// change must go through this single truth table.
     pub fn can_transition_to(self, next: Self) -> bool {
         match (self, next) {
             (Self::Idle, Self::ResolvingPeer | Self::ConnectingTransport | Self::Closed) => true,
@@ -139,12 +144,12 @@ impl SessionPhase {
         }
     }
 
-    /// 判断会话是否处于终态（已关闭或已失败）。
+    /// Returns whether the session is in a terminal state (closed or failed).
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Closed | Self::Failed)
     }
 
-    /// 判断会话当前是否处于活跃推流阶段。
+    /// Returns whether the session is currently in the active streaming phase.
     pub fn is_streaming(self) -> bool {
         matches!(self, Self::Streaming)
     }
@@ -167,7 +172,7 @@ impl fmt::Display for SessionPhase {
     }
 }
 
-/// 合法状态转移结果记录，供应用层发布事件与审计日志。
+/// Record of a legal state transition, for application-layer event publishing and audit logs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionTransition {
     pub from: SessionPhase,
@@ -175,7 +180,8 @@ pub struct SessionTransition {
     pub generation: SessionGeneration,
 }
 
-/// 远程桌面会话聚合根，持有显式状态机、单调代次、权限模式、热切换画质配置与最新遥测。
+/// Remote desktop session aggregate root, holding the explicit state machine, monotonic generation,
+/// permission mode, hot-switchable quality profile and latest telemetry.
 #[derive(Clone, Debug)]
 pub struct RemoteSession {
     id: SessionId,
@@ -193,7 +199,8 @@ pub struct RemoteSession {
 }
 
 impl RemoteSession {
-    /// 构造处于 `Idle` 初始态的会话聚合，并先校验初始 `StreamProfile` 合法性。
+    /// Builds a session aggregate in the initial `Idle` state, validating the initial
+    /// `StreamProfile` first.
     pub fn new(
         target_endpoint: EndpointIdentity,
         device_id: Option<DeviceId>,
@@ -218,84 +225,90 @@ impl RemoteSession {
         })
     }
 
-    /// 返回会话唯一标识。
+    /// Returns the unique session identifier.
     pub fn id(&self) -> SessionId {
         self.id
     }
 
-    /// 返回关联的设备簿主键（临时协助会话可为空）。
+    /// Returns the associated device book primary key (may be empty for temporary assistance
+    /// sessions).
     pub fn device_id(&self) -> Option<DeviceId> {
         self.device_id
     }
 
-    /// 返回目标对端节点标识。
+    /// Returns the target peer node identity.
     pub fn target_endpoint(&self) -> &EndpointIdentity {
         &self.target_endpoint
     }
 
-    /// 返回当前活跃会话代次。
+    /// Returns the current active session generation.
     pub fn generation(&self) -> SessionGeneration {
         self.generation
     }
 
-    /// 返回当前会话生命周期阶段。
+    /// Returns the current session lifecycle phase.
     pub fn phase(&self) -> SessionPhase {
         self.phase
     }
 
-    /// 返回当前生效的权限模式（可能被被控端安全策略降级为 `ViewOnly`）。
+    /// Returns the effective permission mode (may be downgraded to `ViewOnly` by the host security
+    /// policy).
     pub fn access_mode(&self) -> AccessMode {
         self.access_mode
     }
 
-    /// 返回当前生效的串流画质档位。
+    /// Returns the effective stream quality tier.
     pub fn profile(&self) -> &StreamProfile {
         &self.profile
     }
 
-    /// 返回最新通过代次校验的遥测快照。
+    /// Returns the latest telemetry snapshot that passed the generation check.
     pub fn telemetry(&self) -> &TelemetrySnapshot {
         &self.telemetry
     }
 
-    /// 返回最近一次失败原因摘要（若存在）。
+    /// Returns a summary of the most recent failure reason, if any.
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
 
-    /// 返回首次进入 `Streaming` 的时间戳，供会话顶栏实时计时器使用。
+    /// Returns the timestamp of first entering `Streaming`, for the live timer in the session top
+    /// bar.
     pub fn connected_at(&self) -> Option<DateTime<Utc>> {
         self.connected_at
     }
 
-    /// 返回最后一次状态更新时间。
+    /// Returns the time of the last state update.
     pub fn updated_at(&self) -> DateTime<Utc> {
         self.updated_at
     }
 
-    /// 判断输入代次是否仍属于当前活跃会话。
+    /// Returns whether the given generation still belongs to the current active session.
     pub fn is_generation_current(&self, candidate: SessionGeneration) -> bool {
         self.generation.is_current(candidate)
     }
 
-    /// 判断当前是否允许向远端发送键鼠注入事件：仅在 `Streaming` 且 `FullControl` 时放行。
+    /// Returns whether keyboard/mouse injection may currently be sent to the remote: only in
+    /// `Streaming` with `FullControl`.
     pub fn can_send_input(&self) -> bool {
         self.phase == SessionPhase::Streaming && self.access_mode == AccessMode::FullControl
     }
 
-    /// 配置自动重连最大尝试次数（至少为 1），供测试与用户策略定制。
+    /// Configures the maximum automatic reconnect attempts (at least 1), for tests and user policy
+    /// customization.
     pub fn set_max_reconnect_attempts(&mut self, max_attempts: u32) -> Result<(), DomainError> {
         if max_attempts == 0 {
             return Err(DomainError::invalid_argument(
                 "max_reconnect_attempts",
-                "最大重连次数至少为 1",
+                "The maximum reconnection attempts must be at least 1",
             ));
         }
         self.max_reconnect_attempts = max_attempts;
         Ok(())
     }
 
-    /// 启动一次新的连接流程：先校验状态转移合法性，再清空历史错误并在从终态重启时递增代次。
+    /// Starts a new connection flow: validates the transition first, then clears past errors and
+    /// bumps the generation when restarting from a terminal state.
     pub fn begin_connect(&mut self, now: DateTime<Utc>) -> Result<SessionTransition, DomainError> {
         if !self.phase.can_transition_to(SessionPhase::ResolvingPeer) {
             return Err(DomainError::InvalidStateTransition {
@@ -310,7 +323,8 @@ impl RemoteSession {
         self.transition_to(SessionPhase::ResolvingPeer, now)
     }
 
-    /// 校验并推进到下一个合法生命周期阶段，进入 `Streaming` 时记录建链时间。
+    /// Validates and advances to the next legal lifecycle phase, recording the connection time on
+    /// entering `Streaming`.
     pub fn transition_to(
         &mut self,
         next: SessionPhase,
@@ -335,7 +349,8 @@ impl RemoteSession {
         })
     }
 
-    /// 进入或递增重连阶段，同时推进 `SessionGeneration` 防止旧连接迟到帧污染新连接。
+    /// Enters or increments the reconnect phase while advancing `SessionGeneration`, so late frames
+    /// from the old connection cannot pollute the new one.
     pub fn enter_reconnecting(
         &mut self,
         reason: impl Into<String>,
@@ -347,7 +362,10 @@ impl RemoteSession {
         };
         if next_attempt > self.max_reconnect_attempts {
             return Err(DomainError::PolicyDenied {
-                reason: format!("已达到最大自动重连次数 {}", self.max_reconnect_attempts),
+                reason: format!(
+                    "Reached the maximum of {} automatic reconnection attempts",
+                    self.max_reconnect_attempts
+                ),
             });
         }
         let target = SessionPhase::Reconnecting {
@@ -371,7 +389,8 @@ impl RemoteSession {
         })
     }
 
-    /// 启动优雅断开流程并立即递增代次，确保断连过程中的残留回调与解码帧立刻失效。
+    /// Starts a graceful disconnect and bumps the generation immediately, so leftover callbacks and
+    /// decoded frames during disconnect are invalidated at once.
     pub fn begin_disconnect(
         &mut self,
         now: DateTime<Utc>,
@@ -393,7 +412,8 @@ impl RemoteSession {
         })
     }
 
-    /// 标记会话进入已关闭终态并清空当前连接计时；若未经过 `Disconnecting` 则同时递增代次。
+    /// Marks the session closed (terminal) and clears the current connection timer; also bumps the
+    /// generation if `Disconnecting` was skipped.
     pub fn mark_closed(&mut self, now: DateTime<Utc>) -> Result<SessionTransition, DomainError> {
         let from = self.phase;
         if !from.can_transition_to(SessionPhase::Closed) {
@@ -410,7 +430,8 @@ impl RemoteSession {
         Ok(transition)
     }
 
-    /// 标记会话失败、递增代次屏蔽旧回调并保留可读失败原因，禁止吞错。
+    /// Marks the session failed, bumps the generation to block old callbacks and keeps a readable
+    /// failure reason; errors are never swallowed.
     pub fn mark_failed(
         &mut self,
         reason: impl Into<String>,
@@ -430,13 +451,15 @@ impl RemoteSession {
         Ok(transition)
     }
 
-    /// 按被控端鉴权回执更新最终授予的访问模式（例如由 `FullControl` 降级为 `ViewOnly`）。
+    /// Updates the finally granted access mode from the host's authentication receipt (e.g.
+    /// downgraded from `FullControl` to `ViewOnly`).
     pub fn apply_granted_access_mode(&mut self, granted: AccessMode, now: DateTime<Utc>) {
         self.access_mode = granted;
         self.updated_at = now;
     }
 
-    /// 热更新串流画质配置，终态会话禁止修改；支持在 `Streaming` 中零断连生效。
+    /// Hot-updates the stream quality profile; terminal sessions cannot be changed; takes effect
+    /// during `Streaming` without disconnecting.
     pub fn update_profile(
         &mut self,
         profile: StreamProfile,
@@ -454,7 +477,8 @@ impl RemoteSession {
         Ok(())
     }
 
-    /// 写入最新遥测快照；终态会话直接拒绝，活跃态严格校验代次以拒绝历史连接迟到数据。
+    /// Writes the latest telemetry snapshot; terminal sessions are refused outright and active
+    /// sessions strictly check the generation to reject late data from old connections.
     pub fn record_telemetry(
         &mut self,
         generation: SessionGeneration,

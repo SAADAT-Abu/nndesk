@@ -1,11 +1,18 @@
-//! macOS 开机自启（LaunchAgent `.plist`）与 TCC 系统权限探针（录屏/辅助功能三态防重弹状态机）。
+//! macOS start at login (LaunchAgent `.plist`) and the TCC system permission probe (a three-state
+//! state machine for screen recording/accessibility against repeated prompts).
 //!
-//! 设计取舍：
-//! - LaunchAgent 路径计算、XML 转义、plist 渲染、TCC 三态防重弹状态机与系统设置 URL 映射全部抽离为无 `cfg`
-//!   门控的纯函数/纯状态机，可在 Windows/Linux 宿主机 100% 离线单测；
-//! - `check_permissions()` 仅调用非阻塞的 `CGPreflightScreenCaptureAccess()` 与 `AXIsProcessTrusted()`，绝不私自弹窗；
-//! - `request_missing_permissions()` 严格受三态状态机约束，单次生命周期内每项缺失权限最多主动触发一次系统授权弹窗，
-//!   防止反复打扰用户，后续引导其通过 `open_permission_settings()` 跳转至对应 macOS 系统设置页。
+//! Design trade-offs:
+//! - LaunchAgent path computation, XML escaping, plist rendering, the TCC three-state
+//!   anti-repeat-prompt state machine and the system settings URL mapping are all extracted into
+//!   pure functions/state machines without `cfg`
+//!   gates, unit testable 100% offline on Windows/Linux hosts;
+//! - `check_permissions()` only calls the non-blocking `CGPreflightScreenCaptureAccess()` and
+//!   `AXIsProcessTrusted()`, never popping up dialogs on its own;
+//! - `request_missing_permissions()` is strictly bound by the three-state state machine, actively
+//!   triggering a system authorization dialog at most once per missing permission within one
+//!   lifetime,
+//!   so the user is not bothered repeatedly, and afterwards is guided to the matching macOS system
+//!   settings page through `open_permission_settings()`.
 //!
 //! @author kongweiguang
 
@@ -25,33 +32,36 @@ use nndesk_application::{
 
 use crate::{error::InfraError, storage::atomic::atomic_write_file};
 
-/// macOS LaunchAgent 唯一服务标签（与桌面端 Bundle ID 对齐）。
+/// Unique service label of the macOS LaunchAgent (aligned with the desktop app Bundle ID).
 pub const MAC_LAUNCH_AGENT_LABEL: &str = "com.kongweiguang.nndesk.desktop";
 
-/// macOS LaunchAgent 配置文件名。
+/// macOS LaunchAgent config file name.
 pub const MAC_LAUNCH_AGENT_FILENAME: &str = "com.kongweiguang.nndesk.desktop.plist";
 
-/// macOS 系统设置 - 屏幕录制权限面板深链接。
+/// macOS System Settings deep link to the screen recording permission panel.
 pub const MAC_SETTINGS_SCREEN_CAPTURE_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
-/// macOS 系统设置 - 辅助功能（键鼠注入）权限面板深链接。
+/// macOS System Settings deep link to the accessibility (keyboard/mouse injection) permission
+/// panel.
 pub const MAC_SETTINGS_ACCESSIBILITY_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
-/// macOS 系统设置 - 系统音频录制（macOS 14.2+ CoreAudio Process Tap）权限面板深链接。
+/// macOS System Settings deep link to the system audio recording (macOS 14.2+ CoreAudio Process
+/// Tap) permission panel.
 pub const MAC_SETTINGS_AUDIO_CAPTURE_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
 
-/// macOS 系统设置 - 麦克风权限面板深链接。
+/// macOS System Settings deep link to the microphone permission panel.
 pub const MAC_SETTINGS_AUDIO_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 
-/// macOS 系统设置 - 隐私与安全性总览面板深链接。
+/// macOS System Settings deep link to the Privacy & Security overview panel.
 pub const MAC_SETTINGS_PRIVACY_ROOT_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy";
 
-/// 计算指定用户主目录下的 LaunchAgent `.plist` 完整路径（`~/Library/LaunchAgents/com.kongweiguang.nndesk.desktop.plist`）。
+/// Computes the full LaunchAgent `.plist` path under the given user home directory
+/// (`~/Library/LaunchAgents/com.kongweiguang.nndesk.desktop.plist`).
 pub fn launch_agent_plist_path(home_dir: &Path) -> PathBuf {
     home_dir
         .join("Library")
@@ -59,7 +69,8 @@ pub fn launch_agent_plist_path(home_dir: &Path) -> PathBuf {
         .join(MAC_LAUNCH_AGENT_FILENAME)
 }
 
-/// 对 XML 文本节点中的 5 个保留字符执行严格实体转义，避免含空格或特殊字符的路径破坏 `.plist` 结构。
+/// Strictly entity-escapes the 5 reserved characters in XML text nodes, so paths with spaces or
+/// special characters do not break the `.plist` structure.
 pub fn escape_plist_xml(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -75,7 +86,7 @@ pub fn escape_plist_xml(value: &str) -> String {
     escaped
 }
 
-/// 生成标准 Apple Property List 1.0 格式的 LaunchAgent 配置文件内容。
+/// Generates LaunchAgent config file content in the standard Apple Property List 1.0 format.
 pub fn render_launch_agent_plist(
     label: &str,
     executable_path: &Path,
@@ -85,16 +96,19 @@ pub fn render_launch_agent_plist(
     if trimmed_label.is_empty() {
         return Err(InfraError::invalid_input(
             "label",
-            "macOS LaunchAgent Label 不能为空",
+            "The macOS LaunchAgent Label cannot be empty",
         ));
     }
     let exe_str = executable_path.to_str().ok_or_else(|| {
-        InfraError::invalid_input("executable_path", "可执行文件路径包含非 UTF-8 字符")
+        InfraError::invalid_input(
+            "executable_path",
+            "The executable path contains non-UTF-8 characters",
+        )
     })?;
     if exe_str.trim().is_empty() {
         return Err(InfraError::invalid_input(
             "executable_path",
-            "可执行文件路径不能为空",
+            "The executable path cannot be empty",
         ));
     }
 
@@ -133,7 +147,8 @@ pub fn render_launch_agent_plist(
     ))
 }
 
-/// 根据权限标识返回对应的 macOS 系统设置 URL（支持标准键名与常见别名）。
+/// Returns the matching macOS system settings URL for a permission identifier (supporting standard
+/// key names and common aliases).
 pub fn mac_permission_settings_url(permission: &str) -> &'static str {
     match permission.trim().to_ascii_lowercase().as_str() {
         "screen_capture" | "screen_recording" | "screen" | "screencapture" => {
@@ -146,20 +161,23 @@ pub fn mac_permission_settings_url(permission: &str) -> &'static str {
     }
 }
 
-/// macOS TCC 权限三态防重弹状态：防止未授权时重复触发系统弹窗。
+/// macOS TCC permission three-state anti-repeat-prompt state: prevents repeatedly triggering system
+/// dialogs while unauthorized.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum TccPromptState {
-    /// 尚未检测通过且未曾在本进程生命周期内主动弹窗申请。
+    /// Not yet detected as granted, and never actively prompted within this process's lifetime.
     #[default]
     NotPrompted,
-    /// 已主动触发过系统弹窗（或权限在运行期间被用户撤销），等待用户到系统设置手动授权，不再重复弹窗。
+    /// A system dialog was already triggered (or the permission was revoked by the user while
+    /// running); waiting for the user to authorize manually in system settings, without prompting
+    /// again.
     PromptedAwaitingUser,
-    /// 系统 TCC 已明确放行授权。
+    /// System TCC has explicitly granted authorization.
     Granted,
 }
 
 impl TccPromptState {
-    /// 将内部三态映射为应用层统一的 `PermissionStatus`。
+    /// Maps the internal three states to the application layer's unified `PermissionStatus`.
     pub fn as_permission_status(self) -> PermissionStatus {
         match self {
             Self::Granted => PermissionStatus::Granted,
@@ -169,7 +187,8 @@ impl TccPromptState {
     }
 }
 
-/// macOS TCC（屏幕录制 + 辅助功能）三态防重弹状态机，纯内存实现以便跨平台单测全覆盖。
+/// macOS TCC (screen recording + accessibility) three-state anti-repeat-prompt state machine,
+/// implemented purely in memory for full cross-platform unit test coverage.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TccPromptTracker {
     screen_capture: TccPromptState,
@@ -177,40 +196,44 @@ pub struct TccPromptTracker {
 }
 
 impl TccPromptTracker {
-    /// 创建初始为 `NotPrompted` 的 TCC 状态机。
+    /// Creates the TCC state machine starting at `NotPrompted`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 用最新非阻塞探针结果同步状态机：
-    /// - 探针返回已授权时推进到 `Granted`；
-    /// - 探针返回未授权且此前已授权（运行期被撤销）时切至 `PromptedAwaitingUser`，避免反复弹窗。
+    /// Syncs the state machine with the latest non-blocking probe result:
+    /// - when the probe returns granted it advances to `Granted`;
+    /// - when the probe returns not granted and it was granted before (revoked at runtime) it
+    ///   switches to `PromptedAwaitingUser`, avoiding repeated prompts.
     pub fn reconcile(&mut self, screen_granted: bool, accessibility_granted: bool) {
         self.screen_capture = reconcile_single_tcc_state(self.screen_capture, screen_granted);
         self.accessibility = reconcile_single_tcc_state(self.accessibility, accessibility_granted);
     }
 
-    /// 返回当前屏幕录制权限三态。
+    /// Returns the current three-state screen recording permission.
     pub fn screen_capture_state(&self) -> TccPromptState {
         self.screen_capture
     }
 
-    /// 返回当前辅助功能权限三态。
+    /// Returns the current three-state accessibility permission.
     pub fn accessibility_state(&self) -> TccPromptState {
         self.accessibility
     }
 
-    /// 判断当前是否允许触发一次屏幕录制系统授权弹窗（仅 `NotPrompted` 允许）。
+    /// Returns whether triggering one screen recording system authorization dialog is currently
+    /// allowed (only `NotPrompted` allows it).
     pub fn should_prompt_screen_capture(&self) -> bool {
         self.screen_capture == TccPromptState::NotPrompted
     }
 
-    /// 判断当前是否允许触发一次辅助功能系统授权弹窗（仅 `NotPrompted` 允许）。
+    /// Returns whether triggering one accessibility system authorization dialog is currently
+    /// allowed (only `NotPrompted` allows it).
     pub fn should_prompt_accessibility(&self) -> bool {
         self.accessibility == TccPromptState::NotPrompted
     }
 
-    /// 标记屏幕录制已执行过系统授权申请；若尚未被系统立即放行则进入 `PromptedAwaitingUser`。
+    /// Marks that the screen recording system authorization request was made; if the system has not
+    /// granted it immediately it enters `PromptedAwaitingUser`.
     pub fn mark_screen_capture_prompted(&mut self, granted_immediately: bool) {
         self.screen_capture = if granted_immediately {
             TccPromptState::Granted
@@ -219,7 +242,8 @@ impl TccPromptTracker {
         };
     }
 
-    /// 标记辅助功能已执行过系统授权申请；若尚未被系统立即放行则进入 `PromptedAwaitingUser`。
+    /// Marks that the accessibility system authorization request was made; if the system has not
+    /// granted it immediately it enters `PromptedAwaitingUser`.
     pub fn mark_accessibility_prompted(&mut self, granted_immediately: bool) {
         self.accessibility = if granted_immediately {
             TccPromptState::Granted
@@ -228,30 +252,32 @@ impl TccPromptTracker {
         };
     }
 
-    /// 将当前三态快照转换为应用层 `PlatformPermissionState`（附带缺失项列表与中文引导文案）。
+    /// Converts the current three-state snapshot into the application layer
+    /// `PlatformPermissionState` (with the missing item list and user-facing guidance text).
     pub fn to_permission_state(&self) -> PlatformPermissionState {
         let screen_status = self.screen_capture.as_permission_status();
         let input_status = self.accessibility.as_permission_status();
-        // macOS ScreenCaptureKit 系统音频复用屏幕录制授权，不再额外阻断被控端就绪态。
+        // macOS ScreenCaptureKit system audio reuses the screen recording authorization, and no
+        // longer separately blocks the host's ready state.
         let audio_status = screen_status;
 
         let mut missing_permissions = Vec::new();
         let mut hints = Vec::new();
         if screen_status != PermissionStatus::Granted {
             missing_permissions.push("screen_capture".to_owned());
-            hints.push("屏幕录制（隐私与安全性 -> 屏幕录制）");
+            hints.push("Screen Recording (Privacy & Security -> Screen Recording)");
         }
         if input_status != PermissionStatus::Granted {
             missing_permissions.push("input_injection".to_owned());
-            hints.push("辅助功能（隐私与安全性 -> 辅助功能）");
+            hints.push("Accessibility (Privacy & Security -> Accessibility)");
         }
 
         let guidance = if hints.is_empty() {
             None
         } else {
             Some(format!(
-                "请在 macOS「系统设置」中为 NNDesk 开启{}权限，勾选后若未立即生效请重新启动应用。",
-                hints.join("、")
+                "Enable the {} permission for NNDesk in macOS “System Settings”. If it does not take effect right after checking it, restart the app.",
+                hints.join(", ")
             ))
         };
 
@@ -265,7 +291,8 @@ impl TccPromptTracker {
     }
 }
 
-/// 单项 TCC 状态同步规则：授权即转 `Granted`；未授权时保留 `NotPrompted` 或将已被撤销的 `Granted` 降为 `PromptedAwaitingUser`。
+/// Per-item TCC state sync rule: granted turns into `Granted`; when not granted it keeps
+/// `NotPrompted` or downgrades a revoked `Granted` to `PromptedAwaitingUser`.
 fn reconcile_single_tcc_state(current: TccPromptState, granted: bool) -> TccPromptState {
     if granted {
         TccPromptState::Granted
@@ -279,7 +306,8 @@ fn reconcile_single_tcc_state(current: TccPromptState, granted: bool) -> TccProm
     }
 }
 
-/// macOS LaunchAgent 开机自启适配器，通过原子读写 `~/Library/LaunchAgents/com.kongweiguang.nndesk.desktop.plist` 生效。
+/// macOS LaunchAgent start-at-login adapter, taking effect by atomically reading and writing
+/// `~/Library/LaunchAgents/com.kongweiguang.nndesk.desktop.plist`.
 #[derive(Clone, Debug, Default)]
 pub struct MacAutoStart {
     plist_path_override: Option<PathBuf>,
@@ -288,12 +316,14 @@ pub struct MacAutoStart {
 }
 
 impl MacAutoStart {
-    /// 构造默认 macOS LaunchAgent 适配器（自动解析当前用户主目录与当前可执行文件路径）。
+    /// Builds the default macOS LaunchAgent adapter (automatically resolving the current user's
+    /// home directory and the current executable path).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 使用显式路径与启动参数构造适配器（供跨平台临时目录集成测试使用，绝不触碰真实 `~/Library/LaunchAgents`）。
+    /// Builds the adapter with explicit paths and launch arguments (for cross-platform temp
+    /// directory integration tests, never touching the real `~/Library/LaunchAgents`).
     pub fn with_paths(
         plist_path: impl Into<PathBuf>,
         executable_path: impl Into<PathBuf>,
@@ -306,41 +336,43 @@ impl MacAutoStart {
         }
     }
 
-    /// 解析目标 `.plist` 文件路径。
+    /// Resolves the target `.plist` file path.
     fn resolve_plist_path(&self) -> Result<PathBuf, InfraError> {
         if let Some(path) = &self.plist_path_override {
             return Ok(path.clone());
         }
         let home = dirs::home_dir().ok_or_else(|| {
-            InfraError::invalid_input("home_dir", "无法定位当前用户主目录以配置 macOS LaunchAgent")
+            InfraError::invalid_input("home_dir", "Cannot locate the current user's home directory to configure the macOS LaunchAgent")
         })?;
         Ok(launch_agent_plist_path(&home))
     }
 
-    /// 解析写入 `.plist` 的可执行文件路径。
+    /// Resolves the executable path written into the `.plist`.
     fn resolve_executable_path(&self) -> Result<PathBuf, InfraError> {
         if let Some(path) = &self.executable_path_override {
             return Ok(path.clone());
         }
-        std::env::current_exe().map_err(|err| InfraError::storage_io("获取当前可执行文件路径", err))
+        std::env::current_exe()
+            .map_err(|err| InfraError::storage_io("Getting the current executable path", err))
     }
 }
 
 impl AutoStartPort for MacAutoStart {
-    /// 检查 LaunchAgent `.plist` 文件是否已存在且为常规文件。
+    /// Checks whether the LaunchAgent `.plist` file already exists as a regular file.
     fn is_enabled(&self) -> Result<bool, AppError> {
         let path = self.resolve_plist_path().map_err(AppError::from)?;
         match fs::symlink_metadata(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
             Err(err) => Err(AppError::from(InfraError::storage_io(
-                "读取 macOS LaunchAgent 状态",
+                "Reading the macOS LaunchAgent state",
                 err,
             ))),
         }
     }
 
-    /// 开启时原子写入 LaunchAgent `.plist`；关闭时幂等删除目标 `.plist` 文件。
+    /// Atomically writes the LaunchAgent `.plist` when enabling; deletes the target `.plist` file
+    /// idempotently when disabling.
     fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
         let plist_path = self.resolve_plist_path().map_err(AppError::from)?;
         if enabled {
@@ -354,12 +386,13 @@ impl AutoStartPort for MacAutoStart {
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => {
                     return Err(AppError::from(InfraError::storage_io(
-                        "移除 macOS LaunchAgent 配置文件",
+                        "Removing the macOS LaunchAgent config file",
                         err,
                     )));
                 }
             }
-            // 仅在操作真实用户 LaunchAgents 目录时同步通知 launchd 卸载，避免临时目录集成测试触碰系统服务。
+            // launchd is only notified to unload when operating on the real user LaunchAgents
+            // directory, so temp directory integration tests do not touch system services.
             #[cfg(target_os = "macos")]
             if self.plist_path_override.is_none() {
                 let uid = unsafe { libc::geteuid() };
@@ -373,21 +406,23 @@ impl AutoStartPort for MacAutoStart {
     }
 }
 
-/// macOS TCC 权限探针适配器：结合原生 CoreGraphics/ApplicationServices API 与三态防重弹状态机。
+/// macOS TCC permission probe adapter: combines native CoreGraphics/ApplicationServices APIs with
+/// the three-state anti-repeat-prompt state machine.
 #[derive(Default)]
 pub struct MacPermissionChecker {
     tracker: Mutex<TccPromptTracker>,
 }
 
 impl MacPermissionChecker {
-    /// 构造默认 macOS 权限检测器。
+    /// Builds the default macOS permission checker.
     pub fn new() -> Self {
         Self::default()
     }
 }
 
 impl PlatformPermissionPort for MacPermissionChecker {
-    /// 非阻塞检测当前进程在 macOS TCC 下的屏幕录制与辅助功能授权状态。
+    /// Non-blockingly detects the current process's screen recording and accessibility
+    /// authorization state under macOS TCC.
     fn check_permissions(&self) -> PlatformPermissionState {
         #[cfg(target_os = "macos")]
         {
@@ -410,19 +445,23 @@ impl PlatformPermissionPort for MacPermissionChecker {
                 input_injection: PermissionStatus::Unsupported,
                 audio_capture: PermissionStatus::Unsupported,
                 missing_permissions: Vec::new(),
-                guidance: Some("当前非 macOS 平台，macOS TCC 权限探针不适用".to_owned()),
+                guidance: Some(
+                    "This is not macOS, so the macOS TCC permission probe does not apply"
+                        .to_owned(),
+                ),
             }
         }
     }
 
-    /// 依据三态状态机按需申请缺失权限：每项权限最多触发一次系统弹窗，避免重复弹窗骚扰。
+    /// Requests missing permissions on demand per the three-state state machine: each permission
+    /// triggers a system dialog at most once, avoiding repeated prompts.
     fn request_missing_permissions(&self) -> Result<PlatformPermissionState, AppError> {
         #[cfg(target_os = "macos")]
         {
             let mut tracker = self.tracker.lock().map_err(|_| {
                 AppError::from(InfraError::SystemControl {
                     action: "mac_permission_request",
-                    reason: "macOS TCC 权限状态锁已中毒".to_owned(),
+                    reason: "The macOS TCC permission state lock is poisoned".to_owned(),
                 })
             })?;
             tracker.reconcile(
@@ -443,12 +482,13 @@ impl PlatformPermissionPort for MacPermissionChecker {
         {
             Err(AppError::from(InfraError::Unsupported {
                 feature: "mac_tcc_permissions",
-                reason: "当前非 macOS 平台，无法触发 macOS TCC 权限申请".to_owned(),
+                reason: "This is not macOS, so macOS TCC permission requests cannot be triggered"
+                    .to_owned(),
             }))
         }
     }
 
-    /// 打开对应权限的 macOS「系统设置」隐私子面板。
+    /// Opens the macOS "System Settings" privacy subpanel for the matching permission.
     fn open_permission_settings(&self, permission: &str) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         {
@@ -459,7 +499,7 @@ impl PlatformPermissionPort for MacPermissionChecker {
                 .map_err(|err| {
                     AppError::from(InfraError::SystemControl {
                         action: "open_permission_settings",
-                        reason: format!("启动 macOS 系统设置（{url}）失败：{err}"),
+                        reason: format!("Failed to launch macOS System Settings ({url}): {err}"),
                     })
                 })?;
             if status.success() {
@@ -467,7 +507,9 @@ impl PlatformPermissionPort for MacPermissionChecker {
             } else {
                 Err(AppError::from(InfraError::SystemControl {
                     action: "open_permission_settings",
-                    reason: format!("打开 macOS 系统设置（{url}）返回非零退出码：{status}"),
+                    reason: format!(
+                        "Opening macOS System Settings ({url}) returned a non-zero exit code: {status}"
+                    ),
                 }))
             }
         }
@@ -476,7 +518,7 @@ impl PlatformPermissionPort for MacPermissionChecker {
             let _ = mac_permission_settings_url(permission);
             Err(AppError::from(InfraError::Unsupported {
                 feature: "open_permission_settings",
-                reason: "当前非 macOS 平台，无法打开 macOS 系统设置".to_owned(),
+                reason: "This is not macOS, so macOS System Settings cannot be opened".to_owned(),
             }))
         }
     }
@@ -521,27 +563,33 @@ mod mac_tcc {
         fn CFRelease(cf: CFTypeRef);
     }
 
-    /// 非阻塞检查 macOS 屏幕录制权限，不会触发系统弹窗。
+    /// Non-blocking check of the macOS screen recording permission, without triggering a system
+    /// dialog.
     pub(super) fn preflight_screen_capture() -> bool {
-        // SAFETY: `CGPreflightScreenCaptureAccess` 为无参数 CoreGraphics 只读探针函数。
+        // SAFETY: `CGPreflightScreenCaptureAccess` is a parameterless read-only CoreGraphics probe
+        // function.
         unsafe { CGPreflightScreenCaptureAccess() }
     }
 
-    /// 触发一次 macOS 屏幕录制系统授权请求。
+    /// Triggers one macOS screen recording system authorization request.
     pub(super) fn request_screen_capture() -> bool {
-        // SAFETY: `CGRequestScreenCaptureAccess` 为无参数 CoreGraphics 标准 API。
+        // SAFETY: `CGRequestScreenCaptureAccess` is a parameterless standard CoreGraphics API.
         unsafe { CGRequestScreenCaptureAccess() }
     }
 
-    /// 非阻塞检查 macOS 辅助功能（键鼠注入）权限，不会触发系统弹窗。
+    /// Non-blocking check of the macOS accessibility (keyboard/mouse injection) permission, without
+    /// triggering a system dialog.
     pub(super) fn is_accessibility_trusted() -> bool {
-        // SAFETY: `AXIsProcessTrusted` 为无参数 ApplicationServices 只读探针函数。
+        // SAFETY: `AXIsProcessTrusted` is a parameterless read-only ApplicationServices probe
+        // function.
         unsafe { AXIsProcessTrusted() }
     }
 
-    /// 通过 `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: kCFBooleanTrue })` 触发一次辅助功能授权引导。
+    /// Triggers one accessibility authorization prompt through
+    /// `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: kCFBooleanTrue })`.
     pub(super) fn request_accessibility_with_prompt() -> bool {
-        // SAFETY: 构造单键值对 CFDictionary 并在函数返回前配对调用 `CFRelease`。
+        // SAFETY: builds a single key/value CFDictionary and calls `CFRelease` in a pair before the
+        // function returns.
         unsafe {
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];

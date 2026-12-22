@@ -69,7 +69,7 @@ pub fn resolve_topbar_mic_button_state(
 ) -> TopbarMicButtonState {
     let active = mic_enabled || voice_intercom_enabled;
     if pending {
-        let wait_msg = "正在等待被控端确认语音通道切换…".to_owned();
+        let wait_msg = "Waiting for the host to confirm the voice channel switch…".to_owned();
         return TopbarMicButtonState {
             active,
             clickable: false,
@@ -81,7 +81,7 @@ pub fn resolve_topbar_mic_button_state(
         return TopbarMicButtonState {
             active: true,
             clickable: true,
-            tooltip: "虚拟麦克风（已开启 · 点击关闭）".to_owned(),
+            tooltip: "Virtual microphone (on · click to turn off)".to_owned(),
             click_action: TopbarMicClickAction::ToggleMicPassthrough,
         };
     }
@@ -89,7 +89,7 @@ pub fn resolve_topbar_mic_button_state(
         return TopbarMicButtonState {
             active: true,
             clickable: true,
-            tooltip: "语音对讲（已开启 · 点击关闭）".to_owned(),
+            tooltip: "Voice chat (on · click to turn off)".to_owned(),
             click_action: TopbarMicClickAction::ToggleVoiceIntercom,
         };
     }
@@ -97,7 +97,7 @@ pub fn resolve_topbar_mic_button_state(
         return TopbarMicButtonState {
             active: false,
             clickable: true,
-            tooltip: "虚拟麦克风（已关闭 · 点击开启）".to_owned(),
+            tooltip: "Virtual microphone (off · click to turn on)".to_owned(),
             click_action: TopbarMicClickAction::ToggleMicPassthrough,
         };
     }
@@ -105,7 +105,7 @@ pub fn resolve_topbar_mic_button_state(
         return TopbarMicButtonState {
             active: false,
             clickable: true,
-            tooltip: "语音对讲（已关闭 · 点击开启）".to_owned(),
+            tooltip: "Voice chat (off · click to turn on)".to_owned(),
             click_action: TopbarMicClickAction::ToggleVoiceIntercom,
         };
     }
@@ -115,7 +115,7 @@ pub fn resolve_topbar_mic_button_state(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            "被控端未配置虚拟麦克风声卡且无可用扬声器，请在被控端「设置 → 驱动」配置".to_owned()
+            "The host has no virtual microphone sound card configured and no usable speakers. Configure it in “Settings → Drivers” on the host".to_owned()
         });
     TopbarMicButtonState {
         active: false,
@@ -191,13 +191,14 @@ pub fn render_audio_toggle_button(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let reason = disabled_reason.unwrap_or_else(|| "被控端暂不支持系统音频采集".to_owned());
+    let reason = disabled_reason
+        .unwrap_or_else(|| "The host does not support system audio capture yet".to_owned());
     let audio_tip = SharedString::from(if !audio_supported {
         reason.clone()
     } else if audio_enabled {
-        "本地播放声音（点击静音）".to_owned()
+        "Playing audio locally (click to mute)".to_owned()
     } else {
-        "本地已静音（点击开启声音）".to_owned()
+        "Muted locally (click to turn on sound)".to_owned()
     });
     div()
         .id("session-audio-toggle")
@@ -259,7 +260,7 @@ pub fn render_display_picker_popover(
         ..view.local_display_spec
     };
     let local_label = format!(
-        "新建扩展虚拟屏 ({}×{} @ {}Hz)",
+        "New extended virtual display ({}×{} @ {}Hz)",
         local_spec.width, local_spec.height, local_spec.refresh_hz
     );
     let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
@@ -271,7 +272,7 @@ pub fn render_display_picker_popover(
         .overflow_y_scroll();
 
     if !view.snapshot.displays.is_empty() {
-        panel = panel.child(submenu_group_title(theme, "切换显示器"));
+        panel = panel.child(submenu_group_title(theme, "Switch display"));
         let switcher_labels =
             super::display_resolution_model::build_display_switcher_labels(&view.snapshot.displays);
         for (display_id, label) in switcher_labels {
@@ -289,7 +290,10 @@ pub fn render_display_picker_popover(
         panel = panel.child(popup_divider(theme));
     }
 
-    panel = panel.child(submenu_group_title(theme, "虚拟显示器（最多 3 块扩展）"));
+    panel = panel.child(submenu_group_title(
+        theme,
+        "Virtual displays (up to 3 extended)",
+    ));
     if vd_cap.enabled {
         panel = panel
             .child(
@@ -304,7 +308,7 @@ pub fn render_display_picker_popover(
                 submenu_option_row(
                     "topbar-add-vd-4k",
                     theme,
-                    "切换至独占虚拟屏 · 4K @ 120Hz",
+                    "Switch to dedicated virtual display · 4K @ 120Hz",
                     has_virtual && view.resolution_preset == ResolutionPreset::P2160,
                     false,
                 )
@@ -323,7 +327,7 @@ pub fn render_display_picker_popover(
                 submenu_option_row(
                     "topbar-add-vd-physical",
                     theme,
-                    "仅使用物理显示器",
+                    "Use physical displays only",
                     !has_virtual,
                     false,
                 )
@@ -336,7 +340,7 @@ pub fn render_display_picker_popover(
     } else {
         let badge = vd_cap.badge_or_default();
         let r1 = vd_cap.disabled_reason.unwrap_or_else(|| {
-            "远端尚未安装虚拟屏驱动，请在被控端「设置 → 驱动」一键安装".to_owned()
+            "The remote has no virtual display driver installed. Install it with one click in “Settings → Drivers” on the host".to_owned()
         });
         let r2 = r1.clone();
         panel = panel
@@ -353,7 +357,7 @@ pub fn render_display_picker_popover(
             .child(submenu_option_row_disabled_with_badge(
                 "topbar-add-vd-4k",
                 theme,
-                "切换至独占虚拟屏 · 4K @ 120Hz",
+                "Switch to dedicated virtual display · 4K @ 120Hz",
                 badge,
                 r2.clone(),
                 cx.listener(move |view, _, _, cx| {
@@ -364,7 +368,7 @@ pub fn render_display_picker_popover(
                 submenu_option_row(
                     "topbar-add-vd-physical",
                     theme,
-                    "仅使用物理显示器",
+                    "Use physical displays only",
                     !has_virtual,
                     false,
                 )

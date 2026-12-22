@@ -1,4 +1,5 @@
-//! 光标最新状态邮箱的合并、确认游标、快照重置与异步唤醒回归测试。
+//! Regression tests for merging, the confirmation cursor, snapshot reset and async wakeup of the
+//! latest cursor state mailbox.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -10,7 +11,8 @@ use nndesk_domain::CursorCaptureMode;
 use nndesk_media::{CursorMailbox, cursor_observation_from_info};
 use nndesk_protocol::CursorShapeUpdate;
 
-/// 构造最小合法 RGBA 光标，像素内容同时用于区分不同形状身份。
+/// Builds a minimal legal RGBA cursor, whose pixel content also tells different shape identities
+/// apart.
 fn shape(shape_id: u64, visible: bool) -> CursorShapeUpdate {
     CursorShapeUpdate {
         shape_id,
@@ -23,7 +25,8 @@ fn shape(shape_id: u64, visible: bool) -> CursorShapeUpdate {
     }
 }
 
-/// 构造可显式控制形状身份的观察值；`shape_id = 0` 且无位图表示旧版纯位置更新。
+/// Builds an observation with an explicitly controlled shape identity; `shape_id = 0` with no
+/// bitmap means an old pure position update.
 fn observation(x_norm: u16, visible: bool, shape_id: u64, with_shape: bool) -> CursorObservation {
     CursorObservation {
         x_norm,

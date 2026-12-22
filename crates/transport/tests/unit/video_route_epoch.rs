@@ -1,4 +1,5 @@
-//! 路由代次切换回归：队列 epoch 隔离、旧 IDR 废弃、阻塞发送操作即时中断与单一 IDR 回调。@author kongweiguang
+//! Route generation switch regression: queue epoch isolation, old IDR discard, instant interruption
+//! of blocked send operations and a single IDR callback. @author kongweiguang
 
 use std::{
     future::Future,
@@ -39,7 +40,8 @@ use crate::{
     },
 };
 
-/// 建立一对仅绑定环回的真实 Iroh 连接并保留端点句柄直到测试结束。
+/// Sets up a pair of real loopback-only Iroh connections, keeping the endpoint handles until the
+/// test ends.
 async fn loopback_connections() -> (
     IrohTransportEndpoint,
     IrohTransportEndpoint,
@@ -68,7 +70,8 @@ async fn loopback_connections() -> (
     (host_ep, viewer_ep, client, server)
 }
 
-/// 建立仅允许一条活跃 Uni-Stream 的真实环回连接，用于确定性地让下一次 `open_uni` 返回 Pending。
+/// Sets up a real loopback connection allowing only one active Uni-Stream, to make the next
+/// `open_uni` deterministically return Pending.
 async fn loopback_connection_with_single_uni_stream() -> (
     Endpoint,
     Endpoint,
@@ -113,7 +116,7 @@ async fn loopback_connection_with_single_uni_stream() -> (
     (server_ep, client_ep, client, server)
 }
 
-/// 构造测试用视频帧。
+/// Builds a video frame for tests.
 fn make_sized_frame(seq: u64, keyframe: bool, payload_len: usize, at: Instant) -> QueuedVideoFrame {
     let flags = if keyframe {
         FrameFlags::empty()
@@ -138,15 +141,18 @@ fn make_sized_frame(seq: u64, keyframe: bool, payload_len: usize, at: Instant) -
     }
 }
 
-/// 构造默认 128 字节载荷的测试帧。
+/// Builds a test frame with the default 128-byte payload.
 fn make_frame(seq: u64, keyframe: bool, at: Instant) -> QueuedVideoFrame {
     make_sized_frame(seq, keyframe, 128, at)
 }
 
-/// 构造“修复 IDR 已出队、参考链与一次性恢复需求均已清零”的前置状态。
+/// Builds the precondition "repairing IDR dequeued, with the reference chain and one-shot recovery
+/// demand both cleared".
 ///
-/// 设计原因：先由 hub 完成暂停/恢复并真正出队修复 IDR，再断言两项状态清零，
-/// 避免后续 reset 断言把 hub 预置的断链误记到 `frame_is_keyframe` 分支上。
+/// Design: the hub first completes the pause/resume and really dequeues the repairing IDR, then the
+/// two states are asserted cleared,
+/// so later reset assertions do not misattribute a break preset by the hub to the
+/// `frame_is_keyframe` branch.
 fn dequeued_repair_idr_without_demand(
     generation: u64,
     seq: u64,
@@ -172,7 +178,8 @@ fn dequeued_repair_idr_without_demand(
     (backlog, frame, keepalive)
 }
 
-/// 构造可原子计数的 IDR 回调，供回归测试精确断言恢复请求次数。
+/// Builds an atomically counted IDR callback, so regression tests can assert the number of recovery
+/// requests precisely.
 fn counting_callback() -> (IdrNeededCallback, Arc<AtomicUsize>) {
     let count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&count);
@@ -182,19 +189,22 @@ fn counting_callback() -> (IdrNeededCallback, Arc<AtomicUsize>) {
     (callback, count)
 }
 
-/// 构造测试用预算暂停状态，显式指定代次以还原 watch 合并前的真实发布序列。
+/// Builds a budget pause state for tests with an explicit generation, reproducing the real publish
+/// sequence before watch coalescing.
 fn budget_pause_state(generation: u64, paused: bool) -> BudgetPauseState {
     BudgetPauseState { generation, paused }
 }
 
-/// 让已经就绪的后续循环迭代充分执行，替代实时 `sleep` 窗口，避免调度延迟波动影响去重断言。
+/// Lets already-ready later loop iterations run fully, replacing a real-time `sleep` window so
+/// scheduling latency jitter cannot affect the dedup assertions.
 async fn yield_until_quiescent() {
     for _ in 0..64 {
         tokio::task::yield_now().await;
     }
 }
 
-/// 在 Future 首次 poll 返回 Pending 后发出屏障通知，确保测试在切换 epoch 前必定已经进入阻塞路径。
+/// Sends a barrier notification after the future's first poll returns Pending, guaranteeing the
+/// test has entered the blocking path before switching epochs.
 async fn notify_when_pending<F: Future>(entered: Arc<Notify>, future: F) -> F::Output {
     let mut future = Box::pin(future);
     let mut notified = false;
@@ -209,7 +219,8 @@ async fn notify_when_pending<F: Future>(entered: Arc<Notify>, future: F) -> F::O
     .await
 }
 
-/// 路由代次切换必须清空旧 epoch 延迟关键帧、同步跳过标志，并在下一轮立即请求一次干净 IDR。
+/// A route generation switch must clear old epoch delayed keyframes, sync the skip flag, and
+/// request one clean IDR immediately in the next round.
 #[test]
 fn route_epoch_reset_clears_deferred_keyframe_and_requests_fresh_idr() {
     let backlog = Arc::new(StdMutex::new(VideoFrameBacklog::new(
@@ -224,7 +235,7 @@ fn route_epoch_reset_clears_deferred_keyframe_and_requests_fresh_idr() {
     let mut recovery = SenderRecoveryCoordinator::new();
     let t0 = Instant::now();
 
-    // 第一帧 IDR 写入后进入排空保护期。
+    // After the first IDR frame is written it enters drain protection.
     {
         let mut guard = backlog.lock().expect("backlog");
         assert!(guard.push(make_frame(1, true, t0), t0).is_empty());
@@ -250,7 +261,7 @@ fn route_epoch_reset_clears_deferred_keyframe_and_requests_fresh_idr() {
             .is_first_idr_stream_draining()
     );
 
-    // 排空保护期间第二个 IDR 被延迟到 deferred 槽。
+    // During drain protection a second IDR is delayed into the deferred slot.
     let deferred_at = t0 + Duration::from_millis(10);
     {
         let mut guard = backlog.lock().expect("backlog");
@@ -278,7 +289,8 @@ fn route_epoch_reset_clears_deferred_keyframe_and_requests_fresh_idr() {
     ));
     assert!(recovery.has_deferred_keyframe());
 
-    // 路由 epoch 切换：队列先做 epoch 隔离，再彻底重置恢复协调器。
+    // Route epoch switch: the queue does epoch isolation first, then the recovery coordinator is
+    // fully reset.
     let reset_at = t0 + Duration::from_millis(20);
     backlog.lock().expect("backlog").reset_for_route_epoch(1);
     recovery.on_route_epoch_reset(reset_at, &skip_flag);
@@ -292,14 +304,16 @@ fn route_epoch_reset_clears_deferred_keyframe_and_requests_fresh_idr() {
         SenderDeferredOutcome::Idle
     ));
 
-    // 下一轮立即触发一次新链路干净 IDR 请求，且不产生重复即时回调。
+    // The next round immediately fires one clean IDR request for the new link, without duplicate
+    // immediate callbacks.
     assert!(recovery.begin_cycle(&backlog, reset_at, &skip_flag, &on_idr_needed));
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
     assert!(!recovery.begin_cycle(&backlog, reset_at, &skip_flag, &on_idr_needed));
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 }
 
-/// 队列 epoch 隔离必须淘汰旧 epoch IDR、拒绝迟到旧帧，同时保留新 epoch 关键帧并维持严格修复序号。
+/// Queue epoch isolation must evict old epoch IDRs and refuse late old frames, while keeping new
+/// epoch keyframes and the strict repair sequence.
 #[test]
 fn route_epoch_reset_evicts_old_idr_and_preserves_only_repairing_new_epoch_keyframe() {
     let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
@@ -320,7 +334,8 @@ fn route_epoch_reset_evicts_old_idr_and_preserves_only_repairing_new_epoch_keyfr
     assert_eq!(backlog.broken_after_seq(), Some(2));
     assert!(backlog.take_drop_idr_demand());
 
-    // 单调保护：重复/倒退 reset 完全幂等；迟到旧 epoch 帧不得重新入队。
+    // Monotonic protection: repeated/backwards resets are fully idempotent; late old epoch frames
+    // must not be enqueued again.
     backlog.reset_for_route_epoch(1);
     backlog.reset_for_route_epoch(0);
     assert_eq!(
@@ -329,7 +344,8 @@ fn route_epoch_reset_evicts_old_idr_and_preserves_only_repairing_new_epoch_keyfr
     );
     assert!(backlog.is_empty());
 
-    // 新 epoch IDR-C 严格超过旧代次已见序号，必须能修复参考链。
+    // The new epoch IDR-C strictly exceeds the numbers seen in the old generation and must be able
+    // to repair the reference chain.
     let new_idr = make_frame(3, true, t0);
     assert!(
         backlog
@@ -346,7 +362,7 @@ fn route_epoch_reset_evicts_old_idr_and_preserves_only_repairing_new_epoch_keyfr
     assert!(!backlog.is_reference_chain_broken());
     assert_eq!(backlog.broken_after_seq(), None);
 
-    // 已经属于新 epoch 的 IDR 在 reset 时不得被误删。
+    // An IDR that already belongs to the new epoch must not be deleted by mistake on reset.
     let mut preserved = VideoFrameBacklog::new(VideoQueueConfig::default());
     preserved.update_link_state(Duration::ZERO, nndesk_domain::TransportPathKind::DirectLan);
     assert!(
@@ -366,7 +382,8 @@ fn route_epoch_reset_evicts_old_idr_and_preserves_only_repairing_new_epoch_keyfr
     assert_eq!(frame.header.frame_seq, 11);
 }
 
-/// 一次性断链通知被 `maintain_for_sender` 消费后，持续断链状态仍必须拒绝不够新的旧 IDR。
+/// After the one-shot break notification is consumed by `maintain_for_sender`, the continuing break
+/// state must still refuse old IDRs that are not new enough.
 #[test]
 fn persistent_break_rejects_old_idr_after_drop_notification_was_consumed() {
     let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
@@ -381,12 +398,14 @@ fn persistent_break_rejects_old_idr_after_drop_notification_was_consumed() {
     assert_eq!(backlog.broken_after_seq(), Some(15));
     assert!(backlog.has_pending_keyframe());
 
-    // 先消费一次性通知，模拟 maintain_for_sender 已经把 drop_broke_reference_chain 取走。
+    // First consume the one-shot notification, simulating maintain_for_sender having already taken
+    // drop_broke_reference_chain.
     let maintenance = backlog.maintain_for_sender(t0);
     assert!(maintenance.chain_broken);
     assert!(!backlog.take_drop_idr_demand());
 
-    // 再出队旧 IDR(seq=10)：本次 dequeue 不再携带 chain_broken，但持续断链仍然存在。
+    // Then dequeue the old IDR(seq=10): this dequeue no longer carries chain_broken, but the
+    // continuing break still exists.
     let outcome = backlog.dequeue_for_sender(t0);
     assert!(!outcome.chain_broken);
     assert!(!outcome.keyframe_repairs_chain);
@@ -427,7 +446,8 @@ fn persistent_break_rejects_old_idr_after_drop_notification_was_consumed() {
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 }
 
-/// deferred IDR 暂存期间发生新丢帧后，释放前必须识别为过期并丢弃，同时维持 IDR 请求。
+/// If a new frame is lost while a deferred IDR is staged, it must be recognized as stale and
+/// dropped before release, keeping the IDR request.
 #[test]
 fn deferred_idr_becomes_stale_when_new_loss_raises_break_threshold() {
     let backlog = Arc::new(StdMutex::new(VideoFrameBacklog::new(
@@ -442,7 +462,7 @@ fn deferred_idr_becomes_stale_when_new_loss_raises_break_threshold() {
     let (on_idr_needed, callback_count) = counting_callback();
     let mut recovery = SenderRecoveryCoordinator::new();
 
-    // 首帧 IDR(seq=1) 写入后进入排空保护。
+    // After the first IDR(seq=1) is written it enters drain protection.
     assert!(
         backlog
             .lock()
@@ -471,7 +491,7 @@ fn deferred_idr_becomes_stale_when_new_loss_raises_break_threshold() {
             .is_first_idr_stream_draining()
     );
 
-    // 排空保护期间 IDR(seq=10) 被放入 deferred 槽。
+    // During drain protection IDR(seq=10) is put into the deferred slot.
     assert!(
         backlog
             .lock()
@@ -494,7 +514,8 @@ fn deferred_idr_becomes_stale_when_new_loss_raises_break_threshold() {
     ));
     assert!(recovery.has_deferred_keyframe());
 
-    // 暂存期间 P 帧溢出，把修复阈值抬到 15；随后首帧排空结束。
+    // P-frames overflow while it is staged, raising the repair threshold to 15; then the first
+    // frame drain ends.
     {
         let mut guard = backlog.lock().expect("backlog");
         for seq in 11..=15 {
@@ -512,7 +533,8 @@ fn deferred_idr_becomes_stale_when_new_loss_raises_break_threshold() {
     );
     assert!(!recovery.has_deferred_keyframe());
 
-    // 模拟 video_sender 的 Stale 分支：只维持恢复请求，不进入发送路径。
+    // Simulates the Stale branch of video_sender: only the recovery request is kept, without
+    // entering the send path.
     recovery.maintain_idr_request_for_stale_keyframe(t0, &skip_flag, &on_idr_needed);
     assert!(skip_flag.load(Ordering::Acquire));
     assert!(recovery.idr_state().is_skipping_deltas());
@@ -525,7 +547,8 @@ fn deferred_idr_becomes_stale_when_new_loss_raises_break_threshold() {
     );
 }
 
-/// 70 kbps 单屏中继目标的大 IDR 预算必须按 64 kbps 编码器底线估算，显著高于 350 kbps 口径且仍受 8s 上限约束。
+/// The large IDR budget for a 70 kbps single-display relay target must be estimated at the 64 kbps
+/// encoder floor, clearly above the 350 kbps basis and still bound by the 8s cap.
 #[test]
 fn large_keyframe_budget_uses_encoder_min_bitrate_floor_and_stays_capped() {
     let t0 = Instant::now();
@@ -537,7 +560,8 @@ fn large_keyframe_budget_uses_encoder_min_bitrate_floor_and_stays_capped() {
             nndesk_domain::TransportPathKind::Relay,
         );
         backlog.update_target_bitrate(target_kbps);
-        // 标记首帧已交付，避免 6s 首帧慢链路地板掩盖 large_keyframe_size_budget 的差异。
+        // Marks the first frame delivered, so the 6s first frame slow link floor does not mask the
+        // difference in large_keyframe_size_budget.
         backlog.begin_first_idr_stream_drain();
         backlog.mark_first_idr_stream_drained();
         backlog.frame_budget(&large_idr)
@@ -564,14 +588,16 @@ fn large_keyframe_budget_uses_encoder_min_bitrate_floor_and_stays_capped() {
     );
 }
 
-/// 真实异步阻塞的打开流、发送预算等待与受守卫写入必须在路由 epoch 变化时立即被 watch 信号打断。
+/// A real async blocked stream open, send budget wait and guarded write must be interrupted
+/// immediately by the watch signal when the route epoch changes.
 #[tokio::test]
 async fn route_epoch_change_interrupts_blocked_open_budget_wait_and_guarded_write() {
     let (_host_ep, _viewer_ep, client, _server) = loopback_connections().await;
     let route = MediaRoute::new(client.clone());
     let base_epoch = route.snapshot().0;
 
-    // 独立验证 wait_epoch_change：首次 poll 注册监听后发布新代次应立即唤醒。
+    // Verifies wait_epoch_change separately: publishing a new generation after the first poll
+    // registers the listener should wake it immediately.
     let waiter_entered = Arc::new(Notify::new());
     let waiter = {
         let route = route.clone();
@@ -590,10 +616,11 @@ async fn route_epoch_change_interrupts_blocked_open_budget_wait_and_guarded_writ
         .expect("wait_epoch_change 应及时唤醒")
         .expect("等待任务未崩溃");
 
-    // 三个阻塞任务共同等待当前 epoch 再被同一次 publish 打断。
+    // Three blocked tasks wait on the current epoch together and are then interrupted by the same
+    // publish.
     let blocking_epoch = route.snapshot().0;
 
-    // 1) 模拟阻塞的 open_uni Future（永不完成）。
+    // 1) Simulates a blocked open_uni future (never completes).
     let open_entered = Arc::new(Notify::new());
     let open_task = {
         let route = route.clone();
@@ -610,7 +637,8 @@ async fn route_epoch_change_interrupts_blocked_open_budget_wait_and_guarded_writ
         })
     };
 
-    // 2) 模拟真实 wait_for_gop_send_budget 长期等待：速率极低且持续超额，只能靠 epoch 信号退出。
+    // 2) Simulates a real long wait_for_gop_send_budget: a very low rate and constant overrun, so
+    //    it can only exit on the epoch signal.
     let budget_entered = Arc::new(Notify::new());
     let budget_task = {
         let route = route.clone();
@@ -652,7 +680,8 @@ async fn route_epoch_change_interrupts_blocked_open_budget_wait_and_guarded_writ
         })
     };
 
-    // 3) 模拟真实 execute_guarded_video_write 阻塞写入（长预算 10s 且写 Future 永不完成）。
+    // 3) Simulates a real blocked execute_guarded_video_write (a long 10s budget and a write future
+    //    that never completes).
     let write_entered = Arc::new(Notify::new());
     let write_task = {
         let route = route.clone();
@@ -713,7 +742,8 @@ async fn route_epoch_change_interrupts_blocked_open_budget_wait_and_guarded_writ
     );
 }
 
-/// 联合回归：阻塞写入被 epoch 切换打断的同时，旧 epoch IDR-B 被队列隔离淘汰，新 epoch IDR-C 保留并可修复链。
+/// Combined regression: while a blocked write is interrupted by the epoch switch, the old epoch
+/// IDR-B is evicted by queue isolation, and the new epoch IDR-C is kept and can repair the chain.
 #[tokio::test]
 async fn pending_old_epoch_idr_evicted_while_blocked_write_interrupted_and_new_epoch_idr_preserved()
 {
@@ -755,7 +785,8 @@ async fn pending_old_epoch_idr_evicted_while_blocked_write_interrupted_and_new_e
         .await
         .expect("写入必须先进入阻塞屏障");
 
-    // 阻塞期间旧 epoch IDR-B 入队，随后 route 切换同时执行队列隔离。
+    // The old epoch IDR-B is enqueued during the block, then the route switch runs queue isolation
+    // at the same time.
     let t0 = Instant::now();
     assert!(
         backlog
@@ -780,7 +811,8 @@ async fn pending_old_epoch_idr_evicted_while_blocked_write_interrupted_and_new_e
         .expect("写入任务未崩溃");
     assert!(matches!(outcome, RouteEpochOutcome::RouteChanged));
 
-    // 新 epoch IDR-C 入队后必须保留，且严格超过旧代次修复阈值。
+    // The new epoch IDR-C must be kept after enqueueing, strictly exceeding the old generation
+    // repair threshold.
     let new_idr = make_frame(3, true, Instant::now());
     assert!(
         backlog
@@ -799,8 +831,9 @@ async fn pending_old_epoch_idr_evicted_while_blocked_write_interrupted_and_new_e
     assert_eq!(frame.header.frame_seq, 3);
 }
 
-/// 预算暂停必须完整打断阻塞写入并清理旧 GOP/deferred/IDR 状态；恢复后旧 P 帧仍被跳过，
-/// 只有新的干净 IDR 修复参考链后，后续增量才允许恢复发送。
+/// A budget pause must fully interrupt the blocked write and clean up old GOP/deferred/IDR state;
+/// after resuming old P-frames are still skipped,
+/// and only after a new clean IDR repairs the reference chain may later deltas resume sending.
 #[tokio::test]
 async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed_requires_idr() {
     let (_host_ep, _viewer_ep, client, server) = loopback_connections().await;
@@ -826,7 +859,8 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
     let (on_idr_needed, callback_count) = counting_callback();
     let mut recovery = SenderRecoveryCoordinator::new();
 
-    // 构造“首帧排空保护 + deferred IDR(seq=10) + 待发旧 P 帧(seq=11)”的暂停前状态。
+    // Builds the pre-pause state of "first frame drain protection + deferred IDR(seq=10) + pending
+    // old P-frame(seq=11)".
     backlog
         .lock()
         .expect("backlog")
@@ -860,7 +894,8 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
             .is_empty()
     );
 
-    // 用真实守卫写入 Future 模拟旧 GOP 阻塞写，并通过 notify_when_pending 确保已进入 Pending。
+    // Uses a real guarded write future to simulate the old GOP's blocked write, using
+    // notify_when_pending to make sure it has entered Pending.
     let (pause_tx, pause_rx) = tokio::sync::watch::channel(budget_pause_state(0, false));
     let mut operation_pause_rx = pause_rx.clone();
     let write_entered = Arc::new(Notify::new());
@@ -922,7 +957,8 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
     assert!(!skip_flag.load(Ordering::Acquire));
     assert_eq!(callback_count.load(Ordering::SeqCst), 0);
 
-    // 对端必须观察到旧流被 0x1002 reset，而不是继续等待半帧数据。
+    // The peer must observe the old stream reset with 0x1002, rather than keep waiting for half
+    // frame data.
     let mut byte = [0u8; 1];
     let read_result =
         tokio::time::timeout(Duration::from_secs(1), server_recv.read_exact(&mut byte))
@@ -938,12 +974,13 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
         "旧 GOP 必须以 Reset 结束: {read_result:?}"
     );
 
-    // 暂停期间即使误走一轮门控也不允许 IDR 回调。
+    // Even if the gate runs a round by mistake during the pause, no IDR callback is allowed.
     assert!(!recovery.begin_cycle(&backlog, Instant::now(), &skip_flag, &on_idr_needed,));
     yield_until_quiescent().await;
     assert_eq!(callback_count.load(Ordering::SeqCst), 0);
 
-    // 模拟编码端未同步暂停、恢复前迟到一帧旧 P；恢复时仍必须强制干净 IDR。
+    // Simulates the encoder not pausing in sync and one old P-frame arriving late before the
+    // resume; a clean IDR must still be forced on resume.
     let late_at = Instant::now();
     assert!(
         backlog
@@ -964,7 +1001,7 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
     assert!(recovery.begin_cycle(&backlog, Instant::now(), &skip_flag, &on_idr_needed,));
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 
-    // 恢复后的旧 P 帧必须被跳过，不能占用发送路径。
+    // Old P-frames after the resume must be skipped and cannot occupy the send path.
     let outcome = backlog
         .lock()
         .expect("backlog")
@@ -984,7 +1021,8 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
     ));
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 
-    // 新 IDR(seq=12) 严格超过修复阈值，出队后才允许解除跳过状态。
+    // The new IDR(seq=12) strictly exceeds the repair threshold, and only after dequeueing may the
+    // skip state be lifted.
     let repair_at = Instant::now();
     assert!(
         backlog
@@ -1016,7 +1054,7 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
     recovery.record_frame_write_success(&backlog, true, false, true, &skip_flag);
     assert!(!skip_flag.load(Ordering::Acquire));
 
-    // 参考链修复后，后续增量恢复正常发送选择。
+    // After the reference chain is repaired, later deltas return to normal send selection.
     let delta_at = Instant::now();
     assert!(
         backlog
@@ -1044,7 +1082,8 @@ async fn blocked_write_and_deferred_idr_interrupted_on_budget_pause_then_resumed
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 }
 
-/// 实际发送协程在暂停时必须清空积压并静默等待，恢复后只触发一次 IDR 请求，并在干净 IDR 写出后恢复增量。
+/// The real send task must clear its backlog and wait silently while paused, fire only one IDR
+/// request after resuming, and resume deltas once a clean IDR is written.
 #[tokio::test]
 async fn budget_pause_actual_sender_is_silent_then_resume_requests_clean_idr() {
     let (_host_ep, _viewer_ep, client, server) = loopback_connections().await;
@@ -1071,7 +1110,8 @@ async fn budget_pause_actual_sender_is_silent_then_resume_requests_clean_idr() {
         notify.notify_one();
     });
 
-    // 发送协程启动前就暂停，并预置旧积压；队列被清空即可确定性确认 pause 清理已经完成。
+    // Pause before the send task starts and preset an old backlog; once the queue is cleared, the
+    // pause cleanup is confirmed deterministically as complete.
     let t0 = Instant::now();
     assert!(
         backlog
@@ -1105,7 +1145,7 @@ async fn budget_pause_actual_sender_is_silent_then_resume_requests_clean_idr() {
     .await
     .expect("暂停清理必须清空旧积压");
 
-    // 暂停期间迟到的旧 P 帧不得被发送，也不得产生 IDR 回调。
+    // Old P-frames arriving late during the pause must not be sent, nor produce IDR callbacks.
     let late_at = Instant::now();
     assert!(
         backlog
@@ -1130,7 +1170,8 @@ async fn budget_pause_actual_sender_is_silent_then_resume_requests_clean_idr() {
         .expect("恢复后必须立即请求一次干净 IDR");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-    // 旧 P 帧被跳过且队列排空，但参考链仍保持断链等待修复。
+    // The old P-frames were skipped and the queue drained, but the reference chain still stays
+    // broken awaiting repair.
     tokio::time::timeout(Duration::from_secs(2), async {
         while !backlog.lock().expect("backlog").is_empty() {
             tokio::task::yield_now().await;
@@ -1140,7 +1181,8 @@ async fn budget_pause_actual_sender_is_silent_then_resume_requests_clean_idr() {
     .expect("恢复后的旧 P 帧必须被跳过");
     assert!(backlog.lock().expect("backlog").is_reference_chain_broken());
 
-    // 新 IDR 修复参考链并真正写出后，共享跳过标志解除，且没有额外 IDR 回调。
+    // After the new IDR repairs the reference chain and is really written, the shared skip flag is
+    // lifted with no extra IDR callback.
     let repair_at = Instant::now();
     assert!(
         backlog
@@ -1170,8 +1212,9 @@ async fn budget_pause_actual_sender_is_silent_then_resume_requests_clean_idr() {
         .expect("发送任务未崩溃");
 }
 
-/// 单元场景直接 `route.publish`（不经过 SidecarMux::switch）时，发送循环必须自行完成队列 epoch 隔离，
-/// 并且仍然只触发一次 IDR 回调。
+/// When a unit scenario calls `route.publish` directly (not through SidecarMux::switch), the send
+/// loop must do the queue epoch isolation itself,
+/// while still firing only one IDR callback.
 #[tokio::test]
 async fn direct_route_publish_without_switch_still_isolates_backlog_and_fires_once() {
     let (_host_ep, _viewer_ep, client, _server) = loopback_connections().await;
@@ -1188,7 +1231,8 @@ async fn direct_route_publish_without_switch_still_isolates_backlog_and_fires_on
             .is_empty()
     );
 
-    // 直接发布新代次，不调用 switch、不预清队列、不主动 wake。
+    // Publish the new generation directly, without calling switch, pre-clearing the queue or waking
+    // actively.
     let new_epoch = route.publish(QuicConn::Iroh(client));
     assert_eq!(new_epoch, 1);
 
@@ -1246,7 +1290,8 @@ async fn direct_route_publish_without_switch_still_isolates_backlog_and_fires_on
         .expect("发送任务未崩溃");
 }
 
-/// `SidecarMux::switch` 与发送循环 epoch reset 必须只产生一次 IDR 回调，绝不再双发。
+/// `SidecarMux::switch` and the send loop epoch reset must produce only one IDR callback, never
+/// firing twice.
 #[tokio::test]
 async fn sidecar_switch_and_sender_epoch_reset_fire_idr_exactly_once() {
     let host_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback())
@@ -1273,7 +1318,7 @@ async fn sidecar_switch_and_sender_epoch_reset_fire_idr_exactly_once() {
         callback_notify.notify_one();
     }));
 
-    // 创建一个活跃显示槽位；正常入队不应触发 IDR 回调。
+    // Creates an active display slot; normal enqueueing should not fire an IDR callback.
     let _ = host
         .video_hub
         .enqueue(make_frame(1, false, Instant::now()), false);
@@ -1289,7 +1334,8 @@ async fn sidecar_switch_and_sender_epoch_reset_fire_idr_exactly_once() {
         .expect("发送循环 epoch reset 必须触发一次 IDR 回调");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-    // 让已就绪的后续迭代执行后仍必须只有一次，证明 switch 不再与 sender 各自 fire。
+    // After letting ready later iterations run, there must still be only one, proving switch and
+    // sender no longer each fire.
     yield_until_quiescent().await;
     assert_eq!(
         requests.load(Ordering::SeqCst),
@@ -1304,15 +1350,18 @@ async fn sidecar_switch_and_sender_epoch_reset_fire_idr_exactly_once() {
     let _ = viewer_ep.shutdown(shutdown_at).await;
 }
 
-/// 构造指定显示器的测试帧，显式覆盖通用构造器的默认 display_id=0，避免高 ID 主屏场景误测 0 号屏。
+/// Builds a test frame for a given display, explicitly overriding the generic builder's default
+/// display_id=0, so high-ID primary display cases do not test display 0 by mistake.
 fn make_display_frame(display_id: u16, seq: u64, keyframe: bool, at: Instant) -> QueuedVideoFrame {
     let mut frame = make_frame(seq, keyframe, at);
     frame.header.display_id = display_id;
     frame
 }
 
-/// 权威拓扑必须覆盖副屏先到导致的旧主屏误判，并同时约束既有及新建发送槽位。
-/// 未登记屏幕必须保持暂停，直到后续权威快照显式接纳。
+/// The authoritative topology must override the old wrong primary choice caused by a secondary
+/// display arriving first, constraining both existing and new send slots.
+/// Unregistered displays must stay paused until a later authoritative snapshot admits them
+/// explicitly.
 #[tokio::test]
 async fn authoritative_display_budget_keeps_high_id_primary_active_even_if_secondary_arrived_first()
 {
@@ -1324,7 +1373,8 @@ async fn authoritative_display_budget_keeps_high_id_primary_active_even_if_secon
         IdrCallbackSlots::default(),
     );
 
-    // 副屏 0 先到会让旧兜底逻辑误选它为主屏；随后按 0、4、1、2、3 的非排序顺序到达。
+    // Secondary display 0 arriving first would make the old fallback logic wrongly choose it as
+    // primary; the rest then arrive in the unsorted order 0, 4, 1, 2, 3.
     for (index, display_id) in [0, 4, 1, 2, 3].into_iter().enumerate() {
         let seq = index as u64 + 1;
         let evicted = hub.enqueue(
@@ -1367,7 +1417,8 @@ async fn authoritative_display_budget_keeps_high_id_primary_active_even_if_secon
         "权威 paused_display_ids 中的显示器必须拒绝新帧"
     );
 
-    // 暂停名单中的显示器即使在快照下发后才重建槽位，也不得以默认 active 状态漏入首帧。
+    // A display in the pause list must not slip a first frame in with the default active state,
+    // even if its slot is rebuilt only after the snapshot is delivered.
     assert!(hub.release_display(3));
     let recreated_paused_seq = 31;
     let recreated_evicted = hub.enqueue(
@@ -1376,7 +1427,8 @@ async fn authoritative_display_budget_keeps_high_id_primary_active_even_if_secon
     );
     assert_eq!(recreated_evicted, vec![recreated_paused_seq]);
 
-    // 快照外未登记的新屏幕必须初始暂停，不能借“不在 paused 列表”绕过四屏预算上限。
+    // A new unregistered display outside the snapshot must start paused, and cannot bypass the
+    // four-display budget cap by "not being in the paused list".
     let arriving_seq = 50;
     let arriving_evicted = hub.enqueue(
         make_display_frame(5, arriving_seq, true, Instant::now()),
@@ -1384,7 +1436,8 @@ async fn authoritative_display_budget_keeps_high_id_primary_active_even_if_secon
     );
     assert_eq!(arriving_evicted, vec![arriving_seq]);
 
-    // 只有后续权威快照显式把 5 纳入 active_display_ids，才允许恢复入队。
+    // Only once a later authoritative snapshot explicitly puts 5 into active_display_ids may
+    // enqueueing resume.
     let admitted_assignment = DisplayBudgetAssignment {
         total_bitrate_kbps: 320,
         primary_display_id: 4,
@@ -1404,7 +1457,8 @@ async fn authoritative_display_budget_keeps_high_id_primary_active_even_if_secon
     hub.abort_all();
 }
 
-/// hub 恢复后、sender 尚未处理合并 generation 前到达的修复 IDR 必须保留，且水印不能被新帧抬高。
+/// A repairing IDR arriving after the hub resumes but before the sender handles the coalesced
+/// generation must be kept, and the watermark must not be raised by new frames.
 #[tokio::test(flavor = "current_thread")]
 async fn early_resume_idr_arriving_before_sender_wakes_is_accepted_not_dropped() {
     let (_host_ep, _viewer_ep, client, _server) = loopback_connections().await;
@@ -1424,7 +1478,8 @@ async fn early_resume_idr_arriving_before_sender_wakes_is_accepted_not_dropped()
     };
     hub.apply_display_budget(&initial);
 
-    // 当前单线程 runtime 在首次 await 前不会运行 sender，因此可确定性构造合并代次。
+    // The current single-threaded runtime does not run the sender before the first await, so the
+    // coalesced generation can be built deterministically.
     let at = Instant::now() + Duration::from_secs(30);
     assert!(
         hub.enqueue(make_display_frame(1, 100, true, at), false)
@@ -1439,7 +1494,8 @@ async fn early_resume_idr_arriving_before_sender_wakes_is_accepted_not_dropped()
         secondary_bitrate_kbps: 0,
     };
     hub.apply_display_budget(&paused);
-    // 让 sender 先完成第一代暂停清理并进入恢复等待，后续再制造第二代合并变化。
+    // Let the sender first finish the first generation's pause cleanup and enter the resume wait,
+    // then create the second coalesced change.
     yield_until_quiescent().await;
     let resumed = DisplayBudgetAssignment {
         total_bitrate_kbps: 128,
@@ -1450,11 +1506,13 @@ async fn early_resume_idr_arriving_before_sender_wakes_is_accepted_not_dropped()
         secondary_bitrate_kbps: 64,
     };
     hub.apply_display_budget(&resumed);
-    // 等待期间再完成一轮暂停/恢复；最终 watch 值是 false、generation=2，早期帧必须仍受保护。
+    // Complete another pause/resume round during the wait; the final watch value is false with
+    // generation=2, and early frames must still be protected.
     hub.apply_display_budget(&paused);
     hub.apply_display_budget(&resumed);
 
-    // hub 已把修复阈值固定在 100；101 与 102 必须在 sender 处理最新 generation 前进入队列。
+    // The hub has pinned the repair threshold at 100; 101 and 102 must enter the queue before the
+    // sender handles the latest generation.
     assert!(
         hub.enqueue(make_display_frame(1, 101, true, at), false)
             .is_empty()
@@ -1485,7 +1543,8 @@ async fn early_resume_idr_arriving_before_sender_wakes_is_accepted_not_dropped()
     hub.abort_all();
 }
 
-/// watch 合并后的 `暂停 → 恢复` 仍必须立即 reset 半帧旧流，并清理旧 deferred/pending。
+/// `pause -> resume` coalesced by watch must still reset the half-frame old stream immediately and
+/// clean up old deferred/pending items.
 #[tokio::test(flavor = "current_thread")]
 async fn fast_pause_then_resume_generation_still_resets_half_written_gop_and_deferred() {
     let (_host_ep, _viewer_ep, client, server) = loopback_connections().await;
@@ -1580,7 +1639,8 @@ async fn fast_pause_then_resume_generation_still_resets_half_written_gop_and_def
         .await
         .expect("阻塞写入必须先进入 Pending 屏障");
 
-    // 同一任务内连续发布且不 await，接收方只可能观察到最终 false，但 generation 已前进到 1。
+    // Publishing consecutively in the same task without awaiting, the receiver can only observe the
+    // final false, but the generation has already advanced to 1.
     pause_tx
         .send(budget_pause_state(1, true))
         .expect("发布预算暂停");
@@ -1636,13 +1696,14 @@ async fn fast_pause_then_resume_generation_still_resets_half_written_gop_and_def
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 }
 
-/// 旧代次不得出队新恢复 IDR；open_uni 尚未建流时中断关键帧也必须保留恢复需求。
+/// An old generation must not dequeue the new recovery IDR; a keyframe interrupted before open_uni
+/// sets up the stream must also keep its recovery demand.
 #[test]
 fn stale_generation_loop_cannot_dequeue_new_generation_resume_idr_nor_lose_recovery_on_open_uni_abort()
  {
     let now = Instant::now();
 
-    // 场景 A：generation=0 的旧循环在 hub 已发布 generation=1 后尝试出队。
+    // Case A: the old generation=0 loop tries to dequeue after the hub has published generation=1.
     let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
     assert!(backlog.push(make_frame(100, true, now), now).is_empty());
     backlog.on_hub_budget_pause(1);
@@ -1663,7 +1724,8 @@ fn stale_generation_loop_cannot_dequeue_new_generation_resume_idr_nor_lose_recov
     let (frame, _) = outcome.frame.expect("新代次 IDR 必须保留");
     assert_eq!(frame.header.frame_seq, 101);
 
-    // 场景 B：修复 IDR 已出队且参考链/需求均清零，open_uni 尚未创建 active_gop。
+    // Case B: the repairing IDR is dequeued with the reference chain/demand both cleared, and
+    // open_uni has not created active_gop yet.
     let (backlog, frame, keepalive) = dequeued_repair_idr_without_demand(1, 100, now);
     let mut recovery = SenderRecoveryCoordinator::new();
     let skip_flag = AtomicBool::new(false);
@@ -1684,7 +1746,8 @@ fn stale_generation_loop_cannot_dequeue_new_generation_resume_idr_nor_lose_recov
 
     let mut active_gop = None;
     let reset_code = VarInt::from_u32(VIDEO_RESET_ERROR_CODE);
-    // 精确模拟 open_uni 前的 BudgetPaused：没有活跃流，但当前帧是关键帧。
+    // Simulates BudgetPaused precisely before open_uni: there is no active stream, but the current
+    // frame is a keyframe.
     reset_active_gop_for_budget_pause(&mut active_gop, &backlog, reset_code, true);
     assert!(active_gop.is_none());
     {
@@ -1693,7 +1756,8 @@ fn stale_generation_loop_cannot_dequeue_new_generation_resume_idr_nor_lose_recov
             guard.take_drop_idr_demand(),
             "仅 frame_is_keyframe 分支就必须重新建立恢复需求"
         );
-        // take 断言会消费一次性标志；恢复现场后继续走真实 cleanup/prepare，验证参考链与回调。
+        // The take assertion consumes the one-shot flag; after restoring the state it continues
+        // through the real cleanup/prepare, verifying the reference chain and callback.
         guard.mark_budget_pause_reset();
     }
 
@@ -1739,7 +1803,8 @@ fn stale_generation_loop_cannot_dequeue_new_generation_resume_idr_nor_lose_recov
     ));
 }
 
-/// 真实 `Poll::Pending` 的 `open_uni` 被预算暂停打断后，未写出关键帧必须重新触发 IDR 回调。
+/// After a real `Poll::Pending` `open_uni` is interrupted by a budget pause, an unwritten keyframe
+/// must fire the IDR callback again.
 #[tokio::test(flavor = "current_thread")]
 async fn pending_open_uni_budget_pause_restores_unwritten_idr_demand() {
     let (_server_ep, _client_ep, client, server) =
@@ -1821,7 +1886,8 @@ async fn pending_open_uni_budget_pause_restores_unwritten_idr_demand() {
         .send(budget_pause_state(2, false))
         .expect("发布新代次恢复");
 
-    // 不经过会独立造水印的完整清理，直接验证 reset 需求驱动真实 prepare 与回调。
+    // Without going through the full cleanup that creates its own watermark, verifies directly that
+    // the reset demand drives the real prepare and callback.
     prepare_budget_resume(&backlog, &mut recovery, &skip_flag, now);
     assert!(backlog.lock().expect("backlog").is_reference_chain_broken());
     assert!(
@@ -1831,30 +1897,32 @@ async fn pending_open_uni_budget_pause_restores_unwritten_idr_demand() {
     assert_eq!(callback_count.load(Ordering::SeqCst), 1);
 }
 
-/// stale gen1 清理不得消费 gen2 的恢复标记，也不得清空 gen2 的 IDR/P 帧。
+/// A stale gen1 cleanup must not consume gen2's recovery marker, nor clear gen2's IDR/P-frames.
 #[test]
 fn stale_gen1_cleanup_cannot_consume_gen2_resume_marker_or_wipe_gen2_frames() {
     let now = Instant::now();
     let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
     assert!(backlog.push(make_frame(100, true, now), now).is_empty());
 
-    // 1) sender 读到 gen1 暂停；2) hub 完成 gen1 恢复。
+    // 1) The sender reads the gen1 pause; 2) the hub completes the gen1 resume.
     backlog.on_hub_budget_pause(1);
     backlog.on_hub_budget_resume(1);
-    // 3) hub 进入 gen2 暂停；4) hub 完成 gen2 恢复并接纳 IDR(201)/P(202)。
+    // 3) The hub enters the gen2 pause; 4) the hub completes the gen2 resume and admits
+    //    IDR(201)/P(202).
     backlog.on_hub_budget_pause(2);
     backlog.on_hub_budget_resume(2);
     assert!(backlog.push(make_frame(201, true, now), now).is_empty());
     assert!(backlog.push(make_frame(202, false, now), now).is_empty());
     assert_eq!(backlog.len(), 2);
 
-    // 5) stale gen1 清理必须完全无副作用。
+    // 5) The stale gen1 cleanup must have no side effects at all.
     backlog.cleanup_budget_pause_for_generation(1);
     assert_eq!(backlog.len(), 2, "stale gen1 不得删除 gen2 帧");
     assert!(backlog.is_reference_chain_broken());
     assert_eq!(backlog.broken_after_seq(), Some(100));
 
-    // 6) gen2 清理才能消费自己的标记；若 gen1 已误消费，这里会退化成全清并暴露问题。
+    // 6) Only the gen2 cleanup can consume its own marker; if gen1 consumed it by mistake, this
+    //    degrades into a full clear and exposes the problem.
     backlog.cleanup_budget_pause_for_generation(2);
     assert_eq!(backlog.len(), 2, "gen2 清理必须保留恢复期 IDR/P");
     assert!(backlog.is_reference_chain_broken());

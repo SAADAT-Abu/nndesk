@@ -1,6 +1,9 @@
-//! NNDesk 基础设施适配 crate：SQLite 设备簿、乐观并发 TOML 设置、加密 Vault 与节点身份、
-//! 跨平台双向防回环剪贴板（含 >4MiB 大图压缩/分块与文件列表）、Wake-on-LAN 魔术包、
-//! IddCx 多槽位虚拟显示器、分辨率/DPI 记忆联动、防窥保护幕、虚拟麦克风崩溃安全路由与持久化 PTY 池。
+//! NNDesk infrastructure adapter crate: SQLite device book, optimistic concurrency TOML settings,
+//! encrypted Vault and node identity,
+//! cross-platform bidirectional anti-loopback clipboard (including >4MiB large image
+//! compression/chunking and file lists), Wake-on-LAN magic packets,
+//! IddCx multi-slot virtual displays, resolution/DPI memory linkage, the privacy curtain,
+//! crash-safe virtual microphone routing and a persistent PTY pool.
 //!
 //! @author kongweiguang
 
@@ -51,7 +54,8 @@ pub use storage::{
 #[cfg(feature = "desktop")]
 pub use updater::take_last_update_failure_notice;
 
-/// 返回默认应用设置模板，供基础设施层存储首次初始化使用。
+/// Returns the default app settings template, for first-time initialization of infrastructure layer
+/// storage.
 pub fn default_app_settings() -> AppSettings {
     AppSettings::default()
 }

@@ -176,7 +176,7 @@ pub(super) fn subscribe() -> Result<Box<dyn WindowLifecycleSubscription>, Error>
             if matches!(error, mpsc::RecvTimeoutError::Disconnected) {
                 worker
                     .join()
-                    .map_err(|_| platform_error("窗口钩子启动异常"))??;
+                    .map_err(|_| platform_error("The window hook failed to start"))??;
             }
             return Err(platform_error(error));
         }
@@ -224,13 +224,15 @@ impl WindowLifecycleSubscription for Subscription {
             tracing::debug!(%error, "等待窗口钩子检查停止位");
         }
         if let Err(mpsc::RecvTimeoutError::Timeout) = self.done.recv_timeout(STOP_LIMIT) {
-            return Err(platform_error("等待窗口钩子退出超时"));
+            return Err(platform_error(
+                "Timed out waiting for the window hook to exit",
+            ));
         }
         self.thread
             .take()
             .ok_or(Error::InvalidTarget)?
             .join()
-            .map_err(|_| platform_error("窗口事件线程异常"))?
+            .map_err(|_| platform_error("The window event thread failed"))?
     }
 }
 

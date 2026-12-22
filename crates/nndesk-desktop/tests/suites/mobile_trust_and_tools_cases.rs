@@ -300,7 +300,7 @@ async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
     let mut policy = AccessPolicy::default();
     policy.upsert_trust(nndesk_domain::TrustRecord {
         peer_endpoint: mobile_ep.local_endpoint_id(),
-        display_name: "同账号信任移动设备".to_owned(),
+        display_name: "Same-account trusted mobile device".to_owned(),
         granted_mode: AccessMode::FullControl,
         trusted_at: Utc::now(),
         expires_at: None,

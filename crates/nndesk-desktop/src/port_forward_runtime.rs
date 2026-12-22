@@ -116,7 +116,8 @@ impl PortForwardRuntime {
         rule.validate()?;
         if rule.protocol != PortProtocol::Tcp {
             return Err(AppError::InvalidState(
-                "当前端口映射运行时仅支持 TCP 双向隧道".to_owned(),
+                "The port forwarding runtime currently only supports two-way TCP tunnels"
+                    .to_owned(),
             ));
         }
         if let Some(dev_id) = owner.device_id {
@@ -152,21 +153,24 @@ impl PortForwardRuntime {
         let bind_target = format!("{}:{}", rule.bind_host, rule.bind_port);
         let std_listener = std::net::TcpListener::bind(&bind_target).map_err(|err| {
             AppError::Transport(format!(
-                "本地端口 {} 已被占用或无法绑定（{bind_target}）：{err}",
+                "Local port {} is in use or cannot be bound ({bind_target}): {err}",
                 rule.bind_port
             ))
         })?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|err| AppError::Transport(format!("配置本地监听非阻塞模式失败：{err}")))?;
-        let local_addr = std_listener
-            .local_addr()
-            .map_err(|err| AppError::Transport(format!("读取本地监听地址失败：{err}")))?;
+        std_listener.set_nonblocking(true).map_err(|err| {
+            AppError::Transport(format!(
+                "Failed to set the local listener to non-blocking mode: {err}"
+            ))
+        })?;
+        let local_addr = std_listener.local_addr().map_err(|err| {
+            AppError::Transport(format!("Failed to read the local listening address: {err}"))
+        })?;
 
         let listener = {
             let _guard = runtime_handle.enter();
-            TcpListener::from_std(std_listener)
-                .map_err(|err| AppError::Transport(format!("注册异步 TCP 监听器失败：{err}")))?
+            TcpListener::from_std(std_listener).map_err(|err| {
+                AppError::Transport(format!("Failed to register the async TCP listener: {err}"))
+            })?
         };
 
         let transport_slot = Arc::new(RwLock::new(transport));
@@ -185,7 +189,7 @@ impl PortForwardRuntime {
                 %local_addr,
                 %remote_host,
                 remote_port,
-                "Plane 3 本地 TCP 端口映射监听已启动"
+                "Plane 3 local TCP port forwarding listener started"
             );
             loop {
                 let (tcp_stream, peer_addr) = tokio::select! {
@@ -193,7 +197,7 @@ impl PortForwardRuntime {
                     accepted = listener.accept() => match accepted {
                         Ok(pair) => pair,
                         Err(err) => {
-                            warn!(%rule_id, "本地 TCP 端口映射 accept 失败：{err}");
+                            warn!(%rule_id, "Local TCP port forwarding accept failed: {err}");
                             tokio::select! {
                                 _ = cancel_loop.cancelled() => break,
                                 _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
@@ -213,7 +217,7 @@ impl PortForwardRuntime {
                 };
                 tokio::spawn(async move {
                     if let Err(err) = run_viewer_tcp_tunnel(tcp_stream, spec).await {
-                        debug!(%peer_addr, stream_id, "TCP 端口映射子隧道结束：{err}");
+                        debug!(%peer_addr, stream_id, "TCP port forwarding sub-tunnel ended: {err}");
                     }
                 });
             }

@@ -40,34 +40,35 @@ pub const WAITING_FIRST_FRAME_DELAYED_AFTER: Duration = Duration::from_secs(8);
 pub const WAITING_REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// 等待首帧卡片的极简主标题。
-pub const WAITING_FIRST_FRAME_CALM_COPY: &str = "正在等待远端画面…";
+pub const WAITING_FIRST_FRAME_CALM_COPY: &str = "Waiting for the remote video…";
 
 /// 延迟等待态的 2 条可扫读排障指引；与 `WAITING_FIRST_FRAME_COPY` 共用同一语义真值。
 pub const WAITING_FIRST_FRAME_GUIDANCE: [&str; 2] = [
-    "远端锁屏、息屏或处于安全桌面时，解锁后会自动出画",
-    "Windows 锁屏直控需在被控端「设置 → 常规」启用「后台系统服务」",
+    "When the remote is locked, screen-off or on the secure desktop, video appears automatically after unlocking",
+    "Windows lock screen control requires enabling the “Background system service” in “Settings → General” on the host",
 ];
 
 /// 延迟等待态的完整排障引导文案（保留供文案契约与测试引用）。
-pub const WAITING_FIRST_FRAME_COPY: &str = "远端锁屏、息屏或处于安全桌面时，解锁后会自动出画；Windows 锁屏直控需在被控端「设置 → 常规」启用「后台系统服务」。";
+pub const WAITING_FIRST_FRAME_COPY: &str = "When the remote is locked, screen-off or on the secure desktop, video appears automatically after unlocking; Windows lock screen control requires enabling the “Background system service” in “Settings → General” on the host.";
 
 /// 延迟等待态主操作按钮文案：原地补发 IDR，不中断当前加密连接。
-pub const WAITING_REQUEST_FRAME_LABEL: &str = "重新请求画面";
+pub const WAITING_REQUEST_FRAME_LABEL: &str = "Request video again";
 
 /// 延迟等待态主操作按钮在途加载文案。
-pub const WAITING_REQUEST_FRAME_PENDING_LABEL: &str = "正在请求画面…";
+pub const WAITING_REQUEST_FRAME_PENDING_LABEL: &str = "Requesting video…";
 
 /// 延迟等待态次操作按钮文案：干净重连当前会话。
-pub const WAITING_RECONNECT_LABEL: &str = "重新连接";
+pub const WAITING_RECONNECT_LABEL: &str = "Reconnect";
 
 /// 延迟等待态次操作按钮在途加载文案。
-pub const WAITING_RECONNECT_PENDING_LABEL: &str = "正在重新连接…";
+pub const WAITING_RECONNECT_PENDING_LABEL: &str = "Reconnecting…";
 
 /// 高权限请求在途时按钮保留占位并展示的加载文案（与 UAC 提示条统一）。
-pub const WAITING_REQUEST_ELEVATION_PENDING_LABEL: &str = "正在请求…";
+pub const WAITING_REQUEST_ELEVATION_PENDING_LABEL: &str = "Requesting…";
 
 /// 用户在等待首帧期间主动断开的统一原因文本。
-pub const WAITING_FIRST_FRAME_DISCONNECT_REASON: &str = "用户在等待首帧期间主动断开";
+pub const WAITING_FIRST_FRAME_DISCONNECT_REASON: &str =
+    "User disconnected while waiting for the first frame";
 
 /// 判定刷新冷却回调是否应清除在途标记：代次过期或已提前清除时不得影响新会话状态。
 pub const fn should_reset_waiting_refresh_cooldown(
@@ -386,7 +387,7 @@ pub(super) fn render_waiting_first_frame_card(
                             .text_size(theme.text_xs)
                             .text_color(theme.muted)
                             .truncate()
-                            .child(format!("目标主机：{}", view.device_name)),
+                            .child(format!("Target host: {}", view.device_name)),
                     ),
             ),
     );
@@ -499,7 +500,7 @@ pub(super) fn render_waiting_first_frame_card(
                     Button::new("session-waiting-disconnect")
                         .small()
                         .ghost()
-                        .label("断开连接")
+                        .label("Disconnect")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.disconnect_session(WAITING_FIRST_FRAME_DISCONNECT_REASON, cx);
                         })),

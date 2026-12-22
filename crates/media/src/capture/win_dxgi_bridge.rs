@@ -1,12 +1,22 @@
-//! Windows DXGI 跨 GPU LUID 纹理桥接、`IDXGIOutput5::DuplicateOutput1` 优先握手
-//! 与首帧 `WAIT_TIMEOUT` GDI 桌面初始快照合成辅助模块。
+//! Windows helper module for DXGI cross-GPU LUID texture bridging, the preferred
+//! `IDXGIOutput5::DuplicateOutput1` handshake
+//! and synthesizing an initial GDI desktop snapshot when the first frame hits `WAIT_TIMEOUT`.
 //!
-//! 设计原因与物理定律约束：
-//! 1. 严格遵守 D3D11 物理适配器定律：当采集适配器（如落于核显或 IddCx 间接显示驱动的虚拟屏）与硬件编码器适配器（如独显 NVENC）
-//!    `AdapterLuid` 不同时，严禁将采集侧裸 `ID3D11Texture2D` 直接喂给编码器 `ID3D11Device`（否则必触发 `E_INVALIDARG` 崩溃或全黑屏）；
-//!    本模块通过采集侧持久化 Staging Texture `Map` 直传编码侧 `UpdateSubresource` 一步上云至编码 GPU 显存，零额外堆拷贝；
-//! 2. 启动、切屏或 `AccessLost` 重建瞬间若首帧即遇 `DXGI_ERROR_WAIT_TIMEOUT`，通过 GDI 桌面快照（安全桌面下回退中性深灰底帧）
-//!    立即初始化 `still_cache`，确保任意静止时刻收到 `RequestIdr` 均能 `0ms` 产出带内联参数集的 IDR 关键帧。
+//! Design and physical constraints:
+//! 1. strictly obeys the D3D11 physical adapter rule: when the capture adapter (such as a virtual
+//!    display on the iGPU or an IddCx indirect display driver) and the hardware encoder adapter
+//!    (such as dGPU NVENC)
+//!    have different `AdapterLuid`s, feeding a raw capture-side `ID3D11Texture2D` straight into the
+//!    encoder `ID3D11Device` is strictly forbidden (it would inevitably crash with `E_INVALIDARG`
+//!    or go fully black);
+//!    this module maps a persistent capture-side staging texture and passes it directly to the
+//!    encode side's `UpdateSubresource`, uploading to the encode GPU's VRAM in one step with zero
+//!    extra heap copies;
+//! 2. if the first frame hits `DXGI_ERROR_WAIT_TIMEOUT` at the moment of startup, a display switch
+//!    or an `AccessLost` rebuild, `still_cache` is initialized immediately from a GDI desktop
+//!    snapshot (falling back to a neutral dark grey frame on the secure desktop),
+//!    so a `RequestIdr` received at any still moment can produce an IDR keyframe with inline
+//!    parameter sets in `0ms`.
 //!
 //! @author kongweiguang
 
@@ -46,25 +56,33 @@ use crate::{
     frame_pool::FrameBufferPool,
 };
 
-/// 具备 `IDXGIOutput6`（Win10 1703+）且 HDR 着色器可用时优先请求的格式列表（与微软官方示例及 RustDesk #16033 严格一致）：
-/// 仅传入扫描输出合法格式 `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM]`，避免 `_SRGB` 触发部分驱动 `E_INVALIDARG` 回退；
-/// HDR / WCG 桌面将返回线性 scRGB `R16G16B16A16_FLOAT` 供 GPU 归一化，普通 SDR 桌面仍直接返回 BGRA8 零额外开销。
+/// Format list requested first when `IDXGIOutput6` (Win10 1703+) is available and the HDR shader is
+/// usable (exactly matching Microsoft's official sample and RustDesk #16033):
+/// only the valid scanout formats `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM]` are passed, avoiding
+/// `_SRGB` triggering `E_INVALIDARG` fallbacks on some drivers;
+/// HDR / WCG desktops return linear scRGB `R16G16B16A16_FLOAT` for GPU normalization, while
+/// ordinary SDR desktops still return BGRA8 directly with zero extra overhead.
 const PREFERRED_HDR_DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
     [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
 
-/// 纯 BGRA8 桌面复制回退格式列表（用于 HDR 归一化不可用或失败降级场景）。
+/// Plain BGRA8 desktop duplication fallback format list (for when HDR normalization is unavailable
+/// or degraded after a failure).
 const PREFERRED_BGRA_DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
     [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB];
 
-/// 桌面复制握手失败详情：保留底层 `HRESULT` 以便上层区分瞬态息屏/桌面切换与不可恢复错误。
+/// Desktop duplication handshake failure details: keeps the underlying `HRESULT` so the upper layer
+/// can tell transient dark screens/desktop switches from unrecoverable errors.
 pub(crate) struct DxgiDuplicateFailure {
     pub(crate) error: AppError,
     pub(crate) hresult: Option<i32>,
 }
 
-/// 优先通过 `IDXGIOutput5::DuplicateOutput1` 请求 `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM]`
-/// （仅在系统支持 `IDXGIOutput6` 且进程级 HDR 归一化可用时启用 FP16，以便后续精确区分 HDR 与 WCG）；
-/// 失败或不支持时平滑回退至纯 BGRA8 `DuplicateOutput1` 及标准 `IDXGIOutput1::DuplicateOutput`。
+/// Prefers requesting `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM]` through
+/// `IDXGIOutput5::DuplicateOutput1`
+/// (FP16 is enabled only when the system supports `IDXGIOutput6` and process-wide HDR normalization
+/// is available, so HDR can later be told precisely from WCG);
+/// on failure or no support it falls back smoothly to plain BGRA8 `DuplicateOutput1` and the
+/// standard `IDXGIOutput1::DuplicateOutput`.
 pub(crate) unsafe fn duplicate_output_prefer_v5(
     output: &IDXGIOutput,
     device: &ID3D11Device,
@@ -73,7 +91,8 @@ pub(crate) unsafe fn duplicate_output_prefer_v5(
         && output.cast::<IDXGIOutput6>().is_ok()
         && let Ok(output5) = output.cast::<IDXGIOutput5>()
     {
-        // SAFETY: `device` 有效，传入含 FP16 与 BGRA8 的格式切片；SDR 桌面自动协商为 BGRA8，HDR/WCG 返回 FP16。
+        // SAFETY: `device` is valid, and the format slice passed contains FP16 and BGRA8; SDR
+        // desktops negotiate BGRA8 automatically, while HDR/WCG return FP16.
         match unsafe { output5.DuplicateOutput1(device, 0, &PREFERRED_HDR_DUPLICATION_FORMATS) } {
             Ok(dup) => {
                 info!("已通过 IDXGIOutput5::DuplicateOutput1(FP16/BGRA8) 建立桌面复制会话");
@@ -87,18 +106,19 @@ pub(crate) unsafe fn duplicate_output_prefer_v5(
             }
         }
     }
-    // SAFETY: 遵循与调用方相同的 `output` / `device` 有效性前提。
+    // SAFETY: follows the same `output` / `device` validity preconditions as the caller.
     unsafe { duplicate_output_bgra_only(output, device) }
 }
 
-/// 仅请求 BGRA8 格式建立桌面复制会话（优先 `DuplicateOutput1`，不支持时回退 `IDXGIOutput1::DuplicateOutput`），
-/// 供 HDR 归一化不可用或运行期降级时复用。
+/// Sets up a desktop duplication session requesting only the BGRA8 format (preferring
+/// `DuplicateOutput1`, falling back to `IDXGIOutput1::DuplicateOutput` when unsupported),
+/// reused when HDR normalization is unavailable or degraded at runtime.
 pub(crate) unsafe fn duplicate_output_bgra_only(
     output: &IDXGIOutput,
     device: &ID3D11Device,
 ) -> Result<IDXGIOutputDuplication, DxgiDuplicateFailure> {
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-        // SAFETY: `device` 有效，仅请求 BGRA8 格式与旧版行为一致。
+        // SAFETY: `device` is valid, and requesting only BGRA8 matches the legacy behaviour.
         if let Ok(dup) =
             unsafe { output5.DuplicateOutput1(device, 0, &PREFERRED_BGRA_DUPLICATION_FORMATS) }
         {
@@ -108,21 +128,22 @@ pub(crate) unsafe fn duplicate_output_bgra_only(
     }
     let output1: IDXGIOutput1 = output.cast().map_err(|err| DxgiDuplicateFailure {
         hresult: Some(err.code().0),
-        error: AppError::Media(format!("查询 IDXGIOutput1 失败：{err}")),
+        error: AppError::Media(format!("Querying IDXGIOutput1 failed: {err}")),
     })?;
-    // SAFETY: 回退标准 DXGI 1.2 `DuplicateOutput`。
+    // SAFETY: falls back to the standard DXGI 1.2 `DuplicateOutput`.
     unsafe {
         output1
             .DuplicateOutput(device)
             .map_err(|err| DxgiDuplicateFailure {
                 hresult: Some(err.code().0),
-                error: AppError::Media(format!("DuplicateOutput 失败：{err}")),
+                error: AppError::Media(format!("DuplicateOutput failed: {err}")),
             })
     }
 }
 
-/// 跨物理 GPU 适配器（不同 `AdapterLuid`）显存上传桥接缓存：
-/// 维护编码侧 `ID3D11Device` 专属的持久化 `D3D11_USAGE_DEFAULT` 纹理，杜绝跨设备裸传纹理导致黑屏或崩溃。
+/// VRAM upload bridge cache across physical GPU adapters (different `AdapterLuid`s):
+/// maintains a persistent `D3D11_USAGE_DEFAULT` texture dedicated to the encode-side
+/// `ID3D11Device`, preventing black screens or crashes from passing raw textures across devices.
 pub(crate) struct CrossAdapterTextureBridge {
     textures: super::win_dxgi_gpu::GpuCopyTextureCache,
 }
@@ -132,20 +153,23 @@ pub(crate) struct CrossAdapterTextureBridge {
 mod bridge_tests;
 
 impl CrossAdapterTextureBridge {
-    /// 与同卡路径共用四槽缓存，避免覆盖异步编码和静帧缓存仍在引用的上一帧。
+    /// Shares the four-slot cache with the same-card path, so the previous frame still referenced
+    /// by async encoding and the still frame cache is not overwritten.
     pub(crate) fn new() -> Self {
         Self {
             textures: super::win_dxgi_gpu::GpuCopyTextureCache::new(),
         }
     }
 
-    /// 设备解绑时同步清空所有槽位及游标。
+    /// When the device is unbound every slot and the cursor are cleared together.
     pub(crate) fn reset(&mut self) {
         self.textures.reset();
     }
 
-    /// 将采集侧 GPU 的 `desktop_tex` 经采集侧持久化 `staging_tex` CPU 只读映射后，
-    /// 直接通过 `UpdateSubresource` DMA 上传至 `encoder_device` 所属的 GPU 默认纹理并返回。
+    /// Maps the capture-side GPU `desktop_tex` read-only to the CPU through the persistent
+    /// capture-side `staging_tex`,
+    /// then DMA-uploads it directly with `UpdateSubresource` into a GPU default texture owned by
+    /// `encoder_device` and returns it.
     pub(crate) fn transfer_via_staging(
         &mut self,
         capture_ctx: &ID3D11DeviceContext,
@@ -158,18 +182,27 @@ impl CrossAdapterTextureBridge {
         let min_row_bytes = (src_desc.Width as usize) * 4;
 
         // SAFETY:
-        // 1. `desktop_tex` 与 `staging_tex` 同属采集器 `ID3D11Device`，执行设备内 `CopyResource` + `Map`；
-        // 2. `enc_tex` 属于 `encoder_device`，通过 `encoder_device` 的 ImmediateContext 调用 `UpdateSubresource`
-        //    从已锁定的系统内存指针跨适配器安全上传，完成后立即 `Unmap` 采集侧 staging 纹理。
+        // 1. `desktop_tex` and `staging_tex` both belong to the capturer's `ID3D11Device`, so an
+        //    in-device `CopyResource` + `Map` runs;
+        // 2. `enc_tex` belongs to `encoder_device`, and `UpdateSubresource` is called through
+        //    `encoder_device`'s ImmediateContext
+        //    to upload safely across adapters from the locked system memory pointer, unmapping the
+        //    capture-side staging texture immediately afterwards.
         unsafe {
             let staging_res: ID3D11Resource = staging_tex.cast().map_err(|err| {
-                AppError::Media(format!("staging 转换 ID3D11Resource 失败：{err}"))
+                AppError::Media(format!(
+                    "Converting staging to ID3D11Resource failed: {err}"
+                ))
             })?;
             let desktop_res: ID3D11Resource = desktop_tex.cast().map_err(|err| {
-                AppError::Media(format!("desktop_tex 转换 ID3D11Resource 失败：{err}"))
+                AppError::Media(format!(
+                    "Converting desktop_tex to ID3D11Resource failed: {err}"
+                ))
             })?;
             let enc_dst_res: ID3D11Resource = enc_tex.cast().map_err(|err| {
-                AppError::Media(format!("跨适配器目标纹理转换 ID3D11Resource 失败：{err}"))
+                AppError::Media(format!(
+                    "Converting the cross-adapter target texture to ID3D11Resource failed: {err}"
+                ))
             })?;
 
             capture_ctx.CopyResource(&staging_res, &desktop_res);
@@ -177,13 +210,15 @@ impl CrossAdapterTextureBridge {
             capture_ctx
                 .Map(&staging_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|err| {
-                    AppError::Media(format!("跨适配器映射采集 staging 纹理失败：{err}"))
+                    AppError::Media(format!(
+                        "Mapping the cross-adapter capture staging texture failed: {err}"
+                    ))
                 })?;
 
             if mapped.pData.is_null() || (mapped.RowPitch as usize) < min_row_bytes {
                 capture_ctx.Unmap(&staging_res, 0);
                 return Err(AppError::Media(format!(
-                    "跨适配器 staging 映射步长异常：null={}, pitch={}, min={min_row_bytes}",
+                    "Abnormal cross-adapter staging mapping stride: null={}, pitch={}, min={min_row_bytes}",
                     mapped.pData.is_null(),
                     mapped.RowPitch
                 )));
@@ -194,7 +229,7 @@ impl CrossAdapterTextureBridge {
                 Err(err) => {
                     capture_ctx.Unmap(&staging_res, 0);
                     return Err(AppError::Media(format!(
-                        "获取编码设备 ImmediateContext 失败：{err}"
+                        "Failed to get the encoding device ImmediateContext: {err}"
                     )));
                 }
             };
@@ -205,7 +240,8 @@ impl CrossAdapterTextureBridge {
         Ok(enc_tex)
     }
 
-    /// 将已经旋转的 CPU BGRA 字节直接上传至编码侧四槽环，避免落回单张共享纹理或二次读回。
+    /// Uploads already rotated CPU BGRA bytes directly to the encode-side four-slot ring, avoiding
+    /// falling back to a single shared texture or a second readback.
     pub(crate) fn upload_rotated_bgra(
         &mut self,
         encoder_device: &ID3D11Device,
@@ -213,14 +249,19 @@ impl CrossAdapterTextureBridge {
         data: &[u8],
         src_stride: u32,
     ) -> Result<ID3D11Texture2D, AppError> {
-        // SAFETY: 编码设备由调用方保证有效，立即上下文仅用于本次同步上传。
-        let encoder_context = unsafe { encoder_device.GetImmediateContext() }
-            .map_err(|err| AppError::Media(format!("获取编码设备 CPU 上传上下文失败：{err}")))?;
+        // SAFETY: the caller guarantees the encode device is valid, and the immediate context is
+        // used only for this synchronous upload.
+        let encoder_context = unsafe { encoder_device.GetImmediateContext() }.map_err(|err| {
+            AppError::Media(format!(
+                "Failed to get the encoding device CPU upload context: {err}"
+            ))
+        })?;
         self.textures
             .upload_bgra(encoder_device, &encoder_context, desc, data, src_stride)
     }
 
-    /// 编码侧只接收单层纹理，不继承采集设备的共享标志；设备或格式变化由环池统一失效。
+    /// The encode side only receives single-layer textures, without inheriting the capture device's
+    /// shared flags; device or format changes are invalidated uniformly by the ring pool.
     fn ensure_encoder_texture(
         &mut self,
         encoder_device: &ID3D11Device,
@@ -245,8 +286,11 @@ impl CrossAdapterTextureBridge {
     }
 }
 
-/// 抓取目标显示器当前桌面的初始 BGRA8 快照（供首帧遇 `DXGI_ERROR_WAIT_TIMEOUT` 时立即写入静帧缓存）：
-/// 优先通过 GDI `BitBlt` 读取真实静止桌面图像；若处于安全桌面等无法访问 GDI 的上下文，则生成同分辨率深灰兜底帧。
+/// Grabs an initial BGRA8 snapshot of the target display's current desktop (to write into the still
+/// frame cache immediately when the first frame hits `DXGI_ERROR_WAIT_TIMEOUT`):
+/// prefers reading the real still desktop image through GDI `BitBlt`; in contexts where GDI cannot
+/// be accessed, such as the secure desktop, a same-resolution dark grey fallback frame is
+/// generated.
 pub(crate) fn capture_gdi_desktop_snapshot_bgra(
     info: &DisplayInfo,
     pool: &FrameBufferPool,
@@ -278,7 +322,8 @@ pub(crate) fn capture_gdi_desktop_snapshot_bgra(
     }
 }
 
-/// 将内存中的 BGRA8 `CapturedFrame` 一次性上传为目标 `ID3D11Device` 上的默认显存纹理。
+/// Uploads an in-memory BGRA8 `CapturedFrame` in one go as a default VRAM texture on the target
+/// `ID3D11Device`.
 pub(crate) fn upload_bgra_frame_to_d3d11_texture(
     device: &ID3D11Device,
     frame: &CapturedFrame,
@@ -286,7 +331,7 @@ pub(crate) fn upload_bgra_frame_to_d3d11_texture(
     let min_bytes = (frame.stride as usize).saturating_mul(frame.height as usize);
     if frame.width == 0 || frame.height == 0 || frame.data.len() < min_bytes {
         return Err(AppError::Media(
-            "初始桌面快照帧尺寸或字节长度不足".to_owned(),
+            "The initial desktop snapshot frame size or byte length is insufficient".to_owned(),
         ));
     }
     let desc = D3D11_TEXTURE2D_DESC {
@@ -310,16 +355,23 @@ pub(crate) fn upload_bgra_frame_to_d3d11_texture(
         SysMemSlicePitch: 0,
     };
     let mut created = None;
-    // SAFETY: `frame.data` 在 `CreateTexture2D` 调用期间存活且字节数 `>= stride * height`。
+    // SAFETY: `frame.data` lives for the duration of the `CreateTexture2D` call and has
+    // `>= stride * height` bytes.
     unsafe {
         device
             .CreateTexture2D(&desc, Some(&init), Some(&mut created))
-            .map_err(|err| AppError::Media(format!("上传初始桌面快照至 D3D11 纹理失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Uploading the initial desktop snapshot to a D3D11 texture failed: {err}"
+                ))
+            })?;
     }
-    created.ok_or_else(|| AppError::Media("CreateTexture2D 返回空快照纹理".to_owned()))
+    created.ok_or_else(|| {
+        AppError::Media("CreateTexture2D returned a null snapshot texture".to_owned())
+    })
 }
 
-/// 采集侧 CPU 可读 `D3D11_USAGE_STAGING` 持久化纹理缓存。
+/// Persistent CPU-readable `D3D11_USAGE_STAGING` texture cache on the capture side.
 pub(crate) struct StagingTextureCache {
     texture: Option<ID3D11Texture2D>,
     width: u32,
@@ -364,14 +416,17 @@ impl StagingTextureCache {
         sdesc.MipLevels = 1;
         sdesc.ArraySize = 1;
         let mut texture = None;
-        // SAFETY: `device` 有效，`sdesc` 字段合法。
+        // SAFETY: `device` is valid and the `sdesc` fields are legal.
         unsafe {
             device
                 .CreateTexture2D(&sdesc, None, Some(&mut texture))
-                .map_err(|err| AppError::Media(format!("创建 DXGI staging 纹理失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!("Failed to create the DXGI staging texture: {err}"))
+                })?;
         }
-        let tex = texture
-            .ok_or_else(|| AppError::Media("CreateTexture2D 返回空 staging 纹理".to_owned()))?;
+        let tex = texture.ok_or_else(|| {
+            AppError::Media("CreateTexture2D returned a null staging texture".to_owned())
+        })?;
         self.texture = Some(tex.clone());
         self.width = desc.Width;
         self.height = desc.Height;
@@ -380,7 +435,8 @@ impl StagingTextureCache {
     }
 }
 
-/// 将采集设备侧的 `desktop_tex` 经 `staging` 拷贝映射读回至 `FrameBufferPool` 池化缓冲，返回 `(stride, bgra_vec)`。
+/// Reads the capture-device-side `desktop_tex` back through a `staging` copy and map into a
+/// `FrameBufferPool` pooled buffer, returning `(stride, bgra_vec)`.
 pub(crate) unsafe fn readback_desktop_via_staging(
     context: &ID3D11DeviceContext,
     desktop_tex: &ID3D11Texture2D,
@@ -388,20 +444,24 @@ pub(crate) unsafe fn readback_desktop_via_staging(
     desc: &D3D11_TEXTURE2D_DESC,
     pool: &FrameBufferPool,
 ) -> Result<(u32, Vec<u8>), AppError> {
-    // SAFETY: 同设备 GPU -> staging 拷贝并在逐行读取后立即 Unmap。
+    // SAFETY: a same-device GPU -> staging copy, unmapped immediately after reading row by row.
     unsafe {
-        let dst_res: ID3D11Resource = staging
-            .cast()
-            .map_err(|err| AppError::Media(format!("staging 转换 ID3D11Resource 失败：{err}")))?;
+        let dst_res: ID3D11Resource = staging.cast().map_err(|err| {
+            AppError::Media(format!(
+                "Converting staging to ID3D11Resource failed: {err}"
+            ))
+        })?;
         let src_res: ID3D11Resource = desktop_tex.cast().map_err(|err| {
-            AppError::Media(format!("desktop_tex 转换 ID3D11Resource 失败：{err}"))
+            AppError::Media(format!(
+                "Converting desktop_tex to ID3D11Resource failed: {err}"
+            ))
         })?;
         context.CopyResource(&dst_res, &src_res);
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
             .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|err| AppError::Media(format!("映射 staging 纹理失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("Failed to map the staging texture: {err}")))?;
 
         let row_bytes = (desc.Width as usize) * 4;
         let total_bytes = row_bytes * (desc.Height as usize);
@@ -410,7 +470,7 @@ pub(crate) unsafe fn readback_desktop_via_staging(
         if src_base.is_null() || src_pitch < row_bytes {
             context.Unmap(&dst_res, 0);
             return Err(AppError::Media(format!(
-                "DXGI staging 纹理映射无效：null={}, row_pitch={src_pitch}, min={row_bytes}",
+                "Invalid DXGI staging texture mapping: null={}, row_pitch={src_pitch}, min={row_bytes}",
                 src_base.is_null()
             )));
         }
@@ -432,7 +492,8 @@ pub(crate) unsafe fn readback_desktop_via_staging(
     }
 }
 
-/// 使用 Win32 GDI 从虚拟桌面 `(src_x, src_y)` 拷贝 `width × height` 的 32bpp 顶向下 BGRA 像素。
+/// Copies `width x height` 32bpp top-down BGRA pixels from the virtual desktop at `(src_x, src_y)`
+/// using Win32 GDI.
 fn try_bitblt_desktop_rect(
     src_x: i32,
     src_y: i32,
@@ -447,7 +508,8 @@ fn try_bitblt_desktop_rect(
         return false;
     }
 
-    // SAFETY: 标准 GDI 屏幕 DC -> 内存兼容 DC -> 顶向下 32 位 DIBSection 拷贝，所有 GDI 句柄成对释放。
+    // SAFETY: a standard GDI screen DC -> compatible memory DC -> top-down 32-bit DIBSection copy,
+    // with every GDI handle released in pairs.
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {

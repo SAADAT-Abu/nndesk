@@ -1,9 +1,10 @@
-//! 升级许可代次与撤销竞争回归。@author kongweiguang
+//! Regression of upgrade permit generations and revocation races. @author kongweiguang
 
 use super::*;
 use nndesk_protocol::FEAT_OOB_P2P_UPGRADE;
 
-/// 排队中的切换许可在强制中继或能力撤销后立即失效，即使随后恢复也不能放行旧轮次。
+/// A queued switch permit becomes invalid immediately after a forced relay or capability
+/// revocation, and even if things recover afterwards the old round cannot be let through.
 #[test]
 fn cutover_permit_rejects_revoked_or_restored_generation() {
     let (policy, receiver) = tokio::sync::watch::channel(UpgradePolicy {
@@ -26,7 +27,8 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
         .unwrap();
     assert_eq!(permit.if_current(|| 42), None);
 
-    // 取消后又恢复资格：代次继续前进，旧许可保持失效。
+    // Eligibility restored after cancellation: the generation keeps advancing and the old permit
+    // stays invalid.
     policy
         .send(UpgradePolicy {
             local_force_relay: false,
@@ -55,8 +57,9 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
     assert_eq!(permit.if_current(|| ()), None);
 }
 
-/// 原生直连接管必须提升撤销代次：已排队的 `WriteOp::Cutover` 拿到旧代次许可后不得再安装直连写端
-/// （pre-release 审计 P1-09）。
+/// A native direct takeover must raise the revocation generation: a queued `WriteOp::Cutover`
+/// holding an old generation permit must not install the direct writer any more
+/// (pre-release audit P1-09).
 #[test]
 fn native_takeover_revocation_invalidates_queued_cutover_permit() {
     let (policy, receiver) = tokio::sync::watch::channel(UpgradePolicy {
@@ -70,7 +73,7 @@ fn native_takeover_revocation_invalidates_queued_cutover_permit() {
     };
     assert_eq!(queued.if_current(|| ()), Some(()), "排队瞬间许可仍然有效");
 
-    // 模拟 actor 在原生直连接管分支里执行撤销。
+    // Simulates the actor performing the revocation in the native direct takeover branch.
     revoke_pending_cutover(&policy);
 
     let current = *policy.borrow();
@@ -86,8 +89,10 @@ fn native_takeover_revocation_invalidates_queued_cutover_permit() {
     );
 }
 
-/// 未选中任何路径时，即使连接上已出现直连候选，也必须归约为 `Connecting`，
-/// 避免 P2P 升级状态机提前把候选路径当成原生直连而取消/接管轮次。
+/// When no path is selected, even if direct candidates already appear on the connection, it must
+/// reduce to `Connecting`,
+/// so the P2P upgrade state machine does not take a candidate path for native direct early and
+/// cancel/take over the round.
 #[test]
 fn unselected_candidate_path_is_treated_as_connecting() {
     use crate::stats::active_path_kind_for_selection;
@@ -106,14 +111,16 @@ fn unselected_candidate_path_is_treated_as_connecting() {
     }
 }
 
-/// 原生直连接管属于成功收敛：必须清零连续失败预算且不发送 `Abort`，
-/// 这样后续回退到 Relay 再探测失败时仍从第一级快速退避重试。
+/// A native direct takeover is a successful convergence: it must clear the consecutive failure
+/// budget and send no `Abort`,
+/// so that after a later fallback to Relay and a failed probe, retries still start from the first
+/// fast backoff level.
 #[test]
 fn native_direct_takeover_resets_failure_budget_without_abort() {
     let mut failures = 3usize;
     let settled = settle_round_result(Ok(RoundCompletion::NativeDirect), &mut failures, true);
     assert_eq!(failures, 0, "原生直连接管必须清零失败预算");
-    assert_eq!(settled.reason, "原生直连接管");
+    assert_eq!(settled.reason, "Native direct took over");
     assert!(settled.started_direct);
     assert!(!settled.send_abort, "成功收敛不得发送 Abort");
     assert!(settled.reset_trigger, "下一次维护轮次应重置为自动首试");
@@ -124,13 +131,14 @@ fn native_direct_takeover_resets_failure_budget_without_abort() {
         true,
     );
     assert_eq!(failures, 1, "回退后首次失败只累计一级预算");
-    assert_eq!(next.reason, "传输验证失败");
+    assert_eq!(next.reason, "Transport verification failed");
     assert!(!next.started_direct);
     assert!(next.send_abort);
     assert!(!next.reset_trigger);
 }
 
-/// 区分已选中直连、已选中中继与 `Connecting`：未选路阶段绝不能被当成原生直连接管成功。
+/// Distinguishes selected direct, selected relay and `Connecting`: the unselected stage must never
+/// be counted as a successful native direct takeover.
 #[test]
 fn connecting_path_is_never_classified_as_native_direct() {
     use nndesk_domain::TransportPathKind;
@@ -166,7 +174,8 @@ fn connecting_path_is_never_classified_as_native_direct() {
         Ok(Some(RoundCompletion::NativeDirect))
     ));
 
-    // Connecting 取消属于失败路径：累加失败预算并发送 Abort，绝不能借 NativeDirect 清零。
+    // A Connecting cancellation is a failure path: it adds to the failure budget and sends Abort,
+    // never using NativeDirect to clear it.
     let mut failures = 4usize;
     let connecting_result = match evaluate_activation_checkpoint(ActivePathClass::Connecting) {
         Ok(completion) => panic!("Connecting 不得产出成功收敛: {completion:?}"),
@@ -179,8 +188,10 @@ fn connecting_path_is_never_classified_as_native_direct() {
     assert!(!settled.started_direct);
 }
 
-/// `activate()` 两处切换栅栏检查点发现已选直连时都必须走同一成功收敛结算：
-/// 清零非零失败预算、不发送 Abort、重置自动首试触发标记。
+/// When either of the two switch barrier checkpoints in `activate()` finds direct already selected,
+/// both must go through the same successful convergence settlement:
+/// clearing a non-zero failure budget, sending no Abort, and resetting the automatic first-try
+/// trigger flag.
 #[test]
 fn native_direct_takeover_at_both_activation_checkpoints_resets_failure_budget() {
     for checkpoint in ["切换栅栏写入前", "切换代次核验后"] {
@@ -190,31 +201,33 @@ fn native_direct_takeover_at_both_activation_checkpoints_resets_failure_budget()
             .unwrap_or_else(|| panic!("{checkpoint} 应判定为原生直连接管"));
         let settled = settle_round_result(Ok(outcome), &mut failures, true);
         assert_eq!(failures, 0, "{checkpoint} 接管后必须清零失败预算");
-        assert_eq!(settled.reason, "原生直连接管");
+        assert_eq!(settled.reason, "Native direct took over");
         assert!(settled.started_direct);
         assert!(!settled.send_abort);
         assert!(settled.reset_trigger);
     }
 }
 
-/// 策略撤销导致的轮次取消不增加失败预算，但仍须向对端发送中止信令，
-/// 保留 `force_relay` 与能力撤销的即时阻断语义。
+/// A round cancelled by policy revocation does not add to the failure budget, but must still send
+/// the abort signal to the peer,
+/// keeping the immediate blocking semantics of `force_relay` and capability revocation.
 #[test]
 fn revoked_failure_preserves_budget_and_sends_abort() {
     let mut failures = 2usize;
     let settled = settle_round_result(
-        Err(AppError::Cancelled("升级许可已撤销".into())),
+        Err(AppError::Cancelled("The upgrade permit was revoked".into())),
         &mut failures,
         false,
     );
     assert_eq!(failures, 2, "策略撤销不得累加失败预算");
-    assert_eq!(settled.reason, "策略撤销");
+    assert_eq!(settled.reason, "Policy revoked");
     assert!(!settled.started_direct);
     assert!(settled.send_abort);
     assert!(!settled.reset_trigger);
 }
 
-/// 网络变化必须有最小冷却，且等效重复通知不得重置维护节拍（审计 P1-08）。
+/// Network changes must have a minimum cooldown, and equivalent repeated notifications must not
+/// reset the maintenance beat (audit P1-08).
 #[test]
 fn network_change_notifications_are_coalesced_by_cooldown() {
     let now = Instant::now();
@@ -229,8 +242,10 @@ fn network_change_notifications_are_coalesced_by_cooldown() {
     );
 }
 
-/// Idle / Cooldown 等待期原生直连接管必须统一清零失败计数与退避节拍，
-/// 未来回退 Relay 后重新从自动首试开始；Relay / Connecting 不得误清预算，Active round 不消费等待期证据。
+/// A native direct takeover during the Idle / Cooldown wait must uniformly clear the failure count
+/// and backoff beat,
+/// so a future fallback to Relay starts again from the automatic first try; Relay / Connecting must
+/// not clear the budget wrongly, and an Active round does not consume wait-period evidence.
 #[test]
 fn native_direct_during_idle_or_cooldown_resets_failure_budget_and_backoff() {
     let now = Instant::now();
@@ -238,7 +253,7 @@ fn native_direct_during_idle_or_cooldown_resets_failure_budget_and_backoff() {
     for stage in [Stage::Idle, Stage::Cooldown] {
         let mut tracker = WaitingPathTracker::default();
         let mut failures = 4usize;
-        let mut trigger: &'static str = "维护重试";
+        let mut trigger: &'static str = "Maintenance retry";
         let mut next = now + Duration::from_secs(90);
 
         assert_eq!(
@@ -272,9 +287,12 @@ fn native_direct_during_idle_or_cooldown_resets_failure_budget_and_backoff() {
             initial_delay,
         );
         assert_eq!(outcome, WaitingPathOutcome::NativeDirect);
-        assert_eq!(outcome.diagnostic(), Some("原生直连接管；等待回退自动维护"));
+        assert_eq!(
+            outcome.diagnostic(),
+            Some("Native direct took over; waiting for the fallback automatic maintenance")
+        );
         assert_eq!(failures, 0, "原生直连接管必须清零历史失败计数");
-        assert_eq!(trigger, "自动首试");
+        assert_eq!(trigger, "Automatic first try");
         assert_eq!(
             next,
             now + initial_delay,
@@ -284,7 +302,7 @@ fn native_direct_during_idle_or_cooldown_resets_failure_budget_and_backoff() {
 
     let mut tracker = WaitingPathTracker::default();
     let mut failures = 3usize;
-    let mut trigger: &'static str = "维护重试";
+    let mut trigger: &'static str = "Maintenance retry";
     let mut next = now + Duration::from_secs(90);
     assert_eq!(
         reconcile_waiting_path(
@@ -308,7 +326,8 @@ fn native_direct_during_idle_or_cooldown_resets_failure_budget_and_backoff() {
     assert_eq!(next, now + Duration::from_secs(90));
 }
 
-/// Direct 快速回落到 Relay 也必须触发收敛：等待期路径证据不能因 Connecting 瞬态或单次快照丢失。
+/// A quick Direct fallback to Relay must also trigger convergence: wait-period path evidence must
+/// not be lost to a transient Connecting or a single snapshot.
 #[test]
 fn direct_fallback_to_relay_during_wait_converges_retry_budget() {
     let now = Instant::now();
@@ -320,7 +339,7 @@ fn direct_fallback_to_relay_during_wait_converges_retry_budget() {
     );
 
     let mut failures = 5usize;
-    let mut trigger: &'static str = "维护重试";
+    let mut trigger: &'static str = "Maintenance retry";
     let mut next = now + Duration::from_secs(90);
     assert_eq!(
         reconcile_waiting_path(
@@ -354,16 +373,16 @@ fn direct_fallback_to_relay_during_wait_converges_retry_budget() {
     assert_eq!(outcome, WaitingPathOutcome::ReturnedToRelay);
     assert_eq!(
         outcome.diagnostic(),
-        Some("直连已回退中继；等待自动维护"),
+        Some("Direct fell back to relay; waiting for automatic maintenance"),
         "回落中继必须使用准确文案，绝不能误报原生直连接管"
     );
     assert_eq!(failures, 0, "Direct 回落到 Relay 必须清零历史退避预算");
-    assert_eq!(trigger, "自动首试");
+    assert_eq!(trigger, "Automatic first try");
     assert_eq!(next, now + initial_delay);
 
-    // 已经收敛到 Relay 后，持续 Relay 不得反复重置节拍。
+    // Once converged to Relay, staying on Relay must not reset the beat repeatedly.
     let mut steady_failures = 2usize;
-    let mut steady_trigger: &'static str = "维护重试";
+    let mut steady_trigger: &'static str = "Maintenance retry";
     let mut steady_next = now + Duration::from_secs(30);
     assert_eq!(
         reconcile_waiting_path(
@@ -384,12 +403,15 @@ fn direct_fallback_to_relay_during_wait_converges_retry_budget() {
     assert_eq!(steady_next, now + Duration::from_secs(30));
 }
 
-/// 每次轮询都立即 Ready 的通知分支不得饿死到期的巡检 interval：
-/// 等待期 select 必须使用 tokio 默认公平调度，不能恢复 `biased;`。
+/// A notification branch that is Ready immediately on every poll must not starve the due inspection
+/// interval:
+/// the wait-period select must use tokio's default fair scheduling and must not go back to
+/// `biased;`.
 #[tokio::test]
 async fn ready_notification_branch_does_not_starve_reconcile_interval() {
     let mut tick = waiting_path_reconcile_interval();
-    // 消耗 interval 的首次立即 tick，之后只统计真正到期的周期 tick。
+    // Consumes the interval's first immediate tick, then counts only periodic ticks that are really
+    // due.
     tick.tick().await;
 
     let mut ticks = 0usize;
@@ -407,7 +429,8 @@ async fn ready_notification_branch_does_not_starve_reconcile_interval() {
                     }
                 }
             }
-            // 让运行时推进时间并调度 timer；若 select 被改回 biased，永远 Ready 的分支会饿死 tick，此处超时失败。
+            // Lets the runtime advance time and schedule the timer; if select is changed back to
+            // biased, the always-Ready branch starves the tick and this times out and fails.
             tokio::task::yield_now().await;
         }
     })
@@ -418,7 +441,8 @@ async fn ready_notification_branch_does_not_starve_reconcile_interval() {
     assert_eq!(ticks, 2, "巡检 interval 必须公平获得两次到期调度");
 }
 
-/// 地址集合签名只对真实差异敏感：顺序变化或完全重复的通知不算网络变化。
+/// The address set signature is sensitive only to real differences: order changes or exactly
+/// repeated notifications do not count as network changes.
 #[test]
 fn address_signature_only_changes_with_effective_address_sets() {
     let id = iroh::SecretKey::generate().public();

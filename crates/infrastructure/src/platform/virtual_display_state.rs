@@ -166,7 +166,7 @@ impl VirtualDisplayRuntimeState {
         (0..MAX_EXTENDED_VIRTUAL_DISPLAYS as u8)
             .find(|&slot| !self.is_slot_occupied(slot))
             .ok_or_else(|| InfraError::Conflict {
-                reason: "虚拟显示器槽位已满，请先关闭一块不再使用的虚拟屏后重试".to_owned(),
+                reason: "The virtual display slots are full. Close a virtual display you no longer use and try again".to_owned(),
             })
     }
 
@@ -314,7 +314,10 @@ pub(super) fn recovery_error(
 ) -> AppError {
     match relight_from_live_takeover(port, live) {
         Ok(()) => error,
-        Err(restore) => state_err(format!("{error}，物理屏恢复失败，{restore}")).into(),
+        Err(restore) => state_err(format!(
+            "{error}, restoring the physical display failed, {restore}"
+        ))
+        .into(),
     }
 }
 
@@ -329,7 +332,7 @@ pub(super) fn recovered_index_unconfirmed(record: &PluggedIddSlot) -> bool {
 /// 恢复索引无法确认时统一提示显式全量还原，避免用户反复点单个关闭或防窥退出。
 pub(super) fn unconfirmed_recovered_index_error(device: &str) -> AppError {
     AppError::InvalidState(format!(
-        "虚拟屏 {device} 来自上次会话的恢复记录，无法确认驱动索引归属；请先执行“恢复物理显示器”（全量还原）清理旧会话虚拟屏后重试"
+        "Virtual display {device} comes from a previous session's restore record and its driver index ownership cannot be confirmed. Run “Restore physical displays” (full restore) to clean up the old session's virtual displays first, then retry"
     ))
 }
 
@@ -378,7 +381,7 @@ fn verify_idd_recovery_impl(
         .map_err(|error| fail(error.into(), Some(&live)))?
     {
         let error = AppError::Conflict(
-            "无法确认全部虚拟屏的归属，已保留现有屏幕并暂停操作，请核对显示器列表后重试".to_owned(),
+            "Cannot confirm the ownership of all virtual displays; the existing displays were kept and the operation paused. Check the display list and try again".to_owned(),
         );
         return Err(fail(error, Some(&live)));
     }
@@ -396,7 +399,7 @@ pub(crate) fn drain_all_virtual_displays_on_port(
     };
     if !has_live && port.backend().mtt_reclamation_busy()? {
         return Err(AppError::from(state_err(
-            "MttVDD 正被其它进程占用，已保留现有显示与恢复记录",
+            "MttVDD is in use by another process; the existing displays and restore records were kept",
         )));
     }
     port.merge_persisted()
@@ -414,7 +417,7 @@ pub(crate) fn drain_all_virtual_displays_on_port(
     };
     if let Some(slot) = conflict {
         let error = AppError::InvalidState(format!(
-            "虚拟屏槽位 {slot} 的设备记录冲突，已停止清理并保留恢复记录"
+            "The device record of virtual display slot {slot} conflicts; cleanup was stopped and the restore record kept"
         ));
         return Err(recovery_error(port, error, None));
     }
@@ -481,8 +484,8 @@ pub(crate) fn drain_all_virtual_displays_on_port(
     }
     failures.is_empty().then_some(()).ok_or_else(|| {
         AppError::from(state_err(format!(
-            "部分虚拟显示器未完全还原：{}",
-            failures.join("；")
+            "Some virtual displays were not fully restored: {}",
+            failures.join("; ")
         )))
     })
 }
@@ -512,20 +515,27 @@ pub(crate) fn load_persisted_state(
     let len = match fs::metadata(path) {
         Ok(m) => m.len(),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(InfraError::storage_io("读取状态元数据", e)),
+        Err(e) => return Err(InfraError::storage_io("Reading the state metadata", e)),
     };
     if len > MAX_PERSISTED_STATE_BYTES {
-        return Err(state_err(format!("状态文件过大（{len} 字节）")));
+        return Err(state_err(format!(
+            "The state file is too large ({len} bytes)"
+        )));
     }
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(InfraError::storage_io("读取虚拟显示器状态文件", e)),
+        Err(e) => {
+            return Err(InfraError::storage_io(
+                "Reading the virtual display state file",
+                e,
+            ));
+        }
     };
-    let parsed: PersistedVirtualDisplayState =
-        serde_json::from_str(&raw).map_err(|e| state_err(format!("解析状态文件失败：{e}")))?;
+    let parsed: PersistedVirtualDisplayState = serde_json::from_str(&raw)
+        .map_err(|e| state_err(format!("Failed to parse the state file: {e}")))?;
     if parsed.schema_version != VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION {
-        return Err(state_err("不支持的状态版本"));
+        return Err(state_err("Unsupported state version"));
     }
     Ok(Some(parsed))
 }
@@ -548,7 +558,7 @@ pub(crate) fn save_persisted_state(
         baseline_ccd_snapshot: g.baseline_ccd_snapshot.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&payload)
-        .map_err(|e| state_err(format!("序列化状态失败：{e}")))?;
+        .map_err(|e| state_err(format!("Failed to serialize the state: {e}")))?;
     atomic_write_file(path, &bytes)
 }
 
@@ -558,7 +568,10 @@ pub(crate) fn remove_persisted_state(path: &Path) -> Result<(), InfraError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(InfraError::storage_io("清理虚拟显示器恢复状态文件", err)),
+        Err(err) => Err(InfraError::storage_io(
+            "Cleaning up the virtual display restore state file",
+            err,
+        )),
     }
 }
 
@@ -680,15 +693,21 @@ pub fn pick_plugged_virtual_adapter(
 /// 将 Win32 `ChangeDisplaySettingsExW` 返回的 `DISP_CHANGE_*` 状态码翻译为可读中文诊断文案。
 pub fn format_disp_change_error(code: i32) -> String {
     let desc = match code {
-        0 => "显示配置变更成功（DISP_CHANGE_SUCCESSFUL, code=0）",
-        1 => "驱动要求重启或尚未插入虚拟监视器（DISP_CHANGE_RESTART, code=1）",
-        -1 => "显示驱动拒绝了该显示配置变更（DISP_CHANGE_FAILED, code=-1）",
-        -2 => "不支持该分辨率或刷新率（DISP_CHANGE_BADMODE, code=-2）",
-        -3 => "无法将显示配置写入系统注册表（DISP_CHANGE_NOTUPDATED, code=-3）",
-        -4 => "显示配置标志组合无效（DISP_CHANGE_BADFLAGS, code=-4）",
-        -5 => "显示配置参数无效（DISP_CHANGE_BADPARAM, code=-5）",
-        -6 => "系统 DualView 状态阻止了本次显示配置变更（DISP_CHANGE_BADDUALVIEW, code=-6）",
-        other => return format!("未知 Windows 显示配置错误（DISP_CHANGE code={other}）"),
+        0 => "Display config change succeeded (DISP_CHANGE_SUCCESSFUL, code=0)",
+        1 => {
+            "The driver requires a restart or the virtual monitor is not plugged in yet (DISP_CHANGE_RESTART, code=1)"
+        }
+        -1 => "The display driver rejected the display config change (DISP_CHANGE_FAILED, code=-1)",
+        -2 => "The resolution or refresh rate is not supported (DISP_CHANGE_BADMODE, code=-2)",
+        -3 => {
+            "Cannot write the display config to the system registry (DISP_CHANGE_NOTUPDATED, code=-3)"
+        }
+        -4 => "Invalid display config flag combination (DISP_CHANGE_BADFLAGS, code=-4)",
+        -5 => "Invalid display config parameter (DISP_CHANGE_BADPARAM, code=-5)",
+        -6 => {
+            "The system DualView state blocked this display config change (DISP_CHANGE_BADDUALVIEW, code=-6)"
+        }
+        other => return format!("Unknown Windows display config error (DISP_CHANGE code={other})"),
     };
     desc.to_owned()
 }

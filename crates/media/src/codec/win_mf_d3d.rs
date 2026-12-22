@@ -1,4 +1,5 @@
-//! Windows Media Foundation D3D11 设备管理器绑定与 `ICodecAPI` 低延迟标量属性配置辅助模块。
+//! Windows Media Foundation helper module for D3D11 device manager binding and `ICodecAPI`
+//! low-latency scalar property configuration.
 //!
 //! @author kongweiguang
 
@@ -37,17 +38,19 @@ use windows::{
 
 use crate::codec::{hw_guard::score_dxgi_hardware_adapter_candidate, probe::CodecBackendKind};
 
-/// Win32 `VT_BOOL` 类型常量（用于标量 `VARIANT`，无需 `VariantClear`）。
+/// Win32 `VT_BOOL` type constant (for scalar `VARIANT`s, needing no `VariantClear`).
 const VT_BOOL: u16 = 11;
-/// Win32 `VT_UI4` 类型常量（用于标量 `VARIANT`，无需 `VariantClear`）。
+/// Win32 `VT_UI4` type constant (for scalar `VARIANT`s, needing no `VariantClear`).
 const VT_UI4: u16 = 19;
-/// `VARIANT_TRUE`（-1）。
+/// `VARIANT_TRUE` (-1).
 const VARIANT_TRUE: i16 = -1;
-/// `VARIANT_FALSE`（0）。
+/// `VARIANT_FALSE` (0).
 const VARIANT_FALSE: i16 = 0;
 
-/// 精确对齐 Windows `oaidl.h` 的 `VARIANT` 标量 ABI 结构（64 位 24 字节，32 位 16 字节），
-/// 专供 `ICodecAPI::SetValue` 写入无堆所有权的 `VT_BOOL` / `VT_UI4` 参数。
+/// `VARIANT` scalar ABI struct aligned exactly with Windows `oaidl.h` (24 bytes on 64-bit, 16 bytes
+/// on 32-bit),
+/// used only for `ICodecAPI::SetValue` to write `VT_BOOL` / `VT_UI4` parameters with no heap
+/// ownership.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawScalarVariant {
@@ -62,28 +65,30 @@ struct RawScalarVariant {
 }
 
 impl RawScalarVariant {
-    /// 构造 `VT_BOOL` 标量变体。
+    /// Builds a `VT_BOOL` scalar variant.
     fn from_bool(value: bool) -> Self {
         let mut raw = Self::zeroed(VT_BOOL);
         let bool_val: i16 = if value { VARIANT_TRUE } else { VARIANT_FALSE };
-        // SAFETY: `data` 起始偏移即 Win32 `VARIANT` 联合体首字节，写入 2 字节 `i16` 完全在界内。
+        // SAFETY: the start offset of `data` is the first byte of the Win32 `VARIANT` union, and
+        // writing a 2-byte `i16` is fully in bounds.
         unsafe {
             ptr::write_unaligned(raw.data.as_mut_ptr().cast::<i16>(), bool_val);
         }
         raw
     }
 
-    /// 构造 `VT_UI4` 标量变体。
+    /// Builds a `VT_UI4` scalar variant.
     fn from_u32(value: u32) -> Self {
         let mut raw = Self::zeroed(VT_UI4);
-        // SAFETY: `data` 起始偏移即 Win32 `VARIANT` 联合体首字节，写入 4 字节 `u32` 完全在界内。
+        // SAFETY: the start offset of `data` is the first byte of the Win32 `VARIANT` union, and
+        // writing a 4-byte `u32` is fully in bounds.
         unsafe {
             ptr::write_unaligned(raw.data.as_mut_ptr().cast::<u32>(), value);
         }
         raw
     }
 
-    /// 初始化全零标量变体头。
+    /// Initializes an all-zero scalar variant header.
     fn zeroed(vt: u16) -> Self {
         Self {
             vt,
@@ -98,20 +103,23 @@ impl RawScalarVariant {
     }
 }
 
-/// 通过 COM 虚表第 9 槽直接调用 `ICodecAPI::SetValue`，避免修改锁定依赖特性集。
+/// Calls `ICodecAPI::SetValue` directly through slot 9 of the COM vtable, avoiding changing the
+/// locked dependency feature set.
 pub fn codec_api_set_bool(codec_api: &ICodecAPI, key: &GUID, value: bool) -> Result<(), AppError> {
     let variant = RawScalarVariant::from_bool(value);
     codec_api_set_raw(codec_api, key, &variant)
 }
 
-/// 通过 `ICodecAPI::SetValue` 设置 `u32`（`VT_UI4`）编码参数（码率、B 帧数、强制 IDR 等）。
+/// Sets a `u32` (`VT_UI4`) encode parameter through `ICodecAPI::SetValue` (bitrate, B-frame count,
+/// forced IDR and so on).
 pub fn codec_api_set_u32(codec_api: &ICodecAPI, key: &GUID, value: u32) -> Result<(), AppError> {
     let variant = RawScalarVariant::from_u32(value);
     codec_api_set_raw(codec_api, key, &variant)
 }
 
-/// 调用 `ICodecAPI::SetValue` 虚表槽位（槽 9：IUnknown 0..2, IsSupported 3, IsModifiable 4,
-/// GetParameterRange 5, GetParameterValues 6, GetDefaultValue 7, GetValue 8, SetValue 9）。
+/// Calls the `ICodecAPI::SetValue` vtable slot (slot 9: IUnknown 0..2, IsSupported 3, IsModifiable
+/// 4,
+/// GetParameterRange 5, GetParameterValues 6, GetDefaultValue 7, GetValue 8, SetValue 9).
 fn codec_api_set_raw(
     codec_api: &ICodecAPI,
     key: &GUID,
@@ -119,8 +127,10 @@ fn codec_api_set_raw(
 ) -> Result<(), AppError> {
     type SetValueFn =
         unsafe extern "system" fn(*mut c_void, *const GUID, *const RawScalarVariant) -> HRESULT;
-    // SAFETY: `ICodecAPI` 继承自 `IUnknown`，其 COM ABI 虚表第 9 槽固定为 `SetValue`，
-    // `RawScalarVariant` 仅承载标量类型且内存布局严格匹配 Win32 `VARIANT`。
+    // SAFETY: `ICodecAPI` inherits from `IUnknown`, and slot 9 of its COM ABI vtable is fixed as
+    // `SetValue`;
+    // `RawScalarVariant` only carries scalar types and its memory layout strictly matches Win32
+    // `VARIANT`.
     let hr = unsafe {
         let raw = codec_api.as_raw();
         let vtbl_ptr = *(raw.cast::<*const usize>());
@@ -129,10 +139,11 @@ fn codec_api_set_raw(
         set_value(raw, key, variant)
     };
     hr.ok()
-        .map_err(|err| AppError::Media(format!("ICodecAPI::SetValue 失败：{err}")))
+        .map_err(|err| AppError::Media(format!("ICodecAPI::SetValue failed: {err}")))
 }
 
-/// D3D11 设备、上下文及 MF DXGI 设备管理器组合体，用于驱动支持 D3D11 加速的硬件 MFT。
+/// Combination of the D3D11 device, context and MF DXGI device manager, for driving hardware MFTs
+/// that support D3D11 acceleration.
 #[derive(Clone)]
 pub struct MfD3d11Context {
     pub device: ID3D11Device,
@@ -140,15 +151,17 @@ pub struct MfD3d11Context {
     pub manager: IMFDXGIDeviceManager,
 }
 
-/// 枚举本机全部 DXGI 适配器并按「剔除软件/Basic Render/虚拟显示适配器 > 命中目标厂商 > 真实 GPU 厂商 > 专用显存」
-/// 择优返回最适合创建硬件视频编解码设备的 `IDXGIAdapter1`。
+/// Enumerates every local DXGI adapter and returns the `IDXGIAdapter1` best suited for creating
+/// hardware video codec devices by
+/// "exclude software/Basic Render/virtual display adapters > matches the target vendor > real GPU
+/// vendor > dedicated video memory".
 pub(crate) fn select_best_hardware_dxgi_adapter(
     preferred_vendor: Option<u32>,
 ) -> Result<IDXGIAdapter1, AppError> {
-    // SAFETY: 只读枚举本机 DXGI 适配器并按描述符字段打分排序。
+    // SAFETY: enumerates local DXGI adapters read-only and sorts them by scoring descriptor fields.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()
-            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 failed: {err}")))?;
         let mut best: Option<(u64, IDXGIAdapter1)> = None;
         let mut idx = 0u32;
         loop {
@@ -181,12 +194,16 @@ pub(crate) fn select_best_hardware_dxgi_adapter(
             idx += 1;
         }
         best.map(|(_, adapter)| adapter).ok_or_else(|| {
-            AppError::Media("未找到可用于硬件编解码的真实 DXGI 硬件 GPU 适配器".to_owned())
+            AppError::Media(
+                "No real DXGI hardware GPU adapter usable for hardware encoding was found"
+                    .to_owned(),
+            )
         })
     }
 }
 
-/// 为指定硬件后端（优先匹配对应厂商 PCI VendorId）创建 D3D11 设备并绑定 `IMFDXGIDeviceManager`。
+/// Creates a D3D11 device for the given hardware backend (preferring the matching vendor PCI
+/// VendorId) and binds `IMFDXGIDeviceManager`.
 pub fn create_d3d11_context_for_backend(
     backend: CodecBackendKind,
 ) -> Result<MfD3d11Context, AppError> {
@@ -198,7 +215,8 @@ pub fn create_d3d11_context_for_backend(
     };
     let adapter = select_best_hardware_dxgi_adapter(preferred_vendor)?;
 
-    // SAFETY: 在已过滤虚拟/软件适配器的真实 GPU 上创建支持视频与多线程保护的 D3D11 设备。
+    // SAFETY: creates a D3D11 device supporting video and multithread protection on a real GPU with
+    // virtual/software adapters filtered out.
     unsafe {
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
@@ -219,12 +237,16 @@ pub fn create_d3d11_context_for_backend(
             None,
             Some(&mut context),
         )
-        .map_err(|err| AppError::Media(format!("为硬件 MFT 创建 D3D11 设备失败：{err}")))?;
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to create the D3D11 device for the hardware MFT: {err}"
+            ))
+        })?;
 
-        let device =
-            device.ok_or_else(|| AppError::Media("D3D11CreateDevice 未返回设备".to_owned()))?;
-        let context =
-            context.ok_or_else(|| AppError::Media("D3D11CreateDevice 未返回上下文".to_owned()))?;
+        let device = device
+            .ok_or_else(|| AppError::Media("D3D11CreateDevice returned no device".to_owned()))?;
+        let context = context
+            .ok_or_else(|| AppError::Media("D3D11CreateDevice returned no context".to_owned()))?;
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
@@ -232,11 +254,11 @@ pub fn create_d3d11_context_for_backend(
         let mut reset_token = 0u32;
         let mut manager = None;
         MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)
-            .map_err(|err| AppError::Media(format!("MFCreateDXGIDeviceManager 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("MFCreateDXGIDeviceManager failed: {err}")))?;
         let manager = manager
-            .ok_or_else(|| AppError::Media("MFCreateDXGIDeviceManager 返回空".to_owned()))?;
+            .ok_or_else(|| AppError::Media("MFCreateDXGIDeviceManager returned null".to_owned()))?;
         manager.ResetDevice(&device, reset_token).map_err(|err| {
-            AppError::Media(format!("IMFDXGIDeviceManager::ResetDevice 失败：{err}"))
+            AppError::Media(format!("IMFDXGIDeviceManager::ResetDevice failed: {err}"))
         })?;
 
         Ok(MfD3d11Context {
@@ -247,14 +269,16 @@ pub fn create_d3d11_context_for_backend(
     }
 }
 
-/// 若硬件 MFT 声明 `MF_SA_D3D11_AWARE`，优先复用已存在的 `MfD3d11Context` 绑定设备管理器，
-/// 确保分辨率热重建时底层 `ID3D11Device` 保持不变，避免打断共享设备的 DXGI 采集会话。
+/// If the hardware MFT declares `MF_SA_D3D11_AWARE`, it prefers reusing the existing
+/// `MfD3d11Context` to bind the device manager,
+/// keeping the underlying `ID3D11Device` unchanged across hot resolution rebuilds, so the DXGI
+/// capture session sharing the device is not interrupted.
 pub fn try_attach_or_reuse_d3d11_manager(
     transform: &IMFTransform,
     backend: CodecBackendKind,
     existing: Option<MfD3d11Context>,
 ) -> Option<MfD3d11Context> {
-    // SAFETY: 查询 `MF_SA_D3D11_AWARE` 后下发 `MFT_MESSAGE_SET_D3D_MANAGER`。
+    // SAFETY: sends `MFT_MESSAGE_SET_D3D_MANAGER` after querying `MF_SA_D3D11_AWARE`.
     unsafe {
         let aware = transform
             .GetAttributes()
@@ -287,7 +311,8 @@ pub fn try_attach_or_reuse_d3d11_manager(
     }
 }
 
-/// 若硬件 MFT 声明 `MF_SA_D3D11_AWARE`，尝试为其绑定新创建的 D3D11 设备管理器以启用显存路径加速。
+/// If the hardware MFT declares `MF_SA_D3D11_AWARE`, it tries binding a newly created D3D11 device
+/// manager to enable the VRAM path acceleration.
 pub fn try_attach_d3d11_manager(
     transform: &IMFTransform,
     backend: CodecBackendKind,
@@ -295,7 +320,8 @@ pub fn try_attach_d3d11_manager(
     try_attach_or_reuse_d3d11_manager(transform, backend, None)
 }
 
-/// 解码器 D3D11 NV12 staging 纹理缓存（同时校验宽、高与像素格式变化）。
+/// Decoder D3D11 NV12 staging texture cache (checking changes to width, height and pixel format
+/// together).
 pub struct StagingTextureCache {
     texture: Option<ID3D11Texture2D>,
     width: u32,
@@ -304,7 +330,7 @@ pub struct StagingTextureCache {
 }
 
 impl StagingTextureCache {
-    /// 创建空 staging 缓存。
+    /// Creates an empty staging cache.
     pub fn new() -> Self {
         Self {
             texture: None,
@@ -321,7 +347,8 @@ impl Default for StagingTextureCache {
     }
 }
 
-/// 硬件解码器回读到暂存缓冲后的像素布局元数据（同时支持 NV12、10-bit P010、4:4:4 AYUV 与兼容回退 I420）。
+/// Pixel layout metadata after the hardware decoder reads back into the scratch buffer (supporting
+/// NV12, 10-bit P010, 4:4:4 AYUV and the compatibility fallback I420).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodedSurfaceLayout {
     Nv12 { stride_bytes: u32 },
@@ -330,7 +357,8 @@ pub enum DecodedSurfaceLayout {
     I420 { stride_bytes: u32 },
 }
 
-/// 按源纹理描述按需懒创建/重建单层 CPU 可读 `D3D11_USAGE_STAGING` 纹理，供回读路径复用。
+/// Lazily creates/rebuilds on demand a single-layer CPU-readable `D3D11_USAGE_STAGING` texture from
+/// the source texture description, reused by the readback path.
 fn ensure_staging_texture<'a>(
     d3d: &MfD3d11Context,
     cache: &'a mut StagingTextureCache,
@@ -352,7 +380,11 @@ fn ensure_staging_texture<'a>(
         unsafe {
             d3d.device
                 .CreateTexture2D(&stg_desc, None, Some(&mut created))
-                .map_err(|err| AppError::Media(format!("创建解码 staging 纹理失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!(
+                        "Failed to create the decode staging texture: {err}"
+                    ))
+                })?;
         }
         cache.texture = created;
         cache.width = src_desc.Width;
@@ -362,10 +394,11 @@ fn ensure_staging_texture<'a>(
     cache
         .texture
         .as_ref()
-        .ok_or_else(|| AppError::Media("解码 staging 纹理为空".to_owned()))
+        .ok_or_else(|| AppError::Media("The decode staging texture is empty".to_owned()))
 }
 
-/// DXGI NV12 零中转直出 BGRA8 的目标画幅参数（聚合宽高与行步长，保持接口清晰）。
+/// Target picture parameters for DXGI NV12 direct-to-BGRA8 output with no intermediate copy
+/// (aggregating width, height and row stride to keep the interface clear).
 #[derive(Clone, Copy, Debug)]
 pub struct DirectBgraOutputSpec {
     pub width: u32,
@@ -373,9 +406,12 @@ pub struct DirectBgraOutputSpec {
     pub bgra_stride: u32,
 }
 
-/// 零中转快路径：当 D3D11VA 解码输出为 `DXGI_FORMAT_NV12` 时，直接在 `Map` 窗口内将 Y/UV 一步 SIMD 转为 BGRA8，
-/// 彻底省掉整帧 5.5~12.4 MiB `surface_scratch` 读写中转拷贝；同时支持 `RowPitch == width` 与带行对齐填充的步长，
-/// 仅在非 NV12（如 P010 / AYUV）或非常规奇数尺寸时在拷贝前即返回 `Ok(false)`，绝不触发二次 `CopySubresourceRegion`。
+/// Zero-intermediate fast path: when the D3D11VA decode output is `DXGI_FORMAT_NV12`, Y/UV are
+/// converted to BGRA8 in one SIMD step directly inside the `Map` window,
+/// fully saving the 5.5~12.4 MiB whole-frame `surface_scratch` read/write intermediate copy; it
+/// supports both `RowPitch == width` and strides with row alignment padding,
+/// returning `Ok(false)` before copying only for non-NV12 (such as P010 / AYUV) or unusual odd
+/// sizes, never triggering a second `CopySubresourceRegion`.
 pub fn try_convert_dxgi_nv12_direct_to_bgra(
     d3d: &MfD3d11Context,
     cache: &mut StagingTextureCache,
@@ -390,18 +426,18 @@ pub fn try_convert_dxgi_nv12_direct_to_bgra(
         bgra_stride,
     } = output;
     let mut raw_tex: *mut c_void = ptr::null_mut();
-    // SAFETY: 按 `ID3D11Texture2D::IID` 查询底层纹理并构造所有权句柄。
+    // SAFETY: queries the underlying texture by `ID3D11Texture2D::IID` and builds an owned handle.
     let (src_tex, subresource) = unsafe {
         dxgi_buf
             .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
-            .map_err(|err| AppError::Media(format!("IMFDXGIBuffer::GetResource 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("IMFDXGIBuffer::GetResource failed: {err}")))?;
         let tex = ID3D11Texture2D::from_raw(raw_tex);
         let sub = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
         (tex, sub)
     };
 
     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: `src_tex` 为有效 COM 纹理。
+    // SAFETY: `src_tex` is a valid COM texture.
     unsafe { src_tex.GetDesc(&mut src_desc) };
     if src_desc.Format != DXGI_FORMAT_NV12
         || width == 0
@@ -416,27 +452,34 @@ pub fn try_convert_dxgi_nv12_direct_to_bgra(
 
     let staging = ensure_staging_texture(d3d, cache, &src_desc)?;
 
-    // SAFETY: 映射单层 staging 纹理，校验指针与 `RowPitch >= width` 后按对齐步长直接读取 Y/UV 切片并立即 Unmap。
+    // SAFETY: maps the single-layer staging texture, checks the pointer and `RowPitch >= width`,
+    // then reads the Y/UV slices directly at the aligned stride and Unmaps immediately.
     unsafe {
-        let dst_res: ID3D11Resource = staging
-            .cast()
-            .map_err(|err| AppError::Media(format!("staging 转 ID3D11Resource 失败：{err}")))?;
-        let src_res: ID3D11Resource = src_tex
-            .cast()
-            .map_err(|err| AppError::Media(format!("src_tex 转 ID3D11Resource 失败：{err}")))?;
+        let dst_res: ID3D11Resource = staging.cast().map_err(|err| {
+            AppError::Media(format!(
+                "Converting staging to ID3D11Resource failed: {err}"
+            ))
+        })?;
+        let src_res: ID3D11Resource = src_tex.cast().map_err(|err| {
+            AppError::Media(format!(
+                "Converting src_tex to ID3D11Resource failed: {err}"
+            ))
+        })?;
         d3d.context
             .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource, None);
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         d3d.context
             .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|err| AppError::Media(format!("映射解码 staging 纹理失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!("Failed to map the decode staging texture: {err}"))
+            })?;
         let row_pitch = mapped.RowPitch as usize;
         let width_usize = width as usize;
         if mapped.pData.is_null() || row_pitch < width_usize {
             d3d.context.Unmap(&dst_res, 0);
             return Err(AppError::Media(format!(
-                "D3D11VA 解码 staging 映射无效：null={}, row_pitch={row_pitch}, min={width_usize}",
+                "Invalid D3D11VA decode staging mapping: null={}, row_pitch={row_pitch}, min={width_usize}",
                 mapped.pData.is_null()
             )));
         }
@@ -467,8 +510,9 @@ pub fn try_convert_dxgi_nv12_direct_to_bgra(
     Ok(true)
 }
 
-/// 将 D3D11VA 解码输出的 `NV12` / `P010` / `AYUV` `ID3D11Texture2D` 子资源拷贝至缓存 staging 纹理并回读至 `dst_bytes`，
-/// 严格校验像素格式、表面尺寸、映射指针与行步长。
+/// Copies an `NV12` / `P010` / `AYUV` `ID3D11Texture2D` subresource output by D3D11VA decoding into
+/// the cached staging texture and reads it back into `dst_bytes`,
+/// strictly checking the pixel format, surface size, mapped pointer and row stride.
 pub fn copy_dxgi_surface_to_scratch(
     d3d: &MfD3d11Context,
     cache: &mut StagingTextureCache,
@@ -478,22 +522,22 @@ pub fn copy_dxgi_surface_to_scratch(
     dst_bytes: &mut Vec<u8>,
 ) -> Result<DecodedSurfaceLayout, AppError> {
     let mut raw_tex: *mut c_void = ptr::null_mut();
-    // SAFETY: 按 `ID3D11Texture2D::IID` 查询底层纹理并构造所有权句柄。
+    // SAFETY: queries the underlying texture by `ID3D11Texture2D::IID` and builds an owned handle.
     let (src_tex, subresource) = unsafe {
         dxgi_buf
             .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
-            .map_err(|err| AppError::Media(format!("IMFDXGIBuffer::GetResource 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("IMFDXGIBuffer::GetResource failed: {err}")))?;
         let tex = ID3D11Texture2D::from_raw(raw_tex);
         let sub = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
         (tex, sub)
     };
 
     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: `src_tex` 为有效 COM 纹理。
+    // SAFETY: `src_tex` is a valid COM texture.
     unsafe { src_tex.GetDesc(&mut src_desc) };
     if width == 0 || height == 0 || src_desc.Width < width || src_desc.Height < height {
         return Err(AppError::Media(format!(
-            "D3D11VA 解码纹理尺寸 ({}x{}) 不兼容目标输出 ({width}x{height})",
+            "The D3D11VA decode texture size ({}x{}) is incompatible with the target output ({width}x{height})",
             src_desc.Width, src_desc.Height
         )));
     }
@@ -508,7 +552,7 @@ pub fn copy_dxgi_surface_to_scratch(
         DXGI_FORMAT_P010 => {
             let stride = width
                 .checked_mul(2)
-                .ok_or_else(|| AppError::Media("P010 行字节宽度溢出".to_owned()))?;
+                .ok_or_else(|| AppError::Media("P010 row byte width overflowed".to_owned()))?;
             (
                 stride as usize,
                 true,
@@ -520,7 +564,7 @@ pub fn copy_dxgi_surface_to_scratch(
         DXGI_FORMAT_AYUV => {
             let stride = width
                 .checked_mul(4)
-                .ok_or_else(|| AppError::Media("AYUV 行字节宽度溢出".to_owned()))?;
+                .ok_or_else(|| AppError::Media("AYUV row byte width overflowed".to_owned()))?;
             (
                 stride as usize,
                 false,
@@ -531,33 +575,40 @@ pub fn copy_dxgi_surface_to_scratch(
         }
         other => {
             return Err(AppError::Media(format!(
-                "D3D11VA 解码输出格式 {other:?} 非受支持的 NV12 / P010 / AYUV"
+                "The D3D11VA decode output format {other:?} is not a supported NV12 / P010 / AYUV"
             )));
         }
     };
 
     let staging = ensure_staging_texture(d3d, cache, &src_desc)?;
 
-    // SAFETY: 将指定子资源复制到单层 staging 纹理并映射回读，严格校验指针与行步长后立即解除映射。
+    // SAFETY: copies the given subresource into the single-layer staging texture and maps it for
+    // readback, unmapping immediately after strictly checking the pointer and row stride.
     unsafe {
-        let dst_res: ID3D11Resource = staging
-            .cast()
-            .map_err(|err| AppError::Media(format!("staging 转 ID3D11Resource 失败：{err}")))?;
-        let src_res: ID3D11Resource = src_tex
-            .cast()
-            .map_err(|err| AppError::Media(format!("src_tex 转 ID3D11Resource 失败：{err}")))?;
+        let dst_res: ID3D11Resource = staging.cast().map_err(|err| {
+            AppError::Media(format!(
+                "Converting staging to ID3D11Resource failed: {err}"
+            ))
+        })?;
+        let src_res: ID3D11Resource = src_tex.cast().map_err(|err| {
+            AppError::Media(format!(
+                "Converting src_tex to ID3D11Resource failed: {err}"
+            ))
+        })?;
         d3d.context
             .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource, None);
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         d3d.context
             .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|err| AppError::Media(format!("映射解码 staging 纹理失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!("Failed to map the decode staging texture: {err}"))
+            })?;
         let row_pitch = mapped.RowPitch as usize;
         if mapped.pData.is_null() || row_pitch < row_bytes {
             d3d.context.Unmap(&dst_res, 0);
             return Err(AppError::Media(format!(
-                "D3D11VA 解码 staging 映射无效：null={}, row_pitch={row_pitch}, min={row_bytes}",
+                "Invalid D3D11VA decode staging mapping: null={}, row_pitch={row_pitch}, min={row_bytes}",
                 mapped.pData.is_null()
             )));
         }
@@ -584,11 +635,13 @@ pub fn copy_dxgi_surface_to_scratch(
     Ok(layout_kind)
 }
 
-/// 将带行步长与编码对齐高度（如 1088 对齐 1080）的半平面 NV12 / P010 紧凑拷贝至目标切片，
-/// 彻底消除右侧与底部绿边发虚。
+/// Compactly copies semi-planar NV12 / P010 with row stride and coding-aligned height (such as 1088
+/// aligned for 1080) into the target slice,
+/// fully removing the blurry green edges on the right and bottom.
 ///
 /// # Safety
-/// 调用方必须确保 `src_base` 非空且可读内存覆盖至少 `src_stride * (src_coded_height + height / 2)` 字节。
+/// The caller must ensure `src_base` is non-null and the readable memory covers at least
+/// `src_stride * (src_coded_height + height / 2)` bytes.
 pub(crate) unsafe fn copy_semiplanar_strided(
     src_base: *const u8,
     src_stride: usize,
@@ -603,7 +656,8 @@ pub(crate) unsafe fn copy_semiplanar_strided(
     dst_bytes.resize(total, 0);
     let (dst_y, dst_uv) = dst_bytes.split_at_mut(y_len);
 
-    // SAFETY: 调用方已校验 `src_base` 非空且底层平面覆盖 `src_stride * (src_coded_height + uv_rows)`。
+    // SAFETY: the caller has checked that `src_base` is non-null and the underlying planes cover
+    // `src_stride * (src_coded_height + uv_rows)`.
     unsafe {
         for row in 0..height {
             ptr::copy_nonoverlapping(
@@ -623,10 +677,12 @@ pub(crate) unsafe fn copy_semiplanar_strided(
     }
 }
 
-/// 将单平面打包像素（如 `AYUV`）按有效行宽紧凑拷贝至目标切片。
+/// Compactly copies single-plane packed pixels (such as `AYUV`) into the target slice by the valid
+/// row width.
 ///
 /// # Safety
-/// 调用方必须确保 `src_base` 非空且可读内存覆盖至少 `(height - 1) * src_stride + row_bytes` 字节。
+/// The caller must ensure `src_base` is non-null and the readable memory covers at least
+/// `(height - 1) * src_stride + row_bytes` bytes.
 pub(crate) unsafe fn copy_packed_rows_strided(
     src_base: *const u8,
     src_stride: usize,
@@ -636,7 +692,8 @@ pub(crate) unsafe fn copy_packed_rows_strided(
 ) {
     let total = row_bytes * height;
     dst_bytes.resize(total, 0);
-    // SAFETY: 调用方已校验 `src_base` 非空及有效步长与边界。
+    // SAFETY: the caller has checked that `src_base` is non-null, along with the valid stride and
+    // bounds.
     unsafe {
         for row in 0..height {
             ptr::copy_nonoverlapping(
@@ -648,12 +705,14 @@ pub(crate) unsafe fn copy_packed_rows_strided(
     }
 }
 
-/// 将带行步长与编码对齐高度的三平面 I420 / IYUV（Y + U + V）紧凑拷贝至目标切片，
-/// 保障虚拟机/无 D3D11VA/老旧驱动仅输出 IYUV 时的兼容解码与正确去绿边。
+/// Compactly copies three-plane I420 / IYUV (Y + U + V) with row stride and coding-aligned height
+/// into the target slice,
+/// ensuring compatible decoding with correct green edge removal when virtual machines/no
+/// D3D11VA/old drivers only output IYUV.
 ///
 /// # Safety
-/// 调用方必须确保 `src_base` 非空且可读内存覆盖至少
-/// `src_stride * src_coded_height + (src_stride / 2) * (src_coded_height / 2) * 2` 字节。
+/// The caller must ensure `src_base` is non-null and the readable memory covers at least
+/// `src_stride * src_coded_height + (src_stride / 2) * (src_coded_height / 2) * 2` bytes.
 pub(crate) unsafe fn copy_i420_planar_strided(
     src_base: *const u8,
     src_stride: usize,
@@ -674,7 +733,8 @@ pub(crate) unsafe fn copy_i420_planar_strided(
     let (dst_y, dst_rest) = dst_bytes.split_at_mut(y_len);
     let (dst_u, dst_v) = dst_rest.split_at_mut(uv_plane_len);
 
-    // SAFETY: 调用方已校验 `src_base` 非空且三平面总内存覆盖 Y/U/V 全量有效行。
+    // SAFETY: the caller has checked that `src_base` is non-null and the total memory of the three
+    // planes covers every valid Y/U/V row.
     unsafe {
         for row in 0..height {
             ptr::copy_nonoverlapping(

@@ -1,4 +1,4 @@
-//! 真实控制流触发、耗尽与重置自动重试预算。@author kongweiguang
+//! Real control flow triggers, exhausts and resets the automatic retry budget. @author kongweiguang
 use nndesk_application::ports::transport::PeerTransport;
 use nndesk_domain::P2pUpgradePhase;
 use nndesk_protocol::{
@@ -10,7 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 保留两个端点的所有权，测试期间只改变升级策略和信令。
+/// Keeps ownership of both endpoints, changing only the upgrade policy and signalling during the
+/// test.
 async fn pair(
     config: EndpointConfig,
 ) -> (
@@ -36,7 +37,8 @@ async fn pair(
     )
 }
 
-/// 没有能力和已经原生直连都应同步拒绝手动按钮。
+/// Both lacking the capability and already being native direct should refuse the manual button
+/// synchronously.
 #[tokio::test]
 async fn native_direct_is_never_reserved() {
     let (_viewer, _host, client, _server) = pair(EndpointConfig::loopback()).await;
@@ -50,7 +52,8 @@ async fn native_direct_is_never_reserved() {
     assert!(!client.trigger_p2p_upgrade());
 }
 
-/// 连续失败不永久耗尽：进入冷却后自动维护重试成功，回退再重置失败预算。
+/// Consecutive failures do not exhaust it permanently: after entering cooldown an automatic
+/// maintenance retry succeeds, and fallback resets the failure budget again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_maintenance_retry_succeeds_and_resets_budget() {
     let mut config = EndpointConfig::loopback();
@@ -97,9 +100,11 @@ async fn continuous_maintenance_retry_succeeds_and_resets_budget() {
         while client.p2p_upgrade_phase() != P2pUpgradePhase::Cooldown {
             tokio::task::yield_now().await;
         }
-        // 不人工干预也会在维护间隔后自动再试第 5 轮并成功。
+        // Without manual intervention it also retries round 5 automatically after the maintenance
+        // interval and succeeds.
         assert!(observed.recv().await.is_some());
-        // 手动触发在冷却期间立即重排，不会与在途轮次重复。
+        // A manual trigger during cooldown reschedules immediately, without duplicating an
+        // in-flight round.
         let _ = client.trigger_p2p_upgrade();
         while client.p2p_upgrade_phase() != P2pUpgradePhase::UpgradedDirect {
             tokio::task::yield_now().await;
@@ -111,7 +116,8 @@ async fn continuous_maintenance_retry_succeeds_and_resets_budget() {
     .unwrap();
 }
 
-/// 强制中继在探测/握手在途时立即撤销许可，阻止旧轮次发布直连路由。
+/// A forced relay revokes the permit immediately while probing/handshaking is in flight, stopping
+/// the old round from publishing a direct route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn force_relay_revocation_cancels_inflight_upgrade() {
     let mut config = EndpointConfig::loopback();
@@ -120,7 +126,8 @@ async fn force_relay_revocation_cancels_inflight_upgrade() {
     let (_viewer, _host, client, server) = pair(config).await;
     client.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
     server.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
-    // 不泵送应答方信令，制造等待回复的在途升级窗口。
+    // Does not pump the responder's signalling, creating an in-flight upgrade window waiting for a
+    // reply.
     assert!(client.trigger_p2p_upgrade());
     tokio::time::timeout(Duration::from_secs(2), async {
         while client.p2p_upgrade_phase() != P2pUpgradePhase::Probing {

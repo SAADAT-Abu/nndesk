@@ -107,9 +107,9 @@ pub fn render(
         partition_incoming_controllers(&view.incoming_controllers);
 
     let subtitle_text = if device_count > 0 {
-        format!("当前有 {device_count} 台设备正在控制此电脑")
+        format!("{device_count} devices are currently controlling this computer")
     } else {
-        "当前入站远控会话已全部结束".to_owned()
+        "All inbound remote control sessions have ended".to_owned()
     };
     let timer_pill = div()
         .px(px(8.0))
@@ -150,7 +150,7 @@ pub fn render(
                             div()
                                 .text_size(theme.text_title)
                                 .font_weight(FontWeight::BOLD)
-                                .child("本机被控中"),
+                                .child("This computer is being controlled"),
                         )
                         .child(timer_pill),
                 )
@@ -172,14 +172,14 @@ pub fn render(
                         Button::new("controlled-disconnect-all")
                             .danger()
                             .small()
-                            .label("断开所有远控")
+                            .label("Disconnect all remote control")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 match view.bridge.disconnect_all_incoming_controllers() {
                                     Ok(()) => {
                                         view.refresh_snapshots(cx);
                                         view.show_notice(
                                             NoticeKind::Info,
-                                            "已断开全部入站远控连接",
+                                            "Disconnected all inbound remote control connections",
                                             cx,
                                         );
                                     }
@@ -202,7 +202,9 @@ pub fn render(
                         .text_color(theme.primary_foreground)
                         .hover(move |s| s.bg(theme.primary_foreground.opacity(0.26)))
                         .active(move |s| s.bg(theme.primary_foreground.opacity(0.34)))
-                        .tooltip(|window, cx| Tooltip::new("收起被控详情").build(window, cx))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Hide controlled details").build(window, cx)
+                        })
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.controlled_view_dismissed = true;
                             let target = view.resolve_fallback_nav();
@@ -236,16 +238,16 @@ pub fn render(
                 .child(empty_state(
                     theme,
                     IconName::Shield,
-                    "当前暂无活跃入站远控连接",
+                    "No active inbound remote control connections",
                     Some(SharedString::from(
-                        "远端控制端断开后，本机屏幕采集与输入注入已立即停止",
+                        "After the remote controller disconnected, screen capture and input injection on this computer stopped immediately",
                     )),
                 )),
         );
     } else {
         for (label, group) in [
-            ("本账号设备", &same_account),
-            ("远程协助设备", &remote_assist),
+            ("Devices on this account", &same_account),
+            ("Remote assistance devices", &remote_assist),
         ] {
             if !group.is_empty() {
                 content = content.child(render_controller_group(label, group, theme, cx));
@@ -283,21 +285,23 @@ fn render_controller_group(
         let client_name = item.client_name.clone();
         let client_name_notice = client_name.clone();
         let mode_label = if item.access_mode == AccessMode::ViewOnly {
-            "观看模式"
+            "View only"
         } else {
-            "远程控制"
+            "Remote control"
         };
-        let duration_text = format!("连接时长 {}", format_duration_hms(item.connected_secs));
+        let duration_text = format!("Connected for {}", format_duration_hms(item.connected_secs));
 
         let kick_btn = Button::new(SharedString::from(format!("controlled-kick-{session_id}")))
             .danger()
             .xsmall()
-            .label("断开远控")
+            .label("Disconnect remote control")
             .on_click(cx.listener(move |view, _, _, cx| {
                 match view.bridge.disconnect_incoming_controller(session_id) {
                     Ok(()) => {
                         view.refresh_snapshots(cx);
-                        let msg = format!("已断开来自「{client_name_notice}」的远控连接");
+                        let msg = format!(
+                            "Disconnected the remote control connection from “{client_name_notice}”"
+                        );
                         view.show_notice(NoticeKind::Info, msg, cx);
                     }
                     Err(err) => view.show_notice(NoticeKind::Error, err, cx),

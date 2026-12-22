@@ -1,8 +1,11 @@
-//! Linux PulseAudio / PipeWire `.monitor` 系统环回音频探测与低延迟采集器。
+//! Linux PulseAudio / PipeWire `.monitor` system loopback audio probe and low-latency capturer.
 //!
-//! 通过运行时 `dlopen("libpulse.so.0")` 使用可信号唤醒的 threaded mainloop 采集
-//! 48kHz 双声道 10ms 帧，避免 `pa_simple_read` 在源 SUSPENDED 时无法取消、
-//! 进而导致停机 detach 泄漏线程；同时保留零构建期 `libpulse-dev` 依赖。
+//! Loads `libpulse.so.0` with `dlopen` at runtime and captures with a signal-wakeable threaded
+//! mainloop
+//! in 48kHz stereo 10ms frames, avoiding `pa_simple_read` being uncancellable while the source is
+//! SUSPENDED,
+//! which would leak a detached thread on shutdown; it also keeps zero build-time dependency on
+//! `libpulse-dev`.
 //!
 //! @author kongweiguang
 
@@ -32,13 +35,17 @@ use crate::audio::{
     devices::normalize_device_selector, samples_per_frame,
 };
 
-/// 有界音频帧队列上限（6 帧 × 10ms = 60ms），消费者滞后时丢弃旧帧防止音频延迟累积。
+/// Cap of the bounded audio frame queue (6 frames x 10ms = 60ms); when the consumer lags, old
+/// frames are dropped so audio latency does not accumulate.
 const MAX_QUEUED_LINUX_AUDIO_FRAMES: usize = 6;
-/// PulseAudio 原始字节暂存上限；超过时按完整 10ms 帧丢弃最旧数据，避免慢编码器无限堆积。
+/// Cap of PulseAudio raw byte staging; beyond it the oldest data is dropped in whole 10ms frames,
+/// so a slow encoder cannot pile up without bound.
 const MAX_PENDING_PULSE_BYTES: usize = 256 * 1024;
-/// 异步 context/stream 建立的单项超时；取消标志会打断该轮询，不依赖无限等待。
+/// Per-item timeout of async context/stream setup; the cancel flag interrupts this poll without
+/// relying on an unbounded wait.
 const PULSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// 构造函数等待工作线程完成初始化的总上限，留出 context 与 stream 两阶段余量。
+/// Total cap on how long the constructor waits for the worker thread to finish initializing,
+/// leaving room for both the context and stream stages.
 const PULSE_INIT_WAIT_TIMEOUT: Duration = Duration::from_secs(11);
 
 const PA_SAMPLE_FLOAT32LE: c_int = 5;
@@ -49,7 +56,8 @@ const PA_STREAM_READY: c_int = 2;
 const PA_STREAM_FAILED: c_int = 3;
 const PA_STREAM_TERMINATED: c_int = 4;
 
-/// 有界音频帧队列投递：满时丢弃最旧帧保留最新帧并显式计数；仅通道断开时返回 `false`。
+/// Bounded audio frame queue delivery: when full, the oldest frame is dropped to keep the newest
+/// and counted explicitly; returns `false` only when the channel is disconnected.
 fn push_frame_drop_oldest(
     tx: &Sender<AudioFrame>,
     rx_for_drop: &Receiver<AudioFrame>,
@@ -69,12 +77,14 @@ fn push_frame_drop_oldest(
             Err(TrySendError::Disconnected(_)) => return false,
         }
     }
-    // 极端并发下仍无法腾出空间：当前帧计入丢弃，但采集线程继续服务后续音频。
+    // Space still cannot be freed under extreme concurrency: the current frame is counted as
+    // dropped, but the capture thread keeps serving later audio.
     dropped_frames.fetch_add(1, Ordering::Relaxed);
     true
 }
 
-/// 锁中毒时仍保留队列/唤醒状态机可恢复性，避免音频关闭路径因 panic poisoning 而永久阻塞。
+/// Even on lock poisoning the queue/wakeup state machine stays recoverable, so the audio shutdown
+/// path cannot block forever because of panic poisoning.
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -145,7 +155,8 @@ type PaStreamDropFn = unsafe extern "C" fn(*mut PaStream) -> c_int;
 type PaStreamDisconnectFn = unsafe extern "C" fn(*mut PaStream) -> c_int;
 type PaStreamUnrefFn = unsafe extern "C" fn(*mut PaStream);
 
-/// 动态加载的 `libpulse.so.0` 函数表；所有指针仅在拥有对应 mainloop 锁时使用。
+/// Function table of the dynamically loaded `libpulse.so.0`; all pointers are only used while
+/// holding the corresponding mainloop lock.
 struct PulseApi {
     _lib: Library,
     mainloop_new: PaThreadedMainloopNewFn,
@@ -173,33 +184,38 @@ struct PulseApi {
     stream_unref: PaStreamUnrefFn,
 }
 
-// SAFETY: `PulseApi` 只持有不变动态库句柄与 C 函数指针，不持有任何流状态。
+// SAFETY: `PulseApi` only holds an immutable dynamic library handle and C function pointers,
+// without any stream state.
 unsafe impl Send for PulseApi {}
-// SAFETY: 同上；具体 context/stream 的并发访问由 threaded mainloop 锁串行化。
+// SAFETY: as above; concurrent access to a given context/stream is serialized by the threaded
+// mainloop lock.
 unsafe impl Sync for PulseApi {}
 
 static PULSE_API: OnceLock<Result<PulseApi, String>> = OnceLock::new();
 
-/// 从动态库复制一个 C 函数指针，统一报告缺失符号，避免运行期才暴露链接错误。
+/// Copies a C function pointer from the dynamic library, reporting missing symbols uniformly so
+/// link errors are not exposed only at runtime.
 unsafe fn load_symbol<T: Copy>(
     lib: &Library,
     name: &'static [u8],
     label: &str,
 ) -> Result<T, String> {
-    // SAFETY: 调用方提供的 name 均以 NUL 结尾，T 均为对应 C 签名的函数指针类型。
+    // SAFETY: every name the caller provides is NUL-terminated, and every T is the function pointer
+    // type of the corresponding C signature.
     unsafe { lib.get::<T>(name) }
         .map(|symbol| *symbol)
-        .map_err(|err| format!("缺少符号 {label}：{err}"))
+        .map_err(|err| format!("Missing symbol {label}: {err}"))
 }
 
-/// 运行期动态加载 `libpulse.so.0`（同时兼容 PulseAudio 与 PipeWire 的兼容层）。
+/// Loads `libpulse.so.0` dynamically at runtime (compatible with both PulseAudio and PipeWire's
+/// compatibility layer).
 fn load_pulse_api() -> Result<&'static PulseApi, AppError> {
     let result = PULSE_API.get_or_init(|| {
-        // SAFETY: 按标准 SONAME 动态解析 PulseAudio 稳定 C ABI 符号。
+        // SAFETY: resolves the stable PulseAudio C ABI symbols dynamically by the standard SONAME.
         unsafe {
             let lib = Library::new("libpulse.so.0")
                 .or_else(|_| Library::new("libpulse.so"))
-                .map_err(|err| format!("无法动态加载 libpulse.so.0：{err}"))?;
+                .map_err(|err| format!("Cannot dynamically load libpulse.so.0: {err}"))?;
             Ok(PulseApi {
                 mainloop_new: load_symbol(
                     &lib,
@@ -295,7 +311,8 @@ fn load_pulse_api() -> Result<&'static PulseApi, AppError> {
     result.as_ref().map_err(|msg| AppError::Media(msg.clone()))
 }
 
-/// 捕获器 Drop 与工作线程共享的 mainloop 唤醒句柄；Mutex 同时保护指针生命周期。
+/// Mainloop wakeup handle shared by the capturer's Drop and the worker thread; the Mutex also
+/// protects the pointer's lifetime.
 struct PulseWake {
     api: &'static PulseApi,
     mainloop: Mutex<usize>,
@@ -309,24 +326,28 @@ impl PulseWake {
         }
     }
 
-    /// 工作线程在流就绪后发布 mainloop；发布前 Drop 只设置停止标志即可。
+    /// The worker thread publishes the mainloop once the stream is ready; a Drop before publishing
+    /// only needs to set the stop flag.
     fn register(&self, mainloop: *mut PaThreadedMainloop) {
         *lock_unpoison(&self.mainloop) = mainloop as usize;
     }
 
-    /// 工作线程销毁流前摘除指针；与 signal 同一把锁，确保不会出现 signal/free 竞态。
+    /// The worker thread removes the pointer before destroying the stream; it shares the lock with
+    /// signal, so a signal/free race can never occur.
     fn clear(&self) {
         *lock_unpoison(&self.mainloop) = 0;
     }
 
-    /// 在 mainloop 锁内 signal，唤醒正处于 `pa_threaded_mainloop_wait` 的采集线程。
+    /// Signals inside the mainloop lock, waking the capture thread waiting in
+    /// `pa_threaded_mainloop_wait`.
     fn signal(&self) {
         let guard = lock_unpoison(&self.mainloop);
         let mainloop = *guard as *mut PaThreadedMainloop;
         if mainloop.is_null() {
             return;
         }
-        // SAFETY: guard 阻止工作线程 concurrently clear/free；mainloop 锁满足 PulseAudio 调用约定。
+        // SAFETY: the guard stops the worker thread from concurrently clearing/freeing; the
+        // mainloop lock satisfies PulseAudio's calling convention.
         unsafe {
             (self.api.mainloop_lock)(mainloop);
             (self.api.mainloop_signal)(mainloop, 0);
@@ -335,40 +356,46 @@ impl PulseWake {
     }
 }
 
-/// C 回调只做 signal，不分配、不访问 Rust 队列；数据 peek/drop统一由工作线程在主循环锁内完成。
+/// The C callbacks only signal, without allocating or touching Rust queues; data peek/drop is done
+/// uniformly by the worker thread inside the mainloop lock.
 struct PulseCallbackContext {
     mainloop: *mut PaThreadedMainloop,
     signal: PaThreadedMainloopSignalFn,
 }
 
-/// 转发 PulseAudio 回调到 mainloop signal；userdata 生命期由 `PulseStream` 的 Box 保证。
+/// Forwards PulseAudio callbacks to the mainloop signal; the userdata lifetime is guaranteed by the
+/// `PulseStream` Box.
 unsafe extern "C" fn signal_pulse_callback(userdata: *mut c_void) {
     if userdata.is_null() {
         return;
     }
-    // SAFETY: userdata 是 `PulseStream` 中稳定地址的 `PulseCallbackContext`，回调期间流未销毁。
+    // SAFETY: userdata is the `PulseCallbackContext` at a stable address inside `PulseStream`, and
+    // the stream is not destroyed during callbacks.
     let context = unsafe { &*userdata.cast::<PulseCallbackContext>() };
-    // SAFETY: PulseAudio 在持有 mainloop 锁的回调上下文中调用，signal 是文档允许操作。
+    // SAFETY: PulseAudio calls this in a callback context holding the mainloop lock, and signal is
+    // a documented allowed operation.
     unsafe { (context.signal)(context.mainloop, 0) };
 }
 
-/// PulseAudio read callback（数据可读时唤醒工作线程）。
+/// PulseAudio read callback (wakes the worker thread when data is readable).
 unsafe extern "C" fn pulse_read_callback(
     _stream: *mut PaStream,
     _nbytes: usize,
     userdata: *mut c_void,
 ) {
-    // SAFETY: 仅转发不透明 userdata，不解引用 stream。
+    // SAFETY: only forwards the opaque userdata, without dereferencing the stream.
     unsafe { signal_pulse_callback(userdata) };
 }
 
-/// PulseAudio state callback（FAILED/TERMINATED 也必须唤醒，避免停在无数据 wait）。
+/// PulseAudio state callback (FAILED/TERMINATED must also wake, so it does not get stuck in a
+/// no-data wait).
 unsafe extern "C" fn pulse_state_callback(_stream: *mut PaStream, userdata: *mut c_void) {
-    // SAFETY: 仅转发不透明 userdata，不解引用 stream。
+    // SAFETY: only forwards the opaque userdata, without dereferencing the stream.
     unsafe { signal_pulse_callback(userdata) };
 }
 
-/// 工作线程独占的 PulseAudio context/stream；Drop 在同一线程按主循环约定释放。
+/// PulseAudio context/stream owned exclusively by the worker thread; Drop releases them on the same
+/// thread per the mainloop conventions.
 struct PulseStream {
     api: &'static PulseApi,
     wake: Arc<PulseWake>,
@@ -380,23 +407,27 @@ struct PulseStream {
 }
 
 impl PulseStream {
-    /// 建立可取消的 record stream；所有可能阻塞的状态等待均检查 stop 并设有期限。
+    /// Sets up a cancellable record stream; every state wait that might block checks stop and has a
+    /// deadline.
     fn open(
         api: &'static PulseApi,
         source_name: &str,
         wake: Arc<PulseWake>,
         stop: &AtomicBool,
     ) -> Result<Self, AppError> {
-        let app_name =
-            CString::new("nndesk").map_err(|err| AppError::Media(format!("应用名非法：{err}")))?;
+        let app_name = CString::new("nndesk")
+            .map_err(|err| AppError::Media(format!("Invalid app name: {err}")))?;
         let stream_name = CString::new("nndesk-system-audio")
-            .map_err(|err| AppError::Media(format!("流名非法：{err}")))?;
+            .map_err(|err| AppError::Media(format!("Invalid stream name: {err}")))?;
         let dev_name = CString::new(source_name)
-            .map_err(|err| AppError::Media(format!("音频源名非法：{err}")))?;
-        // SAFETY: 创建失败返回空指针；成功后由本结构独占并在 Drop 释放。
+            .map_err(|err| AppError::Media(format!("Invalid audio source name: {err}")))?;
+        // SAFETY: creation failure returns a null pointer; on success this struct owns it
+        // exclusively and releases it in Drop.
         let mainloop = unsafe { (api.mainloop_new)() };
         if mainloop.is_null() {
-            return Err(AppError::Media("pa_threaded_mainloop_new 失败".to_owned()));
+            return Err(AppError::Media(
+                "pa_threaded_mainloop_new failed".to_owned(),
+            ));
         }
         let callback_context = Box::new(PulseCallbackContext {
             mainloop,
@@ -411,18 +442,20 @@ impl PulseStream {
             stream: ptr::null_mut(),
             _callback_context: callback_context,
         };
-        // SAFETY: mainloop 为新创建有效对象，启动失败由 Drop 按 started 标志处理。
+        // SAFETY: the mainloop is a newly created valid object, and a start failure is handled by
+        // Drop through the started flag.
         if unsafe { (api.mainloop_start)(mainloop) } < 0 {
             return Err(AppError::Media(
-                "pa_threaded_mainloop_start 失败".to_owned(),
+                "pa_threaded_mainloop_start failed".to_owned(),
             ));
         }
         result.mainloop_started = true;
-        // SAFETY: get_api 返回主循环拥有的稳定 API 指针，context_new 在锁内调用。
+        // SAFETY: get_api returns a stable API pointer owned by the mainloop, and context_new is
+        // called inside the lock.
         let mainloop_api = unsafe { (api.mainloop_get_api)(mainloop) };
         if mainloop_api.is_null() {
             return Err(AppError::Media(
-                "pa_threaded_mainloop_get_api 返回空指针".to_owned(),
+                "pa_threaded_mainloop_get_api returned a null pointer".to_owned(),
             ));
         }
         unsafe {
@@ -434,7 +467,7 @@ impl PulseStream {
             (api.mainloop_unlock)(mainloop);
         }
         if result.context.is_null() {
-            return Err(AppError::Media("pa_context_new 失败".to_owned()));
+            return Err(AppError::Media("pa_context_new failed".to_owned()));
         }
         result.wait_for_context(stop)?;
 
@@ -458,7 +491,8 @@ impl PulseStream {
         let callback_ptr = (&*result._callback_context as *const PulseCallbackContext)
             .cast_mut()
             .cast::<c_void>();
-        // SAFETY: context 已 READY；stream/callback userdata 在 connect 及后续回调期间有效。
+        // SAFETY: the context is READY; the stream/callback userdata stays valid during connect and
+        // later callbacks.
         unsafe {
             (api.mainloop_lock)(mainloop);
             result.stream =
@@ -479,21 +513,25 @@ impl PulseStream {
             (api.mainloop_unlock)(mainloop);
         }
         if result.stream.is_null() {
-            return Err(AppError::Media("pa_stream_new 失败".to_owned()));
+            return Err(AppError::Media("pa_stream_new failed".to_owned()));
         }
         result.wait_for_stream(stop)?;
         result.wake.register(mainloop);
         Ok(result)
     }
 
-    /// 轮询 context 状态而不是无限 wait，初始化阶段也可被 stop 打断。
+    /// Polls the context state instead of waiting without bound, so the initialization stage can
+    /// also be interrupted by stop.
     fn wait_for_context(&self, stop: &AtomicBool) -> Result<(), AppError> {
         let deadline = Instant::now() + PULSE_CONNECT_TIMEOUT;
         loop {
             if stop.load(Ordering::Acquire) {
-                return Err(AppError::Media("Linux 音频初始化已取消".to_owned()));
+                return Err(AppError::Media(
+                    "Linux audio initialization was cancelled".to_owned(),
+                ));
             }
-            // SAFETY: 主循环锁保护 context 状态读取，锁在每次短临界区后释放。
+            // SAFETY: the mainloop lock protects reading the context state, and the lock is
+            // released after each short critical section.
             let state = unsafe {
                 (self.api.mainloop_lock)(self.mainloop);
                 let state = (self.api.context_get_state)(self.context);
@@ -504,26 +542,31 @@ impl PulseStream {
                 PA_CONTEXT_READY => return Ok(()),
                 PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED => {
                     return Err(AppError::Media(format!(
-                        "PulseAudio context 连接失败（state={state}）"
+                        "PulseAudio context connection failed (state={state})"
                     )));
                 }
                 _ => {}
             }
             if Instant::now() >= deadline {
-                return Err(AppError::Media("PulseAudio context 连接超时".to_owned()));
+                return Err(AppError::Media(
+                    "PulseAudio context connection timed out".to_owned(),
+                ));
             }
             thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// 轮询 stream 状态，FAILED/TERMINATED 与超时都显式返回，不伪装成静音采集。
+    /// Polls the stream state; FAILED/TERMINATED and timeouts are all returned explicitly, never
+    /// posing as silent capture.
     fn wait_for_stream(&self, stop: &AtomicBool) -> Result<(), AppError> {
         let deadline = Instant::now() + PULSE_CONNECT_TIMEOUT;
         loop {
             if stop.load(Ordering::Acquire) {
-                return Err(AppError::Media("Linux 音频流初始化已取消".to_owned()));
+                return Err(AppError::Media(
+                    "Linux audio stream initialization was cancelled".to_owned(),
+                ));
             }
-            // SAFETY: 主循环锁保护 stream 状态读取。
+            // SAFETY: the mainloop lock protects reading the stream state.
             let state = unsafe {
                 (self.api.mainloop_lock)(self.mainloop);
                 let state = (self.api.stream_get_state)(self.stream);
@@ -534,21 +577,22 @@ impl PulseStream {
                 PA_STREAM_READY => return Ok(()),
                 PA_STREAM_FAILED | PA_STREAM_TERMINATED => {
                     return Err(AppError::Media(format!(
-                        "PulseAudio record stream 连接失败（state={state}）"
+                        "PulseAudio record stream connection failed (state={state})"
                     )));
                 }
                 _ => {}
             }
             if Instant::now() >= deadline {
                 return Err(AppError::Media(
-                    "PulseAudio record stream 连接超时".to_owned(),
+                    "PulseAudio record stream connection timed out".to_owned(),
                 ));
             }
             thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// 等待并 peek 一段数据；stop 由 `PulseWake::signal` 唤醒，数据仅在持锁时复制和 drop。
+    /// Waits for and peeks a chunk of data; stop is woken by `PulseWake::signal`, and data is only
+    /// copied and dropped while holding the lock.
     fn read_available(
         &self,
         pending: &mut Vec<u8>,
@@ -556,33 +600,36 @@ impl PulseStream {
         stop: &AtomicBool,
         dropped_frames: &AtomicU64,
     ) -> Result<bool, AppError> {
-        // SAFETY: 整个循环持有 mainloop 锁；wait 会按 PulseAudio 约定释放并重新获取锁。
+        // SAFETY: the whole loop holds the mainloop lock; wait releases and reacquires the lock per
+        // PulseAudio conventions.
         unsafe {
             (self.api.mainloop_lock)(self.mainloop);
         }
         loop {
             if stop.load(Ordering::Acquire) {
-                // SAFETY: 与上述 lock 配对，退出前释放主循环锁。
+                // SAFETY: paired with the lock above; the mainloop lock is released before exiting.
                 unsafe { (self.api.mainloop_unlock)(self.mainloop) };
                 return Ok(false);
             }
-            // SAFETY: 当前持有主循环锁，stream 仍由本工作线程独占。
+            // SAFETY: the mainloop lock is currently held, and the stream is still owned
+            // exclusively by this worker thread.
             let state = unsafe { (self.api.stream_get_state)(self.stream) };
             if state == PA_STREAM_FAILED || state == PA_STREAM_TERMINATED {
-                // SAFETY: 错误退出前释放主循环锁。
+                // SAFETY: the mainloop lock is released before the error exit.
                 unsafe { (self.api.mainloop_unlock)(self.mainloop) };
                 return Err(AppError::Media(format!(
-                    "PulseAudio record stream 已终止（state={state}）"
+                    "PulseAudio record stream terminated (state={state})"
                 )));
             }
             let mut data: *const c_void = ptr::null();
             let mut nbytes: usize = 0;
-            // SAFETY: data/nbytes 为有效 out 指针，peek 不持有返回数据所有权。
+            // SAFETY: data/nbytes are valid out pointers, and peek does not take ownership of the
+            // returned data.
             let rc = unsafe { (self.api.stream_peek)(self.stream, &mut data, &mut nbytes) };
             if rc < 0 {
-                // SAFETY: 错误退出前释放主循环锁。
+                // SAFETY: the mainloop lock is released before the error exit.
                 unsafe { (self.api.mainloop_unlock)(self.mainloop) };
-                return Err(AppError::Media(format!("pa_stream_peek 失败（rc={rc}）")));
+                return Err(AppError::Media(format!("pa_stream_peek failed (rc={rc})")));
             }
             if nbytes > 0 {
                 if !data.is_null() {
@@ -591,7 +638,9 @@ impl PulseStream {
                         .saturating_add(nbytes)
                         .saturating_sub(MAX_PENDING_PULSE_BYTES);
                     if overflow > 0 && frame_bytes > 0 {
-                        // 只丢完整帧，保留末尾不完整帧的字节对齐；计数与编码队列丢帧共用诊断口径。
+                        // Only whole frames are dropped, keeping the byte alignment of a trailing
+                        // incomplete frame; the count shares its diagnostic definition with encode
+                        // queue drops.
                         let complete_frames = pending.len() / frame_bytes;
                         let drop_frames = overflow.div_ceil(frame_bytes).min(complete_frames);
                         if drop_frames > 0 {
@@ -599,17 +648,19 @@ impl PulseStream {
                             dropped_frames.fetch_add(drop_frames as u64, Ordering::Relaxed);
                         }
                     }
-                    // SAFETY: PulseAudio 保证 data/nbytes 在本次 peek 到 drop 前有效。
+                    // SAFETY: PulseAudio guarantees data/nbytes are valid from this peek until the
+                    // drop.
                     let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), nbytes) };
                     pending.extend_from_slice(bytes);
                 }
-                // SAFETY: 无论 data 是否为空洞，都必须 drop 本次 peek 的字节。
+                // SAFETY: whether or not data is a hole, the bytes of this peek must be dropped.
                 unsafe { (self.api.stream_drop)(self.stream) };
-                // SAFETY: 返回前释放主循环锁。
+                // SAFETY: the mainloop lock is released before returning.
                 unsafe { (self.api.mainloop_unlock)(self.mainloop) };
                 return Ok(true);
             }
-            // SAFETY: 当前持锁；wait 原子释放锁并睡眠，read/state callback 或 Drop signal 可唤醒。
+            // SAFETY: the lock is currently held; wait atomically releases the lock and sleeps, and
+            // the read/state callbacks or a Drop signal can wake it.
             unsafe { (self.api.mainloop_wait)(self.mainloop) };
         }
     }
@@ -617,9 +668,11 @@ impl PulseStream {
 
 impl Drop for PulseStream {
     fn drop(&mut self) {
-        // 先禁止新的外部 signal，再销毁 C 对象；signal 持锁期间 clear 会等待其完成。
+        // First forbid new external signals, then destroy the C objects; a clear while signal holds
+        // the lock waits for it to finish.
         self.wake.clear();
-        // SAFETY: 本结构仅由创建/消费它的工作线程析构；先持锁断开和 unref，再按文档无锁 stop。
+        // SAFETY: this struct is only dropped by the worker thread that created/consumed it; it
+        // disconnects and unrefs while holding the lock, then stops without the lock as documented.
         unsafe {
             if self.mainloop_started {
                 (self.api.mainloop_lock)(self.mainloop);
@@ -644,7 +697,8 @@ impl Drop for PulseStream {
     }
 }
 
-/// 探测本机是否存在可用的 PulseAudio / PipeWire `.monitor` 系统环回音频源名称。
+/// Probes whether a usable PulseAudio / PipeWire `.monitor` system loopback audio source name
+/// exists locally.
 pub fn detect_linux_monitor_source() -> Option<String> {
     if load_pulse_api().is_ok() {
         let sources = list_pactl_monitor_sources();
@@ -659,7 +713,7 @@ pub fn detect_linux_monitor_source() -> Option<String> {
         }
     }
 
-    // 兜底检查 cpal 是否直接暴露了带 monitor 标识的输入设备。
+    // Fallback check whether cpal directly exposes an input device with a monitor marker.
     let host = cpal::default_host();
     if let Ok(devices) = host.input_devices() {
         for dev in devices {
@@ -675,12 +729,12 @@ pub fn detect_linux_monitor_source() -> Option<String> {
     None
 }
 
-/// 判断本机 Linux 是否具备真实的 `.monitor` 系统音频环回采集能力。
+/// Returns whether this Linux machine has real `.monitor` system audio loopback capture capability.
 pub fn has_linux_monitor_audio_source() -> bool {
     detect_linux_monitor_source().is_some()
 }
 
-/// 基于 PulseAudio / PipeWire `.monitor` 源的 Linux 系统环回音频采集器。
+/// Linux system loopback audio capturer based on a PulseAudio / PipeWire `.monitor` source.
 pub struct LinuxMonitorAudioCapturer {
     rx: Receiver<AudioFrame>,
     stop: Arc<AtomicBool>,
@@ -693,18 +747,20 @@ pub struct LinuxMonitorAudioCapturer {
 }
 
 impl LinuxMonitorAudioCapturer {
-    /// 打开探测到的默认 `.monitor` 环回源并启动后台 10ms 真 Opus 采集线程；无 monitor 源时诚实返回错误。
+    /// Opens the probed default `.monitor` loopback source and starts the background 10ms real Opus
+    /// capture thread; honestly returns an error when there is no monitor source.
     pub fn new_system_loopback() -> Result<Self, AppError> {
         Self::new_with_source(None)
     }
 
-    /// 按可选 `.monitor` 源名称打开 Linux 环回采集器（`None` 或 `"default"` 自动探测默认输出对应 `.monitor` 源）。
+    /// Opens the Linux loopback capturer by an optional `.monitor` source name (`None` or
+    /// `"default"` auto-probes the `.monitor` source of the default output).
     pub fn new_with_source(source_selector: Option<&str>) -> Result<Self, AppError> {
         let source_name = match normalize_device_selector(source_selector) {
             Some(explicit) => explicit,
             None => detect_linux_monitor_source().ok_or_else(|| {
                 AppError::Media(
-                    "当前 Linux 主机未检测到可用的 PulseAudio/PipeWire `.monitor` 系统环回音频源，已停用系统音频采集"
+                    "No usable PulseAudio/PipeWire `.monitor` system loopback audio source was detected on this Linux host; system audio capture is disabled"
                         .to_owned(),
                 )
             })?,
@@ -728,7 +784,8 @@ impl LinuxMonitorAudioCapturer {
         let source_for_log = source_name.clone();
         let source_for_worker = source_name.clone();
 
-        // 流在 worker 内创建和销毁，避免原始 C 句柄跨线程发送及构造失败后的所有权歧义。
+        // The stream is created and destroyed inside the worker, avoiding sending raw C handles
+        // across threads and ownership ambiguity after a construction failure.
         let worker = thread::Builder::new()
             .name("nndesk-linux-audio".to_owned())
             .spawn(move || {
@@ -773,7 +830,8 @@ impl LinuxMonitorAudioCapturer {
                         }
                     }
                     while pending.len() >= read_bytes && !stop_clone.load(Ordering::Acquire) {
-                        //按 little-endian f32 帧边界转换，pending 始终只按完整 read_bytes 消费。
+                        // Converts on little-endian f32 frame boundaries, and pending is always
+                        // consumed only in whole read_bytes.
                         for (dst, src) in f32_buf
                             .iter_mut()
                             .zip(pending[..read_bytes].as_chunks::<4>().0)
@@ -806,13 +864,15 @@ impl LinuxMonitorAudioCapturer {
                         }
                     }
                 }
-                // PulseStream::Drop 先 clear wake、再断开流并 stop/free mainloop。
+                // PulseStream::Drop first clears the wake, then disconnects the stream and
+                // stops/frees the mainloop.
                 drop(stream);
                 debug!(source = source_for_log, "Linux .monitor 音频采集线程已退出");
             })
-            .map_err(|err| AppError::Media(format!("创建 Linux 音频采集线程失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("Failed to create the Linux audio capture thread: {err}")))?;
 
-        // 初始化失败/超时必须唤醒并 join，不能把仍在连接的 worker 留在后台。
+        // An initialization failure/timeout must wake and join, never leaving a still-connecting
+        // worker in the background.
         let init_result = init_rx.recv_timeout(PULSE_INIT_WAIT_TIMEOUT);
         if !matches!(&init_result, Ok(Ok(()))) {
             stop.store(true, Ordering::Release);
@@ -822,11 +882,12 @@ impl LinuxMonitorAudioCapturer {
                 Ok(Err(err)) => err,
                 Ok(Ok(())) => unreachable!(),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    AppError::Media("Linux PulseAudio 音频初始化超时".to_owned())
+                    AppError::Media("Linux PulseAudio audio initialization timed out".to_owned())
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    AppError::Media("Linux PulseAudio 音频初始化线程意外退出".to_owned())
-                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => AppError::Media(
+                    "The Linux PulseAudio audio initialization thread exited unexpectedly"
+                        .to_owned(),
+                ),
             });
         }
 
@@ -849,12 +910,13 @@ impl LinuxMonitorAudioCapturer {
         })
     }
 
-    /// 返回当前绑定的 `.monitor` 环回音频源名称。
+    /// Returns the name of the currently bound `.monitor` loopback audio source.
     pub fn source_name(&self) -> &str {
         &self.source_name
     }
 
-    /// 返回采集队列或原始暂存区满载时为保留最新音频而丢弃的旧帧累计数。
+    /// Returns the cumulative count of old frames dropped to keep the newest audio when the capture
+    /// queue or raw staging was full.
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames.load(Ordering::Relaxed)
     }
@@ -876,9 +938,12 @@ impl AudioCapturer for LinuxMonitorAudioCapturer {
         {
             Ok(frame) => Ok(Some(frame)),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err(AppError::Media(
-                format!("Linux .monitor 音频源 {} 已断开", self.source_name),
-            )),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                Err(AppError::Media(format!(
+                    "Linux .monitor audio source {} disconnected",
+                    self.source_name
+                )))
+            }
         }
     }
 }
@@ -886,7 +951,8 @@ impl AudioCapturer for LinuxMonitorAudioCapturer {
 impl Drop for LinuxMonitorAudioCapturer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // mainloop wait 会释放锁，signal 可唤醒 SUSPENDED/无数据时的 worker；随后 join 回收线程。
+        // The mainloop wait releases the lock, so signal can wake a worker that is
+        // SUSPENDED/without data; then join reclaims the thread.
         self.wake.signal();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -894,7 +960,8 @@ impl Drop for LinuxMonitorAudioCapturer {
     }
 }
 
-/// 通过 `pactl list short sources` 枚举全部 PulseAudio / PipeWire `.monitor` 音频源。
+/// Enumerates every PulseAudio / PipeWire `.monitor` audio source through
+/// `pactl list short sources`.
 fn list_pactl_monitor_sources() -> Vec<String> {
     let Ok(output) = Command::new("pactl")
         .args(["list", "short", "sources"])
@@ -921,7 +988,8 @@ fn list_pactl_monitor_sources() -> Vec<String> {
         .collect()
 }
 
-/// 通过 `pactl get-default-sink` 查询当前默认输出设备名，用于优先锁定对应 `.monitor` 源。
+/// Queries the current default output device name through `pactl get-default-sink`, used to lock
+/// onto the corresponding `.monitor` source first.
 fn query_pactl_default_sink() -> Option<String> {
     let output = Command::new("pactl")
         .arg("get-default-sink")
@@ -934,7 +1002,7 @@ fn query_pactl_default_sink() -> Option<String> {
     if sink.is_empty() { None } else { Some(sink) }
 }
 
-/// 返回当前 UNIX 微秒时间戳。
+/// Returns the current UNIX timestamp in microseconds.
 fn now_unix_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -136,7 +136,9 @@ pub fn spawn_windows_powershell_apply_script(
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|error| InfraError::Update {
-            reason: format!("启动 Windows 安装升级协调进程失败：{error}"),
+            reason: format!(
+                "Failed to start the Windows installer upgrade coordinator process: {error}"
+            ),
         })
 }
 
@@ -279,10 +281,10 @@ try {{
         }}
         if ($null -ne $win32Ex -and $win32Ex.NativeErrorCode -eq 1223) {{
             $exitCode = 1223
-            $failureReason = '用户取消了 UAC 管理员提权确认（退出码 1223）'
+            $failureReason = 'The user cancelled the UAC administrator elevation prompt (exit code 1223)'
         }} else {{
             $exitCode = if ($null -ne $win32Ex -and $win32Ex.NativeErrorCode -ne 0) {{ $win32Ex.NativeErrorCode }} else {{ 1 }}
-            $failureReason = "启动升级安装程序失败（退出码 $exitCode）：$($_.Exception.Message)"
+            $failureReason = "Failed to start the upgrade installer (exit code $exitCode): $($_.Exception.Message)"
         }}
     }}
     if ($exitCode -eq 0) {{
@@ -306,7 +308,7 @@ try {{
             }} catch {{}}
         }}
     }} else {{
-        if ([string]::IsNullOrWhiteSpace($failureReason)) {{ $failureReason = "升级安装程序未完成（退出码 $exitCode）" }}
+        if ([string]::IsNullOrWhiteSpace($failureReason)) {{ $failureReason = "The upgrade installer did not finish (exit code $exitCode)" }}
 {post_failure_logging}        try {{
             if (-not [string]::IsNullOrWhiteSpace($fallbackExe) -and (Test-Path -LiteralPath $fallbackExe -PathType Leaf -ErrorAction SilentlyContinue)) {{
                 $fallbackDir = Split-Path -Parent $fallbackExe

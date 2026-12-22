@@ -1,6 +1,9 @@
-//! 自建 `nndesk-server` HTTP/JSON 客户端（严格对齐 `nndesk-server/docs/api.md` v1 契约）：
-//! 完整封装全部 `/api/v1/*` 端点、受控主机（`host`）与纯主控端（`controller`）角色声明、
-//! 统一中文错误解包与超时控制，严禁伪造响应或泄露明文凭据。
+//! HTTP/JSON client for the self-hosted `nndesk-server` (strictly aligned with the
+//! `nndesk-server/docs/api.md` v1 contract):
+//! fully wraps every `/api/v1/*` endpoint, the controlled host (`host`) and pure controller
+//! (`controller`) role declarations,
+//! unified user-facing error unwrapping and timeout control, strictly forbidding fake responses or
+//! leaking plaintext credentials.
 //!
 //! @author kongweiguang
 
@@ -18,7 +21,7 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// NAT 发现 v2 单个 STUN 观测站点。
+/// A single STUN observation site of NAT discovery v2.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StunSiteDiscovery {
     #[serde(default)]
@@ -30,7 +33,7 @@ pub struct StunSiteDiscovery {
     pub supports_rfc5780: bool,
 }
 
-/// NAT 发现 v2 与具体中继 URL 绑定的 QAD 端点。
+/// A NAT discovery v2 QAD endpoint bound to a specific relay URL.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QadEndpointDiscovery {
     pub relay_url: String,
@@ -38,7 +41,8 @@ pub struct QadEndpointDiscovery {
     pub port: u16,
 }
 
-/// `GET /api/v1/health` 的可选 `nat_discovery` v2 扩展；旧服务器缺失时回退 legacy 字段。
+/// The optional `nat_discovery` v2 extension of `GET /api/v1/health`; when missing on old servers
+/// it falls back to the legacy fields.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NatDiscovery {
     #[serde(default)]
@@ -50,12 +54,14 @@ pub struct NatDiscovery {
 }
 
 impl NatDiscovery {
-    /// 仅接受已确认的契约版本 2；未知版本按缺失处理并回退 legacy 字段。
+    /// Only the confirmed contract version 2 is accepted; unknown versions are treated as missing
+    /// and fall back to the legacy fields.
     pub const fn is_v2(&self) -> bool {
         self.version == 2
     }
 
-    /// 返回匹配指定中继 URL 的 QAD 端点（忽略尾部斜杠与大小写差异）。
+    /// Returns the QAD endpoint matching the given relay URL (ignoring trailing slashes and case
+    /// differences).
     pub fn qad_for_relay(&self, relay_url: &str) -> Option<&QadEndpointDiscovery> {
         if !self.is_v2() {
             return None;
@@ -71,7 +77,7 @@ impl NatDiscovery {
     }
 }
 
-/// `GET /api/v1/health` 响应体。
+/// Response body of `GET /api/v1/health`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServerHealthResponse {
     pub status: String,
@@ -90,7 +96,8 @@ pub struct ServerHealthResponse {
 }
 
 impl ServerHealthResponse {
-    /// 解析该健康响应针对指定中继 URL 的有效 QAD UDP 端口：v2 qad 优先，其次 legacy `relay_quic_port`。
+    /// Resolves this health response's effective QAD UDP port for the given relay URL: v2 qad
+    /// first, then the legacy `relay_quic_port`.
     pub fn effective_qad_port_for(&self, relay_url: &str) -> Option<u16> {
         self.nat_discovery
             .as_ref()
@@ -100,7 +107,8 @@ impl ServerHealthResponse {
     }
 }
 
-/// 将服务器通告的 STUN 站点（v2 优先，legacy 回退）写入中继提示；语义与传输层解耦。
+/// Writes the STUN sites the server advertises (v2 first, legacy as fallback) into the relay hint;
+/// the semantics are decoupled from the transport layer.
 pub fn collect_stun_sites_for_hint(
     health: &ServerHealthResponse,
     relay_url: Option<&str>,
@@ -126,7 +134,7 @@ pub fn collect_stun_sites_for_hint(
     sites
 }
 
-/// 仅提取中继 URL 主机，不引入 HTTP 客户端的额外依赖。
+/// Only extracts the relay URL host, without adding extra dependencies on the HTTP client.
 struct RelayHostOnly;
 
 impl RelayHostOnly {
@@ -151,7 +159,8 @@ impl RelayHostOnly {
     }
 }
 
-/// 将服务端通告的 PEM 证书链解析为 X.509 DER 字节列表，供 `CustomRelayHint` 做 QAD 证书固定（跳过畸形块、绝不 panic）。
+/// Parses the PEM certificate chain the server advertises into a list of X.509 DER bytes, for
+/// `CustomRelayHint` QAD certificate pinning (skipping malformed blocks, never panicking).
 pub fn parse_pem_certs_to_der(pem: Option<&str>) -> Vec<Vec<u8>> {
     let Some(raw) = pem.map(str::trim).filter(|text| !text.is_empty()) else {
         return Vec::new();
@@ -162,14 +171,14 @@ pub fn parse_pem_certs_to_der(pem: Option<&str>) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// 账号登录/注册返回的精简用户概要。
+/// Condensed user summary returned by account login/registration.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServerUserView {
     pub id: String,
     pub username: String,
 }
 
-/// `POST /api/v1/auth/{register,login}` 成功响应体。
+/// Success response body of `POST /api/v1/auth/{register,login}`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServerAuthResponse {
     pub token: String,
@@ -177,7 +186,7 @@ pub struct ServerAuthResponse {
     pub user: ServerUserView,
 }
 
-/// `GET /api/v1/auth/me` 响应体。
+/// Response body of `GET /api/v1/auth/me`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServerMeResponse {
     pub id: String,
@@ -187,7 +196,8 @@ pub struct ServerMeResponse {
     pub controller_count: u64,
 }
 
-/// 服务端单条设备视图（`POST /devices/register`、`heartbeat`、`GET /devices`、`PATCH` 共用）。
+/// A single server-side device view (shared by `POST /devices/register`, `heartbeat`,
+/// `GET /devices` and `PATCH`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServerDeviceView {
     pub endpoint_id: String,
@@ -205,10 +215,12 @@ pub struct ServerDeviceView {
     pub online: bool,
 }
 
-/// `GET /api/v1/devices` 响应体：
-/// - `devices`：当前账号名下的受控桌面主机列表（`role = "host"`）；
-/// - `controller_endpoint_ids`：当前账号名下已注册的移动端或纯主控桌面节点标识列表，
-///   使用 `#[serde(default)]` 保持对未返回该字段的旧版自建服务器 100% 向后兼容。
+/// Response body of `GET /api/v1/devices`:
+/// - `devices`: the list of controlled desktop hosts under the current account (`role = "host"`);
+/// - `controller_endpoint_ids`: the list of registered mobile or pure controller desktop node IDs
+///   under the current account,
+///   using `#[serde(default)]` to stay 100% backwards compatible with older self-hosted servers
+///   that do not return the field.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ServerDevicesListResponse {
     #[serde(default)]
@@ -217,9 +229,12 @@ pub struct ServerDevicesListResponse {
     pub controller_endpoint_ids: Vec<String>,
 }
 
-/// `POST /api/v1/devices/register` 请求体：
-/// - `role` 为 `None` 时服务端默认按桌面受控主机（`"host"`）注册；委派服务模式下桌面主控端显式传 `Some("controller")`；
-/// - `favorite` 为 `None` 时省略字段，防止覆盖云端已保存的收藏状态。
+/// Request body of `POST /api/v1/devices/register`:
+/// - when `role` is `None` the server registers it as a desktop controlled host (`"host"`) by
+///   default; in delegated service mode the desktop controller passes `Some("controller")`
+///   explicitly;
+/// - when `favorite` is `None` the field is omitted, so the favorite state already saved in the
+///   cloud is not overwritten.
 #[derive(Clone, Debug, Serialize)]
 pub struct RegisterDeviceRequest {
     pub endpoint_id: String,
@@ -238,7 +253,7 @@ pub struct RegisterDeviceRequest {
     pub direct_addrs: Vec<String>,
 }
 
-/// `POST /api/v1/devices/heartbeat` 请求体。
+/// Request body of `POST /api/v1/devices/heartbeat`.
 #[derive(Clone, Debug, Serialize)]
 pub struct HeartbeatDeviceRequest {
     pub endpoint_id: String,
@@ -247,7 +262,7 @@ pub struct HeartbeatDeviceRequest {
     pub direct_addrs: Vec<String>,
 }
 
-/// `PATCH /api/v1/devices/{endpoint_id}` 请求体（仅序列化需更新的字段）。
+/// Request body of `PATCH /api/v1/devices/{endpoint_id}` (serializing only the fields to update).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PatchDeviceRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,37 +279,44 @@ struct AuthRequest<'a> {
     invite_code: Option<&'a str>,
 }
 
-/// 面向自建 `nndesk-server` 的异步 HTTP 客户端（复用内部连接池与 TLS 配置）。
+/// Async HTTP client for the self-hosted `nndesk-server` (reusing the internal connection pool and
+/// TLS config).
 #[derive(Clone)]
 pub struct ServerApiClient {
     http: Client,
 }
 
 impl ServerApiClient {
-    /// 创建带快速建连与请求超时的 HTTP 客户端（确保进程已安装 `ring` rustls 加密提供者）。
+    /// Creates an HTTP client with fast connect and request timeouts (making sure the process has
+    /// the `ring` rustls crypto provider installed).
     pub fn new() -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = Client::builder()
             .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
             .timeout(DEFAULT_HTTP_TIMEOUT)
             .build()
-            .map_err(|err| format!("初始化 HTTP 客户端失败：{err}"))?;
+            .map_err(|err| format!("Failed to initialize the HTTP client: {err}"))?;
         Ok(Self { http })
     }
 
-    /// 规范化并校验服务器基础 URL（仅允许 `http://` 或 `https://`，自动剥离尾部斜杠）。
+    /// Normalizes and validates the server base URL (allowing only `http://` or `https://`,
+    /// stripping trailing slashes automatically).
     pub fn normalize_base_url(raw: &str) -> Result<String, String> {
         let trimmed = raw.trim().trim_end_matches('/');
         if trimmed.is_empty() {
-            return Err("请先填写自建服务器地址（例如 https://desk.example.com）".to_owned());
+            return Err(
+                "Enter the self-hosted server address first (for example https://desk.example.com)"
+                    .to_owned(),
+            );
         }
         if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-            return Err("服务器地址必须以 http:// 或 https:// 开头".to_owned());
+            return Err("The server address must start with http:// or https://".to_owned());
         }
         Ok(trimmed.to_owned())
     }
 
-    /// 探测 `GET /api/v1/health`，返回健康信息与实测往返毫秒耗时。
+    /// Probes `GET /api/v1/health`, returning the health info and the measured round trip time in
+    /// milliseconds.
     pub async fn health(&self, server_url: &str) -> Result<(ServerHealthResponse, u32), String> {
         let base = Self::normalize_base_url(server_url)?;
         let started = Instant::now();
@@ -305,7 +327,7 @@ impl ServerApiClient {
         Ok((resp, latency_ms))
     }
 
-    /// 调用 `POST /api/v1/auth/register` 注册新账号并返回会话令牌。
+    /// Calls `POST /api/v1/auth/register` to register a new account and return the session token.
     pub async fn register(
         &self,
         server_url: &str,
@@ -335,7 +357,7 @@ impl ServerApiClient {
         })
     }
 
-    /// 调用 `POST /api/v1/auth/login` 登录并获取会话令牌。
+    /// Calls `POST /api/v1/auth/login` to log in and get the session token.
     pub async fn login(
         &self,
         server_url: &str,
@@ -357,7 +379,7 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `POST /api/v1/auth/logout` 吊销当前 Bearer 令牌。
+    /// Calls `POST /api/v1/auth/logout` to revoke the current Bearer token.
     pub async fn logout(&self, server_url: &str, token: &str) -> Result<(), String> {
         let base = Self::normalize_base_url(server_url)?;
         let _: serde_json::Value = self
@@ -371,7 +393,7 @@ impl ServerApiClient {
         Ok(())
     }
 
-    /// 调用 `GET /api/v1/auth/me` 校验当前令牌有效性并获取账号概要。
+    /// Calls `GET /api/v1/auth/me` to check the current token is valid and get the account summary.
     pub async fn me(&self, server_url: &str, token: &str) -> Result<ServerMeResponse, String> {
         let base = Self::normalize_base_url(server_url)?;
         self.send_json::<(), _>(
@@ -383,7 +405,7 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `POST /api/v1/devices/register` 幂等绑定/刷新本机设备。
+    /// Calls `POST /api/v1/devices/register` to idempotently bind/refresh this device.
     pub async fn register_device(
         &self,
         server_url: &str,
@@ -400,7 +422,8 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `POST /api/v1/devices/heartbeat` 续期本机在线态并上报最新可达地址。
+    /// Calls `POST /api/v1/devices/heartbeat` to renew this device's online state and report the
+    /// latest reachable addresses.
     pub async fn heartbeat_device(
         &self,
         server_url: &str,
@@ -417,7 +440,8 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `GET /api/v1/devices` 拉取当前账号名下受控主机列表（含实时 `online` 标志）与同账号主控白名单。
+    /// Calls `GET /api/v1/devices` to fetch the controlled host list under the current account
+    /// (with the live `online` flag) and the same-account controller allowlist.
     pub async fn list_devices(
         &self,
         server_url: &str,
@@ -433,7 +457,7 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `PATCH /api/v1/devices/{endpoint_id}` 同步设备名称或收藏状态。
+    /// Calls `PATCH /api/v1/devices/{endpoint_id}` to sync the device name or favorite state.
     pub async fn patch_device(
         &self,
         server_url: &str,
@@ -451,7 +475,8 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `DELETE /api/v1/devices/{endpoint_id}` 从当前账号解绑并删除指定设备。
+    /// Calls `DELETE /api/v1/devices/{endpoint_id}` to unbind and delete the given device from the
+    /// current account.
     pub async fn delete_device(
         &self,
         server_url: &str,
@@ -470,7 +495,8 @@ impl ServerApiClient {
         Ok(())
     }
 
-    /// 统一发送 JSON 请求，并把详细错误压平为既有接口使用的可读字符串。
+    /// Sends JSON requests uniformly, flattening detailed errors into the readable strings existing
+    /// interfaces use.
     async fn send_json<B, R>(
         &self,
         method: Method,
@@ -487,7 +513,8 @@ impl ServerApiClient {
             .map_err(|err| err.message)
     }
 
-    /// 发送 JSON 请求并保留结构化错误分类；仅注册接口需要该详细版本。
+    /// Sends a JSON request keeping the structured error classification; only the registration
+    /// interface needs this detailed version.
     async fn send_json_detailed<B, R>(
         &self,
         method: Method,
@@ -504,22 +531,21 @@ impl ServerApiClient {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         if let Some(payload) = body {
-            let encoded = serde_json::to_vec(payload)
-                .map_err(|err| ServerRequestError::local(format!("序列化请求体失败：{err}")))?;
+            let encoded = serde_json::to_vec(payload).map_err(|err| {
+                ServerRequestError::local(format!("Failed to serialize the request body: {err}"))
+            })?;
             req = req
                 .header(CONTENT_TYPE, "application/json; charset=utf-8")
                 .body(encoded);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|err| ServerRequestError::local(format!("无法连接自建服务器：{err}")))?;
+        let response = req.send().await.map_err(|err| {
+            ServerRequestError::local(format!("Cannot connect to the self-hosted server: {err}"))
+        })?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| ServerRequestError::local(format!("读取服务器响应失败：{err}")))?;
+        let bytes = response.bytes().await.map_err(|err| {
+            ServerRequestError::local(format!("Failed to read the server response: {err}"))
+        })?;
 
         if !status.is_success() {
             return Err(parse_server_error(status, &bytes));
@@ -527,14 +553,14 @@ impl ServerApiClient {
 
         serde_json::from_slice(&bytes).map_err(|err| {
             ServerRequestError::local(format!(
-                "解析服务器 JSON 响应失败（HTTP {}）：{err}",
+                "Failed to parse the server JSON response (HTTP {}): {err}",
                 status.as_u16()
             ))
         })
     }
 }
 
-/// 将领域 `DeviceOs` 转换为 `nndesk-server` API 约定的小写枚举字符串。
+/// Converts the domain `DeviceOs` into the lowercase enum string the `nndesk-server` API expects.
 pub const fn device_os_to_api(os: DeviceOs) -> &'static str {
     match os {
         DeviceOs::Windows => "windows",
@@ -544,7 +570,7 @@ pub const fn device_os_to_api(os: DeviceOs) -> &'static str {
     }
 }
 
-/// 将 `nndesk-server` 返回的 `os` 字符串解析为领域 `DeviceOs`。
+/// Parses the `os` string returned by `nndesk-server` into the domain `DeviceOs`.
 pub fn api_to_device_os(raw: &str) -> DeviceOs {
     match raw.trim().to_ascii_lowercase().as_str() {
         "windows" => DeviceOs::Windows,
@@ -554,8 +580,10 @@ pub fn api_to_device_os(raw: &str) -> DeviceOs {
     }
 }
 
-/// 判断服务端设备条目是否属于纯主控端（`role == "controller"` 或移动端系统 `android` / `ios`），
-/// 防止异常或全量响应中的不可被控主控节点混入桌面受控主机设备簿。
+/// Returns whether a server device entry belongs to a pure controller (`role == "controller"` or
+/// the mobile systems `android` / `ios`),
+/// so uncontrollable controller nodes in abnormal or full responses do not get mixed into the
+/// desktop controlled host device book.
 pub fn is_controller_device_view(view: &ServerDeviceView) -> bool {
     if view
         .role

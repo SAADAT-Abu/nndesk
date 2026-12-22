@@ -125,19 +125,21 @@ pub fn validate_ccd_paths_before_apply(
         let bad_dst = item.target_mode_idx != CCD_MODE_IDX_INVALID
             && (item.target_mode_idx as usize) >= mode_count;
         if bad_src || bad_dst {
-            return Err(vdd_err(format!("CCD 路径 #{idx} modeInfoIdx 越界")));
+            return Err(vdd_err(format!("CCD path #{idx} modeInfoIdx out of range")));
         }
         let sk = (item.triple.adapter_id, item.triple.source_id);
         let dk = (item.triple.adapter_id, item.triple.target_id);
         if seen_src.contains(&sk) || seen_dst.contains(&dk) {
-            return Err(vdd_err(format!("CCD 路径 #{idx} sourceId/targetId 重复")));
+            return Err(vdd_err(format!(
+                "CCD path #{idx} has a duplicate sourceId/targetId"
+            )));
         }
         seen_src.push(sk);
         seen_dst.push(dk);
     }
     (active_count > 0)
         .then_some(())
-        .ok_or_else(|| vdd_err("拒绝提交零活跃路径的空 CCD 拓扑"))
+        .ok_or_else(|| vdd_err("Refusing to commit an empty CCD topology with zero active paths"))
 }
 
 /// 纯函数合并会前物理屏硬件路由与当前需保留的用户自建扩展虚拟屏路由（自动过滤冲突并右移防重叠）。
@@ -193,7 +195,7 @@ pub fn execute_three_tier_ccd_restore<A: CcdConfigApplier>(
             Ok(()) => return Ok(CcdRestoreTier::ExactSavedActiveBuffers),
             Err(e) => e.to_string(),
         },
-        None => "无快照".to_owned(),
+        None => "No snapshot".to_owned(),
     };
     let e2 = match applier.apply_database_current() {
         Ok(()) => return Ok(CcdRestoreTier::DatabaseCurrent),
@@ -202,7 +204,11 @@ pub fn execute_three_tier_ccd_restore<A: CcdConfigApplier>(
     applier
         .apply_topology_extend()
         .map(|()| CcdRestoreTier::TopologyExtend)
-        .map_err(|e3| vdd_err(format!("三级恢复均失败：{e1} -> {e2} -> {e3}")))
+        .map_err(|e3| {
+            vdd_err(format!(
+                "All three restore levels failed: {e1} -> {e2} -> {e3}"
+            ))
+        })
 }
 
 /// 采集当前主机 `QDC_ONLY_ACTIVE_PATHS` 的完整硬件路由三元组与原始 `(paths, modes)` 缓冲。

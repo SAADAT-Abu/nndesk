@@ -38,7 +38,7 @@ impl ServiceHostClient {
                 return AdoptFlow::NotNeeded;
             }
             return AdoptFlow::Failed(format!(
-                "服务 Endpoint {} 与目标 {} 不一致，拒绝身份移交确认",
+                "Service Endpoint {} does not match target {}; refusing the identity handover confirmation",
                 snapshot.endpoint_id.short_label(),
                 self.expected_endpoint_id.short_label()
             ));
@@ -77,7 +77,9 @@ impl ServiceHostClient {
                 if self.allow_legacy_fallback
                     && (wire_payload.config.unattended_secret_b64.is_unchanged()
                         || wire_payload.config.account_session_json.is_unchanged())
-                    && message.contains("版本化同步必须携带完整配置快照") =>
+                    && (message.contains("版本化同步必须携带完整配置快照")
+                        || message
+                            .contains("Versioned sync must carry a full config snapshot")) =>
             {
                 // 旧版带 revision 服务在 Vault 异常时拒绝 Unchanged：仅关闭 revisioned 并降级适配补丁重试。
                 lock_unpoison(&self.connected_online).desired.revisioned = false;
@@ -97,10 +99,12 @@ impl ServiceHostClient {
             Ok(HostServiceResponse::AdoptedRestarting) => AdoptFlow::Restarting,
             Ok(HostServiceResponse::Snapshot(updated)) => AdoptFlow::Updated(updated),
             Ok(HostServiceResponse::Error { message }) => AdoptFlow::Failed(message),
-            Ok(other) => {
-                AdoptFlow::Failed(format!("系统服务响应 AdoptAndSync 非预期结果：{other:?}"))
-            }
-            Err(err) => AdoptFlow::Failed(format!("发送 AdoptAndSync 到系统服务失败：{err}")),
+            Ok(other) => AdoptFlow::Failed(format!(
+                "The system service returned an unexpected AdoptAndSync result: {other:?}"
+            )),
+            Err(err) => AdoptFlow::Failed(format!(
+                "Failed to send AdoptAndSync to the system service: {err}"
+            )),
         }
     }
 }

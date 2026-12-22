@@ -1,11 +1,16 @@
-//! 接收端 `8 MiB` 滑动窗口虚拟文件读取器与无锁解耦取消令牌。
+//! Receiver-side `8 MiB` sliding window virtual file reader and lock-free decoupled cancel token.
 //!
-//! 设计约束：
-//! - `VirtualStreamCancelHandle` 与读取游标状态彻底分离，Explorer `IStream::Drop`、STA 线程或会话关闭调用
-//!   `cancel()` 时无需等待阻塞中的读取互斥锁，0ms 唤醒本地 `.await` 并向对端发出 `FileTransferFrame::Cancel`；
-//! - 每个 `8 MiB` 窗口独立完成 BLAKE3 完整性校验，跨窗口自动无缝续接直至 `declared_size`；
-//! - 支持 `seek_to` / `read_chunk_at` 偏移感知重定位（同 `offer_id` 二次粘贴从 `0` 重读或消费端跨偏移读取），
-//!   重定位与读取器 `Drop` 均会对未完结窗口子流补发 `Cancel` 并关闭，绝不让远端继续空推带宽。
+//! Design constraints:
+//! - `VirtualStreamCancelHandle` is fully separated from the read cursor state, so when Explorer
+//!   `IStream::Drop`, an STA thread or session close calls
+//!   `cancel()` it does not wait for a blocked read mutex, waking the local `.await` within 0ms and
+//!   sending `FileTransferFrame::Cancel` to the peer;
+//! - each `8 MiB` window completes its own BLAKE3 integrity check, continuing seamlessly across
+//!   windows until `declared_size`;
+//! - supports offset-aware repositioning with `seek_to` / `read_chunk_at` (a second paste of the
+//!   same `offer_id` rereads from `0`, or the consumer reads across offsets),
+//!   and both repositioning and reader `Drop` send `Cancel` for unfinished window substreams and
+//!   close them, never letting the remote keep pushing bandwidth for nothing.
 //!
 //! @author kongweiguang
 
@@ -26,7 +31,7 @@ use crate::{
     tools::virtual_clip_tree::VIRTUAL_STREAM_WINDOW_BYTES,
 };
 
-/// 打开新 Plane 3 `FileTransfer` 批量子流的异步工厂闭包类型。
+/// Async factory closure type that opens a new Plane 3 `FileTransfer` bulk substream.
 pub type VirtualStreamOpener = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = Result<Arc<dyn BulkStream>, AppError>> + Send>>
         + Send
@@ -42,7 +47,8 @@ struct CancelSlot {
     runtime: Option<tokio::runtime::Handle>,
 }
 
-/// 与读取锁彻底解耦的无阻塞取消令牌：支持从同步回调或会话退出路径 0ms 触发。
+/// Non-blocking cancel token fully decoupled from the read lock: can be fired within 0ms from
+/// synchronous callbacks or session exit paths.
 #[derive(Clone)]
 pub struct VirtualStreamCancelHandle {
     cancel_tx: watch::Sender<bool>,
@@ -50,12 +56,14 @@ pub struct VirtualStreamCancelHandle {
 }
 
 impl VirtualStreamCancelHandle {
-    /// 与异步等待者读取同一份取消状态，避免原子标志与唤醒通道分歧。
+    /// Reads the same cancel state as async waiters, so the atomic flag and wakeup channel never
+    /// diverge.
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_tx.borrow()
     }
 
-    /// 先取得唯一的网络清理权再唤醒读取者，让同步取消和本地读返回均不受传输背压影响。
+    /// Takes the unique network cleanup right before waking readers, so neither synchronous
+    /// cancellation nor the local read return is affected by transport backpressure.
     pub fn cancel(&self) {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         slot.dispatch();
@@ -64,7 +72,8 @@ impl VirtualStreamCancelHandle {
         }
     }
 
-    /// 只有完整请求才允许随后发送 Cancel；同步取消若先到，登记方负责收尾。
+    /// Only a complete request may be followed by a Cancel; if a synchronous cancel arrives first,
+    /// the registrant is responsible for wrapping up.
     fn register(&self, target: CancelTarget) {
         let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
         if slot.runtime.is_none() {
@@ -76,7 +85,8 @@ impl VirtualStreamCancelHandle {
         }
     }
 
-    /// 取消、重定位及协议终帧共用同一槽位，取走之后其余路径不得再写终帧。
+    /// Cancellation, repositioning and the protocol final frame share one slot; once taken, the
+    /// other paths must not write a final frame.
     fn take_target(&self) -> Option<CancelTarget> {
         self.slot
             .lock()
@@ -85,7 +95,8 @@ impl VirtualStreamCancelHandle {
             .take()
     }
 
-    /// 握手 future 被外部丢弃时，下一次开窗及析构均能回收已经发过请求的旧流。
+    /// When the handshake future is dropped externally, both the next window open and destruction
+    /// can reclaim old streams whose request was already sent.
     fn abandon_window(&self) {
         self.slot
             .lock()
@@ -95,7 +106,8 @@ impl VirtualStreamCancelHandle {
 }
 
 impl CancelSlot {
-    /// 注册时保留读任务的运行时，支持从 Explorer 等同步线程发起清理。
+    /// Keeps the read task's runtime at registration, supporting cleanup initiated from synchronous
+    /// threads such as Explorer.
     fn dispatch(&mut self) {
         if let Some(runtime) = self.runtime.as_ref()
             && let Some((transfer_id, stream)) = self.target.take()
@@ -118,7 +130,8 @@ struct ActiveRangeWindow {
     window_done: bool,
 }
 
-/// 接收端 `8 MiB` 滑动窗口虚拟文件读取器：按需分段发起 `StreamRangeRequest`，每窗口独立校验 BLAKE3。
+/// Receiver-side `8 MiB` sliding window virtual file reader: issues `StreamRangeRequest`s segment
+/// by segment on demand, verifying BLAKE3 per window.
 pub struct WindowedVirtualStreamReader {
     opener: VirtualStreamOpener,
     remote_path: String,
@@ -130,7 +143,8 @@ pub struct WindowedVirtualStreamReader {
 }
 
 impl WindowedVirtualStreamReader {
-    /// 读取器和同步取消句柄共享窗口清理权；可选运行时在首次开窗时补全。
+    /// The reader and the synchronous cancel handle share the window cleanup right; the optional
+    /// runtime is filled in when the first window opens.
     pub fn new(
         opener: VirtualStreamOpener,
         remote_path: String,
@@ -158,7 +172,7 @@ impl WindowedVirtualStreamReader {
         (reader, cancel_handle)
     }
 
-    /// 面向 `PeerTransport` 的便捷构造器。
+    /// Convenience constructor for `PeerTransport`.
     pub fn for_transport(
         transport: Arc<dyn PeerTransport>,
         remote_path: String,
@@ -181,22 +195,27 @@ impl WindowedVirtualStreamReader {
         )
     }
 
-    /// 返回当前已交付给消费端的字节偏移。
+    /// Returns the byte offset already delivered to the consumer.
     pub fn position(&self) -> u64 {
         self.current_offset
     }
 
-    /// 将读取游标重定位至 `offset`（允许等于 `declared_size` 表示 EOF）。
+    /// Repositions the read cursor to `offset` (equal to `declared_size` is allowed and means EOF).
     ///
-    /// 设计原因：同 `offer_id` 二次 `Ctrl+V` 会从 `0` 重读，消费端也可能跨偏移读取；偏移变化时先对尚未完结的
-    /// 活动窗口在后台独立收尾，新位置的读取无需等待旧子流解除背压；偏移未变时保留当前窗口。
+    /// Design: a second `Ctrl+V` of the same `offer_id` rereads from `0`, and consumers may read
+    /// across offsets; when the offset changes, any unfinished
+    /// active window is wrapped up independently in the background, so reads at the new position
+    /// need not wait for the old substream's backpressure to clear; the current window is kept when
+    /// the offset is unchanged.
     pub async fn seek_to(&mut self, offset: u64) -> Result<(), AppError> {
         if self.cancel_handle.is_cancelled() {
-            return Err(AppError::Cancelled("虚拟文件流已被取消".to_owned()));
+            return Err(AppError::Cancelled(
+                "The virtual file stream was cancelled".to_owned(),
+            ));
         }
         if offset > self.declared_size {
             return Err(AppError::InvalidState(format!(
-                "虚拟文件定位越界（请求 {offset}，文件长度 {}）",
+                "Virtual file seek out of range (requested {offset}, file length {})",
                 self.declared_size
             )));
         }
@@ -209,8 +228,10 @@ impl WindowedVirtualStreamReader {
         Ok(())
     }
 
-    /// 偏移感知读取：供组合根直接桥接 `VirtualFileChunkSource::read_chunk(file_index, offset, max_len)`，
-    /// `offset` 与当前游标不一致时自动 `seek_to` 取消旧窗口并按新偏移开窗。
+    /// Offset-aware read: lets the composition root bridge
+    /// `VirtualFileChunkSource::read_chunk(file_index, offset, max_len)` directly;
+    /// when `offset` differs from the current cursor, it calls `seek_to` automatically to cancel
+    /// the old window and opens one at the new offset.
     pub async fn read_chunk_at(
         &mut self,
         offset: u64,
@@ -220,7 +241,8 @@ impl WindowedVirtualStreamReader {
         self.read_chunk(max_len).await
     }
 
-    /// 在整次读取外等待取消，覆盖请求写入、握手及分块读取，同时避免在半截请求后追加 Cancel。
+    /// Waits for cancellation around the whole read, covering request writing, handshake and chunk
+    /// reads, while never appending a Cancel after a half-written request.
     pub async fn read_chunk(&mut self, max_len: usize) -> Result<Vec<u8>, AppError> {
         let mut cancelled = self.cancel_handle.cancel_tx.subscribe();
         tokio::select! {
@@ -230,13 +252,14 @@ impl WindowedVirtualStreamReader {
                 if let Some((transfer_id, stream)) = self.cancel_handle.take_target() {
                     send_best_effort_cancel(&stream, transfer_id).await;
                 }
-                Err(AppError::Cancelled("虚拟文件流已被取消".to_owned()))
+                Err(AppError::Cancelled("The virtual file stream was cancelled".to_owned()))
             }
             result = self.read_window_chunk(max_len) => result,
         }
     }
 
-    /// 仅在本次读取成功交付时推进游标，以便完整性校验或确认失败后从原偏移重试。
+    /// Advances the cursor only when this read successfully delivered data, so a failed integrity
+    /// check or confirmation can retry from the original offset.
     async fn read_window_chunk(&mut self, max_len: usize) -> Result<Vec<u8>, AppError> {
         if max_len == 0 || self.current_offset >= self.declared_size {
             return Ok(Vec::new());
@@ -299,13 +322,15 @@ impl WindowedVirtualStreamReader {
         }
     }
 
-    /// 结束窗口后释放两处流引用，已被取消句柄接管的子流不会再次收尾。
+    /// Releases both stream references after the window ends; a substream already taken over by the
+    /// cancel handle is not wrapped up twice.
     fn clear_active_window(&mut self) {
         self.cancel_handle.take_target();
         self.window = None;
     }
 
-    /// 完整写出请求后才登记取消目标，避免取消帧抢在请求前或插入半截帧。
+    /// The cancel target is registered only after the request is fully written, so a cancel frame
+    /// can never precede the request or be inserted into a half frame.
     async fn open_next_window(&mut self) -> Result<ActiveRangeWindow, AppError> {
         let req_bytes = (self.declared_size - self.current_offset).min(self.window_bytes);
         let stream = (self.opener)().await?;
@@ -337,7 +362,7 @@ impl WindowedVirtualStreamReader {
                         send_best_effort_cancel(&target, id).await;
                     }
                     return Err(AppError::Transport(format!(
-                        "远端虚拟文件长度已变化（期望 {}，当前 {}）",
+                        "The remote virtual file length changed (expected {}, current {})",
                         self.declared_size, total_bytes
                     )));
                 }
@@ -356,12 +381,13 @@ impl WindowedVirtualStreamReader {
                 Err(AppError::PermissionDenied(reason))
             }
             other => Err(AppError::Transport(format!(
-                "窗口握手期望 Offer，收到 {other:?}"
+                "The window handshake expected an Offer, got {other:?}"
             ))),
         }
     }
 
-    /// 校验偏移与 BLAKE3；写出终帧前先取清理权，避免与并发取消交错写入。
+    /// Validates the offset and BLAKE3; takes the cleanup right before writing the final frame, so
+    /// it cannot interleave with a concurrent cancel.
     async fn pull_window_frame(
         win: &mut ActiveRangeWindow,
         cancel_handle: &VirtualStreamCancelHandle,
@@ -370,7 +396,9 @@ impl WindowedVirtualStreamReader {
         win.pending_pos = 0;
         let frame = win.stream.recv_frame().await?;
         if cancel_handle.is_cancelled() {
-            return Err(AppError::Cancelled("虚拟文件流已取消".to_owned()));
+            return Err(AppError::Cancelled(
+                "Virtual file stream cancelled".to_owned(),
+            ));
         }
 
         match frame {
@@ -385,7 +413,7 @@ impl WindowedVirtualStreamReader {
                         send_best_effort_cancel(&target, id).await;
                     }
                     return Err(AppError::Transport(
-                        "收到越界或乱序的窗口数据分块".to_owned(),
+                        "Received an out-of-range or out-of-order window data chunk".to_owned(),
                     ));
                 }
                 win.hasher.update(&data);
@@ -398,7 +426,9 @@ impl WindowedVirtualStreamReader {
                 blake3_hash,
             })) if transfer_id == win.transfer_id => {
                 if cancel_handle.take_target().is_none() {
-                    return Err(AppError::Cancelled("虚拟文件流已被取消".to_owned()));
+                    return Err(AppError::Cancelled(
+                        "The virtual file stream was cancelled".to_owned(),
+                    ));
                 }
                 if win.received_offset != win.window_end
                     || *win.hasher.finalize().as_bytes() != blake3_hash
@@ -407,12 +437,12 @@ impl WindowedVirtualStreamReader {
                         .stream
                         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
                             transfer_id,
-                            reason: "窗口长度或 BLAKE3 完整性校验失败".to_owned(),
+                            reason: "The window length or BLAKE3 integrity check failed".to_owned(),
                         }))
                         .await;
                     let _ = win.stream.close().await;
                     return Err(AppError::Transport(
-                        "窗口长度或 BLAKE3 完整性校验不匹配".to_owned(),
+                        "The window length or BLAKE3 integrity check did not match".to_owned(),
                     ));
                 }
                 win.stream
@@ -429,21 +459,24 @@ impl WindowedVirtualStreamReader {
                 FileTransferFrame::Cancel { reason, .. } | FileTransferFrame::Reject { reason, .. },
             )) => Err(AppError::Cancelled(reason)),
             other => Err(AppError::Transport(format!(
-                "窗口拉流收到非预期帧：{other:?}"
+                "The window pull received an unexpected frame: {other:?}"
             ))),
         }
     }
 }
 
 impl Drop for WindowedVirtualStreamReader {
-    /// 读取器提前释放（Explorer 释放 `IStream`、同 `offer_id` 二次粘贴替换旧读取器等）时，
-    /// 若仍有未完结活动窗口，在后台运行时补发 `Cancel` 并关闭子流，避免远端继续推流占用带宽与文件句柄。
+    /// When the reader is released early (Explorer releasing `IStream`, a second paste of the same
+    /// `offer_id` replacing the old reader, etc.),
+    /// if an active window is still unfinished, `Cancel` is sent and the substream closed on the
+    /// background runtime, so the remote stops pushing and occupying bandwidth and file handles.
     fn drop(&mut self) {
         self.cancel_handle.abandon_window();
     }
 }
 
-/// 异步等待 `watch::Receiver<bool>` 进入 `true` 取消态；通道关闭且未取消时挂起避免误唤醒。
+/// Asynchronously waits for `watch::Receiver<bool>` to enter the `true` cancelled state; pends if
+/// the channel closes without cancellation, avoiding false wakeups.
 pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
@@ -456,11 +489,12 @@ pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-/// 对端停止读包时取消帧可能永远不可写；限定写入预算，并独立尝试关闭半部以释放对端句柄。
+/// When the peer stops reading packets the cancel frame may never become writable; the write budget
+/// is limited, and closing the half is attempted independently to release the peer's handle.
 async fn send_best_effort_cancel(stream: &Arc<dyn BulkStream>, transfer_id: TransferId) {
     let cancel = BulkFrame::FileTransfer(FileTransferFrame::Cancel {
         transfer_id,
-        reason: "消费端取消虚拟文件窗口拉流".to_owned(),
+        reason: "The consumer cancelled the virtual file window pull".to_owned(),
     });
     let _ = tokio::time::timeout(CANCEL_IO_TIMEOUT, stream.send_frame(&cancel)).await;
     let _ = tokio::time::timeout(CANCEL_IO_TIMEOUT, stream.close()).await;

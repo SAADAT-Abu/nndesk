@@ -49,7 +49,7 @@ fn peer_capabilities_ext_authoritatively_drives_hw_encode_and_capture_backend_wi
         local_arch: "x86_64",
         client_version: "0.1.10",
     });
-    assert_eq!(model.codec_accel_label, "软编 / 硬解");
+    assert_eq!(model.codec_accel_label, "SW encode / HW decode");
     assert_eq!(model.capture_method_label, "WGC");
 
     // 反向校验：H.264 即使本地关闭开关，只要对端权威上报 `Some(true)` + `"PipeWire"`，即显示 `硬编 / 软解` 与 `PipeWire`。
@@ -73,7 +73,7 @@ fn peer_capabilities_ext_authoritatively_drives_hw_encode_and_capture_backend_wi
         local_arch: "x86_64",
         client_version: "0.1.10",
     });
-    assert_eq!(hw_model.codec_accel_label, "硬编 / 软解");
+    assert_eq!(hw_model.codec_accel_label, "HW encode / SW decode");
     assert_eq!(hw_model.capture_method_label, "PipeWire");
 }
 
@@ -102,7 +102,7 @@ fn link_diag_panel_preserves_stable_rows_during_loading_and_rejects_stale_genera
         },
     );
     let loading_model = LinkDiagPanelModel::build(&base_report, true, state.running, None);
-    assert_eq!(loading_model.probe_button_label, "诊断中…");
+    assert_eq!(loading_model.probe_button_label, "Diagnosing…");
     assert!(loading_model.probe_button_disabled);
     assert_eq!(loading_model.level, DiagHealthLevel::Warning);
     assert!(loading_model.headline.contains("TUN"));
@@ -117,7 +117,7 @@ fn link_diag_panel_preserves_stable_rows_during_loading_and_rejects_stale_genera
     assert!(state.finish_probe(gen2, Ok(base_report.clone())));
     assert!(!state.running);
     let ready_model = LinkDiagPanelModel::build(&base_report, true, state.running, None);
-    assert_eq!(ready_model.probe_button_label, "无感诊断");
+    assert_eq!(ready_model.probe_button_label, "Seamless diagnostics");
     assert!(!ready_model.probe_button_disabled);
 }
 
@@ -220,7 +220,7 @@ fn local_only_diagnostics_uses_five_state_neutral_tone_and_zero_fake_remote_clai
     let unprobed = LocalNetProbeSnapshot::default();
     let neutral_model = LinkDiagPanelModel::build_local(&unprobed, false, None);
     assert_eq!(neutral_model.tone, DiagVisualTone::Neutral);
-    assert_eq!(neutral_model.collapsed_badge, "待检测");
+    assert_eq!(neutral_model.collapsed_badge, "Not checked");
     assert!(neutral_model.remote_env_line.is_none());
 
     // 2. 探测中呈现 Probing 态，且复制按钮具备 1.5s 瞬态「已复制 ✓」代次反馈。
@@ -229,8 +229,8 @@ fn local_only_diagnostics_uses_five_state_neutral_tone_and_zero_fake_remote_clai
     let probing_model = LinkDiagPanelModel::build_local(&unprobed, true, None)
         .with_copy_feedback(view_state.active_copied_target());
     assert_eq!(probing_model.tone, DiagVisualTone::Probing);
-    assert_eq!(probing_model.collapsed_badge, "检测中…");
-    assert_eq!(probing_model.rules_button_label, "已复制 ✓");
+    assert_eq!(probing_model.collapsed_badge, "Detecting…");
+    assert_eq!(probing_model.rules_button_label, "Copied ✓");
     assert!(view_state.clear_copied(copy_gen));
     assert_eq!(view_state.active_copied_target(), None);
 
@@ -248,7 +248,7 @@ fn local_only_diagnostics_uses_five_state_neutral_tone_and_zero_fake_remote_clai
     };
     let good_model = LinkDiagPanelModel::build_local(&probed, false, None);
     assert_eq!(good_model.tone, DiagVisualTone::Good);
-    assert_eq!(good_model.collapsed_badge, "直连就绪");
+    assert_eq!(good_model.collapsed_badge, "Direct ready");
     assert!(good_model.remote_env_line.is_none());
     assert!(good_model.metrics_line.contains("19 ms"));
     assert!(good_model.metrics_line.contains("203.0.113.8:54120"));
@@ -258,7 +258,7 @@ fn local_only_diagnostics_uses_five_state_neutral_tone_and_zero_fake_remote_clai
         &["desk.example.com".to_owned()],
         "Windows 64-bit",
     );
-    assert!(local_prompt.contains("单端"));
-    assert!(!local_prompt.contains("远端 NAT"));
+    assert!(local_prompt.contains("one-sided"), "{}", local_prompt);
+    assert!(!local_prompt.contains("[Peer network]"));
     assert!(!local_prompt.contains("对端未响应"));
 }

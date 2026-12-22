@@ -1,7 +1,9 @@
-//! Windows 原生 Media Foundation 硬件低延迟视频解码器（H.264 / HEVC）：
-//! 支持同步与异步硬件 MFT、按真实位深与色度精确优选输出子类型（8-bit 4:2:0 必选 `NV12` 保住 GPU 快路径）、
-//! `MF_E_TRANSFORM_STREAM_CHANGE` 动态重协商，以及遇到 HEVC 4:4:4 RExt（`chroma_format_idc == 3`）时
-//! 无缝热切至原生 `WinD3d11vaHevcDecoder` 硬解。
+//! Windows native Media Foundation hardware low-latency video decoder (H.264 / HEVC):
+//! supports synchronous and async hardware MFTs, picks the output subtype precisely by real bit
+//! depth and chroma (8-bit 4:2:0 must take `NV12` to keep the GPU fast path),
+//! dynamic renegotiation on `MF_E_TRANSFORM_STREAM_CHANGE`, and when it meets HEVC 4:4:4 RExt
+//! (`chroma_format_idc == 3`)
+//! a seamless hot switch to native `WinD3d11vaHevcDecoder` hardware decoding.
 //!
 //! @author kongweiguang
 
@@ -50,8 +52,10 @@ use crate::codec::{
 
 const ASYNC_DECODE_EVENT_TIMEOUT_MS: u64 = 200;
 
-/// Windows Media Foundation 硬件视频解码器（H.264 / HEVC，支持 HEVC 4:4:4 原生 D3D11VA 热切）。
-/// 字段声明顺序严格保证先释放事件生成器/MFT/激活对象/staging/D3D11，最后再调用 `MFShutdown`。
+/// Windows Media Foundation hardware video decoder (H.264 / HEVC, supporting a native D3D11VA hot
+/// switch for HEVC 4:4:4).
+/// The field declaration order strictly guarantees the event generator/MFT/activation
+/// object/staging/D3D11 are released first, with `MFShutdown` called last.
 pub struct MfHardwareDecoder {
     hevc_d3d11va_444: Option<WinD3d11vaHevcDecoder>,
     hevc_cached_param_nals: [Option<Vec<u8>>; 3],
@@ -72,17 +76,19 @@ pub struct MfHardwareDecoder {
     _runtime: MfRuntimeGuard,
 }
 
-// SAFETY: `MfHardwareDecoder` 仅在单一专用解码 OS 线程中独占使用，且 COM/D3D11 已启用多线程保护。
+// SAFETY: `MfHardwareDecoder` is used exclusively on a single dedicated decode OS thread, and
+// COM/D3D11 have multithread protection enabled.
 unsafe impl Send for MfHardwareDecoder {}
 
 impl MfHardwareDecoder {
-    /// 激活并初始化本机优先级最高的硬件 MFT 解码器（NVDEC / AMF / QSV / D3D11VA 等）。
+    /// Activates and initializes the local highest priority hardware MFT decoder (NVDEC / AMF / QSV
+    /// / D3D11VA and so on).
     pub fn new(codec: VideoCodecKind) -> Result<Self, AppError> {
         let _probe_rt = MfRuntimeGuard::acquire()?;
         let candidates = find_hardware_mfts(codec, false)?;
         if candidates.is_empty() {
             return Err(AppError::Media(format!(
-                "本机未检测到支持 {codec:?} 的 Media Foundation 硬件解码器"
+                "No Media Foundation hardware decoder supporting {codec:?} was detected on this computer"
             )));
         }
         let mut last_error = String::new();
@@ -101,26 +107,28 @@ impl MfHardwareDecoder {
             }
         }
         Err(AppError::Media(format!(
-            "所有 {codec:?} 硬件解码器候选均初始化失败：{last_error}"
+            "All {codec:?} hardware decoder candidates failed to initialize: {last_error}"
         )))
     }
 
-    /// 返回当前解码器硬件后端标识。
+    /// Returns the current decoder's hardware backend identifier.
     pub fn backend(&self) -> CodecBackendKind {
         self.backend
     }
 
-    /// 返回当前解码器 MFT 友好名称。
+    /// Returns the current decoder's MFT friendly name.
     pub fn friendly_name(&self) -> &str {
         &self.friendly_name
     }
 
-    /// 返回当前 MFT 协商生效的输出像素格式（供格式精确优选测试核验）。
+    /// Returns the output pixel format currently negotiated by the MFT (for format preference tests
+    /// to check).
     pub fn negotiated_pixel_format(&self) -> DecoderPixelFormat {
         self.output_format.pixel_format
     }
 
-    /// 激活单个候选硬件解码 MFT，挂接 D3D11 管理器并按初始格式提示协商输出子类型。
+    /// Activates a single candidate hardware decode MFT, attaches the D3D11 manager and negotiates
+    /// the output subtype by the initial format hint.
     fn activate_candidate(
         activate: IMFActivate,
         codec: VideoCodecKind,
@@ -128,10 +136,11 @@ impl MfHardwareDecoder {
         friendly_name: String,
     ) -> Result<Self, AppError> {
         let runtime = MfRuntimeGuard::acquire()?;
-        // SAFETY: 激活硬件解码 MFT，并立即由 `ActivatedMftGuard` 保护防泄漏。
+        // SAFETY: activates the hardware decode MFT, protected against leaks by `ActivatedMftGuard`
+        // immediately.
         let transform: IMFTransform = unsafe {
             activate.ActivateObject().map_err(|err| {
-                AppError::Media(format!("ActivateObject({friendly_name}) 失败：{err}"))
+                AppError::Media(format!("ActivateObject({friendly_name}) failed: {err}"))
             })?
         };
         let guard = ActivatedMftGuard::new(activate);
@@ -151,7 +160,7 @@ impl MfHardwareDecoder {
             query_output_stream_requirements(&transform)?;
         let events = AsyncMftEvents::new(&transform, is_async)?;
 
-        // SAFETY: 启动解码流。
+        // SAFETY: starts the decode stream.
         unsafe {
             let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -186,7 +195,9 @@ impl MfHardwareDecoder {
         })
     }
 
-    /// 嗅探入站 SPS 位深与色度，缓存 HEVC 参数集并按需无缝热切至 HEVC 4:4:4 原生硬解或校正输出子类型。
+    /// Sniffs the inbound SPS bit depth and chroma, caching HEVC parameter sets and hot switching
+    /// seamlessly to native HEVC 4:4:4 hardware decoding or correcting the output subtype as
+    /// needed.
     fn update_stream_format_routing(&mut self, annex_b: &[u8]) -> Result<(), AppError> {
         if self.codec == VideoCodecKind::Hevc {
             for nal in split_hevc_annex_b_nals(annex_b) {
@@ -234,7 +245,8 @@ impl MfHardwareDecoder {
         Ok(())
     }
 
-    /// 将单帧压缩包封装为 `IMFSample` 并投递到硬件解码 MFT 输入流 0。
+    /// Wraps a single compressed packet as an `IMFSample` and delivers it to input stream 0 of the
+    /// hardware decode MFT.
     fn feed_packet(&mut self, packet: &EncodedFrame) -> Result<(), AppError> {
         let timestamp_100ns = (packet.header.capture_timestamp_us as i64).saturating_mul(10);
         let sample = create_memory_sample(&packet.payload, timestamp_100ns, 166_667)?;
@@ -243,17 +255,18 @@ impl MfHardwareDecoder {
             let deadline = Instant::now() + Duration::from_millis(ASYNC_DECODE_EVENT_TIMEOUT_MS);
             while self.events.need_input == 0 && self.events.wait_for_event_until(deadline)? {}
         }
-        // SAFETY: 将样本送入输入流 0；仅在接收成功后扣减异步 `need_input` 计数。
+        // SAFETY: sends the sample into input stream 0; the async `need_input` count is only
+        // decremented after it is accepted.
         let res = unsafe { self.transform.ProcessInput(0, &sample, 0) };
         let accepted = match res {
             Ok(()) => Ok(()),
             Err(err) if err.code() == MF_E_NOTACCEPTING => {
                 let _ = self.poll_decoded_sample()?;
                 unsafe { self.transform.ProcessInput(0, &sample, 0) }
-                    .map_err(|e| AppError::Media(format!("MF 解码器 ProcessInput 失败：{e}")))
+                    .map_err(|e| AppError::Media(format!("MF decoder ProcessInput failed: {e}")))
             }
             Err(err) => Err(AppError::Media(format!(
-                "MF 解码器 ProcessInput 失败：{err}"
+                "MF decoder ProcessInput failed: {err}"
             ))),
         };
         if accepted.is_ok() {
@@ -265,7 +278,8 @@ impl MfHardwareDecoder {
         accepted
     }
 
-    /// 轮询硬件解码 MFT 输出样本，自动处理异步事件令牌与 `STREAM_CHANGE` 输出重协商。
+    /// Polls the hardware decode MFT for output samples, handling async event tokens and
+    /// `STREAM_CHANGE` output renegotiation automatically.
     fn poll_decoded_sample(&mut self) -> Result<Option<IMFSample>, AppError> {
         if self.events.is_async() {
             self.events.drain_nonblocking()?;
@@ -291,7 +305,8 @@ impl MfHardwareDecoder {
                 pEvents: ManuallyDrop::new(None),
             }];
             let mut status = 0u32;
-            // SAFETY: 立即接管 `ManuallyDrop` 字段释放 COM 引用。
+            // SAFETY: takes over the `ManuallyDrop` fields immediately to release the COM
+            // references.
             let res = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
             let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
             let _events = unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) };
@@ -314,7 +329,7 @@ impl MfHardwareDecoder {
                 }
                 Err(err) => {
                     return Err(AppError::Media(format!(
-                        "MF 硬件解码器 ProcessOutput 失败：{err}"
+                        "MF hardware decoder ProcessOutput failed: {err}"
                     )));
                 }
             }
@@ -322,7 +337,8 @@ impl MfHardwareDecoder {
         Ok(None)
     }
 
-    /// 将解码输出 `IMFSample` 优先经 DXGI NV12 直转或暂存表面转换路径写入目标 `BGRA8` 缓冲。
+    /// Writes the decode output `IMFSample` into the target `BGRA8` buffer, preferring the DXGI
+    /// NV12 direct conversion or the staging surface conversion path.
     fn sample_to_bgra_frame(
         &mut self,
         sample: &IMFSample,
@@ -335,14 +351,14 @@ impl MfHardwareDecoder {
         let coded_h = fmt.coded_height.max(height);
         if width == 0 || height == 0 {
             return Err(AppError::Media(
-                "硬件解码器尚未提供有效输出分辨率".to_owned(),
+                "The hardware decoder has not provided a valid output resolution yet".to_owned(),
             ));
         }
-        // SAFETY: 读取样本首个缓冲。
+        // SAFETY: reads the first buffer of the sample.
         let buffer: IMFMediaBuffer = unsafe {
-            sample
-                .GetBufferByIndex(0)
-                .map_err(|err| AppError::Media(format!("获取解码输出缓冲失败：{err}")))?
+            sample.GetBufferByIndex(0).map_err(|err| {
+                AppError::Media(format!("Failed to get the decode output buffer: {err}"))
+            })?
         };
         let bgra_stride = width * 4;
         let target_len = (bgra_stride as usize) * (height as usize);
@@ -400,9 +416,10 @@ impl MfHardwareDecoder {
         })
     }
 
-    /// 仅冲刷底层 MF MFT 内部参考帧并清空异步事件计数。
+    /// Only flushes the reference frames inside the underlying MF MFT and clears the async event
+    /// counts.
     fn flush_mft_only(&mut self) {
-        // SAFETY: 冲刷 MFT 并同步异步事件令牌。
+        // SAFETY: flushes the MFT and syncs the async event tokens.
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
@@ -423,23 +440,24 @@ impl MfHardwareDecoder {
 }
 
 impl VideoDecoder for MfHardwareDecoder {
-    /// 返回当前解码器对应的视频编码协议类型。
+    /// Returns the video codec protocol type of the current decoder.
     fn kind(&self) -> VideoCodecKind {
         self.codec
     }
 
-    /// 标识当前解码器使用硬件加速路径。
+    /// Marks the current decoder as using the hardware acceleration path.
     fn is_hardware(&self) -> bool {
         true
     }
 
-    /// 解码单帧压缩包并返回新分配的 `BGRA8` 帧。
+    /// Decodes a single compressed packet and returns a newly allocated `BGRA8` frame.
     fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
         let mut bgra = Vec::new();
         self.decode_into(packet, &mut bgra)
     }
 
-    /// 解码单帧压缩包并复用 `dst_bgra` 输出像素缓冲；遇 HEVC 4:4:4 自动分派至原生 D3D11VA。
+    /// Decodes a single compressed packet reusing the `dst_bgra` output pixel buffer; HEVC 4:4:4 is
+    /// dispatched automatically to native D3D11VA.
     fn decode_into(
         &mut self,
         packet: &EncodedFrame,
@@ -454,7 +472,7 @@ impl VideoDecoder for MfHardwareDecoder {
         }
         if self.codec == VideoCodecKind::Hevc && self.stream_hint.chroma_format_idc == 3 {
             return Err(AppError::Media(
-                "HEVC 4:4:4 原生 D3D11VA 热切未就绪，已拦截异构 4:4:4 帧送入 4:2:0 MFT".to_owned(),
+                "The native HEVC 4:4:4 D3D11VA hot switch is not ready; blocked a mismatched 4:4:4 frame from entering the 4:2:0 MFT".to_owned(),
             ));
         }
         let started = Instant::now();
@@ -466,7 +484,7 @@ impl VideoDecoder for MfHardwareDecoder {
         Ok(Some(frame))
     }
 
-    /// 冲刷活动中的 4:4:4 原生 D3D11VA（如有）与底层 MF MFT。
+    /// Flushes the active native 4:4:4 D3D11VA (if any) and the underlying MF MFT.
     fn flush(&mut self) {
         if let Some(va_dec) = self.hevc_d3d11va_444.as_mut() {
             va_dec.flush();
@@ -474,7 +492,8 @@ impl VideoDecoder for MfHardwareDecoder {
         self.flush_mft_only();
     }
 
-    /// 转发内部原生 D3D11VA 在设备丢失重建后上报的 IDR 恢复请求。
+    /// Forwards the IDR recovery request the internal native D3D11VA reports after a device-lost
+    /// rebuild.
     fn take_idr_request(&mut self) -> bool {
         self.hevc_d3d11va_444
             .as_mut()
@@ -483,9 +502,11 @@ impl VideoDecoder for MfHardwareDecoder {
 }
 
 impl Drop for MfHardwareDecoder {
-    /// 退出前冲刷并关闭 MFT 激活对象，确保底层硬件实例立即释放。
+    /// Flushes and shuts down the MFT activation object before exit, so the underlying hardware
+    /// instance is released immediately.
     fn drop(&mut self) {
-        // SAFETY: 退出前冲刷并关闭激活对象以立即释放解码器硬件实例。
+        // SAFETY: flushes and shuts down the activation object before exit to release the decoder
+        // hardware instance immediately.
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self.activate.ShutdownObject();

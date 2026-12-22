@@ -1,10 +1,14 @@
-//! Linux X11 原生键鼠输入注入器（基于纯 Rust `x11rb` XTest 扩展）。
+//! Linux X11 native keyboard/mouse input injector (based on the pure Rust `x11rb` XTest extension).
 //!
-//! 关键契约与防坑：
-//! - 键盘事件经由 `nndesk_protocol::hid::resolve_hid_usage` + `hid_to_linux_evdev` 解析后，
-//!   严格统一 `+8`（`evdev_to_x11_keycode`）通过 `XTestFakeInput` 注入，跨布局零错键；
-//! - 完整支持五键鼠标（左 `1` / 中 `2` / 右 `3` / 侧键返回 `8` / 侧键前进 `9`）与四向滚轮（`4/5/6/7`）；
-//! - 维护已按下键码集合，支持 `update_displays` 动态拓扑刷新与 `release_all_modifiers` 彻底防卡键。
+//! Key contracts and pitfalls:
+//! - keyboard events are resolved through `nndesk_protocol::hid::resolve_hid_usage` +
+//!   `hid_to_linux_evdev`,
+//!   then injected through `XTestFakeInput` with a strictly uniform `+8` (`evdev_to_x11_keycode`),
+//!   with zero wrong keys across layouts;
+//! - full support for five-button mice (left `1` / middle `2` / right `3` / side back `8` / side
+//!   forward `9`) and four-way scrolling (`4/5/6/7`);
+//! - maintains the set of pressed keycodes, supporting dynamic topology refresh through
+//!   `update_displays` and full stuck key prevention through `release_all_modifiers`.
 //!
 //! @author kongweiguang
 
@@ -34,7 +38,8 @@ use x11rb::{
 
 use crate::{capture::linux_session::WheelStepAccumulator, input::DesktopRect};
 
-/// 全部 8 个标准 USB HID 左右修饰键，用于断开/失焦时逐一抬起杜绝卡键。
+/// All 8 standard USB HID left/right modifier keys, released one by one on disconnect/focus loss to
+/// prevent stuck keys.
 const ALL_MODIFIER_HID_USAGES: [u16; 8] = [
     usage::SHIFT_LEFT,
     usage::SHIFT_RIGHT,
@@ -46,10 +51,11 @@ const ALL_MODIFIER_HID_USAGES: [u16; 8] = [
     usage::META_RIGHT,
 ];
 
-/// 单次事件允许连续派发的最大离散滚轮步数，防止异常超大增量阻塞 X11 事件队列。
+/// Maximum discrete scroll steps dispatched consecutively for a single event, so abnormally large
+/// deltas cannot block the X11 event queue.
 const MAX_WHEEL_CLICKS_PER_EVENT: u32 = 32;
 
-/// 基于 `x11rb` XTest 扩展的 Linux X11 原生键鼠注入器。
+/// Linux X11 native keyboard/mouse injector based on the `x11rb` XTest extension.
 pub struct X11XTestInjector {
     conn: RustConnection,
     root: Window,
@@ -63,24 +69,34 @@ pub struct X11XTestInjector {
 }
 
 impl X11XTestInjector {
-    /// 连接当前 X11 服务器、验证 XTest 扩展可用性并加载初始显示器拓扑。
+    /// Connects to the current X11 server, checks that the XTest extension is available and loads
+    /// the initial display topology.
     pub fn new(displays: Vec<DisplayInfo>) -> Result<Self, AppError> {
-        let (conn, screen_num) = RustConnection::connect(None)
-            .map_err(|err| AppError::Media(format!("XTest 连接 X11 服务器失败：{err}")))?;
+        let (conn, screen_num) = RustConnection::connect(None).map_err(|err| {
+            AppError::Media(format!("XTest failed to connect to the X11 server: {err}"))
+        })?;
         let screen = conn
             .setup()
             .roots
             .get(screen_num)
-            .ok_or_else(|| AppError::Media(format!("X11 屏幕索引 {screen_num} 无效")))?;
+            .ok_or_else(|| AppError::Media(format!("Invalid X11 screen index {screen_num}")))?;
         let root = screen.root;
         let root_width = u32::from(screen.width_in_pixels).max(1);
         let root_height = u32::from(screen.height_in_pixels).max(1);
 
         let ver = conn
             .xtest_get_version(2, 2)
-            .map_err(|err| AppError::Media(format!("查询 XTest 扩展版本失败：{err}")))?
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to query the XTest extension version: {err}"
+                ))
+            })?
             .reply()
-            .map_err(|err| AppError::Media(format!("当前 X11 服务器不支持 XTest 扩展：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "The X11 server does not support the XTest extension: {err}"
+                ))
+            })?;
 
         let mut injector = Self {
             conn,
@@ -103,7 +119,8 @@ impl X11XTestInjector {
         Ok(injector)
     }
 
-    /// 热更新显示器拓扑，供多屏切换或分辨率热变更后立即生效。
+    /// Hot updates the display topology, taking effect immediately after multi-display switches or
+    /// hot resolution changes.
     pub fn refresh_displays(&mut self, displays: Vec<DisplayInfo>) {
         self.displays.clear();
         self.primary_display_id = None;
@@ -119,7 +136,8 @@ impl X11XTestInjector {
         }
     }
 
-    /// 解析目标显示器的桌面矩形，缺失时回退主屏或 X11 根窗口范围。
+    /// Resolves the target display's desktop rect, falling back to the primary display or the X11
+    /// root window bounds when missing.
     fn resolve_display_rect(&self, display_id: u16) -> DesktopRect {
         if let Some(rect) = self.displays.get(&display_id) {
             return *rect;
@@ -138,7 +156,7 @@ impl X11XTestInjector {
         }
     }
 
-    /// 通过 `XTestFakeInput` 发送单个 X11 keycode 按下或抬起事件。
+    /// Sends a single X11 keycode press or release event through `XTestFakeInput`.
     fn send_x11_key(&self, keycode: u8, pressed: bool) -> Result<(), AppError> {
         let event_type = if pressed {
             xproto::KEY_PRESS_EVENT
@@ -147,13 +165,14 @@ impl X11XTestInjector {
         };
         self.conn
             .xtest_fake_input(event_type, keycode, 0, self.root, 0, 0, 0)
-            .map_err(|err| AppError::Media(format!("XTest 发送按键 {keycode} 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("XTest failed to send key {keycode}: {err}")))?;
         self.conn
             .flush()
-            .map_err(|err| AppError::Media(format!("刷新 XTest 按键缓冲失败：{err}")))
+            .map_err(|err| AppError::Media(format!("Failed to flush the XTest key buffer: {err}")))
     }
 
-    /// 通过 `XTestFakeInput` 发送单个鼠标按键（1/2/3/4/5/6/7/8/9）按下或抬起事件。
+    /// Sends a single mouse button (1/2/3/4/5/6/7/8/9) press or release event through
+    /// `XTestFakeInput`.
     fn send_x11_button(&self, button: u8, pressed: bool) -> Result<(), AppError> {
         let event_type = if pressed {
             xproto::BUTTON_PRESS_EVENT
@@ -162,32 +181,42 @@ impl X11XTestInjector {
         };
         self.conn
             .xtest_fake_input(event_type, button, 0, self.root, 0, 0, 0)
-            .map_err(|err| AppError::Media(format!("XTest 发送鼠标按钮 {button} 失败：{err}")))?;
-        self.conn
-            .flush()
-            .map_err(|err| AppError::Media(format!("刷新 XTest 鼠标按钮缓冲失败：{err}")))
+            .map_err(|err| {
+                AppError::Media(format!("XTest failed to send mouse button {button}: {err}"))
+            })?;
+        self.conn.flush().map_err(|err| {
+            AppError::Media(format!(
+                "Failed to flush the XTest mouse button buffer: {err}"
+            ))
+        })
     }
 
-    /// 连续派发指定次数的 X11 滚轮虚拟按钮点击（4=上 / 5=下 / 6=左 / 7=右）。
+    /// Dispatches the given number of X11 scroll virtual button clicks in a row (4=up / 5=down /
+    /// 6=left / 7=right).
     fn send_wheel_clicks(&self, button: u8, count: u32) -> Result<(), AppError> {
         let capped = count.min(MAX_WHEEL_CLICKS_PER_EVENT);
         for _ in 0..capped {
             self.conn
                 .xtest_fake_input(xproto::BUTTON_PRESS_EVENT, button, 0, self.root, 0, 0, 0)
-                .map_err(|err| AppError::Media(format!("XTest 发送滚轮按下失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!("XTest failed to send scroll press: {err}"))
+                })?;
             self.conn
                 .xtest_fake_input(xproto::BUTTON_RELEASE_EVENT, button, 0, self.root, 0, 0, 0)
-                .map_err(|err| AppError::Media(format!("XTest 发送滚轮抬起失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!("XTest failed to send scroll release: {err}"))
+                })?;
         }
         if capped > 0 {
-            self.conn
-                .flush()
-                .map_err(|err| AppError::Media(format!("刷新 XTest 滚轮缓冲失败：{err}")))?;
+            self.conn.flush().map_err(|err| {
+                AppError::Media(format!("Failed to flush the XTest scroll buffer: {err}"))
+            })?;
         }
         Ok(())
     }
 
-    /// 注入 UTF-8 Unicode 文本：写入 X11 剪贴板并发送通用 `Shift+Insert` 原子粘贴（兼顾 GUI 与终端）。
+    /// Injects UTF-8 Unicode text: writes the X11 clipboard and sends a generic `Shift+Insert`
+    /// atomic paste (covering both GUIs and terminals).
     fn send_unicode_text(&self, text: &str) -> Result<(), AppError> {
         if text.is_empty() {
             return Ok(());
@@ -310,7 +339,7 @@ impl InputInjector for X11XTestInjector {
             .saturating_add(rel_y)
             .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
 
-        // XTest MotionNotify 中 detail = 0 表示绝对根窗口坐标。
+        // In XTest MotionNotify, detail = 0 means absolute root window coordinates.
         self.conn
             .xtest_fake_input(
                 xproto::MOTION_NOTIFY_EVENT,
@@ -321,23 +350,31 @@ impl InputInjector for X11XTestInjector {
                 root_y,
                 0,
             )
-            .map_err(|err| AppError::Media(format!("XTest 绝对指针移动失败：{err}")))?;
-        self.conn
-            .flush()
-            .map_err(|err| AppError::Media(format!("刷新 XTest 指针移动缓冲失败：{err}")))
+            .map_err(|err| {
+                AppError::Media(format!("XTest absolute pointer movement failed: {err}"))
+            })?;
+        self.conn.flush().map_err(|err| {
+            AppError::Media(format!(
+                "Failed to flush the XTest pointer movement buffer: {err}"
+            ))
+        })
     }
 
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError> {
         if dx == 0 && dy == 0 {
             return Ok(());
         }
-        // XTest MotionNotify 中 detail = 1 表示相对位移增量。
+        // In XTest MotionNotify, detail = 1 means a relative motion delta.
         self.conn
             .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, self.root, dx, dy, 0)
-            .map_err(|err| AppError::Media(format!("XTest 相对指针移动失败：{err}")))?;
-        self.conn
-            .flush()
-            .map_err(|err| AppError::Media(format!("刷新 XTest 相对指针缓冲失败：{err}")))
+            .map_err(|err| {
+                AppError::Media(format!("XTest relative pointer movement failed: {err}"))
+            })?;
+        self.conn.flush().map_err(|err| {
+            AppError::Media(format!(
+                "Failed to flush the XTest relative pointer buffer: {err}"
+            ))
+        })
     }
 
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
@@ -378,9 +415,11 @@ impl InputInjector for X11XTestInjector {
                 self.conn
                     .xtest_fake_input(xproto::KEY_RELEASE_EVENT, kc, 0, self.root, 0, 0, 0);
         }
-        self.conn
-            .flush()
-            .map_err(|err| AppError::Media(format!("XTest 释放全部修饰键刷新失败：{err}")))
+        self.conn.flush().map_err(|err| {
+            AppError::Media(format!(
+                "XTest failed to flush releasing all modifier keys: {err}"
+            ))
+        })
     }
 
     fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
@@ -388,14 +427,15 @@ impl InputInjector for X11XTestInjector {
     }
 }
 
-/// 将 USB HID Usage ID 转换为 X11 `u8` keycode（经由 `hid_to_linux_evdev` 后严格 `+8`）。
+/// Converts a USB HID Usage ID into an X11 `u8` keycode (strictly `+8` after `hid_to_linux_evdev`).
 fn hid_to_x11_u8(hid: u16) -> Option<u8> {
     let evdev = hid_to_linux_evdev(hid)?;
     let x11 = evdev_to_x11_keycode(evdev);
     u8::try_from(x11).ok()
 }
 
-/// 通过 `xclip` 或 `xsel` 将文本写入 X11 剪贴板，供 `Shift+Insert` 原子粘贴。
+/// Writes text to the X11 clipboard through `xclip` or `xsel`, for an atomic paste with
+/// `Shift+Insert`.
 fn write_x11_clipboard_text(text: &str) -> bool {
     let candidates: &[(&str, &[&str])] = &[
         ("xclip", &["-selection", "clipboard", "-in"]),

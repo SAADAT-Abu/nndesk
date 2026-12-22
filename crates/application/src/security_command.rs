@@ -1,9 +1,13 @@
-//! 宿主安全操作命令凭证与全局撤销登记表。
+//! Host security operation command credentials and global revocation registry.
 //!
-//! 设计原因：隐私屏与物理输入锁调用可能排队在阻塞线程池/GUI 线程/输入线程中，外层超时或断线
-//! 后若仅丢弃 `JoinHandle`，迟到任务仍会产生真实系统副作用。本模块为每条安全命令分配 owner、
-//! 单调代次、目标与截止状态，并记录活跃/已撤销 `(owner, generation)` 与资源归属；平台副作用与
-//! 迟到补偿均须通过代次闸门，较新代次接管后绝不执行陈旧副作用或覆盖补偿。
+//! Design: privacy screen and physical input lock calls may be queued on the blocking thread pool /
+//! GUI thread / input thread; after an outer timeout or disconnect,
+//! merely dropping the `JoinHandle` still lets the late task produce real system side effects. This
+//! module assigns each security command an owner,
+//! a monotonic generation, a target and a deadline state, and records active/revoked `(owner,
+//! generation)` pairs and resource ownership; platform side effects and
+//! late compensation must all pass the generation gate, and once a newer generation takes over,
+//! stale side effects never run and never overwrite compensation.
 //!
 //! @author kongweiguang
 
@@ -21,14 +25,16 @@ use nndesk_domain::PrivacyScreenMode;
 
 use crate::{AppError, ports::system::HostPowerControlPort};
 
-/// 隐私安全资源规范标识（宿主命令 target 与平台资源归属共用）。
+/// Canonical identifier of the privacy security resource (shared by host command targets and
+/// platform resource ownership).
 pub const SECURITY_RESOURCE_PRIVACY_SCREEN: &str = "privacy_screen";
-/// 物理输入锁资源规范标识。
+/// Canonical identifier of the physical input lock resource.
 pub const SECURITY_RESOURCE_INPUT_LOCK: &str = "input_lock";
 
 type ResourceKey = (String, &'static str);
 
-/// 安全命令凭证：可跨线程克隆，撤销后所有迟到检查立即失效。
+/// Security command credential: clonable across threads, and every late check fails immediately
+/// after revocation.
 #[derive(Clone, Debug)]
 pub struct SecurityCommandCredential {
     inner: Arc<CredentialInner>,
@@ -50,37 +56,38 @@ struct CredentialInner {
 }
 
 impl SecurityCommandCredential {
-    /// 所属会话/资源 owner。
+    /// Owning session/resource owner.
     pub fn owner(&self) -> &str {
         &self.inner.owner
     }
 
-    /// 本命令单调代次。
+    /// Monotonic generation of this command.
     pub fn generation(&self) -> u64 {
         self.inner.generation
     }
 
-    /// 命令目标标签。
+    /// Command target label.
     pub fn target(&self) -> &'static str {
         self.inner.target
     }
 
-    /// 是否已被超时/断线显式撤销，或已越过截止时间。
+    /// Whether it was explicitly revoked by timeout/disconnect or has passed its deadline.
     pub fn is_valid(&self) -> bool {
         self.is_valid_at(Instant::now())
     }
 
-    /// 在指定时间判断凭证是否仍属于当前活跃 `(owner, generation)` 且可产生系统副作用。
+    /// Returns whether, at the given time, the credential still belongs to the current active
+    /// `(owner, generation)` and may produce system side effects.
     pub fn is_valid_at(&self, now: Instant) -> bool {
         self.can_apply_side_effect_at(now)
     }
 
-    /// 是否已显式撤销。
+    /// Whether it was explicitly revoked.
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::Acquire)
     }
 
-    /// 读取撤销原因。
+    /// Reads the revocation reason.
     pub fn cancel_reason(&self) -> Option<String> {
         self.inner
             .reason
@@ -89,40 +96,45 @@ impl SecurityCommandCredential {
             .clone()
     }
 
-    /// 撤销本命令并登记被撤销的 `(owner, generation)` 恢复责任；返回是否此前未撤销。
+    /// Revokes this command and registers the recovery responsibility of the revoked `(owner,
+    /// generation)`; returns whether it was not revoked before.
     pub fn cancel(&self, reason: &str) -> bool {
         let mut registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
         registry.cancel_entry(&self.inner, reason)
     }
 
-    /// 标记进入原生副作用调用阶段。
+    /// Marks entry into the native side effect call stage.
     pub fn mark_started(&self) {
         self.inner.started.store(true, Ordering::Release);
     }
 
-    /// 标记命令结束（正常/失败/放弃都要结束）并释放活跃代次槽位。
+    /// Marks the command finished (normal, failed or abandoned must all finish) and releases the
+    /// active generation slot.
     pub fn mark_finished(&self) {
         self.inner.finished.store(true, Ordering::Release);
         let mut registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
         registry.finish_entry(&self.inner);
     }
 
-    /// 是否已完成整个安全命令生命周期（供确定性测试等待超时迟到任务收尾）。
+    /// Whether the whole security command lifecycle has completed (for deterministic tests waiting
+    /// for late timed-out tasks to wrap up).
     pub fn is_finished(&self) -> bool {
         self.inner.finished.load(Ordering::Acquire)
     }
 
-    /// 是否已进入过原生副作用阶段。
+    /// Whether the native side effect stage has been entered.
     pub fn was_started(&self) -> bool {
         self.inner.started.load(Ordering::Acquire)
     }
 
-    /// 平台是否已实际提交过原生 OS 副作用（用于区分未执行即过期与迟到完成需补偿）。
+    /// Whether the platform actually committed a native OS side effect (to tell "expired before
+    /// running" from "completed late, needs compensation").
     pub fn effect_committed(&self) -> bool {
         self.inner.effect_committed.load(Ordering::Acquire)
     }
 
-    /// 是否仍是当前活跃 owner/generation 且未超时，可用于平台原生副作用前闸门。
+    /// Whether it is still the current active owner/generation and not timed out; usable as the
+    /// gate before platform native side effects.
     fn can_apply_side_effect_at(&self, now: Instant) -> bool {
         if self.inner.cancelled.load(Ordering::Acquire)
             || self.inner.finished.load(Ordering::Acquire)
@@ -139,8 +151,10 @@ impl SecurityCommandCredential {
                 .is_some_and(|set| set.contains(&self.inner.generation))
     }
 
-    /// 是否仍属被撤销且未被更新代次实际提交 OS 副作用接管的 `(owner, generation)`。
-    /// 仅登记新请求但未真正提交 OS 副作用的新代次，不得提前剥夺旧已执行请求的补偿资格。
+    /// Whether it is still a revoked `(owner, generation)` not taken over by a newer generation
+    /// that actually committed OS side effects.
+    /// A newer generation that was only registered and never really committed OS side effects must
+    /// not strip an older executed request of its compensation eligibility early.
     fn can_compensate_effect(&self) -> bool {
         if !self.inner.cancelled.load(Ordering::Acquire)
             || self.inner.finished.load(Ordering::Acquire)
@@ -157,7 +171,8 @@ impl SecurityCommandCredential {
         committed <= self.inner.generation
     }
 
-    /// 原子认领一次补偿资格，确保被撤销代次最多补偿一次。
+    /// Atomically claims compensation eligibility once, so a revoked generation is compensated at
+    /// most once.
     fn claim_compensation(&self) -> bool {
         if !self.can_compensate_effect() {
             return false;
@@ -166,9 +181,12 @@ impl SecurityCommandCredential {
     }
 }
 
-/// 显式平台执行票据：携带凭证跨越 CurtainCommand / 物理输入锁命令 / 阻塞线程，
-/// 在获得串行执行权且真正调用 OS 副作用前校验当前活跃或撤销补偿代次。
-/// 同时支持绑定 owner 的隐私屏条件释放票据：校验当前全局归属仍属该 owner 且无新活跃 owner 接管。
+/// Explicit platform execution ticket: carries the credential across CurtainCommand / physical
+/// input lock commands / blocking threads,
+/// validating the current active or revoked-compensation generation after obtaining serial
+/// execution rights and right before calling OS side effects.
+/// Also supports owner-bound conditional privacy screen release tickets: validates that the current
+/// global ownership still belongs to that owner and no new active owner has taken over.
 #[derive(Clone, Debug)]
 pub struct SecurityCommandTicket {
     credential: SecurityCommandCredential,
@@ -177,7 +195,8 @@ pub struct SecurityCommandTicket {
 }
 
 impl SecurityCommandTicket {
-    /// 构造活跃副作用票据：仅凭证仍为当前活跃 (owner, generation) 时允许执行。
+    /// Builds an active side effect ticket: allowed to run only while the credential is still the
+    /// current active (owner, generation).
     pub fn effect(credential: &SecurityCommandCredential) -> Self {
         Self {
             credential: credential.clone(),
@@ -186,7 +205,8 @@ impl SecurityCommandTicket {
         }
     }
 
-    /// 构造迟到补偿票据：仅凭证仍属被撤销且未被新代次接管的 (owner, generation) 时允许执行。
+    /// Builds a late compensation ticket: allowed to run only while the credential is still a
+    /// revoked (owner, generation) not taken over by a new generation.
     pub fn compensation(credential: &SecurityCommandCredential) -> Self {
         Self {
             credential: credential.clone(),
@@ -195,7 +215,8 @@ impl SecurityCommandTicket {
         }
     }
 
-    /// 构造绑定指定会话 owner 的条件隐私屏释放票据，供断线守卫原子校验并关闭隐私屏。
+    /// Builds a conditional privacy screen release ticket bound to the given session owner, for the
+    /// disconnect guard to atomically verify and close the privacy screen.
     pub fn conditional_privacy_release(owner: &str) -> Self {
         Self {
             credential: detached_privacy_credential(owner),
@@ -204,29 +225,32 @@ impl SecurityCommandTicket {
         }
     }
 
-    /// 关联的安全命令凭证（条件释放票据返回仅承载 owner 的分离凭证）。
+    /// The associated security command credential (conditional release tickets return a detached
+    /// credential carrying only the owner).
     pub fn credential(&self) -> &SecurityCommandCredential {
         &self.credential
     }
 
-    /// 当前票据是否仍处于补偿模式。
+    /// Whether the ticket is still in compensation mode.
     pub const fn is_compensating(&self) -> bool {
         self.compensating
     }
 
-    /// 当前票据是否为绑定 owner 的隐私屏条件释放票据。
+    /// Whether the ticket is an owner-bound conditional privacy screen release ticket.
     pub fn is_conditional_privacy_release(&self) -> bool {
         self.conditional_privacy_owner.is_some()
     }
 
-    /// 条件释放票据是否因其他 owner 已接管隐私屏而应无副作用跳过。
+    /// Whether a conditional release ticket should be skipped without side effects because another
+    /// owner has taken over the privacy screen.
     pub fn is_conditional_privacy_release_skipped(&self) -> bool {
         self.conditional_privacy_owner
             .as_deref()
             .is_some_and(|owner| check_privacy_owner_release(owner).is_err())
     }
 
-    /// 在真正执行 OS 副作用前显式校验代次，不依赖调用线程的 thread-local 上下文。
+    /// Explicitly validates the generation right before performing OS side effects, without relying
+    /// on the calling thread's thread-local context.
     pub fn check(&self) -> Result<(), AppError> {
         if let Some(owner) = &self.conditional_privacy_owner {
             return check_privacy_owner_release(owner);
@@ -234,7 +258,8 @@ impl SecurityCommandTicket {
         check_credential_allowed(&self.credential, self.compensating)
     }
 
-    /// 原生副作用提交后显式登记真实生效资源归属并标记副作用已真实发生。
+    /// After a native side effect commits, explicitly registers the real resource ownership and
+    /// marks the side effect as really having happened.
     pub fn record_outcome(&self, active: bool) {
         if let Some(owner) = &self.conditional_privacy_owner {
             if !active {
@@ -245,8 +270,10 @@ impl SecurityCommandTicket {
         record_effect_for(&self.credential.inner, self.compensating, active);
     }
 
-    /// 同一登记表锁内原子复核票据仍有效并提交 effect_committed 与资源归属；
-    /// 返回 false 表示期间已撤销/被替代，调用方必须本地回滚且不得让外层触发补偿。
+    /// Atomically rechecks, under the same registry lock, that the ticket is still valid and
+    /// commits effect_committed and resource ownership;
+    /// returns false when it was revoked/superseded meanwhile, and the caller must roll back
+    /// locally without letting the outer layer trigger compensation.
     pub fn try_commit_effect(&self, active: bool) -> bool {
         if let Some(owner) = &self.conditional_privacy_owner {
             if check_privacy_owner_release(owner).is_err() {
@@ -264,7 +291,8 @@ impl SecurityCommandTicket {
         registry.try_commit_effect(self, active)
     }
 
-    /// 补偿成功恢复为原 Active 模式时保留既有资源归属，禁止补偿收尾按 Off 清理。
+    /// When compensation successfully restores the original Active mode, existing resource
+    /// ownership is kept, and compensation wrap-up must not clean up as Off.
     pub fn mark_compensation_active_target(&self) {
         if self.compensating {
             self.credential
@@ -274,7 +302,8 @@ impl SecurityCommandTicket {
         }
     }
 
-    /// 仅标记已真实提交副作用但不改写资源归属（用于多 owner 持有引用解除）。
+    /// Only marks the side effect as really committed without rewriting resource ownership (for
+    /// releasing references held by multiple owners).
     pub fn note_effect_committed(&self) {
         if self.conditional_privacy_owner.is_some() {
             return;
@@ -288,7 +317,8 @@ impl SecurityCommandTicket {
     }
 }
 
-/// 为条件释放票据构造不参与代次登记的分离凭证，仅用于承载 owner/target 元数据。
+/// Builds a detached credential for conditional release tickets that takes no part in generation
+/// registration, only carrying owner/target metadata.
 fn detached_privacy_credential(owner: &str) -> SecurityCommandCredential {
     SecurityCommandCredential {
         inner: Arc::new(CredentialInner {
@@ -309,15 +339,17 @@ fn detached_privacy_credential(owner: &str) -> SecurityCommandCredential {
 
 fn check_privacy_owner_release(owner: &str) -> Result<(), AppError> {
     let registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
-    // 仅以已真正提交 OS 副作用的当前归属判断接管：仅登记但未提交的新 owner 不算接管，
-    // 否则旧 owner 断线释放会被误跳过并留下无人负责的残留幕布。
+    // Takeover is judged only by the current ownership that really committed OS side effects: a new
+    // owner that only registered without committing does not count,
+    // otherwise the old owner's disconnect release would be skipped by mistake, leaving an unowned
+    // leftover curtain.
     if let Some((held_owner, _)) = registry
         .held_resources
         .get(SECURITY_RESOURCE_PRIVACY_SCREEN)
         && held_owner != owner
     {
         return Err(AppError::InvalidState(format!(
-            "隐私屏已由其他 owner 接管（请求 owner={owner}，当前 owner={held_owner}）"
+            "The privacy screen was taken over by another owner (requested owner={owner}, current owner={held_owner})"
         )));
     }
     Ok(())
@@ -336,7 +368,7 @@ fn check_credential_allowed(
         Ok(())
     } else {
         Err(AppError::InvalidState(format!(
-            "安全命令代次已过期或被更新代次接管（owner={}，generation={}，target={}）",
+            "The security command generation expired or was taken over by a newer generation (owner={}, generation={}, target={})",
             credential.owner(),
             credential.generation(),
             credential.target()
@@ -345,7 +377,8 @@ fn check_credential_allowed(
 }
 
 fn resource_key(owner: &str, target: &'static str) -> ResourceKey {
-    // 隐私屏是进程级全局单例资源：跨 owner 共用同一全局代次槽，避免新会话接管后旧会话仍可操作/补偿。
+    // The privacy screen is a process-wide global singleton: all owners share one global generation
+    // slot, so an old session cannot still operate/compensate after a new session takes over.
     if target == SECURITY_RESOURCE_PRIVACY_SCREEN {
         (String::new(), target)
     } else {
@@ -353,18 +386,22 @@ fn resource_key(owner: &str, target: &'static str) -> ResourceKey {
     }
 }
 
-/// 平台迟到补偿回调签名：显式接收补偿票据以跨越阻塞线程复核代次。
+/// Signature of the platform late compensation callback: explicitly receives the compensation
+/// ticket to recheck the generation across blocking threads.
 pub type SecurityCompensationCallback =
     dyn Fn(&SecurityCommandTicket) -> Result<(), AppError> + Send + Sync;
 
-/// 全局命令登记表：记录活跃/被撤销的 `(owner, generation)` 及实际副作用资源归属。
+/// Global command registry: records active/revoked `(owner, generation)` pairs and the actual side
+/// effect resource ownership.
 #[derive(Default)]
 struct SecurityCommandRegistry {
     next_generation: u64,
     entries: Vec<Weak<CredentialInner>>,
-    /// 最新登记的请求代次：用于阻断尚未开始/尚未提交的过期票据副作用。
+    /// Latest registered request generation: used to block side effects of expired tickets not yet
+    /// started/committed.
     latest_registered_generation: HashMap<ResourceKey, u64>,
-    /// 最新真正提交过 OS 副作用的代次：用于阻止旧代次覆盖已实际接管的 owner 状态。
+    /// Latest generation that really committed OS side effects: used to stop old generations
+    /// overwriting owner state already taken over.
     committed_owner_generation: HashMap<ResourceKey, u64>,
     active: HashMap<ResourceKey, BTreeSet<u64>>,
     held_resources: HashMap<&'static str, (String, u64)>,
@@ -372,7 +409,8 @@ struct SecurityCommandRegistry {
 }
 
 impl SecurityCommandRegistry {
-    /// 与注册/撤销/归属更新共用同一登记表锁，原子校验有效代次并提交副作用与归属。
+    /// Shares the same registry lock with registration/revocation/ownership updates, atomically
+    /// validating the effective generation and committing side effects and ownership.
     fn try_commit_effect(&mut self, ticket: &SecurityCommandTicket, active: bool) -> bool {
         let entry = &ticket.credential.inner;
         if entry.cancelled.load(Ordering::Acquire)
@@ -483,9 +521,12 @@ impl SecurityCommandRegistry {
         self.reclaim_idle_input_lock_owner(&entry.owner, entry.target);
     }
 
-    /// 当物理输入锁维度的指定会话 owner 满足「无活跃命令、无当前持有者、无待恢复记录、无在途补偿/命令」时，
-    /// 回收其 `latest_registered_generation` 与 `committed_owner_generation` 条目，防止长期服务内存单调增长；
-    /// 共享隐私屏资源继续保留全局单调代次保护，绝不回收。
+    /// When a session owner in the physical input lock dimension has "no active command, no current
+    /// holder, no pending recovery record and no in-flight compensation/command",
+    /// its `latest_registered_generation` and `committed_owner_generation` entries are reclaimed,
+    /// so memory does not grow monotonically in a long-running service;
+    /// the shared privacy screen resource keeps its global monotonic generation protection and is
+    /// never reclaimed.
     fn reclaim_idle_input_lock_owner(&mut self, owner: &str, target: &'static str) {
         if target != SECURITY_RESOURCE_INPUT_LOCK {
             return;
@@ -528,7 +569,10 @@ impl SecurityCommandRegistry {
             .collect();
         let mut revoked = 0usize;
         for entry in targets {
-            if self.cancel_entry(&entry, "会话断线/退出撤销待决安全命令") {
+            if self.cancel_entry(
+                &entry,
+                "Session disconnect/exit revoked the pending security command",
+            ) {
                 revoked += 1;
             }
         }
@@ -553,7 +597,8 @@ fn global_registry() -> &'static Mutex<SecurityCommandRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(SecurityCommandRegistry::default()))
 }
 
-/// 入队前登记一条安全命令，返回带 owner/代次/截止时间的凭证。
+/// Registers a security command before enqueueing, returning a credential with
+/// owner/generation/deadline.
 pub fn register_security_command(
     owner: &str,
     target: &'static str,
@@ -565,7 +610,8 @@ pub fn register_security_command(
         .register(owner, target, timeout)
 }
 
-/// 撤销指定 owner 全部未完成安全命令（断线/退出必须先调用）。
+/// Revokes every unfinished security command of the given owner (must be called first on
+/// disconnect/exit).
 pub fn revoke_security_commands_for_owner(owner: &str) -> usize {
     global_registry()
         .lock()
@@ -573,7 +619,8 @@ pub fn revoke_security_commands_for_owner(owner: &str) -> usize {
         .revoke_owner(owner)
 }
 
-/// 查询指定 owner 当前仍有效且未完成的安全命令数（诊断与确定性测试）。
+/// Queries the number of still valid, unfinished security commands of the given owner (for
+/// diagnostics and deterministic tests).
 pub fn active_security_command_count(owner: &str) -> usize {
     global_registry()
         .lock()
@@ -581,7 +628,8 @@ pub fn active_security_command_count(owner: &str) -> usize {
         .active_count(owner)
 }
 
-/// 平台安全副作用线程上下文：区分正在产生副作用与正在执行迟到补偿。
+/// Platform security side effect thread context: distinguishes producing side effects from running
+/// late compensation.
 #[derive(Clone)]
 struct ExecutionScopeEntry {
     credential: SecurityCommandCredential,
@@ -593,7 +641,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// RAII 线程上下文守卫，退出时恢复上一层作用域避免嵌套污染。
+/// RAII thread context guard that restores the outer scope on exit, avoiding nested contamination.
 struct ExecutionScopeGuard;
 
 impl ExecutionScopeGuard {
@@ -620,8 +668,10 @@ fn current_execution_scope() -> Option<ExecutionScopeEntry> {
     SECURITY_EXECUTION_SCOPES.with(|scopes| scopes.borrow().last().cloned())
 }
 
-/// 平台原生副作用前代次闸门：无作用域（普通非命令调用）放行；
-/// 处于安全命令作用域时仅当前活跃代次可执行副作用，仅被撤销且未被接管的代次可执行补偿。
+/// Generation gate before platform native side effects: allowed without a scope (ordinary
+/// non-command calls);
+/// inside a security command scope only the current active generation may produce side effects, and
+/// only a revoked, not taken over generation may compensate.
 pub fn ensure_platform_security_effect_allowed() -> Result<(), AppError> {
     let Some(scope) = current_execution_scope() else {
         return Ok(());
@@ -629,8 +679,10 @@ pub fn ensure_platform_security_effect_allowed() -> Result<(), AppError> {
     check_credential_allowed(&scope.credential, scope.compensating)
 }
 
-/// 平台副作用成功后的资源归属登记：记录真实生效资源所属 `(owner, generation)`，
-/// 供断线守卫只回收自身会话资源并防止其他会话误清理。
+/// Resource ownership registration after a successful platform side effect: records the `(owner,
+/// generation)` owning the resource that really took effect,
+/// so the disconnect guard only reclaims its own session's resources and other sessions cannot
+/// clean them up by mistake.
 pub fn record_platform_security_effect_outcome(active: bool) {
     let Some(scope) = current_execution_scope() else {
         return;
@@ -665,7 +717,8 @@ fn record_effect_for(entry: &CredentialInner, compensating: bool, active: bool) 
         .copied()
         .unwrap_or(0);
     if entry.generation < committed {
-        // 已有更新代次实际提交 OS 副作用完成接管：迟到旧代次既不得改归属也不得覆盖新状态。
+        // A newer generation has actually committed OS side effects and taken over: a late old
+        // generation may neither change ownership nor overwrite the new state.
         return;
     }
     registry
@@ -709,7 +762,8 @@ fn mark_compensation_recovery(credential: &SecurityCommandCredential) {
         .insert(credential.inner.owner.clone());
 }
 
-/// 指定 owner 前缀下的安全命令注册表条目诊断快照（供内存有界回收回归测试验证）。
+/// Diagnostic snapshot of security command registry entries under a given owner prefix (for
+/// regression tests verifying bounded memory reclamation).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SecurityRegistryDiagnostics {
     pub input_lock_latest_registered_count: usize,
@@ -721,7 +775,8 @@ pub struct SecurityRegistryDiagnostics {
     pub privacy_committed_generation: Option<u64>,
 }
 
-/// 统计指定 `owner_prefix` 在物理输入锁维度的注册表驻留条目数，以及共享隐私屏全局代次水位。
+/// Counts the registry entries resident in the physical input lock dimension for the given
+/// `owner_prefix`, and the shared privacy screen global generation watermark.
 pub fn security_registry_diagnostics_for_owner_prefix(
     owner_prefix: &str,
 ) -> SecurityRegistryDiagnostics {
@@ -784,7 +839,8 @@ pub fn security_registry_diagnostics_for_owner_prefix(
     }
 }
 
-/// 查询指定规范资源是否仍实际归属该会话 owner（仅用于断线守卫自身资源判定）。
+/// Queries whether the given canonical resource still actually belongs to that session owner (only
+/// for the disconnect guard's own resource decision).
 pub fn security_resource_owned_by(owner: &str, target: &'static str) -> bool {
     let registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
     registry
@@ -793,13 +849,14 @@ pub fn security_resource_owned_by(owner: &str, target: &'static str) -> bool {
         .is_some_and(|(held_owner, _)| held_owner == owner)
 }
 
-/// 查询资源当前是否有明确归属 owner（区分旧测试桩无归属记录与已被其他会话接管）。
+/// Queries whether the resource currently has an explicit owner (distinguishing old test stubs
+/// without ownership records from takeover by another session).
 pub fn security_resource_has_owner(target: &'static str) -> bool {
     let registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
     registry.held_resources.contains_key(target)
 }
 
-/// 查询指定会话 owner 是否仍有失败的补偿恢复责任。
+/// Queries whether the given session owner still has failed compensation recovery responsibility.
 pub fn security_resource_recovery_pending_for_owner(owner: &str, target: &'static str) -> bool {
     let registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
     registry
@@ -808,10 +865,15 @@ pub fn security_resource_recovery_pending_for_owner(owner: &str, target: &'stati
         .is_some_and(|owners| owners.contains(owner))
 }
 
-/// 守卫确认自身资源已恢复后清除归属与恢复责任（不得影响其他会话）。
-/// 隐私屏为进程级全局单例：只要当前没有其他 owner 持有 held_resources（为空或持有者就是本 owner），
-/// 以其他会话最早活跃代次为上限推进 `committed_owner_generation`，令断线前任何迟到补偿票据失效而不误伤已登记的新会话；
-/// 若当前不存在其他会话的活跃命令，则同步推进 `next_generation` 保证未来新会话获得严格更大的代次。
+/// Clears ownership and recovery responsibility once the guard confirms its own resources are
+/// restored (must not affect other sessions).
+/// The privacy screen is a process-wide global singleton: as long as no other owner holds
+/// held_resources (empty, or the holder is this owner),
+/// `committed_owner_generation` is advanced up to the earliest active generation of other sessions,
+/// invalidating any late compensation tickets from before the disconnect without harming registered
+/// new sessions;
+/// if no other session has an active command, `next_generation` is advanced too so future sessions
+/// get a strictly larger generation.
 pub fn clear_security_resource_ownership(owner: &str, target: &'static str) {
     let mut registry = global_registry().lock().unwrap_or_else(|p| p.into_inner());
     let clear_held = registry
@@ -828,7 +890,8 @@ pub fn clear_security_resource_ownership(owner: &str, target: &'static str) {
             .is_some_and(|(held_owner, _)| held_owner != owner);
         if !held_by_other {
             let key = resource_key(owner, target);
-            // 共享隐私屏全部会话复用同一 key，须从凭证项反查是否存在其他会话的活跃命令。
+            // All sessions of the shared privacy screen reuse the same key, so the credential
+            // entries must be searched for active commands from other sessions.
             let active = registry.active.get(&key);
             let min_other_gen = registry
                 .entries
@@ -855,18 +918,21 @@ pub fn clear_security_resource_ownership(owner: &str, target: &'static str) {
     registry.reclaim_idle_input_lock_owner(owner, target);
 }
 
-/// 补偿执行结果：跳过表示已被更新代次接管，必须保留新代次状态。
+/// Compensation result: skipped means a newer generation took over and the new generation's state
+/// must be kept.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SecurityCompensationOutcome {
-    /// 当前代次不再持有撤销补偿责任，未执行补偿。
+    /// The current generation no longer holds revocation compensation responsibility; compensation
+    /// was not run.
     SkippedSuperseded,
-    /// 补偿执行成功。
+    /// Compensation succeeded.
     Applied,
-    /// 补偿执行失败（已登记会话恢复责任）。
+    /// Compensation failed (session recovery responsibility was registered).
     Failed(String),
 }
 
-/// 在阻塞线程中执行一次代次受控的迟到补偿；仅当仍属被撤销且未被接管的 `(owner, generation)` 才调用。
+/// Runs one generation-gated late compensation on a blocking thread; only called while it is still
+/// a revoked, not taken over `(owner, generation)`.
 pub fn compensate_security_command_if_revoked<C>(
     credential: &SecurityCommandCredential,
     compensate: C,
@@ -877,7 +943,8 @@ where
     compensate_security_command_if_revoked_with_ticket(credential, |_ticket| compensate())
 }
 
-/// 带显式补偿票据的迟到补偿执行入口：票据随平台执行队列传递并在 OS 副作用前复核。
+/// Late compensation entry point with an explicit compensation ticket: the ticket travels with the
+/// platform execution queue and is rechecked before OS side effects.
 pub fn compensate_security_command_if_revoked_with_ticket<C>(
     credential: &SecurityCommandCredential,
     compensate: C,
@@ -908,7 +975,8 @@ where
     }
 }
 
-/// 外层隐私屏迟到补偿目标：仅原模式为 Off 时关闭，否则回退恢复原 Active 模式并保留归属。
+/// Outer privacy screen late compensation target: only closes when the original mode was Off,
+/// otherwise falls back to restoring the original Active mode and keeps ownership.
 pub fn compensate_privacy_mode_to_prior_mode(
     system_control: &dyn HostPowerControlPort,
     prior_mode: PrivacyScreenMode,
@@ -923,21 +991,24 @@ pub fn compensate_privacy_mode_to_prior_mode(
     }
 }
 
-/// 安全命令最终观测结果。
+/// Final observed result of a security command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SecurityCommandOutcome {
-    /// 凭证有效且原生操作成功。
+    /// Credential valid and the native operation succeeded.
     Applied,
-    /// 执行前发现凭证已撤销/过期/被新代次接管，未产生任何系统副作用。
+    /// The credential was found revoked/expired/taken over by a new generation before running; no
+    /// system side effect was produced.
     AbortedBeforeEffect,
-    /// 原生调用后确认凭证已撤销/过期，并已按代次执行补偿恢复（被新代次接管时跳过补偿）。
+    /// The credential was confirmed revoked/expired after the native call, and compensation
+    /// recovery ran per generation (skipped when taken over by a new generation).
     RevokedAfterEffect {
         op_error: Option<String>,
         compensation_error: Option<String>,
     },
-    /// 凭证仍有效但原生操作失败。
+    /// The credential is still valid but the native operation failed.
     Failed(String),
-    /// 外层超时已撤销凭证；迟到阻塞任务若已产生副作用会自行按代次补偿。
+    /// The outer timeout revoked the credential; a late blocking task that already produced side
+    /// effects compensates itself per generation.
     TimedOut,
 }
 
@@ -966,12 +1037,16 @@ where
     .await
     {
         Ok(outcome) => compensation_error_from_outcome(outcome),
-        Err(err) => Some(format!("补偿阻塞任务异常终止：{err}")),
+        Err(err) => Some(format!(
+            "The compensation blocking task terminated abnormally: {err}"
+        )),
     }
 }
 
-/// 在阻塞任务中执行安全命令：进入副作用前与原生调用后均校验活跃 `(owner, generation)`；
-/// 超时立即撤销凭证，迟到完成若仍属被撤销代次则通过 `spawn_blocking` 执行补偿恢复。
+/// Runs a security command in a blocking task: the active `(owner, generation)` is validated both
+/// before the side effect and after the native call;
+/// a timeout revokes the credential immediately, and a late completion still belonging to a revoked
+/// generation runs compensation recovery via `spawn_blocking`.
 pub async fn run_security_command<F, C>(
     credential: SecurityCommandCredential,
     timeout: Duration,
@@ -985,8 +1060,10 @@ where
     run_security_command_with_cancel(credential, timeout, op, compensate, || false).await
 }
 
-/// 带外部取消谓词的安全命令执行器：在释放 `finished` 标记前复核会话级取消信号，
-/// 确保“副作用刚完成同时会话断开”场景能真实触发撤销补偿而非因提前 `mark_finished` 变成死路径。
+/// Security command runner with an external cancellation predicate: rechecks the session-level
+/// cancel signal before releasing the `finished` marker,
+/// so the "side effect just completed while the session disconnected" case really triggers
+/// revocation compensation instead of becoming a dead path through an early `mark_finished`.
 pub async fn run_security_command_with_cancel<F, C, S>(
     credential: SecurityCommandCredential,
     timeout: Duration,
@@ -1006,7 +1083,7 @@ where
     let worker_should_cancel = Arc::clone(&should_cancel);
     let mut handle = tokio::task::spawn_blocking(move || {
         if worker_should_cancel() {
-            let _ = worker_credential.cancel("会话已断开");
+            let _ = worker_credential.cancel("The session disconnected");
             revoke_security_commands_for_owner(&worker_credential.inner.owner);
             worker_credential.mark_finished();
             return SecurityCommandOutcome::AbortedBeforeEffect;
@@ -1024,10 +1101,10 @@ where
         let cancelled_during_op = worker_should_cancel();
         if cancelled_during_op || !worker_credential.can_apply_side_effect_at(Instant::now()) {
             if cancelled_during_op {
-                let _ = worker_credential.cancel("会话已断开");
+                let _ = worker_credential.cancel("The session disconnected");
                 revoke_security_commands_for_owner(&worker_credential.inner.owner);
             } else if !worker_credential.is_cancelled() {
-                let _ = worker_credential.cancel("安全命令执行超过截止时间");
+                let _ = worker_credential.cancel("The security command exceeded its deadline");
             }
             if op_result.is_err() && !worker_credential.effect_committed() {
                 worker_credential.mark_finished();
@@ -1060,10 +1137,10 @@ where
                 SecurityCommandOutcome::Applied
             } else {
                 if caller_cancelled {
-                    let _ = credential.cancel("会话已断开");
+                    let _ = credential.cancel("The session disconnected");
                     revoke_security_commands_for_owner(&credential.inner.owner);
                 } else if !credential.is_cancelled() {
-                    let _ = credential.cancel("安全命令超过截止时间");
+                    let _ = credential.cancel("The security command exceeded the deadline");
                 }
                 let compensation_error = compensate_outer_async(&credential, compensate).await;
                 credential.mark_finished();
@@ -1079,10 +1156,12 @@ where
         }
         Ok(Err(join_err)) => {
             credential.mark_finished();
-            SecurityCommandOutcome::Failed(format!("安全命令阻塞任务异常终止：{join_err}"))
+            SecurityCommandOutcome::Failed(format!(
+                "The security command blocking task terminated abnormally: {join_err}"
+            ))
         }
         Err(_) => {
-            let _ = credential.cancel("安全命令执行超时");
+            let _ = credential.cancel("The security command timed out");
             let watcher_credential = credential.clone();
             let watcher_compensate = Arc::clone(&compensate);
             tokio::spawn(async move {

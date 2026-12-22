@@ -1,11 +1,16 @@
-//! Linux 开机自启（XDG Autostart `.desktop`）、`systemd --user` 单元生成与环境导入诊断，
-//! 以及 X11/Wayland Portal 权限状态探针。
+//! Linux start at login (XDG Autostart `.desktop`), `systemd --user` unit generation and
+//! environment import diagnostics,
+//! and the X11/Wayland Portal permission state probe.
 //!
-//! 设计取舍：
-//! - XDG `.desktop` 渲染与参数转义、`systemd --user` unit 渲染、图形环境变量导入诊断以及 X11/Wayland
-//!   权限判定规则全部抽离为无 `cfg` 门控纯函数，可在 Windows 本地 100% 离线单测；
-//! - Linux 桌面环境下 `systemd --user` 服务常因缺少 `WAYLAND_DISPLAY`/`DISPLAY`/`DBUS_SESSION_BUS_ADDRESS`
-//!   导致采集或 Portal 失败，因此提供显式环境变量诊断与 `systemctl --user import-environment` 指导命令。
+//! Design trade-offs:
+//! - XDG `.desktop` rendering and argument escaping, `systemd --user` unit rendering, graphics
+//!   environment variable import diagnostics and the X11/Wayland
+//!   permission decision rules are all extracted into pure functions without `cfg` gates, unit
+//!   testable 100% offline locally on Windows;
+//! - in Linux desktop environments `systemd --user` services often lack
+//!   `WAYLAND_DISPLAY`/`DISPLAY`/`DBUS_SESSION_BUS_ADDRESS`,
+//!   making capture or the Portal fail, so explicit environment variable diagnostics and
+//!   `systemctl --user import-environment` guidance commands are provided.
 //!
 //! @author kongweiguang
 
@@ -24,23 +29,25 @@ use nndesk_application::{
 
 use crate::{error::InfraError, storage::atomic::atomic_write_file};
 
-/// XDG Autostart 桌面入口文件名（写入 `~/.config/autostart/nndesk.desktop`）。
+/// XDG Autostart desktop entry file name (written to `~/.config/autostart/nndesk.desktop`).
 pub const LINUX_AUTOSTART_DESKTOP_FILENAME: &str = "nndesk.desktop";
 
-/// `systemd --user` 被控端用户服务单元文件名。
+/// File name of the `systemd --user` host user service unit.
 pub const LINUX_SYSTEMD_UNIT_FILENAME: &str = "nndesk-host.service";
 
-/// 推荐执行的用户级 systemd 图形环境变量导入命令。
+/// Recommended user-level systemd graphics environment variable import command.
 pub const LINUX_SYSTEMD_IMPORT_ENV_COMMAND: &str = "systemctl --user import-environment WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP XDG_SESSION_TYPE";
 
-/// 计算 XDG Autostart `.desktop` 文件路径：优先遵循非空 `XDG_CONFIG_HOME`，否则回落 `~/.config/autostart/nndesk.desktop`。
+/// Computes the XDG Autostart `.desktop` file path: follows a non-empty `XDG_CONFIG_HOME` first,
+/// otherwise falls back to `~/.config/autostart/nndesk.desktop`.
 pub fn xdg_autostart_desktop_path(xdg_config_home: Option<&Path>, home_dir: &Path) -> PathBuf {
     resolve_xdg_config_root(xdg_config_home, home_dir)
         .join("autostart")
         .join(LINUX_AUTOSTART_DESKTOP_FILENAME)
 }
 
-/// 计算 `systemd --user` 服务单元文件路径（`~/.config/systemd/user/nndesk-host.service`）。
+/// Computes the `systemd --user` service unit file path
+/// (`~/.config/systemd/user/nndesk-host.service`).
 pub fn systemd_user_unit_path(xdg_config_home: Option<&Path>, home_dir: &Path) -> PathBuf {
     resolve_xdg_config_root(xdg_config_home, home_dir)
         .join("systemd")
@@ -48,7 +55,7 @@ pub fn systemd_user_unit_path(xdg_config_home: Option<&Path>, home_dir: &Path) -
         .join(LINUX_SYSTEMD_UNIT_FILENAME)
 }
 
-/// 按 XDG Base Directory 规范解析用户配置根目录。
+/// Resolves the user config root directory per the XDG Base Directory specification.
 fn resolve_xdg_config_root(xdg_config_home: Option<&Path>, home_dir: &Path) -> PathBuf {
     match xdg_config_home {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
@@ -56,7 +63,8 @@ fn resolve_xdg_config_root(xdg_config_home: Option<&Path>, home_dir: &Path) -> P
     }
 }
 
-/// 按 FreeDesktop Desktop Entry 规范转义 `Exec=` 单个参数，防止空格、`%` 字段码与壳特殊字符注入。
+/// Escapes a single `Exec=` argument per the FreeDesktop Desktop Entry specification, preventing
+/// injection of spaces, `%` field codes and shell special characters.
 pub fn escape_desktop_exec_arg(arg: &str) -> String {
     let pct_escaped = arg.replace('%', "%%");
     let needs_quoting = pct_escaped.is_empty()
@@ -97,18 +105,21 @@ pub fn escape_desktop_exec_arg(arg: &str) -> String {
     quoted
 }
 
-/// 生成标准 XDG Autostart `.desktop` 文件内容。
+/// Generates standard XDG Autostart `.desktop` file content.
 pub fn render_xdg_autostart_desktop(
     executable_path: &Path,
     args: &[String],
 ) -> Result<String, InfraError> {
     let exe_str = executable_path.to_str().ok_or_else(|| {
-        InfraError::invalid_input("executable_path", "可执行文件路径包含非 UTF-8 字符")
+        InfraError::invalid_input(
+            "executable_path",
+            "The executable path contains non-UTF-8 characters",
+        )
     })?;
     if exe_str.trim().is_empty() {
         return Err(InfraError::invalid_input(
             "executable_path",
-            "可执行文件路径不能为空",
+            "The executable path cannot be empty",
         ));
     }
 
@@ -124,7 +135,7 @@ pub fn render_xdg_autostart_desktop(
          Version=1.0\n\
          Name=NNDesk\n\
          GenericName=Remote Desktop\n\
-         Comment=NNDesk 跨平台远程桌面\n\
+         Comment=NNDesk cross-platform remote desktop\n\
          Exec={exec}\n\
          Terminal=false\n\
          StartupNotify=false\n\
@@ -134,7 +145,7 @@ pub fn render_xdg_autostart_desktop(
     ))
 }
 
-/// 按 systemd `ExecStart=` 引用规则转义单个命令行参数。
+/// Escapes a single command line argument per the systemd `ExecStart=` quoting rules.
 pub fn escape_systemd_exec_arg(arg: &str) -> String {
     let needs_quoting = arg.is_empty()
         || arg
@@ -157,19 +168,23 @@ pub fn escape_systemd_exec_arg(arg: &str) -> String {
     quoted
 }
 
-/// 生成 `systemd --user` 宿主服务单元文件，显式声明图形会话依赖与 `PassEnvironment` 传递列表。
+/// Generates the `systemd --user` host service unit file, explicitly declaring the graphical
+/// session dependency and the `PassEnvironment` list.
 pub fn render_systemd_user_unit(
     executable_path: &Path,
     args: &[String],
     config_root: Option<&Path>,
 ) -> Result<String, InfraError> {
     let exe_str = executable_path.to_str().ok_or_else(|| {
-        InfraError::invalid_input("executable_path", "可执行文件路径包含非 UTF-8 字符")
+        InfraError::invalid_input(
+            "executable_path",
+            "The executable path contains non-UTF-8 characters",
+        )
     })?;
     if exe_str.trim().is_empty() {
         return Err(InfraError::invalid_input(
             "executable_path",
-            "可执行文件路径不能为空",
+            "The executable path cannot be empty",
         ));
     }
 
@@ -180,12 +195,15 @@ pub fn render_systemd_user_unit(
     }
     if let Some(root) = config_root {
         let root_str = root.to_str().ok_or_else(|| {
-            InfraError::invalid_input("config_root", "配置根目录路径包含非 UTF-8 字符")
+            InfraError::invalid_input(
+                "config_root",
+                "The config root directory path contains non-UTF-8 characters",
+            )
         })?;
         if root_str.trim().is_empty() {
             return Err(InfraError::invalid_input(
                 "config_root",
-                "配置根目录路径不能为空",
+                "The config root directory path cannot be empty",
             ));
         }
         exec_parts.push("--config-root".to_owned());
@@ -211,7 +229,7 @@ pub fn render_systemd_user_unit(
     ))
 }
 
-/// Linux 图形会话类型分类。
+/// Linux graphical session type classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LinuxDisplaySessionKind {
     Wayland,
@@ -219,7 +237,8 @@ pub enum LinuxDisplaySessionKind {
     Headless,
 }
 
-/// Linux 图形与 D-Bus 会话环境变量快照，便于纯函数诊断与确定性单测。
+/// Snapshot of Linux graphics and D-Bus session environment variables, for pure function
+/// diagnostics and deterministic unit tests.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LinuxDisplayEnvSnapshot {
     pub wayland_display: Option<String>,
@@ -230,7 +249,8 @@ pub struct LinuxDisplayEnvSnapshot {
 }
 
 impl LinuxDisplayEnvSnapshot {
-    /// 从当前进程环境变量采集快照（自动忽略空字符串或纯空白值）。
+    /// Collects the snapshot from the current process environment variables (automatically ignoring
+    /// empty or whitespace-only values).
     pub fn from_current_env() -> Self {
         Self {
             wayland_display: read_non_empty_env("WAYLAND_DISPLAY"),
@@ -241,7 +261,8 @@ impl LinuxDisplayEnvSnapshot {
         }
     }
 
-    /// 根据 `WAYLAND_DISPLAY`、`DISPLAY` 与 `XDG_SESSION_TYPE` 判定当前图形会话类型。
+    /// Decides the current graphical session type from `WAYLAND_DISPLAY`, `DISPLAY` and
+    /// `XDG_SESSION_TYPE`.
     pub fn session_kind(&self) -> LinuxDisplaySessionKind {
         let xdg_is_wayland = self
             .xdg_session_type
@@ -262,7 +283,7 @@ impl LinuxDisplayEnvSnapshot {
     }
 }
 
-/// 读取非空环境变量并去除首尾空白。
+/// Reads a non-empty environment variable with leading and trailing whitespace removed.
 fn read_non_empty_env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -270,7 +291,7 @@ fn read_non_empty_env(key: &str) -> Option<String> {
         .filter(|val| !val.is_empty())
 }
 
-/// `systemd --user` 图形会话环境变量导入诊断结果。
+/// Diagnostic result of the `systemd --user` graphical session environment variable import.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinuxDisplayEnvDiagnostic {
     pub session_kind: LinuxDisplaySessionKind,
@@ -282,13 +303,15 @@ pub struct LinuxDisplayEnvDiagnostic {
 }
 
 impl LinuxDisplayEnvDiagnostic {
-    /// 判断当前环境是否已满足 `systemd --user` 拉起图形远控服务所需的最小变量集合。
+    /// Returns whether the current environment already has the minimum variable set
+    /// `systemd --user` needs to launch the graphical remote control service.
     pub fn is_systemd_user_ready(&self) -> bool {
         self.has_graphical_display && self.has_dbus_session && self.missing_env_vars.is_empty()
     }
 }
 
-/// 诊断 `WAYLAND_DISPLAY` / `DISPLAY` / `DBUS_SESSION_BUS_ADDRESS` 是否齐全，并给出可执行的 `systemd --user` 导入指引。
+/// Diagnoses whether `WAYLAND_DISPLAY` / `DISPLAY` / `DBUS_SESSION_BUS_ADDRESS` are all present,
+/// giving actionable `systemd --user` import guidance.
 pub fn diagnose_linux_systemd_user_env(
     snapshot: &LinuxDisplayEnvSnapshot,
 ) -> LinuxDisplayEnvDiagnostic {
@@ -324,10 +347,12 @@ pub fn diagnose_linux_systemd_user_env(
     }
 
     let summary = if missing.is_empty() {
-        format!("Linux 图形会话环境变量就绪（{session_kind:?}），可直接运行 systemd --user 服务。")
+        format!(
+            "The Linux graphical session environment variables are ready ({session_kind:?}); the systemd --user service can run directly."
+        )
     } else {
         format!(
-            "缺少图形/会话环境变量：{}；请在桌面会话中执行 `{LINUX_SYSTEMD_IMPORT_ENV_COMMAND}` 后重启服务。",
+            "Missing graphical/session environment variables: {}. Run `{LINUX_SYSTEMD_IMPORT_ENV_COMMAND}` in the desktop session, then restart the service.",
             missing.join(", ")
         )
     };
@@ -342,7 +367,8 @@ pub fn diagnose_linux_systemd_user_env(
     }
 }
 
-/// Linux X11/Wayland Portal 权限探测快照（纯数据结构，支持跨平台确定性单测）。
+/// Linux X11/Wayland Portal permission probe snapshot (a pure data structure supporting
+/// deterministic cross-platform unit tests).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LinuxPermissionProbeSnapshot {
     pub env: LinuxDisplayEnvSnapshot,
@@ -352,7 +378,8 @@ pub struct LinuxPermissionProbeSnapshot {
     pub pipewire_or_pulse_available: bool,
 }
 
-/// 根据 Linux 会话类型与 Portal/uinput 探测快照评估被控端权限状态与可读修复建议。
+/// Evaluates the host permission state and readable fix suggestions from the Linux session type and
+/// the Portal/uinput probe snapshot.
 pub fn evaluate_linux_permissions(
     snapshot: &LinuxPermissionProbeSnapshot,
 ) -> PlatformPermissionState {
@@ -396,7 +423,7 @@ pub fn evaluate_linux_permissions(
             if !env_diag.has_dbus_session {
                 missing.push("dbus_session_bus".to_owned());
                 hints.push(format!(
-                    "未检测到 DBUS_SESSION_BUS_ADDRESS，请先执行 `{LINUX_SYSTEMD_IMPORT_ENV_COMMAND}`"
+                    "DBUS_SESSION_BUS_ADDRESS was not detected. Run `{LINUX_SYSTEMD_IMPORT_ENV_COMMAND}` first"
                 ));
             }
 
@@ -407,7 +434,7 @@ pub fn evaluate_linux_permissions(
             } else {
                 missing.push("wayland_screencast_portal".to_owned());
                 hints.push(
-                    "请安装并启用 xdg-desktop-portal 及对应桌面后端（gnome/kde/wlr/hyprland）以支持 Wayland 屏幕共享"
+                    "Install and enable xdg-desktop-portal and the matching desktop backend (gnome/kde/wlr/hyprland) to support Wayland screen sharing"
                         .to_owned(),
                 );
                 PermissionStatus::Denied
@@ -421,7 +448,7 @@ pub fn evaluate_linux_permissions(
             } else {
                 missing.push("wayland_remote_desktop_portal".to_owned());
                 hints.push(
-                    "请启用 xdg-desktop-portal RemoteDesktop 接口，或将当前用户加入 input 组以授予 /dev/uinput 写权限"
+                    "Enable the xdg-desktop-portal RemoteDesktop interface, or add the current user to the input group to grant /dev/uinput write access"
                         .to_owned(),
                 );
                 PermissionStatus::Denied
@@ -430,7 +457,7 @@ pub fn evaluate_linux_permissions(
             let guidance = if hints.is_empty() {
                 None
             } else {
-                Some(hints.join("；"))
+                Some(hints.join("; "))
             };
 
             PlatformPermissionState {
@@ -444,7 +471,8 @@ pub fn evaluate_linux_permissions(
     }
 }
 
-/// Linux XDG Autostart 开机自启适配器，读写 `~/.config/autostart/nndesk.desktop`。
+/// Linux XDG Autostart start-at-login adapter, reading and writing
+/// `~/.config/autostart/nndesk.desktop`.
 #[derive(Clone, Debug, Default)]
 pub struct LinuxAutoStart {
     desktop_path_override: Option<PathBuf>,
@@ -453,12 +481,14 @@ pub struct LinuxAutoStart {
 }
 
 impl LinuxAutoStart {
-    /// 构造默认 Linux XDG Autostart 适配器（遵循 `XDG_CONFIG_HOME` 与当前可执行文件路径）。
+    /// Builds the default Linux XDG Autostart adapter (following `XDG_CONFIG_HOME` and the current
+    /// executable path).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 使用显式 `.desktop` 目标路径与可执行文件路径构造适配器（供跨平台隔离测试使用）。
+    /// Builds the adapter with an explicit `.desktop` target path and executable path (for
+    /// cross-platform isolated tests).
     pub fn with_paths(
         desktop_path: impl Into<PathBuf>,
         executable_path: impl Into<PathBuf>,
@@ -471,14 +501,17 @@ impl LinuxAutoStart {
         }
     }
 
-    /// 解析最终 `.desktop` 目标路径。
+    /// Resolves the final `.desktop` target path.
     fn resolve_desktop_path(&self) -> Result<PathBuf, InfraError> {
         if let Some(path) = &self.desktop_path_override {
             return Ok(path.clone());
         }
         let xdg_config_home = read_non_empty_env("XDG_CONFIG_HOME").map(PathBuf::from);
         let home = dirs::home_dir().ok_or_else(|| {
-            InfraError::invalid_input("home_dir", "无法定位当前用户主目录以配置 XDG Autostart")
+            InfraError::invalid_input(
+                "home_dir",
+                "Cannot locate the current user's home directory to configure XDG Autostart",
+            )
         })?;
         Ok(xdg_autostart_desktop_path(
             xdg_config_home.as_deref(),
@@ -486,30 +519,32 @@ impl LinuxAutoStart {
         ))
     }
 
-    /// 解析写入 `Exec=` 的可执行文件路径。
+    /// Resolves the executable path written into `Exec=`.
     fn resolve_executable_path(&self) -> Result<PathBuf, InfraError> {
         if let Some(path) = &self.executable_path_override {
             return Ok(path.clone());
         }
-        std::env::current_exe().map_err(|err| InfraError::storage_io("获取当前可执行文件路径", err))
+        std::env::current_exe()
+            .map_err(|err| InfraError::storage_io("Getting the current executable path", err))
     }
 }
 
 impl AutoStartPort for LinuxAutoStart {
-    /// 检查 XDG Autostart `.desktop` 文件是否存在。
+    /// Checks whether the XDG Autostart `.desktop` file exists.
     fn is_enabled(&self) -> Result<bool, AppError> {
         let path = self.resolve_desktop_path().map_err(AppError::from)?;
         match fs::symlink_metadata(&path) {
             Ok(meta) => Ok(meta.is_file()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
             Err(err) => Err(AppError::from(InfraError::storage_io(
-                "读取 Linux XDG Autostart 状态",
+                "Reading the Linux XDG Autostart state",
                 err,
             ))),
         }
     }
 
-    /// 开启时原子写入 `~/.config/autostart/nndesk.desktop`；关闭时幂等删除。
+    /// Atomically writes `~/.config/autostart/nndesk.desktop` when enabling; deletes it
+    /// idempotently when disabling.
     fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
         let desktop_path = self.resolve_desktop_path().map_err(AppError::from)?;
         if enabled {
@@ -522,7 +557,7 @@ impl AutoStartPort for LinuxAutoStart {
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => {
                     return Err(AppError::from(InfraError::storage_io(
-                        "移除 Linux XDG Autostart 文件",
+                        "Removing the Linux XDG Autostart file",
                         err,
                     )));
                 }
@@ -532,19 +567,20 @@ impl AutoStartPort for LinuxAutoStart {
     }
 }
 
-/// Linux X11 / Wayland Portal 权限状态探针适配器。
+/// Linux X11 / Wayland Portal permission state probe adapter.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinuxPermissionChecker;
 
 impl LinuxPermissionChecker {
-    /// 构造默认 Linux 权限探针。
+    /// Builds the default Linux permission probe.
     pub fn new() -> Self {
         Self
     }
 }
 
 impl PlatformPermissionPort for LinuxPermissionChecker {
-    /// 探测当前 Linux 会话的 X11/Wayland Portal、`/dev/uinput` 与 PipeWire/PulseAudio 可用状态。
+    /// Probes the availability of the X11/Wayland Portal, `/dev/uinput` and PipeWire/PulseAudio in
+    /// the current Linux session.
     fn check_permissions(&self) -> PlatformPermissionState {
         #[cfg(target_os = "linux")]
         {
@@ -558,12 +594,16 @@ impl PlatformPermissionPort for LinuxPermissionChecker {
                 input_injection: PermissionStatus::Unsupported,
                 audio_capture: PermissionStatus::Unsupported,
                 missing_permissions: Vec::new(),
-                guidance: Some("当前非 Linux 平台，Linux Portal/X11 权限探针不适用".to_owned()),
+                guidance: Some(
+                    "This is not Linux, so the Linux Portal/X11 permission probe does not apply"
+                        .to_owned(),
+                ),
             }
         }
     }
 
-    /// Linux 权限由桌面 Portal 会话或系统组配置控制，直接返回最新实时探针快照。
+    /// Linux permissions are controlled by the desktop Portal session or system group config, so
+    /// the latest live probe snapshot is returned directly.
     fn request_missing_permissions(&self) -> Result<PlatformPermissionState, AppError> {
         Ok(self.check_permissions())
     }
@@ -575,7 +615,8 @@ mod linux_probe {
 
     use super::{LinuxDisplayEnvSnapshot, LinuxPermissionProbeSnapshot};
 
-    /// 在真实 Linux 环境下非破坏性地探测图形会话、xdg-desktop-portal 接口、`/dev/uinput` 与音频套接字。
+    /// Probes the graphical session, the xdg-desktop-portal interfaces, `/dev/uinput` and audio
+    /// sockets non-destructively in a real Linux environment.
     pub(super) fn probe_current_permissions() -> LinuxPermissionProbeSnapshot {
         let env = LinuxDisplayEnvSnapshot::from_current_env();
         let uinput_accessible = check_path_writable("/dev/uinput");
@@ -597,16 +638,17 @@ mod linux_probe {
         }
     }
 
-    /// 通过 `libc::access(W_OK)` 检查 `/dev/uinput` 是否对当前进程可写。
+    /// Checks whether `/dev/uinput` is writable by the current process through
+    /// `libc::access(W_OK)`.
     fn check_path_writable(path: &str) -> bool {
         let Ok(c_path) = CString::new(path) else {
             return false;
         };
-        // SAFETY: `c_path` 为合法 NUL 结尾路径字符串。
+        // SAFETY: `c_path` is a legal NUL-terminated path string.
         unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
     }
 
-    /// 检查 `XDG_RUNTIME_DIR` 下是否存在 PipeWire 或 PulseAudio 活跃套接字。
+    /// Checks whether an active PipeWire or PulseAudio socket exists under `XDG_RUNTIME_DIR`.
     fn check_audio_socket_available(xdg_runtime_dir: Option<&str>) -> bool {
         let Some(dir) = xdg_runtime_dir else {
             return false;
@@ -615,8 +657,10 @@ mod linux_probe {
         base.join("pipewire-0").exists() || base.join("pulse").join("native").exists()
     }
 
-    /// 在独立轻量 Tokio 线程上通过 `zbus` 查询 `org.freedesktop.portal.Desktop` 内省 XML，
-    /// 检测 `ScreenCast` 与 `RemoteDesktop` 接口是否由当前桌面 Portal 提供。
+    /// Queries the introspection XML of `org.freedesktop.portal.Desktop` through `zbus` on a
+    /// separate lightweight Tokio thread,
+    /// detecting whether the `ScreenCast` and `RemoteDesktop` interfaces are provided by the
+    /// current desktop Portal.
     fn probe_xdg_desktop_portal_interfaces() -> (bool, bool) {
         let handle = std::thread::Builder::new()
             .name("nndesk-portal-probe".to_owned())

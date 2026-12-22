@@ -94,24 +94,22 @@ impl PersistentPtyManager {
         timeout: Duration,
     ) -> Result<Vec<TerminalOutputChunk>, AppError> {
         let shared = {
-            let guard = self
-                .sessions
-                .lock()
-                .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
-            let entry = guard
-                .get(session_id)
-                .ok_or_else(|| AppError::NotFound(format!("未找到终端会话 {session_id}")))?;
+            let guard = self.sessions.lock().map_err(|_| {
+                AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+            })?;
+            let entry = guard.get(session_id).ok_or_else(|| {
+                AppError::NotFound(format!("Terminal session {session_id} not found"))
+            })?;
             Arc::clone(&entry.shared_output)
         };
         let mut buf = shared
             .inner
             .lock()
-            .map_err(|_| AppError::Internal("PTY 输出缓冲锁已中毒".to_owned()))?;
+            .map_err(|_| AppError::Internal("The PTY output buffer lock is poisoned".to_owned()))?;
         if buf.pending_chunks.is_empty() && buf.alive {
-            let (waited, _) = shared
-                .notify
-                .wait_timeout(buf, timeout)
-                .map_err(|_| AppError::Internal("PTY 输出条件变量等待中毒".to_owned()))?;
+            let (waited, _) = shared.notify.wait_timeout(buf, timeout).map_err(|_| {
+                AppError::Internal("The PTY output condition variable wait is poisoned".to_owned())
+            })?;
             buf = waited;
         }
         Ok(buf.pending_chunks.drain(..).collect())
@@ -180,10 +178,9 @@ impl Drop for PersistentPtyManager {
 
 impl PersistentTerminalPort for PersistentPtyManager {
     fn list_sessions(&self) -> Result<Vec<TerminalSessionInfo>, AppError> {
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
+        let mut guard = self.sessions.lock().map_err(|_| {
+            AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+        })?;
         let mut list = Vec::with_capacity(guard.len());
         for entry in guard.values_mut() {
             if let Ok(out_guard) = entry.shared_output.inner.lock() {
@@ -215,13 +212,12 @@ impl PersistentTerminalPort for PersistentPtyManager {
         info.validate().map_err(AppError::from)?;
 
         {
-            let mut guard = self
-                .sessions
-                .lock()
-                .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
+            let mut guard = self.sessions.lock().map_err(|_| {
+                AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+            })?;
             if guard.contains_key(&info.session_id) {
                 return Err(AppError::Conflict(format!(
-                    "终端会话 {} 已存在",
+                    "Terminal session {} already exists",
                     info.session_id
                 )));
             }
@@ -235,7 +231,7 @@ impl PersistentTerminalPort for PersistentPtyManager {
                 || guard.len() >= MAX_PERSISTENT_TERMINAL_SESSIONS
             {
                 return Err(AppError::InvalidState(format!(
-                    "持久化终端会话数量已达上限（最多 {MAX_PERSISTENT_TERMINAL_SESSIONS} 个），请先关闭闲置终端会话"
+                    "The number of persistent terminal sessions has reached the limit (at most {MAX_PERSISTENT_TERMINAL_SESSIONS}). Close idle terminal sessions first"
                 )));
             }
         }
@@ -247,27 +243,27 @@ impl PersistentTerminalPort for PersistentPtyManager {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|err| AppError::Internal(format!("创建伪终端 PTY 失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Internal(format!("Failed to create the pseudo-terminal PTY: {err}"))
+            })?;
 
         let cmd = build_pty_command(&resolved_shell);
 
         let child = pair.slave.spawn_command(cmd).map_err(|err| {
             AppError::Internal(format!(
-                "启动终端 Shell `{}` 失败：{err}",
+                "Failed to start the terminal shell `{}`: {err}",
                 resolved_shell.program
             ))
         })?;
         drop(pair.slave);
         let killer = child.clone_killer();
 
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|err| AppError::Internal(format!("克隆 PTY 输出流失败：{err}")))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|err| AppError::Internal(format!("获取 PTY 输入流失败：{err}")))?;
+        let reader = pair.master.try_clone_reader().map_err(|err| {
+            AppError::Internal(format!("Failed to clone the PTY output stream: {err}"))
+        })?;
+        let writer = pair.master.take_writer().map_err(|err| {
+            AppError::Internal(format!("Failed to get the PTY input stream: {err}"))
+        })?;
 
         let master_arc = Arc::new(Mutex::new(Some(pair.master)));
         let stdin_writer: SharedPtyWriter = Arc::new(Mutex::new(Some(writer)));
@@ -301,7 +297,9 @@ impl PersistentTerminalPort for PersistentPtyManager {
                     reader_closing,
                 );
             })
-            .map_err(|err| AppError::Internal(format!("启动 PTY 读取线程失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Internal(format!("Failed to start the PTY reader thread: {err}"))
+            })?;
 
         shared_output.wait_conhost_ready(Duration::from_millis(500));
 
@@ -319,15 +317,14 @@ impl PersistentTerminalPort for PersistentPtyManager {
             redraw_joins: Vec::new(),
         };
 
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
+        let mut guard = self.sessions.lock().map_err(|_| {
+            AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+        })?;
         if guard.len() >= MAX_PERSISTENT_TERMINAL_SESSIONS {
             drop(guard);
             self.teardown_session_entry(&info.session_id, managed);
             return Err(AppError::InvalidState(format!(
-                "持久化终端会话并发达到 {MAX_PERSISTENT_TERMINAL_SESSIONS} 个上限"
+                "Persistent terminal sessions reached the concurrency limit of {MAX_PERSISTENT_TERMINAL_SESSIONS}"
             )));
         }
         guard.insert(info.session_id.clone(), managed);
@@ -341,20 +338,17 @@ impl PersistentTerminalPort for PersistentPtyManager {
         cols: u16,
     ) -> Result<(TerminalSessionInfo, Vec<u8>), AppError> {
         validate_terminal_dimensions(rows, cols).map_err(AppError::from)?;
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
-        let entry = guard
-            .get_mut(session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到终端会话 {session_id}")))?;
+        let mut guard = self.sessions.lock().map_err(|_| {
+            AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+        })?;
+        let entry = guard.get_mut(session_id).ok_or_else(|| {
+            AppError::NotFound(format!("Terminal session {session_id} not found"))
+        })?;
 
         let (replay_bytes, alive) = {
-            let mut out = entry
-                .shared_output
-                .inner
-                .lock()
-                .map_err(|_| AppError::Internal("PTY 输出缓冲锁已中毒".to_owned()))?;
+            let mut out = entry.shared_output.inner.lock().map_err(|_| {
+                AppError::Internal("The PTY output buffer lock is poisoned".to_owned())
+            })?;
             let snapshot = out.replay_ring.snapshot();
             out.pending_chunks
                 .retain(|chunk| matches!(chunk, TerminalOutputChunk::Exited { .. }));
@@ -384,15 +378,16 @@ impl PersistentTerminalPort for PersistentPtyManager {
     fn rename_session(&self, session_id: &str, new_name: String) -> Result<(), AppError> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            return Err(AppError::InvalidState("终端会话名称不能为空".to_owned()));
+            return Err(AppError::InvalidState(
+                "The terminal session name cannot be empty".to_owned(),
+            ));
         }
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
-        let entry = guard
-            .get_mut(session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到终端会话 {session_id}")))?;
+        let mut guard = self.sessions.lock().map_err(|_| {
+            AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+        })?;
+        let entry = guard.get_mut(session_id).ok_or_else(|| {
+            AppError::NotFound(format!("Terminal session {session_id} not found"))
+        })?;
         entry.info.name = trimmed.to_owned();
         Ok(())
     }
@@ -402,36 +397,40 @@ impl PersistentTerminalPort for PersistentPtyManager {
             return Ok(());
         }
         let writer_arc = {
-            let guard = self
-                .sessions
-                .lock()
-                .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
-            let entry = guard
-                .get(session_id)
-                .ok_or_else(|| AppError::NotFound(format!("未找到终端会话 {session_id}")))?;
+            let guard = self.sessions.lock().map_err(|_| {
+                AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+            })?;
+            let entry = guard.get(session_id).ok_or_else(|| {
+                AppError::NotFound(format!("Terminal session {session_id} not found"))
+            })?;
             Arc::clone(&entry.stdin_writer)
         };
         let mut wg = writer_arc
             .lock()
-            .map_err(|_| AppError::Internal("PTY 输入流锁已中毒".to_owned()))?;
-        let writer = wg
-            .as_mut()
-            .ok_or_else(|| AppError::InvalidState(format!("终端会话 {session_id} 输入流已关闭")))?;
+            .map_err(|_| AppError::Internal("The PTY input stream lock is poisoned".to_owned()))?;
+        let writer = wg.as_mut().ok_or_else(|| {
+            AppError::InvalidState(format!(
+                "The input stream of terminal session {session_id} is closed"
+            ))
+        })?;
         writer
             .write_all(data)
             .and_then(|()| writer.flush())
-            .map_err(|err| AppError::Internal(format!("写入终端会话 {session_id} 失败：{err}")))
+            .map_err(|err| {
+                AppError::Internal(format!(
+                    "Failed to write to terminal session {session_id}: {err}"
+                ))
+            })
     }
 
     fn resize_session(&self, session_id: &str, rows: u16, cols: u16) -> Result<(), AppError> {
         validate_terminal_dimensions(rows, cols).map_err(AppError::from)?;
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
-        let entry = guard
-            .get_mut(session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到终端会话 {session_id}")))?;
+        let mut guard = self.sessions.lock().map_err(|_| {
+            AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+        })?;
+        let entry = guard.get_mut(session_id).ok_or_else(|| {
+            AppError::NotFound(format!("Terminal session {session_id} not found"))
+        })?;
         entry.resize_epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mg) = entry.master.lock()
             && let Some(ref master) = *mg
@@ -443,7 +442,7 @@ impl PersistentTerminalPort for PersistentPtyManager {
                     pixel_width: 0,
                     pixel_height: 0,
                 })
-                .map_err(|err| AppError::Internal(format!("调整 PTY 尺寸失败：{err}")))?;
+                .map_err(|err| AppError::Internal(format!("Failed to resize the PTY: {err}")))?;
         }
         entry.info.rows = rows;
         entry.info.cols = cols;
@@ -451,32 +450,31 @@ impl PersistentTerminalPort for PersistentPtyManager {
     }
 
     fn drain_output(&self, session_id: &str) -> Result<Vec<TerminalOutputChunk>, AppError> {
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
-        let entry = guard
-            .get_mut(session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到终端会话 {session_id}")))?;
-        let mut out = entry
-            .shared_output
-            .inner
-            .lock()
-            .map_err(|_| AppError::Internal("PTY 输出缓冲锁已中毒".to_owned()))?;
+        let mut guard = self.sessions.lock().map_err(|_| {
+            AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+        })?;
+        let entry = guard.get_mut(session_id).ok_or_else(|| {
+            AppError::NotFound(format!("Terminal session {session_id} not found"))
+        })?;
+        let mut out =
+            entry.shared_output.inner.lock().map_err(|_| {
+                AppError::Internal("The PTY output buffer lock is poisoned".to_owned())
+            })?;
         entry.info.alive = out.alive;
         Ok(out.pending_chunks.drain(..).collect())
     }
 
     fn kill_session(&self, session_id: &str) -> Result<(), AppError> {
         let removed = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
+            let mut guard = self.sessions.lock().map_err(|_| {
+                AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+            })?;
             guard.remove(session_id)
         };
         let Some(entry) = removed else {
-            return Err(AppError::NotFound(format!("未找到终端会话 {session_id}")));
+            return Err(AppError::NotFound(format!(
+                "Terminal session {session_id} not found"
+            )));
         };
         self.teardown_session_entry(session_id, entry);
         Ok(())
@@ -484,10 +482,9 @@ impl PersistentTerminalPort for PersistentPtyManager {
 
     fn kill_all_sessions(&self) -> Result<(), AppError> {
         let drained: Vec<(String, ManagedPtySession)> = {
-            let mut guard = self
-                .sessions
-                .lock()
-                .map_err(|_| AppError::Internal("持久化 PTY 会话锁已中毒".to_owned()))?;
+            let mut guard = self.sessions.lock().map_err(|_| {
+                AppError::Internal("The persistent PTY session lock is poisoned".to_owned())
+            })?;
             std::mem::take(&mut *guard).into_iter().collect()
         };
         for (sid, entry) in drained {

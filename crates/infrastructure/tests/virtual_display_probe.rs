@@ -729,7 +729,7 @@ fn live_recovery_preserves_manual_displays_and_reports_both_failures() -> TestRe
         .restore_all()
         .expect_err("两项失败均须报告")
         .to_string();
-    assert!(error.contains("解析状态文件失败"));
+    assert!(error.contains("Failed to parse the state file"));
     assert!(error.contains("模拟拓扑快照还原失败"));
     assert_eq!(
         *backend.preserved_devices.lock().unwrap(),
@@ -1382,7 +1382,7 @@ fn full_slots_conflict_before_driver_and_reuse_released_slot() -> TestResult {
     let error = port.create_or_activate(spec).unwrap_err();
     assert_eq!(*backend.next_id.lock().unwrap(), 3);
     assert!(
-        matches!(&error, AppError::Conflict(reason) if reason.contains("槽位已满")),
+        matches!(&error, AppError::Conflict(reason) if reason.contains("slots are full")),
         "{error:?}"
     );
     assert_eq!(*backend.snapshot_calls.lock().unwrap(), snapshots);
@@ -1421,7 +1421,7 @@ fn full_slots_from_persisted_idd_only_conflict_before_driver() -> TestResult {
         .unwrap_err();
     assert_eq!(*backend.next_id.lock().unwrap(), 0);
     assert!(
-        matches!(&error, AppError::Conflict(reason) if reason.contains("槽位已满")),
+        matches!(&error, AppError::Conflict(reason) if reason.contains("slots are full")),
         "{error:?}"
     );
     assert_eq!(*backend.snapshot_calls.lock().unwrap(), 0);
@@ -1539,7 +1539,7 @@ fn persisted_idd_only_counts_toward_quota_when_live() -> TestResult {
         let result = port.create_or_activate(VirtualDisplaySpec::default());
         if online {
             assert!(
-                matches!(result, Err(AppError::InvalidState(reason)) if reason.contains("总上限"))
+                matches!(result, Err(AppError::InvalidState(reason)) if reason.contains("total limit"))
             );
             assert!(backend.claimed.lock().unwrap().is_empty());
             assert!(port.active_handles()?.is_empty());

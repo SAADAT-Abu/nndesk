@@ -192,12 +192,14 @@ impl HostCloudSyncManager {
         stored: StoredHostAccountSession,
     ) -> Result<(), String> {
         self.session_generation.fetch_add(1, Ordering::SeqCst);
-        let encoded =
-            serde_json::to_vec(&stored).map_err(|err| format!("编码服务账号会话失败：{err}"))?;
+        let encoded = serde_json::to_vec(&stored)
+            .map_err(|err| format!("Failed to encode the service account session: {err}"))?;
         self.vault
             .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
             .await
-            .map_err(|err| format!("写入服务加密 Vault 账号会话失败：{err}"))?;
+            .map_err(|err| {
+                format!("Failed to write the account session to the service encrypted Vault: {err}")
+            })?;
         self.apply_stored_session_memory(stored)
     }
 
@@ -363,7 +365,9 @@ impl HostCloudSyncManager {
         self.vault
             .delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
             .await
-            .map_err(|err| format!("清除服务 Vault 云端会话失败：{err}"))?;
+            .map_err(|err| {
+                format!("Failed to clear the cloud session from the service Vault: {err}")
+            })?;
         policy_res
     }
 
@@ -453,7 +457,7 @@ impl HostCloudSyncManager {
             .apply_relay_policy_with_hint(policy.clone(), hint)
             .await
         {
-            debug!("服务应用中继策略与 QAD 提示失败：{err}");
+            debug!("The service failed to apply the relay policy and QAD hints: {err}");
         }
     }
 
@@ -519,8 +523,12 @@ impl HostCloudSyncManager {
                 drop(_sync_guard);
                 let _ = self.clear_session_if_generation(expected_gen).await;
             }
-            Ok(Err(err)) => debug!("服务握手前刷新云端白名单暂不可用：{err}"),
-            Err(_) => debug!("服务握手前刷新云端白名单超时，沿用最近缓存"),
+            Ok(Err(err)) => debug!(
+                "Refreshing the cloud allowlist before the service handshake is temporarily unavailable: {err}"
+            ),
+            Err(_) => debug!(
+                "Refreshing the cloud allowlist before the service handshake timed out; using the latest cache"
+            ),
         }
     }
 
@@ -539,7 +547,7 @@ impl HostCloudSyncManager {
             let sess = guard
                 .session
                 .clone()
-                .ok_or_else(|| "服务未配置云端会话".to_owned())?;
+                .ok_or_else(|| "The service has no cloud session configured".to_owned())?;
             (self.session_generation.load(Ordering::SeqCst), sess)
         };
 
@@ -645,7 +653,7 @@ impl HostCloudSyncManager {
                         match mgr.api.heartbeat_device(&sess.server_url, &sess.token, &hb_req).await {
                             Ok(_) => {}
                             Err(err) if err.contains("unauthorized") => {
-                                warn!("服务 30s 心跳检测到账号令牌失效，清理会话：{err}");
+                                warn!("The service 30s heartbeat detected an invalid account token; clearing the session: {err}");
                                 if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)
                                     || !mgr.has_session()
                                 {
@@ -660,7 +668,7 @@ impl HostCloudSyncManager {
                                 continue;
                             }
                             Err(err) => {
-                                debug!("服务 30s 心跳上报失败：{err}");
+                                debug!("The service 30s heartbeat report failed: {err}");
                                 continue;
                             }
                         }
@@ -764,11 +772,11 @@ impl HostCloudSyncManager {
             let now = Utc::now();
             for (ep, label) in synced_eps
                 .into_iter()
-                .map(|ep| (ep, "同账号信任设备"))
+                .map(|ep| (ep, "Same-account trusted device"))
                 .chain(
                     controller_eps
                         .into_iter()
-                        .map(|ep| (ep, "同账号信任主控端")),
+                        .map(|ep| (ep, "Same-account trusted controller")),
                 )
             {
                 if ep == local_id {
@@ -792,7 +800,7 @@ impl HostCloudSyncManager {
         }
         self.orchestrator
             .update_access_policy(policy)
-            .map_err(|err| format!("更新服务被控端访问策略失败：{err}"))
+            .map_err(|err| format!("Failed to update the service host access policy: {err}"))
     }
 }
 

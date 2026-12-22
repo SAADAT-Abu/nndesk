@@ -1,7 +1,10 @@
-//! 白话链路诊断领域模型：双端网络环境快照、链路体检报告与 RTT 一阶差分抖动统计纯函数。
+//! Plain-language link diagnostics domain model: two-ended network environment snapshots, link
+//! health reports and first-order RTT jitter statistics as pure functions.
 //!
-//! 本模块只描述「诊断事实」，归因决策树见 `diagnostics_eval`，代理直连规则与 AI 排障提示词见
-//! `diagnostics_rules`；全部为零 I/O 纯值对象，可被桌面、移动端与浏览器 WASM 主控端共享。
+//! This module only describes "diagnostic facts"; the attribution decision tree is in
+//! `diagnostics_eval`, and proxy direct rules and AI troubleshooting prompts are in
+//! `diagnostics_rules`; everything is a zero-I/O pure value object shared by desktop, mobile and
+//! browser WASM viewers.
 //!
 //! @author kongweiguang
 
@@ -22,64 +25,73 @@ pub use crate::{
     },
 };
 
-/// 单端 NAT 拓扑类型（由传输层多 STUN 异源映射对比判定）。
+/// Single-ended NAT topology type (determined by the transport layer comparing mappings from
+/// multiple STUN sources).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum NatTopologyKind {
-    /// 锥形 NAT（NAT1~3）：同一本地端口对不同目标映射一致，可打洞直连。
+    /// Cone NAT (NAT1-3): the same local port maps consistently to different destinations, so hole
+    /// punching can connect directly.
     Cone,
-    /// 对称 NAT（NAT4）：每个目标映射不同端口，打洞成功率极低。
+    /// Symmetric NAT (NAT4): each destination maps to a different port, so hole punching rarely
+    /// succeeds.
     Symmetric,
-    /// UDP 出站被整体封禁（常见企业网/校园网防火墙）。
+    /// Outbound UDP is blocked entirely (common with corporate and campus firewalls).
     UdpBlocked,
-    /// 尚未探测或探测失败。
+    /// Not yet probed, or probing failed.
     #[default]
     Unknown,
 }
 
 impl NatTopologyKind {
-    /// 返回面向普通用户的中文白话标签，供诊断卡片徽标与复制报告直接展示。
+    /// Returns a plain-language label for ordinary users, shown directly on diagnostic card badges
+    /// and in copied reports.
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Cone => "锥形 NAT（易直连）",
-            Self::Symmetric => "对称 NAT4（难直连）",
-            Self::UdpBlocked => "UDP 被封禁",
-            Self::Unknown => "未知",
+            Self::Cone => "Cone NAT (easy direct)",
+            Self::Symmetric => "Symmetric NAT4 (hard direct)",
+            Self::UdpBlocked => "UDP blocked",
+            Self::Unknown => "Unknown",
         }
     }
 
-    /// 面向单机预检的精细中文标签：按 `probed` 诚实区分「待检测」与「未检出（离线或 DNS 受限）」。
+    /// Fine-grained label for single-machine precheck: uses `probed` to honestly distinguish "not
+    /// checked yet" from "not detected (offline or DNS restricted)".
     pub fn local_label_zh(self, probed: bool) -> &'static str {
         match (self, probed) {
-            (Self::Unknown, false) => "待检测",
-            (Self::Unknown, true) => "未检出（离线或 DNS 受限）",
+            (Self::Unknown, false) => "Not checked",
+            (Self::Unknown, true) => "Not detected (offline or DNS limited)",
             _ => self.label_zh(),
         }
     }
 }
 
-/// 单端网络与采集环境快照：主控端本地采样，被控端经 `DiagProbeResponse` 回传。
+/// Single-ended network and capture environment snapshot: sampled locally on the viewer, returned
+/// by the host via `DiagProbeResponse`.
 ///
-/// 注意：该结构体会进入 `postcard` 线缆（`DiagProbeResponse.host_env`），
-/// 一经发布严禁增删改字段或调整顺序，新增信息只能通过新的控制消息变体承载。
+/// Note: this struct goes over the `postcard` wire (`DiagProbeResponse.host_env`);
+/// once released, fields must never be added, removed, changed or reordered; new information must
+/// use a new control message variant.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct PeerNetEnvSnapshot {
     pub nat_kind: NatTopologyKind,
-    /// 是否拥有可路由的全局单播 IPv6（排除 `fe80::`、ULA 与 TUN 假地址）。
+    /// Whether there is a routable global unicast IPv6 address (excluding `fe80::`, ULA and fake
+    /// TUN addresses).
     pub has_global_ipv6: bool,
-    /// 检测到的 TUN 虚拟网卡名（如 `Clash`、`Mihomo`、`utun7`、`wintun`），无则 `None`。
+    /// Name of a detected TUN virtual adapter (e.g. `Clash`, `Mihomo`, `utun7`, `wintun`), or
+    /// `None`.
     pub tun_interface: Option<String>,
-    /// 是否检测到本机系统代理或常见代理监听端口。
+    /// Whether a system proxy or a common proxy listening port was detected on this machine.
     pub proxy_detected: bool,
-    /// 当前是否使用硬件编码器（主控端恒为 `false`）。
+    /// Whether a hardware encoder is currently in use (always `false` on the viewer).
     pub hw_encode: bool,
-    /// 屏幕采集后端名称（如 `DXGI`、`WGC`、`SCK`、`PipeWire`；主控端为空串）。
+    /// Screen capture backend name (e.g. `DXGI`, `WGC`, `SCK`, `PipeWire`; empty on the viewer).
     pub capture_backend: String,
-    /// 缺失的系统权限中文描述（如“屏幕录制”“辅助功能”）。
+    /// Descriptions of missing system permissions (e.g. "Screen Recording", "Accessibility").
     pub missing_permissions: Vec<String>,
 }
 
 impl PeerNetEnvSnapshot {
-    /// 判断该端是否存在 TUN 虚拟网卡劫持风险。
+    /// Returns whether this end is at risk of TUN virtual adapter hijacking.
     pub fn has_tun(&self) -> bool {
         self.tun_interface
             .as_deref()
@@ -87,49 +99,52 @@ impl PeerNetEnvSnapshot {
     }
 }
 
-/// 链路实际走的传输路径模式。
+/// Transport path mode the link actually uses.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum LinkPathMode {
-    /// 同局域网直连。
+    /// Direct connection on the same LAN.
     Lan,
-    /// 公网 IPv4 打洞直连。
+    /// Direct connection via public IPv4 hole punching.
     DirectIpv4,
-    /// 公网 IPv6 直连。
+    /// Direct connection over public IPv6.
     DirectIpv6,
-    /// 经加密中继转发。
+    /// Forwarded through an encrypted relay.
     Relay,
-    /// 尚未建立或无法判定。
+    /// Not yet established, or cannot be determined.
     #[default]
     Unknown,
 }
 
 impl LinkPathMode {
-    /// 判断是否为点对点直连路径（局域网或公网直连）。
+    /// Returns whether this is a peer-to-peer direct path (LAN or public direct).
     pub fn is_direct(self) -> bool {
         matches!(self, Self::Lan | Self::DirectIpv4 | Self::DirectIpv6)
     }
 }
 
-/// 一次无感链路诊断的完整报告（由传输层诊断执行器组装，交给归因决策树解释）。
+/// Complete report of one transparent link diagnosis (assembled by the transport diagnostics
+/// executor and interpreted by the attribution decision tree).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LinkDiagReport {
     pub path_mode: LinkPathMode,
     pub rtt_avg_ms: u32,
     pub rtt_min_ms: u32,
     pub rtt_max_ms: u32,
-    /// 相邻 RTT 样本一阶差分绝对值的均值（RFC 3550 风格简化抖动）。
+    /// Mean absolute first-order difference of adjacent RTT samples (simplified RFC 3550 style
+    /// jitter).
     pub jitter_ms: u32,
     pub uplink_mbps: f32,
     pub downlink_mbps: f32,
-    /// 丢包率百分比（0.0 ~ 100.0）。
+    /// Packet loss percentage (0.0 to 100.0).
     pub loss_percent: f32,
     pub local_env: PeerNetEnvSnapshot,
     pub remote_env: PeerNetEnvSnapshot,
-    /// 局域网 mDNS 已发现对端，但实际链路却走了中继或公网（多见 AP 隔离/TUN 劫持）。
+    /// LAN mDNS discovered the peer, yet the link actually goes through the relay or the public
+    /// internet (usually AP isolation or TUN hijacking).
     pub same_lan_mdns_missed: bool,
 }
 
-/// RTT 样本统计结果。
+/// RTT sample statistics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct RttStats {
     pub avg_ms: u32,
@@ -138,10 +153,13 @@ pub struct RttStats {
     pub jitter_ms: u32,
 }
 
-/// 由按时间顺序采集的 RTT 样本计算均值/最小/最大与一阶差分抖动。
+/// Computes mean/min/max and first-order difference jitter from RTT samples collected in time
+/// order.
 ///
-/// 设计原因：抖动采用相邻样本差分绝对值均值，而非 `max - min`，避免单个尖刺把整体抖动放大；
-/// 约束：空样本返回全零，单样本抖动为 0；内部用 `u64` 累加防溢出，结果四舍五入取整。
+/// Design: jitter is the mean absolute difference of adjacent samples rather than `max - min`, so a
+/// single spike does not inflate overall jitter;
+/// Constraint: empty samples return all zeros and a single sample has zero jitter; `u64`
+/// accumulation prevents overflow and results are rounded.
 pub fn compute_rtt_stats(samples_ms: &[u32]) -> RttStats {
     let Some((&first, rest)) = samples_ms.split_first() else {
         return RttStats::default();
@@ -173,7 +191,8 @@ pub fn compute_rtt_stats(samples_ms: &[u32]) -> RttStats {
     }
 }
 
-/// 由字节数与耗时微秒数换算 Mbps（耗时为 0 时返回 0，杜绝除零与无穷大污染 UI）。
+/// Converts bytes and elapsed microseconds to Mbps (returns 0 when elapsed is 0, so no division by
+/// zero or infinity reaches the UI).
 pub fn throughput_mbps(bytes: u64, elapsed_us: u64) -> f32 {
     if elapsed_us == 0 {
         return 0.0;
@@ -183,7 +202,7 @@ pub fn throughput_mbps(bytes: u64, elapsed_us: u64) -> f32 {
     if mbps.is_finite() { mbps as f32 } else { 0.0 }
 }
 
-/// 四舍五入整数除法并饱和到 `u32`，供统计量取整使用。
+/// Rounding integer division saturated to `u32`, used for rounding statistics.
 fn rounded_div(numerator: u64, denominator: u64) -> u32 {
     if denominator == 0 {
         return 0;

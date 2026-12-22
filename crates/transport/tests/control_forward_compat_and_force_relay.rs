@@ -1,4 +1,5 @@
-//! 未知扩展 `ControlMessage` 控制帧前向兼容容错解码与 `SetForceRelay` 单 `Endpoint` 锁死集成测试。
+//! Integration tests of forward-compatible tolerant decoding of unknown extended `ControlMessage`
+//! control frames and the `SetForceRelay` single `Endpoint` lock.
 //!
 //! @author kongweiguang
 
@@ -24,7 +25,8 @@ use nndesk_transport::{
     known_control_variant_count, resolve_force_relay_url,
 };
 
-/// 构造一条带 4B 大端长度前缀的未知高判别值扩展控制帧（模拟对端新版本追加的 `ControlMessage` 变体）。
+/// Builds an unknown high-discriminant extended control frame with a 4B big-endian length prefix
+/// (simulating a `ControlMessage` variant added by a newer peer version).
 fn build_unknown_future_control_frame(discriminant: u32, payload: &[u8]) -> Vec<u8> {
     let mut body = encode_varint_u32(discriminant);
     body.extend_from_slice(payload);
@@ -35,8 +37,10 @@ fn build_unknown_future_control_frame(discriminant: u32, payload: &[u8]) -> Vec<
     framed
 }
 
-/// 验证 `decode_control_frame_tolerant` 对未知单字节与多字节 LEB128 扩展变体返回 `UnknownVariant`，
-/// 而对已知变体的损坏载荷与多余尾随字节依然严格返回协议错误。
+/// Verifies that `decode_control_frame_tolerant` returns `UnknownVariant` for unknown single-byte
+/// and multi-byte LEB128 extended variants,
+/// while corrupted payloads of known variants and extra trailing bytes still strictly return
+/// protocol errors.
 #[test]
 fn tolerant_decoder_distinguishes_unknown_future_variants_from_corrupt_known_frames() {
     assert_eq!(
@@ -75,7 +79,8 @@ fn tolerant_decoder_distinguishes_unknown_future_variants_from_corrupt_known_fra
         other => panic!("unexpected decode: {other:?}"),
     }
 
-    // 已知变体 tag=0（ClientHello）但后续字段截断损坏：绝不可静默吞掉，必须报错。
+    // Known variant tag=0 (ClientHello) but later fields truncated and corrupted: never swallowed
+    // silently, it must report an error.
     let mut corrupt_known = Vec::new();
     corrupt_known.extend_from_slice(&2_u32.to_be_bytes());
     corrupt_known.extend_from_slice(&[0x00, 0xff]);
@@ -84,7 +89,8 @@ fn tolerant_decoder_distinguishes_unknown_future_variants_from_corrupt_known_fra
         "malformed known variant must still return error"
     );
 
-    // 声明帧长小于总缓冲区（存在未消费尾随字节）：必须拒绝。
+    // Declared frame length smaller than the total buffer (unconsumed trailing bytes exist): must
+    // be rejected.
     let mut trailing = valid_ping;
     trailing.push(0x99);
     assert!(
@@ -93,8 +99,11 @@ fn tolerant_decoder_distinguishes_unknown_future_variants_from_corrupt_known_fra
     );
 }
 
-/// 在真实 QUIC Plane 0 流上验证：对端连续发来未知新版控制帧时，`IrohPeerTransport::recv_control`
-/// 记录告警并无损跳过，后续合法 `Ping` 与 `Goodbye` 照常送达；超上限帧长仍正常报错阻断，流 EOF 正常返回 `Ok(None)`。
+/// Verifies on a real QUIC Plane 0 stream that when the peer sends unknown newer control frames
+/// back to back, `IrohPeerTransport::recv_control`
+/// logs a warning and skips them losslessly, with later valid `Ping` and `Goodbye` delivered as
+/// usual; an over-limit frame length still errors and blocks, and stream EOF returns `Ok(None)`
+/// normally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plane0_live_quic_stream_skips_unknown_control_frames_and_rejects_oversized_frame() {
     let server_ep = Endpoint::builder(Minimal)
@@ -123,7 +132,7 @@ async fn plane0_live_quic_stream_skips_unknown_control_frames_and_rejects_oversi
         .await
         .expect("client connect");
     let (mut raw_send, _raw_recv) = client_conn.open_bi().await.expect("open plane 0 bi-stream");
-    // 首字节 0x00 声明 Plane 0 控制流。
+    // First byte 0x00 declares the Plane 0 control stream.
     raw_send
         .write_all(&[0x00])
         .await
@@ -131,7 +140,8 @@ async fn plane0_live_quic_stream_skips_unknown_control_frames_and_rejects_oversi
 
     let (_server_ep, server_peer) = accept_task.await.expect("server ready");
 
-    // 连续注入两条新版扩展控制消息（单字节 varint + 双字节 varint），随后紧跟一条合法 Ping。
+    // Inject two newer extended control messages back to back (single-byte varint + two-byte
+    // varint), followed immediately by a valid Ping.
     let unknown_a =
         build_unknown_future_control_frame(MAX_CONTROL_MESSAGE_DISCRIMINANT + 3, b"future-ext-a");
     let unknown_b = build_unknown_future_control_frame(260, &[0x10, 0x20, 0x30, 0x40, 0x50]);
@@ -158,7 +168,8 @@ async fn plane0_live_quic_stream_skips_unknown_control_frames_and_rejects_oversi
         }
     );
 
-    // 再注入一条未知帧 + 一条 UnsubscribeDisplay，证明状态机游标完全对齐且可持续工作。
+    // Then inject one unknown frame + one UnsubscribeDisplay, proving the state machine cursor
+    // stays fully aligned and keeps working.
     let unknown_c =
         build_unknown_future_control_frame(MAX_CONTROL_MESSAGE_DISCRIMINANT + 99, &[0xaa; 64]);
     let valid_unsub = encode_control_frame(&ControlMessage::UnsubscribeDisplay { display_id: 2 })
@@ -173,7 +184,8 @@ async fn plane0_live_quic_stream_skips_unknown_control_frames_and_rejects_oversi
         .expect("second msg");
     assert_eq!(second, ControlMessage::UnsubscribeDisplay { display_id: 2 });
 
-    // 注入超过 MAX_CONTROL_FRAME_BYTES 的非法帧头：必须立即报错断开，绝不分配超大内存。
+    // Inject an illegal frame header beyond MAX_CONTROL_FRAME_BYTES: it must error and disconnect
+    // immediately, never allocating huge memory.
     let oversized_len = u32::try_from(MAX_CONTROL_FRAME_BYTES + 1).expect("u32");
     raw_send
         .write_all(&oversized_len.to_be_bytes())
@@ -193,7 +205,8 @@ async fn plane0_live_quic_stream_skips_unknown_control_frames_and_rejects_oversi
     client_ep.close().await;
 }
 
-/// 验证 Plane 0 控制流在干净写完 EOF 时仍按原契约返回 `Ok(None)`。
+/// Verifies that the Plane 0 control stream still returns `Ok(None)` per the original contract when
+/// it ends cleanly with EOF.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plane0_clean_stream_eof_still_returns_ok_none() {
     let server_ep = Endpoint::builder(Minimal)
@@ -241,11 +254,15 @@ async fn plane0_clean_stream_eof_still_returns_ok_none() {
     client_ep.close().await;
 }
 
-/// 验证 `SetForceRelay` 寻址锁死与单 `Endpoint` 不自踢约束：
-/// - `build_force_relay_endpoint_addr` 剥离全部直连 IP，仅保留唯一 `TransportAddr::Relay`；
-/// - 目标缺省 `relay_url` 时自动回退本机活跃 Home Relay，在 `RelayPolicy::Custom` 冷启动时回退自定义中继；
-/// - `RelayPolicy::Disabled` 或无任何可用中继时立即报错，绝不静默退化回直连；
-/// - `IrohTransportEndpoint::set_force_relay` 原地切换连接级 `ConnectOptions`，绝不新建第二 `Endpoint` 改变或抢占身份。
+/// Verifies the `SetForceRelay` addressing lock and the single `Endpoint` no-self-kick constraint:
+/// - `build_force_relay_endpoint_addr` strips every direct IP, keeping only a single
+///   `TransportAddr::Relay`;
+/// - when the target has no `relay_url` it falls back to the local active Home Relay, and to the
+///   custom relay on a `RelayPolicy::Custom` cold start;
+/// - under `RelayPolicy::Disabled` or with no usable relay at all it errors immediately, never
+///   silently degrading back to direct;
+/// - `IrohTransportEndpoint::set_force_relay` switches the connection-level `ConnectOptions` in
+///   place, never creating a second `Endpoint` that changes or takes over the identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_relay_strips_direct_addrs_falls_back_to_home_relay_and_keeps_single_endpoint() {
     let _quic_cfg = build_force_relay_quic_transport_config();
@@ -300,7 +317,7 @@ async fn force_relay_strips_direct_addrs_falls_back_to_home_relay_and_keeps_sing
         vec!["https://relay-explicit.nndesk.example./".to_owned()]
     );
 
-    // 目标未显式携带 relay_url 时回退取本机活跃 Home Relay。
+    // When the target carries no explicit relay_url it falls back to the local active Home Relay.
     let target_without_relay = PeerAddress {
         endpoint_id: id_before.clone(),
         relay_url: None,
@@ -321,13 +338,15 @@ async fn force_relay_strips_direct_addrs_falls_back_to_home_relay_and_keeps_sing
         "https://home-active.nndesk.example./"
     );
 
-    // Custom 策略冷启动尚未拿到 home_relay 时回退首个已校验自定义中继。
+    // When the Custom policy cold-starts without a home_relay yet, it falls back to the first
+    // validated custom relay.
     let custom_policy = RelayPolicy::Custom(vec!["http://127.0.0.1:18340".to_owned()]);
     let custom_fallback = resolve_force_relay_url(&target_without_relay, &custom_policy, None)
         .expect("fallback to custom relay policy url");
     assert_eq!(custom_fallback.as_str(), "http://127.0.0.1:18340/");
 
-    // RelayPolicy::Disabled 下请求强制中转必须显式拒绝（包括真实 connect_peer_with_options 调用）。
+    // Under RelayPolicy::Disabled a forced relay request must be refused explicitly (including real
+    // connect_peer_with_options calls).
     assert!(
         resolve_force_relay_url(
             &target_with_directs,
@@ -353,7 +372,8 @@ async fn force_relay_strips_direct_addrs_falls_back_to_home_relay_and_keeps_sing
         .expect("shutdown");
 }
 
-/// 强制中转路径判定：只有中继路径满足契约，直连备用路径降级报告，直连业务必须 fail-closed。
+/// Forced relay path decision: only the relay path meets the contract, a direct backup path is
+/// reported as degraded, and direct business traffic must fail closed.
 #[test]
 fn force_relay_path_classifier_never_accepts_business_direct_paths() {
     use nndesk_transport::{
@@ -405,7 +425,8 @@ fn force_relay_path_classifier_never_accepts_business_direct_paths() {
     );
 }
 
-/// 强制中转守卫必须在真实环回直连上断开业务路径：绝不静默跑直连（审计 P0-01）。
+/// The forced relay guard must cut the business path on a real loopback direct link: it never
+/// silently runs direct (audit P0-01).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_only_guard_tears_down_direct_business_path() {
     use nndesk_transport::{
@@ -439,7 +460,8 @@ async fn relay_only_guard_tears_down_direct_business_path() {
         .expect("client connect");
     let _server_conn = accept_task.await.expect("server accept");
 
-    // 环回端点没有任何中继，业务路径必然直连：先确认判定器看到真实直连证据。
+    // The loopback endpoint has no relay at all, so the business path is necessarily direct: first
+    // confirm the decider sees real direct evidence.
     let deadline = Instant::now() + Duration::from_secs(3);
     while classify_force_relay_connection(&conn) != ForceRelayPathVerdict::DirectInUse {
         assert!(
@@ -457,8 +479,9 @@ async fn relay_only_guard_tears_down_direct_business_path() {
     client_ep.close().await;
 }
 
-/// 先建立过原生直连，再对同一身份发起强制中转：绝不允许返回一个跑在直连上的传输
-/// （审计 P0-01 的关键复现场景）。
+/// First establish a native direct link, then request a forced relay for the same identity: it must
+/// never return a transport running on the direct link
+/// (the key reproduction case of audit P0-01).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn force_relay_after_prior_direct_connection_never_returns_direct_transport() {
     let host = IrohTransportEndpoint::bind(EndpointConfig::loopback())
@@ -482,7 +505,8 @@ async fn force_relay_after_prior_direct_connection_never_returns_direct_transpor
         "回归前提：先确有一条真实直连"
     );
 
-    // 同一身份上的强制中转：本机没有可用中继，必须失败关闭而不是回落到直连。
+    // Forced relay on the same identity: there is no usable relay locally, so it must fail closed
+    // rather than fall back to direct.
     let err = viewer
         .connect_peer_with_options(
             target,
@@ -494,7 +518,7 @@ async fn force_relay_after_prior_direct_connection_never_returns_direct_transpor
         .expect("无中继时强制中转必须失败关闭");
     let message = err.to_string();
     assert!(
-        message.contains("中继") || message.contains("强制安全中转"),
+        message.contains("relay") || message.contains("强制安全中转"),
         "失败原因必须向用户说明中继不可用：{message}"
     );
 

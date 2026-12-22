@@ -1,4 +1,5 @@
-//! 独立应用连接只消费经宿主验证的实例快照，不持有任何平台资源。
+//! Standalone app connections only consume host-verified instance snapshots and hold no platform
+//! resources.
 //! @author kongweiguang
 
 mod launch;
@@ -15,7 +16,8 @@ use std::collections::{BTreeMap, HashSet};
 
 pub const MAX_LIVE_APP_STREAMS: usize = 4;
 
-/// 拖动时最后一条提交自带完整尺寸，预览不排队也不产生账本写入。
+/// While dragging, the last commit carries the full size; previews are not queued and produce no
+/// ledger writes.
 pub fn resize_preview(message: &Message) -> bool {
     matches!(
         message,
@@ -26,7 +28,8 @@ pub fn resize_preview(message: &Message) -> bool {
     )
 }
 
-/// 按请求上限截断而不是按成功数截断，防止大量缺失图标放大磁盘访问。
+/// Truncates by the request cap rather than by success count, so many missing icons cannot amplify
+/// disk access.
 pub fn app_icons(paths: Vec<String>, mut extract: impl FnMut(&str) -> Option<Vec<u8>>) -> Message {
     use nndesk_protocol::{AppIconPayload, MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES};
     let icons = paths
@@ -43,7 +46,8 @@ pub fn app_icons(paths: Vec<String>, mut extract: impl FnMut(&str) -> Option<Vec
     Message::AppIconsResponse { icons }
 }
 
-/// 发现尺寸是物理像素，编码补边不能改变窗口坐标系。
+/// Discovered sizes are physical pixels, and encoder padding must not change the window coordinate
+/// system.
 pub fn descriptor(window: &Window) -> Descriptor {
     Descriptor {
         window_id: window.window_id,
@@ -69,7 +73,8 @@ pub fn descriptor(window: &Window) -> Descriptor {
     }
 }
 
-/// 同一输入连续链内，旧视频绑定允许路由到的当前持键所有者。
+/// Within one continuous input chain, the current key-holding owner that an old video binding is
+/// allowed to route to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputRoute {
     pub stream_slot: u16,
@@ -93,8 +98,10 @@ pub struct WindowSession {
     surfaces: BTreeMap<u64, (u32, u32)>,
     rebind: HashSet<u64>,
     detached: HashSet<u64>,
-    /// P1-02：会话级桌面阻断原因（锁屏/安全桌面）。存在时 reconcile() 对全部窗口
-    /// 短路流排名与槽位分配，防止 PausedBudget 窗口在锁屏期间被重新分配槽位。
+    /// P1-02: session-level desktop block reason (lock screen / secure desktop). When present,
+    /// reconcile() short-circuits stream ranking
+    /// and slot allocation for every window, so PausedBudget windows are not reassigned slots while
+    /// locked.
     desktop_blocked: Option<Pause>,
     input: BTreeMap<u64, InputContinuity>,
     retired_input_epochs: BTreeMap<u64, u64>,
@@ -105,17 +112,20 @@ pub struct WindowSession {
 }
 
 impl WindowSession {
-    /// 槽位耗尽必须结束连接，不能让迟到视频进入新的窗口绑定。
+    /// Running out of slots must end the connection, so late video cannot enter a new window
+    /// binding.
     pub fn exhausted(&self) -> bool {
         self.exhausted
     }
-    /// 实际纹理可能包含额外边框，不能以纹理大小覆盖输入用的物理外框。
+    /// The actual texture may include extra borders, so the physical frame used for input must not
+    /// be overwritten by the texture size.
     pub fn surface_changed(&mut self, id: u64, width: u32, height: u32) {
         self.surfaces.insert(id, (width, height));
         self.rebind.insert(id);
     }
 
-    /// 目录与编码器共用同一尺寸来源，首次捕获前用外框向偶数补齐。
+    /// The catalog and encoder share one size source; before the first capture the frame is padded
+    /// up to even numbers.
     pub fn surface(&self, item: &Descriptor) -> (u32, u32) {
         self.surfaces
             .get(&item.window_id)
@@ -128,7 +138,8 @@ impl WindowSession {
             })
     }
 
-    /// 任意暂停/撤权边界立即退休旧 epoch，并记录下界防止在途旧按下复活。
+    /// Any pause/revocation boundary retires the old epoch immediately and records a lower bound,
+    /// so in-flight old presses cannot revive it.
     pub fn retire_input(&mut self, id: u64) {
         if let Some(current) = self.input.remove(&id) {
             let retired = self.retired_input_epochs.entry(id).or_default();
@@ -136,8 +147,10 @@ impl WindowSession {
         }
     }
 
-    /// 只有当前精确流绑定上的普通归属事件才能采纳 epoch，释放事件没有此入口；
-    /// 已退休 epoch 下界直接拒绝，防止软暂停期间的在途旧按下复活旧连续链。
+    /// Only ordinary ownership events on the current exact stream binding can adopt an epoch;
+    /// release events have no such entry;
+    /// the retired epoch lower bound is rejected outright, so in-flight old presses during a soft
+    /// pause cannot revive the old continuous chain.
     pub fn adopt_input_epoch(
         &mut self,
         id: u64,
@@ -173,12 +186,14 @@ impl WindowSession {
         true
     }
 
-    /// 返回当前已建立的输入连续 epoch；尚未有普通按下建立归属时返回 `None`。
+    /// Returns the input continuity epoch currently established; `None` before any ordinary press
+    /// has established ownership.
     pub fn input_epoch(&self, id: u64) -> Option<u64> {
         self.input.get(&id).map(|current| current.epoch)
     }
 
-    /// 旧视频绑定只有在同一 epoch、同一原生实例且未跨终止边界时才可路由到当前所有者。
+    /// An old video binding may route to the current owner only with the same epoch, the same
+    /// native instance and without crossing a termination boundary.
     pub fn resolve_input_route(
         &self,
         id: u64,
@@ -210,28 +225,36 @@ impl WindowSession {
         })
     }
 
-    /// 设备自动重试只清除媒体捕获失败，不能借此解除锁屏或安全桌面等硬阻塞。
+    /// Automatic device retries only clear media capture failures and cannot be used to lift hard
+    /// blocks such as the lock screen or secure desktop.
     pub fn retry(&mut self, id: u64) {
         self.clear_block_if(id, |reason| *reason == Pause::CaptureError);
     }
 
-    /// 仅清除指定原因的硬阻塞，保留其他安全或资源屏障。
+    /// Only clears hard blocks of the given reason, keeping other security or resource barriers.
     pub fn clear_block_if(&mut self, id: u64, predicate: impl FnOnce(&Pause) -> bool) {
         if self.blocked.get(&id).is_some_and(predicate) {
             self.blocked.remove(&id);
         }
     }
 
-    /// 按当前桌面状态在一轮内暂停全部实时未阻塞窗口，或在交互桌面恢复后无条件清除遗留桌面屏障。
+    /// Pauses every live unblocked window in one round according to the current desktop state, or
+    /// unconditionally clears leftover desktop barriers once the interactive desktop is back.
     ///
-    /// P1-02 根因修复：同时维护会话级 `desktop_blocked` 事实。旧实现仅给上一轮 Streaming
-    /// 窗口登记暂停屏障，导致第 5+ 个处于 PausedBudget 的窗口在随后的 reconcile() 中
-    /// 反而被分配新视频槽位并创建无用媒体 Runner。这里将桌面阻断提升为会话级事实，
-    /// reconcile() 据此对全部窗口短路流排名与槽位分配。
+    /// P1-02 root-cause fix: also maintains the session-level `desktop_blocked` fact. The old
+    /// implementation only registered a pause barrier for the previous round's Streaming
+    /// windows, so the 5th+ windows in PausedBudget were instead given new video slots and useless
+    /// media Runners
+    /// in the following reconcile(). Here the desktop block is promoted to a session-level fact,
+    /// and reconcile() uses it to short-circuit stream ranking and slot allocation for every
+    /// window.
     ///
-    /// 返回本轮新暂停目标的原目录代次，宿主据此在发布新目录前先发送确切的硬暂停原因；
-    /// 重复扫描不会再次返回已暂停窗口，且不依赖上一次桌面状态边沿，避免两次扫描间 UAC 恢复丢失清除。
-    /// 新暂停窗口同步登记 rebind，确保未经过 scan 的桌面恢复也会换槽换代并下发目录。
+    /// Returns the original catalog generation of targets newly paused this round, so the host can
+    /// send the exact hard pause reason before publishing the new catalog;
+    /// repeated scans never return already paused windows again and do not depend on the previous
+    /// desktop state edge, so a UAC recovery between two scans cannot lose the clear.
+    /// Newly paused windows also register a rebind, so a desktop recovery that bypasses scan still
+    /// swaps slots, bumps the generation and sends the catalog.
     pub fn reconcile_desktop(&mut self, desktop: Result<(), Pause>) -> Vec<(u64, u64, Pause)> {
         match desktop {
             Err(reason @ (Pause::Locked | Pause::UacOrSecureDesktop)) => {
@@ -267,29 +290,34 @@ impl WindowSession {
             Err(_) => Vec::new(),
         }
     }
-    /// 只有本次校准中仍存在且代次一致的窗口才能接受命令，包括暂停窗口。
+    /// Only windows still present in this calibration with a matching generation may accept
+    /// commands, including paused windows.
     pub fn target(&self, id: u64, generation: u64) -> Option<&Window> {
         (self.catalog.get(&id)?.generation == generation).then(|| self.windows.get(&id))?
     }
 
-    /// 摘除只依赖连接内不复用的窗口编号，不受正常尺寸变化造成的流换代影响。
+    /// Removal only depends on window IDs that are never reused within the connection, unaffected
+    /// by stream generation bumps from normal size changes.
     pub fn current_target(&self, id: u64) -> Option<&Window> {
         self.catalog
             .contains_key(&id)
             .then(|| self.windows.get(&id))?
     }
 
-    /// 输入和异步媒体回调共用三元组，防止迟到事件影响新流。
+    /// Input and async media callbacks share the triple, so late events cannot affect the new
+    /// stream.
     pub fn bound(&self, id: u64, slot: u16, generation: u64) -> Option<&Window> {
         (self.catalog.get(&id)?.stream_slot == Some(slot)).then(|| self.target(id, generation))?
     }
 
-    /// 快照按会话编号排序，方便组合根对账并回收消失的实例。
+    /// Snapshots are sorted by session ID, making it easy for the composition root to reconcile and
+    /// reclaim vanished instances.
     pub fn catalog(&self) -> impl Iterator<Item = &Descriptor> {
         self.catalog.values()
     }
 
-    /// 同一个连接只拆分一次码率，无前台窗口时不虚构全速流。
+    /// The same connection splits bitrate only once, and no full-speed stream is invented when
+    /// there is no foreground window.
     pub fn budget(&self, id: u64, total: u32, fps: u16) -> (u32, u16) {
         let count = self
             .catalog()
@@ -305,23 +333,27 @@ impl WindowSession {
         )
     }
 
-    /// 只调整流预算优先级，不重建健康流也不解除任何硬阻塞。
+    /// Only adjusts stream budget priority, never rebuilding healthy streams or lifting any hard
+    /// block.
     pub fn prioritize(&mut self, id: u64) {
         self.clock += 1;
         self.priorities.insert(id, self.clock);
     }
 
-    /// 被动发现的前台变化只提升预算顺序，绝不清理锁屏/捕获失败等硬阻塞。
+    /// A passively discovered foreground change only raises budget order and never clears hard
+    /// blocks such as lock screen or capture failure.
     pub fn observe_foreground(&mut self, id: u64) {
         self.prioritize(id);
     }
 
-    /// 兼容旧调用名：显式聚焦只提升优先级，健康流保留槽位与代次。
+    /// Compatibility with the old call name: explicit focus only raises priority, and healthy
+    /// streams keep their slots and generations.
     pub fn focus(&mut self, id: u64) {
         self.prioritize(id);
     }
 
-    /// 仅旧版观看端明确需要恢复时，显式为本窗分配全新流槽并换代。
+    /// Only when an older viewer explicitly needs recovery is this window given a brand-new stream
+    /// slot and generation.
     pub fn rebind_for_legacy_recovery(&mut self, id: u64) {
         if self
             .catalog
@@ -332,28 +364,32 @@ impl WindowSession {
         }
     }
 
-    /// 失败窗口退出预算，兄弟流不参与重建。
+    /// A failed window leaves the budget, and sibling streams take no part in the rebuild.
     pub fn pause(&mut self, id: u64, reason: Pause) {
         self.retire_input(id);
-        // 终止型媒体事件不得在恢复后复用已退出 Runner 的旧槽位和代次。
+        // A terminating media event must not reuse the old slot and generation of an exited Runner
+        // after recovery.
         self.rebind.insert(id);
         self.blocked.insert(id, reason);
     }
 
-    /// 只有显式重新附着才恢复被本地关闭的窗口壳。
+    /// Only an explicit reattach restores a window shell that was closed locally.
     pub fn attach(&mut self, id: u64) {
         self.detached.remove(&id);
         self.prioritize(id);
     }
 
-    /// 保留排除标记，防止下次系统事件把刚摘除的窗口自动加回。
+    /// Keeps the exclusion marker, so the next system event does not add the just-removed window
+    /// back automatically.
     pub fn detach(&mut self, id: u64) {
         self.retire_input(id);
         self.detached.insert(id);
     }
 
-    /// 先过滤最小化与阻塞窗口，再按最近聚焦顺序选择预算内的流；
-    /// 窗口消失时同时清理输入连续链与已退休 epoch 下界，避免新实例被旧编号锁死。
+    /// Filters minimized and blocked windows first, then picks streams within the budget by most
+    /// recent focus;
+    /// when a window disappears, its input continuity chain and retired epoch lower bound are
+    /// cleared too, so a new instance is not locked out by an old ID.
     pub fn reconcile(&mut self, snapshot: impl IntoIterator<Item = Window>) -> Vec<Message> {
         let mut next = BTreeMap::new();
         for window in snapshot {
@@ -369,11 +405,16 @@ impl WindowSession {
             if window.focused && !self.windows.get(&id).is_some_and(|old| old.focused) {
                 self.observe_foreground(id);
             }
-            // P1-01 根因修复：最小化建模为实时环境状态事实而非边沿触发。
-            // 旧实现仅在 old.minimized==true → new.minimized==false 边沿时清除 Pause::Minimized，
-            // 导致捕获线程先报 Minimized、发现线程下一轮扫描前用户已还原时，
-            // 前后快照均为 minimized==false，缺少 true→false 边沿而永久停在暂停态。
-            // 这里只要最新可信快照明确报告 minimized==false 就无条件清除该屏障。
+            // P1-01 root-cause fix: minimization is modelled as a live environmental fact rather
+            // than edge-triggered.
+            // The old implementation only cleared Pause::Minimized on the old.minimized==true ->
+            // new.minimized==false edge,
+            // so when the capture thread reported Minimized first and the user restored the window
+            // before the discovery thread's next scan,
+            // both snapshots were minimized==false, the true->false edge was missing and the window
+            // stayed paused forever.
+            // Here the barrier is cleared unconditionally as soon as the latest trusted snapshot
+            // explicitly reports minimized==false.
             if !window.minimized {
                 self.clear_block_if(id, |reason| *reason == Pause::Minimized);
             }
@@ -396,8 +437,10 @@ impl WindowSession {
             .filter(|window| !window.minimized && !self.blocked.contains_key(&window.window_id))
             .map(|window| window.window_id)
             .collect();
-        // P1-02：会话级桌面阻断存在时，流排名整体短路——所有窗口统一处于桌面阻断态，
-        // 防止 PausedBudget 窗口在锁屏/安全桌面期间被重新分配槽位并创建无用 Runner。
+        // P1-02: while a session-level desktop block exists, stream ranking short-circuits
+        // entirely; every window is uniformly in the desktop-blocked state,
+        // so PausedBudget windows are not reassigned slots and given useless Runners during the
+        // lock screen / secure desktop.
         if self.desktop_blocked.is_some() {
             ranked.clear();
         }
@@ -414,8 +457,10 @@ impl WindowSession {
             } else if let Some(reason) = self.blocked.get(&id) {
                 Some(*reason)
             } else if let Some(reason) = self.desktop_blocked {
-                // P1-02：桌面阻断期间，未显式阻塞的窗口也统一归入桌面阻断原因，
-                // 而非 BudgetSuspended，确保观看端显示正确的锁屏/安全桌面提示。
+                // P1-02: during a desktop block, windows not explicitly blocked are also given the
+                // desktop block reason
+                // rather than BudgetSuspended, so the viewer shows the correct lock screen / secure
+                // desktop hint.
                 Some(reason)
             } else if !ranked.contains(&id) {
                 Some(Pause::BudgetSuspended)
@@ -452,7 +497,7 @@ impl WindowSession {
                         self.exhausted = true;
                         item.state = State::PausedBlocked;
                         messages.push(Message::SessionClosing {
-                            reason: "应用视频槽位耗尽，请重新连接".into(),
+                            reason: "App video slots are exhausted. Please reconnect".into(),
                         });
                         catalog.insert(id, item);
                         break;
@@ -486,7 +531,8 @@ impl WindowSession {
                     current.aliases.insert(item.generation, slot);
                 }
             } else {
-                // 新实例、暂停恢复和任何非 Streaming 状态都不得继承旧 aliases。
+                // New instances, pause recovery and any non-Streaming state must never inherit old
+                // aliases.
                 self.retire_input(id);
             }
             catalog.insert(id, item);

@@ -33,8 +33,11 @@ pub(super) fn same_mtt(left: &PluggedIddSlot, right: &PluggedIddSlot) -> bool {
 pub(super) fn unsafe_count() -> VirtualDisplayDiagnostic {
     VirtualDisplayDiagnostic {
         kind: VirtualDisplayDiagKind::DisplayModeRejected,
-        message: "无法确认 MttVDD 屏幕数量，已保留现有屏幕".to_owned(),
-        user_action_hint: "请刷新显示器列表或先还原虚拟屏后重试".to_owned(),
+        message: "Cannot confirm the MttVDD display count; the existing displays were kept"
+            .to_owned(),
+        user_action_hint:
+            "Refresh the display list or restore the virtual displays first, then try again"
+                .to_owned(),
     }
 }
 
@@ -92,7 +95,7 @@ impl IddDriverController {
         live: &DisplayTopologySnapshot,
     ) -> Result<bool, InfraError> {
         let mut state = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            reason: "The IddCx driver controller state lock is poisoned".to_owned(),
         })?;
         let mut protected = Vec::new();
         for record in records
@@ -106,7 +109,7 @@ impl IddDriverController {
             }) {
                 if !same_mtt(record, bound) {
                     return Err(InfraError::Conflict {
-                        reason: "恢复记录与当前虚拟屏绑定冲突，已保留当前设备".to_owned(),
+                        reason: "The restore record conflicts with the current virtual display binding; the current device was kept".to_owned(),
                     });
                 }
                 continue;

@@ -121,7 +121,7 @@ impl VirtualFileComStream {
             .lock()
             .map_err(|_| VirtualFileError::RemoteIo {
                 file_index: self.file_index,
-                reason: "虚拟文件流读取门锁异常".to_owned(),
+                reason: "Abnormal virtual file stream read gate lock".to_owned(),
             })?;
 
         let mut written = 0usize;
@@ -138,7 +138,8 @@ impl VirtualFileComStream {
                 if st.failed {
                     return Err(VirtualFileError::RemoteIo {
                         file_index: self.file_index,
-                        reason: "虚拟文件流已处于失败终态".to_owned(),
+                        reason: "The virtual file stream is already in a failed terminal state"
+                            .to_owned(),
                     });
                 }
                 if st.at_end_size_probe {

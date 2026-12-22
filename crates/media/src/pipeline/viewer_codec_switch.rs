@@ -1,8 +1,14 @@
-//! 主控端解码线程跨编解码器切换防护、显式错误恢复状态机、队列追平合并与同协议原地重建辅助模块。
+//! Controller decode thread helper module for cross-codec switch protection, the explicit error
+//! recovery state machine, queue catch-up merging and same-protocol in-place rebuilds.
 //!
-//! 设计原因：根治旧 `ViewerMediaRunner` 在跨编解码器切换（如 `H264 -> Hevc`）重建失败时静默吞错、
-//! 把异构 `Hevc` 包继续喂给旧 `H264` 解码器导致无限报错死循环与黑屏的缺陷。切换失败后立即进入显式阻断恢复态，
-//! 严禁把异构包送入旧解码器，同步递增错误计数并周期触发关键帧/重协商回调，直至切换成功或远端切回兼容编码。
+//! Design: fixes at the root the defect where the old `ViewerMediaRunner` silently swallowed errors
+//! when a rebuild failed during a cross-codec switch (such as `H264 -> Hevc`),
+//! keeping feeding heterogeneous `Hevc` packets to the old `H264` decoder, causing an endless error
+//! loop and a black screen. After a switch fails it enters an explicit blocking recovery state
+//! immediately,
+//! strictly forbidding sending heterogeneous packets to the old decoder, incrementing the error
+//! count in sync and periodically triggering keyframe/renegotiation callbacks until the switch
+//! succeeds or the remote switches back to a compatible codec.
 //!
 //! @author kongweiguang
 
@@ -43,14 +49,16 @@ pub(crate) enum ViewerCommand {
     Stop,
 }
 
-/// 跨线程无锁暴露当前跨编解码器切换失败恢复态（`0 = 正常`，`1..=3 = 被阻断的目标编码`）。
+/// Exposes the current cross-codec switch failure recovery state lock-free across threads
+/// (`0 = normal`, `1..=3 = the blocked target codec`).
 pub(crate) struct SharedCodecSwitchState {
     blocked_codec: AtomicU8,
     switch_failures: AtomicU64,
 }
 
 impl SharedCodecSwitchState {
-    /// 创建初始处于非阻断正常态的跨线程切换恢复追踪状态。
+    /// Creates the cross-thread switch recovery tracking state, starting in the normal unblocked
+    /// state.
     pub(crate) fn new() -> Self {
         Self {
             blocked_codec: AtomicU8::new(0),
@@ -58,7 +66,8 @@ impl SharedCodecSwitchState {
         }
     }
 
-    /// 原子更新当前被显式阻断的异构目标编码类型（`None` 表示解除阻断）。
+    /// Atomically updates the heterogeneous target codec type currently explicitly blocked (`None`
+    /// means unblocked).
     pub(crate) fn set_blocked(&self, codec: Option<VideoCodecKind>) {
         let code = match codec {
             None => 0,
@@ -69,13 +78,14 @@ impl SharedCodecSwitchState {
         self.blocked_codec.store(code, Ordering::Release);
     }
 
-    /// 记录一次跨协议热切换失败并将目标编码标记为阻断恢复态。
+    /// Records one failed cross-protocol hot switch and marks the target codec as being in the
+    /// blocking recovery state.
     pub(crate) fn record_failure(&self, codec: VideoCodecKind) {
         self.switch_failures.fetch_add(1, Ordering::Relaxed);
         self.set_blocked(Some(codec));
     }
 
-    /// 读取当前因跨协议切换失败而被阻断的目标编码类型。
+    /// Reads the target codec type currently blocked because a cross-protocol switch failed.
     pub(crate) fn blocked_codec(&self) -> Option<VideoCodecKind> {
         match self.blocked_codec.load(Ordering::Acquire) {
             1 => Some(VideoCodecKind::H264),
@@ -85,22 +95,25 @@ impl SharedCodecSwitchState {
         }
     }
 
-    /// 读取累计发生的跨编解码器切换失败次数。
+    /// Reads the cumulative count of cross-codec switch failures.
     pub(crate) fn failure_count(&self) -> u64 {
         self.switch_failures.load(Ordering::Relaxed)
     }
 }
 
-/// 跨编解码器一致性检查结果。
+/// Cross-codec consistency check result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CodecSwitchOutcome {
-    /// 当前解码器与入站包协议完全一致，可安全送入解码。
+    /// The current decoder fully matches the inbound packet's protocol, so it can be decoded
+    /// safely.
     Ready { switched: bool },
-    /// 跨编解码器切换失败处于显式恢复态：必须丢弃当前异构包并维持重协商/关键帧请求。
+    /// A cross-codec switch failure is in the explicit recovery state: the current heterogeneous
+    /// packet must be dropped while keeping the renegotiation/keyframe requests going.
     BlockedForeignPacket,
 }
 
-/// 解码线程本地跨协议切换退避追踪器，避免在切换失败期间对每个非关键帧重复初始化硬件。
+/// Decode thread local cross-protocol switch backoff tracker, avoiding reinitializing hardware for
+/// every non-keyframe while the switch is failing.
 #[derive(Default)]
 pub(crate) struct CodecSwitchTracker {
     failed_target: Option<VideoCodecKind>,
@@ -108,7 +121,7 @@ pub(crate) struct CodecSwitchTracker {
 }
 
 impl CodecSwitchTracker {
-    /// 清空本地切换退避计时并同步解除跨线程阻断标志。
+    /// Clears the local switch backoff timer and lifts the cross-thread blocking flag in sync.
     pub(crate) fn reset(&mut self, shared: &SharedCodecSwitchState) {
         self.failed_target = None;
         self.last_attempt_at = None;
@@ -116,7 +129,8 @@ impl CodecSwitchTracker {
     }
 }
 
-/// 合并当前解码线程待处理指令队列，在严格不破坏 P 帧参考链的前提下实现 0ms 追平。
+/// Merges the decode thread's pending instruction queue, achieving a 0ms catch-up strictly without
+/// breaking the P frame reference chain.
 pub(crate) fn coalesce_pending_viewer_commands(pending: &mut VecDeque<ViewerCommand>) {
     if pending.len() <= 1 {
         return;
@@ -154,7 +168,8 @@ pub(crate) fn coalesce_pending_viewer_commands(pending: &mut VecDeque<ViewerComm
     }
 }
 
-/// 主控端解码线程运行期可变上下文与共享状态聚合体，消除长参数列表并内聚状态机转换。
+/// Aggregate of the controller decode thread's runtime mutable context and shared state, removing
+/// long parameter lists and keeping state machine transitions cohesive.
 pub(crate) struct ViewerDecodeRuntime {
     pub(crate) decoder: Option<Box<dyn VideoDecoder>>,
     pub(crate) initial_prefer_hardware: bool,
@@ -175,14 +190,15 @@ pub(crate) struct ViewerDecodeRuntime {
 }
 
 impl ViewerDecodeRuntime {
-    /// 重置连续报错与连续空输出计数。
+    /// Resets the consecutive error and consecutive empty output counts.
     pub(crate) fn clear_streaks(&mut self) {
         self.consecutive_errors = 0;
         self.consecutive_none_packets = 0;
         self.consecutive_none_idrs = 0;
     }
 
-    /// 执行解码器冲刷、重置恢复状态并将最新帧槽中的旧缓冲归还复用池。
+    /// Flushes the decoder, resets the recovery state and returns old buffers in the latest-frame
+    /// slot to the reuse pool.
     pub(crate) fn handle_flush(&mut self) {
         self.clear_streaks();
         self.switch_tracker.reset(&self.codec_switch_state);
@@ -197,8 +213,10 @@ impl ViewerDecodeRuntime {
         }
     }
 
-    /// 校验入站包 `pkt_codec` 与当前 `decoder.kind()`：若异构或尚未安装解码器则尝试创建/热切换；
-    /// 失败时进入显式错误恢复态，严禁异构包落入旧解码器。
+    /// Checks the inbound packet's `pkt_codec` against the current `decoder.kind()`: if
+    /// heterogeneous or no decoder is installed yet, it tries to create/hot switch;
+    /// on failure it enters the explicit error recovery state, strictly forbidding heterogeneous
+    /// packets from reaching the old decoder.
     pub(crate) fn ensure_matching_decoder(
         &mut self,
         pkt_codec: VideoCodecKind,
@@ -238,7 +256,7 @@ impl ViewerDecodeRuntime {
                         Ok(built)
                     } else {
                         Err(AppError::Media(format!(
-                            "解码器重建返回异构类型 {:?} != {:?}",
+                            "The decoder rebuild returned a mismatched type {:?} != {:?}",
                             built.kind(),
                             pkt_codec
                         )))
@@ -294,7 +312,8 @@ impl ViewerDecodeRuntime {
         CodecSwitchOutcome::BlockedForeignPacket
     }
 
-    /// 同协议连续报错或静默卡死达阈值时的原地重建与参数集预热闭环。
+    /// Closed loop of in-place rebuild and parameter set prewarming when same-protocol consecutive
+    /// errors or silent hangs reach the threshold.
     pub(crate) fn rebuild_same_codec_on_fault(
         &mut self,
         reason: &'static str,
@@ -380,7 +399,8 @@ impl ViewerDecodeRuntime {
         }
     }
 
-    /// 单帧解码结果判定：发布图像或统计静默吞包/报错并决定是否触发同协议原地重建。
+    /// Single-frame decode result judgment: publishes the image or counts silent swallowed
+    /// packets/errors and decides whether to trigger a same-protocol in-place rebuild.
     pub(crate) fn evaluate_decode_result(
         &mut self,
         decode_result: Result<Option<DecodedFrame>, AppError>,
@@ -449,7 +469,7 @@ impl ViewerDecodeRuntime {
                                 &self.on_idr_needed,
                                 Instant::now(),
                             );
-                            return Some("静默卡死达阈值");
+                            return Some("Silent stall reached the threshold");
                         }
                     }
                 }
@@ -469,7 +489,7 @@ impl ViewerDecodeRuntime {
                     Instant::now(),
                 );
                 (self.consecutive_errors >= DECODER_REBUILD_ERROR_THRESHOLD)
-                    .then_some("连续解码报错达阈值")
+                    .then_some("Consecutive decode errors reached the threshold")
             }
         }
     }

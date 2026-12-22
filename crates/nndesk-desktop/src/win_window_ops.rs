@@ -159,7 +159,10 @@ pub fn set_session_window_always_on_top(
         )
     };
     if ok == 0 {
-        return Err("设置会话窗口置顶状态失败（SetWindowPos 返回 0）".to_owned());
+        return Err(
+            "Failed to set the session window always on top state (SetWindowPos returned 0)"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -194,7 +197,7 @@ pub fn set_session_window_opacity(
             }
             if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 {
                 return Err(
-                    "应用会话窗口不透明度失败（SetLayeredWindowAttributes 返回 0）".to_owned(),
+                    "Failed to apply the session window opacity (SetLayeredWindowAttributes returned 0)".to_owned(),
                 );
             }
         } else if (ex_style & layered_bit) != 0 {
@@ -232,7 +235,9 @@ pub fn set_session_window_mini_mode(
         // SAFETY: `hwnd` 已校验有效且归属本进程，读取当前外框矩形用于退出小窗时还原。
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-            return Err("读取会话窗口位置失败（GetWindowRect 返回 0）".to_owned());
+            return Err(
+                "Failed to read the session window position (GetWindowRect returned 0)".to_owned(),
+            );
         }
         if let Ok(mut guard) = saved_mini_rects().lock() {
             guard
@@ -303,9 +308,9 @@ pub fn set_session_window_mini_mode(
     };
     if ok == 0 {
         return Err(if enabled {
-            "切换会话迷你窗模式失败（SetWindowPos 返回 0）".to_owned()
+            "Failed to switch the session mini window mode (SetWindowPos returned 0)".to_owned()
         } else {
-            "退出会话迷你窗模式失败（SetWindowPos 返回 0）".to_owned()
+            "Failed to exit the session mini window mode (SetWindowPos returned 0)".to_owned()
         });
     }
     Ok(())
@@ -328,21 +333,22 @@ pub(crate) fn resolve_verified_own_hwnd(
 ) -> Result<windows_sys::Win32::Foundation::HWND, String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
-    let raw = target
-        .win32_hwnd
-        .filter(|val| *val != 0)
-        .ok_or_else(|| "当前会话尚未绑定有效的原生窗口句柄".to_owned())?;
+    let raw = target.win32_hwnd.filter(|val| *val != 0).ok_or_else(|| {
+        "The current session is not bound to a valid native window handle yet".to_owned()
+    })?;
     let hwnd = raw as windows_sys::Win32::Foundation::HWND;
 
     // SAFETY: `IsWindow` 与 `GetWindowThreadProcessId` 均为无副作用只读校验，确认句柄存活且属于本进程。
     unsafe {
         if IsWindow(hwnd) == 0 {
-            return Err("目标远程会话窗口已关闭或句柄已失效".to_owned());
+            return Err(
+                "The target remote session window is closed or its handle is invalid".to_owned(),
+            );
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 || pid != std::process::id() {
-            return Err("目标窗口句柄不属于当前 NNDesk 进程，已拒绝修改窗口属性".to_owned());
+            return Err("The target window handle does not belong to the current NNDesk process; refused to modify window properties".to_owned());
         }
     }
     Ok(hwnd)
@@ -351,13 +357,13 @@ pub(crate) fn resolve_verified_own_hwnd(
 /// 兼容旧签名的置顶入口：要求调用方迁移至精确句柄版 `set_session_window_always_on_top`。
 pub fn set_foreground_window_always_on_top(enabled: bool) -> Result<(), String> {
     let _ = enabled;
-    Err("请通过绑定精确会话窗口句柄的 set_session_window_always_on_top 修改置顶状态".to_owned())
+    Err("Change the always on top state through set_session_window_always_on_top bound to the exact session window handle".to_owned())
 }
 
 /// 兼容旧签名的透明度入口：要求调用方迁移至精确句柄版 `set_session_window_opacity`。
 pub fn set_foreground_window_opacity(opacity: f32) -> Result<(), String> {
     let _ = opacity;
-    Err("请通过绑定精确会话窗口句柄的 set_session_window_opacity 修改窗口不透明度".to_owned())
+    Err("Change the window opacity through set_session_window_opacity bound to the exact session window handle".to_owned())
 }
 
 /// 兼容旧签名的小窗入口：要求调用方迁移至精确句柄版 `set_session_window_mini_mode`。
@@ -403,7 +409,7 @@ pub fn set_session_window_always_on_top(
     _target: &SessionWindowTarget,
     _enabled: bool,
 ) -> Result<(), String> {
-    Err("当前平台暂不支持原生窗口置顶操作".to_owned())
+    Err("This platform does not support native always on top yet".to_owned())
 }
 
 /// 非 Windows/macOS 平台：明确返回不支持说明，绝不静默伪造成功态。
@@ -412,7 +418,7 @@ pub fn set_session_window_opacity(
     _target: &SessionWindowTarget,
     _opacity: f32,
 ) -> Result<(), String> {
-    Err("当前平台暂不支持原生窗口不透明度调节".to_owned())
+    Err("This platform does not support native window opacity adjustment yet".to_owned())
 }
 
 /// 非 Windows/macOS 平台：明确返回不支持说明，绝不静默伪造成功态。
@@ -421,5 +427,5 @@ pub fn set_session_window_mini_mode(
     _target: &SessionWindowTarget,
     _enabled: bool,
 ) -> Result<(), String> {
-    Err("当前平台暂不支持原生紧凑小窗模式".to_owned())
+    Err("This platform does not support the native compact mini window mode yet".to_owned())
 }

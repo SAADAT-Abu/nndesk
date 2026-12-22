@@ -68,7 +68,7 @@ impl ServiceHostClient {
             relay_url: None,
             relay_connected: false,
             observed_public_addrs: 0,
-            relay_last_error: Some("正在连接后台系统服务…".to_owned()),
+            relay_last_error: Some("Connecting to the background system service…".to_owned()),
             host_name: initial_host_name,
             current_pin: "------".to_owned(),
             allow_incoming: true,
@@ -98,16 +98,20 @@ impl ServiceHostClient {
         if let Some(snapshot) =
             ipc::wait_for_snapshot(&pipe_name, ipc::INITIAL_PIPE_WAIT_BUDGET).await
         {
-            info!("检测到系统服务控制管道，开始统一身份与完整配置收敛");
+            info!(
+                "Detected the system service control pipe; starting unified identity and full config convergence"
+            );
             if let Err(err) = client
                 .converge_entry(Some(snapshot), true, ipc::IPC_CALL_TIMEOUT, false)
                 .await
             {
-                warn!("首次系统服务收敛尚未完成，后台轮询将继续：{err}");
+                warn!(
+                    "The first system service convergence has not finished yet; background polling continues: {err}"
+                );
             }
         } else {
             warn!(
-                "{} 秒内暂未连通系统服务控制管道，桌面端以零脑裂委派模式启动并由后台自动重连",
+                "The system service control pipe was not reachable within {} seconds; the desktop starts in zero split-brain delegated mode and reconnects automatically in the background",
                 ipc::INITIAL_PIPE_WAIT_BUDGET.as_secs()
             );
         }
@@ -137,8 +141,12 @@ impl ServiceHostClient {
                 Ok(pin)
             }
             Ok(HostServiceResponse::Error { message }) => Err(message),
-            Ok(other) => Err(format!("刷新系统服务临时 PIN 返回异常响应：{other:?}")),
-            Err(err) => Err(format!("刷新系统服务临时 PIN 失败：{err}")),
+            Ok(other) => Err(format!(
+                "Refreshing the system service temporary PIN returned an abnormal response: {other:?}"
+            )),
+            Err(err) => Err(format!(
+                "Failed to refresh the system service temporary PIN: {err}"
+            )),
         }
     }
 
@@ -206,7 +214,7 @@ impl ServiceHostClient {
                 .await
                 .map(|_| ());
             if let Err(err) = &result {
-                debug!("后台同步配置至系统服务失败：{err}");
+                debug!("Background config sync to the system service failed: {err}");
             }
             let _ = client
                 .window_cmd_tx
@@ -245,10 +253,14 @@ impl ServiceHostClient {
                 Ok(())
             }
             Ok(HostServiceResponse::Error { message }) => Err(message),
-            Ok(other) => Err(format!("清理系统服务云端会话返回异常：{other:?}")),
+            Ok(other) => Err(format!(
+                "Cleaning up the system service cloud session returned an abnormal response: {other:?}"
+            )),
             Err(err) => {
                 self.mark_offline_if_stamp_fresh(start_stamp);
-                Err(format!("清理系统服务云端会话失败：{err}"))
+                Err(format!(
+                    "Failed to clean up the system service cloud session: {err}"
+                ))
             }
         }
     }
@@ -266,8 +278,12 @@ impl ServiceHostClient {
         match res {
             Ok(HostServiceResponse::Ok) => Ok(()),
             Ok(HostServiceResponse::Error { message }) => Err(message),
-            Ok(other) => Err(format!("断开系统服务入站会话返回异常：{other:?}")),
-            Err(err) => Err(format!("断开系统服务入站会话失败：{err}")),
+            Ok(other) => Err(format!(
+                "Disconnecting the system service inbound session returned an abnormal response: {other:?}"
+            )),
+            Err(err) => Err(format!(
+                "Failed to disconnect the system service inbound session: {err}"
+            )),
         }
     }
 
@@ -284,8 +300,12 @@ impl ServiceHostClient {
         match res {
             Ok(HostServiceResponse::Ok) => Ok(()),
             Ok(HostServiceResponse::Error { message }) => Err(message),
-            Ok(other) => Err(format!("断开全部系统服务入站会话返回异常：{other:?}")),
-            Err(err) => Err(format!("断开全部系统服务入站会话失败：{err}")),
+            Ok(other) => Err(format!(
+                "Disconnecting all system service inbound sessions returned an abnormal response: {other:?}"
+            )),
+            Err(err) => Err(format!(
+                "Failed to disconnect all system service inbound sessions: {err}"
+            )),
         }
     }
 
@@ -338,13 +358,19 @@ impl ServiceHostClient {
                 self.mark_mutation_roundtrip_online();
             }
             Ok(HostServiceResponse::Error { message }) => {
-                debug!("等待系统服务在途硬件探测返回可降级错误（兼容旧版服务）：{message}");
+                debug!(
+                    "Waiting for the system service in-flight hardware probe returned a degradable error (compatible with older services): {message}"
+                );
             }
             Ok(other) => {
-                debug!("等待系统服务在途硬件探测返回非预期响应（继续刷新快照）：{other:?}");
+                debug!(
+                    "Waiting for the system service in-flight hardware probe returned an unexpected response (continuing to refresh the snapshot): {other:?}"
+                );
             }
             Err(err) => {
-                debug!("等待系统服务在途硬件探测传输返回可降级错误（继续刷新快照）：{err}");
+                debug!(
+                    "Waiting for the system service in-flight hardware probe transport returned a degradable error (continuing to refresh the snapshot): {err}"
+                );
             }
         }
         self.fetch_snapshot_and_apply_authoritative(ipc::IPC_CALL_TIMEOUT)
@@ -380,12 +406,18 @@ impl ServiceHostClient {
             }
             Ok(HostServiceResponse::Error { message }) => {
                 self.mark_mutation_roundtrip_online();
-                Err(format!("系统服务重新检测硬件编解码失败：{message}"))
+                Err(format!(
+                    "The system service failed to detect hardware codecs again: {message}"
+                ))
             }
-            Ok(other) => Err(format!("系统服务重新检测硬件编解码返回异常响应：{other:?}")),
+            Ok(other) => Err(format!(
+                "The system service hardware codec redetection returned an abnormal response: {other:?}"
+            )),
             Err(err) => {
                 self.mark_offline_if_stamp_fresh(start_stamp);
-                Err(format!("请求系统服务重新检测硬件编解码失败：{err}"))
+                Err(format!(
+                    "Failed to ask the system service to detect hardware codecs again: {err}"
+                ))
             }
         }
     }
@@ -396,7 +428,7 @@ impl ServiceHostClient {
             .converge_entry(None, true, Duration::from_secs(4), true)
             .await?;
         if !self.is_online() {
-            return Err("后台系统服务尚未完成身份或配置收敛，请稍后重试".to_owned());
+            return Err("The background system service has not finished identity or config convergence yet. Please retry later".to_owned());
         }
         Ok(snapshot)
     }

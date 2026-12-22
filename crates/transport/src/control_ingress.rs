@@ -1,4 +1,5 @@
-//! 两路可靠控制流共享一个交付游标，以切换标记划分顺序。@author kongweiguang
+//! Two reliable control streams share one delivery cursor, with cutover markers dividing the order.
+//! @author kongweiguang
 
 use crate::{
     bulk_stream::read_length_prefixed_frame,
@@ -24,7 +25,7 @@ pub(crate) struct ControlIngress {
     tx: mpsc::Sender<ControlItem>,
 }
 
-/// 未知的后续协议变体可跳过，已知帧损坏保留错误。
+/// Unknown later protocol variants can be skipped, while corrupted known frames remain errors.
 async fn next(recv: &mut noq::RecvStream) -> ControlItem {
     while let Some(frame) = read_length_prefixed_frame(recv, MAX_CONTROL_FRAME_BYTES).await? {
         match decode_control_frame_tolerant(&frame)? {
@@ -36,7 +37,7 @@ async fn next(recv: &mut noq::RecvStream) -> ControlItem {
 }
 
 impl ControlIngress {
-    /// 有界交付通道把业务背压传回两条 QUIC 流。
+    /// A bounded delivery channel propagates business backpressure back to both QUIC streams.
     pub(crate) fn new() -> (Arc<Self>, mpsc::Receiver<ControlItem>) {
         let (tx, rx) = mpsc::channel(64);
         (
@@ -48,7 +49,8 @@ impl ControlIngress {
         )
     }
 
-    /// 常驻主流的完整帧读取不因应用取消单次接收而丢失半帧。
+    /// Complete frame reads on the resident main stream never lose a half frame when the
+    /// application cancels a single receive.
     pub(crate) async fn primary(&self, control: Arc<ControlPlane>) {
         let result = async {
             if !control.wait_ready().await? {
@@ -108,7 +110,8 @@ impl ControlIngress {
         let _ = self.tx.send(result).await;
     }
 
-    /// 收到双方栅栏后才启动直连读取，重放游标与业务入队在同一临界区提交。
+    /// Direct reads only start after both sides' fences arrive, and the replay cursor and business
+    /// enqueue are committed in the same critical section.
     pub(crate) async fn direct(
         &self,
         nonce: u64,
@@ -117,7 +120,10 @@ impl ControlIngress {
     ) -> Result<(), AppError> {
         while let Some(msg) = next(&mut recv).await? {
             if matches!(msg, ControlMessage::P2pUpgradeSignal(_)) {
-                return Err(AppError::Transport("直连控制流收到主路径专属信令".into()));
+                return Err(AppError::Transport(
+                    "The direct control stream received signaling reserved for the main path"
+                        .into(),
+                ));
             }
             let delivered = {
                 let mut cursor = self.cursor.lock().await;

@@ -1,4 +1,5 @@
-//! `nndesk-protocol` v3 末尾追加控制变体向后兼容铁律、`xorshift64` 测速填充、鉴权摘要与 WebRTC 9B 分片外置测试。
+//! External tests for the `nndesk-protocol` v3 backward-compatibility iron rule on appended control
+//! variants, `xorshift64` speed-test padding, the auth digest and WebRTC 9B chunking.
 //!
 //! @author kongweiguang
 
@@ -16,7 +17,8 @@ use nndesk_protocol::{
     try_decode_control_frame_tolerant, xorshift64_payload,
 };
 
-/// 逐个解码零值载荷并核对旧标签，防止中间交换两个变体却保持末尾编号不变。
+/// Decodes each zero-value payload and checks the old tags, so swapping two variants in the middle
+/// while keeping the last number cannot slip through.
 #[test]
 fn legacy_control_tags_are_frozen() {
     let names = "Hello AuthChallenge AuthResponse AuthResult NegotiateStream UpdateProfile RequestIdr DisplayTopology SwitchDisplay RequestVirtualDisplay AttachVirtualDisplay DetachVirtualDisplay RestoreDisplays SubscribeDisplay UnsubscribeDisplay CursorShape InputReliable ClipboardUpdate PrivacyScreen LockRemoteInput PowerAction SessionClosing Ping Pong MuteHostAudio HostInfo SystemControlAck SetPrivacyMode SetRestoreHostAudio SetMicPassthrough SetHardwareCodec ListDisplayModes DisplayModesList SetDisplayMode SetDisplayScale SetDisplayDpiScale SetForceRelay SelectAudioOutputDevice SelectAudioInputDevice AudioDevicesUpdated ListInstalledApps InstalledAppsList LaunchRemoteApp SetVoiceIntercom RequestInputElevation PeerCapabilitiesExt DiagProbeRequest DiagProbeResponse RemoteFilesOffered MobileViewportFitRequest MobileViewportFitAck ListAppsCatalogV2 AppsCatalogV2 WebRtcSignal ClipboardVirtualFilesOffer P2pUpgradeSignal";
@@ -31,7 +33,8 @@ fn legacy_control_tags_are_frozen() {
     }
 }
 
-/// 用固定字节锁住旧标签，后续新增变体时仍可识别错误插入。
+/// Locks old tags with fixed bytes, so a wrongly inserted variant is still caught when new variants
+/// are added later.
 #[test]
 fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
     assert_eq!(VIDEO_FRAME_HEADER_SIZE, 28);
@@ -41,8 +44,10 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
     assert_eq!(FrameFlags::END_OF_ACCESS_UNIT, 1 << 3);
     assert_eq!(FrameFlags::STILL_KEEPALIVE, 1 << 4);
 
-    // `RequestInputElevation` 是追加前的最后一个既有变体（0-based 判别子序号 = 44）。
-    // 任何在前部插入/删除变体的误操作都会改变该字节，此断言将其永久锁死！
+    // `RequestInputElevation` is the last pre-existing variant before the appended ones (0-based
+    // discriminant = 44).
+    // Any accidental insertion/removal of variants earlier would change this byte; this assertion
+    // locks it permanently!
     let elevation_wire =
         encode_control_frame(&ControlMessage::RequestInputElevation).expect("encode elevation");
     assert_eq!(
@@ -71,7 +76,7 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
     .expect("encode last variant");
     assert_eq!(last_wire[4], 54);
 
-    // `InstalledAppDescriptor` 既有 3 字段线缆字节保持冻结
+    // The wire bytes of the existing 3-field `InstalledAppDescriptor` stay frozen
     let legacy_apps = ControlMessage::InstalledAppsList {
         apps: vec![InstalledAppDescriptor {
             name: "WeChat".to_owned(),
@@ -88,7 +93,8 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
 
 #[test]
 fn tolerant_control_decoder_skips_future_unknown_enum_variant_without_dropping_stream() {
-    // 模拟未来版本发来未知变体 tag = 120（单字节 varint 120 + 3 字节载荷），紧跟一条合法 Ping
+    // Simulates a future version sending an unknown variant tag = 120 (single-byte varint 120 + 3
+    // payload bytes), followed by a legal Ping
     let unknown_payload = [120_u8, 0xAA, 0xBB, 0xCC];
     let mut stream = Vec::new();
     stream.extend_from_slice(&(unknown_payload.len() as u32).to_be_bytes());
@@ -112,7 +118,8 @@ fn tolerant_control_decoder_skips_future_unknown_enum_variant_without_dropping_s
     assert_eq!(second, Some(ping));
     assert_eq!(consumed_2, ping_bytes.len());
 
-    // 已知变体（tag = 0 = Hello）若内部载荷被截断损坏，绝不能被误判为未知变体静默吞掉
+    // A known variant (tag = 0 = Hello) with a truncated, corrupt payload must never be mistaken
+    // for an unknown variant and silently swallowed
     let corrupted_hello = [0_u8, 0, 0, 1, 0];
     assert!(matches!(
         try_decode_control_frame_tolerant(&corrupted_hello),
@@ -278,7 +285,7 @@ fn webrtc_9b_chunker_and_reassembler_handle_out_of_order_loss_eviction_and_bulk_
     assert_eq!(WEBRTC_DC_MEDIA, "nndesk-media");
     assert_eq!(WEBRTC_BULK_MUX_PREFIX_SIZE, 5);
 
-    // 1. 120 KiB 视频帧乱序与重复分片重组
+    // 1. Reassembly of a 120 KiB video frame with out-of-order and duplicate chunks
     let original = xorshift64_payload(2026, 120 * 1024);
     let mut chunks =
         split_webrtc_message(WebRtcChannelKind::Video, 100, &original).expect("split 120 KiB");
@@ -292,7 +299,8 @@ fn webrtc_9b_chunker_and_reassembler_handle_out_of_order_loss_eviction_and_bulk_
     assert_eq!(first_header.index, 0);
 
     let mut reassembler = WebRtcReassembler::default();
-    // 先喂入残缺的旧帧 #99（仅首片），同时喂入一条乱序的音频单包不应误淘汰视频帧
+    // First feed the incomplete old frame #99 (first chunk only), plus an out-of-order single audio
+    // packet that must not evict the video frame by mistake
     let partial_99 = split_webrtc_message(WebRtcChannelKind::Video, 99, &[1; 40_000]).unwrap();
     assert_eq!(reassembler.push(&partial_99[0]).unwrap(), None);
     let audio_chunks =
@@ -302,7 +310,7 @@ fn webrtc_9b_chunker_and_reassembler_handle_out_of_order_loss_eviction_and_bulk_
     assert_eq!(audio_out, b"opus-frame");
     assert_eq!(reassembler.dropped_for(WebRtcChannelKind::Video), 0);
 
-    // 逆序喂入 #100，并夹带一次重复分片
+    // Feed #100 in reverse order, with one duplicate chunk mixed in
     chunks.reverse();
     let dup = chunks[0].clone();
     assert_eq!(reassembler.push(&chunks[0]).unwrap(), None);
@@ -316,12 +324,13 @@ fn webrtc_9b_chunker_and_reassembler_handle_out_of_order_loss_eviction_and_bulk_
     let (kind, payload) = assembled.expect("120 KiB frame reassembled");
     assert_eq!(kind, WebRtcChannelKind::Video);
     assert_eq!(payload, original);
-    // #100 完成后必须自动淘汰缺片的旧视频帧 #99，供上层感知丢片并请求 IDR
+    // Once #100 completes, the old video frame #99 with missing chunks must be evicted
+    // automatically, so upper layers notice the loss and request an IDR
     assert_eq!(reassembler.take_dropped_for(WebRtcChannelKind::Video), 1);
     assert_eq!(reassembler.take_dropped_for(WebRtcChannelKind::Video), 0);
     assert_eq!(reassembler.pending_messages(), 0);
 
-    // 2. `nndesk-bulk` 5B 子流复用头往返验证
+    // 2. Round-trip check of the `nndesk-bulk` 5B substream multiplexing header
     let bulk_frame = BulkFrame::FileTransfer(FileTransferFrame::Cancel {
         transfer_id: TransferId::new(),
         reason: "user cancelled".to_owned(),
@@ -340,7 +349,8 @@ fn webrtc_reassembler_rejects_excessive_total_slots_and_strictly_caps_pending_by
  {
     assert_eq!(WEBRTC_MAX_CHUNKS_PER_MESSAGE, 2186);
 
-    // 1. 伪造 9B 头 `total = 65535` 必须在解码头阶段即刻拦截，零 `vec![None; 65535]` 预分配放大
+    // 1. A forged 9B header with `total = 65535` must be blocked while decoding the header, with
+    //    zero `vec![None; 65535]` preallocation amplification
     let mut forged = [0_u8; WEBRTC_CHUNK_HEADER_SIZE + 4];
     forged[0] = WebRtcChannelKind::Video as u8;
     forged[1..5].copy_from_slice(&1_u32.to_be_bytes());
@@ -357,8 +367,10 @@ fn webrtc_reassembler_rejects_excessive_total_slots_and_strictly_caps_pending_by
     ));
     assert_eq!(r_forged.pending_messages(), 0);
 
-    // 2. 模拟「先发多条小首片占位、再对已有 key 持续塞后续大分片且不发末片」的内存上限绕过攻击：
-    //    `pending_bytes` 必须在每一步都严守 `<= max_pending_bytes`（64 KiB），且单条超限立即丢弃报错。
+    // 2. Simulates the memory cap bypass of "send many small first chunks to hold slots, then keep
+    //    stuffing large later chunks into existing keys without ever sending the last one":
+    //    `pending_bytes` must stay strictly `<= max_pending_bytes` (64 KiB) at every step, and an
+    //    oversized single message is dropped with an error immediately.
     let max_bytes = 64 * 1024;
     let mut reassembler = WebRtcReassembler::new(16, max_bytes);
     let make_chunk = |msg_id: u32, index: u16, total: u16, body_len: usize| {
@@ -397,7 +409,8 @@ fn webrtc_reassembler_rejects_excessive_total_slots_and_strictly_caps_pending_by
     }
     assert!(reassembler.dropped_for(WebRtcChannelKind::Video) > 0);
 
-    // 单条消息自身累计超过 `max_pending_bytes`（64 KiB）时必须丢弃该 key 并返回 `PayloadTooLarge`
+    // When a single message itself accumulates more than `max_pending_bytes` (64 KiB), that key
+    // must be dropped and `PayloadTooLarge` returned
     for idx in 0..5_u16 {
         let _ = reassembler.push(&make_chunk(999, idx, 10, 12 * 1024));
     }

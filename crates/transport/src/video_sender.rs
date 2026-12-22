@@ -1,13 +1,23 @@
-//! Plane 2 视频 GoP 保序 Uni-Stream 发送主循环、单槽 `draining_gop` 防 IDR 雪崩与跨层背压上报。
+//! Plane 2 video GoP order-preserving Uni-Stream send main loop, single-slot `draining_gop` against
+//! IDR avalanches, and cross-layer backpressure reporting.
 //!
-//! 根因级保证：
-//! - **严格区分流内写半截损坏与未入流 P 帧淘汰**：
-//!   - `execute_guarded_video_write` 在帧写出中途超时/抢占（流已半帧损坏）→ 立即 `reset(0x1002)`；
-//!   - 未入流 P 帧在队列满溢、过期或写前预算等待超时（流内既有 IDR 帧边界完整）→ 严禁立即 `reset` 误杀在途 4K IDR，
-//!     将其迁入单槽 `draining_gop` 保活继续传完出画，同时置 `skip_deltas_until_idr = true` 请求下一帧 IDR；
-//!   - 新 IDR 真正出队时裁决 `draining_gop`（未排空立即 `reset(0x1002)` 斩断旧重传，已排空 `finish()`），确保单屏在途流 `<= 1`。
-//! - **首帧完整 IDR 排空保护**：首帧 IDR 写入后必须等其所在 GoP 流完全排空才确认交付；
-//!   期间到达的冗余新 IDR 延迟/合并，绝不提前重置仍在慢速 Relay 上传输的首帧救命流。
+//! Root-cause guarantees:
+//! - **Strictly distinguishes a half-written corrupted stream from eviction of P-frames not yet in
+//!   the stream**:
+//!   - when `execute_guarded_video_write` times out/is preempted mid-write (the stream has a
+//!     corrupted half frame) -> `reset(0x1002)` immediately;
+//!   - when a P-frame not yet in the stream overflows the queue, expires or times out in the
+//!     pre-write budget wait (the IDR frame boundaries already in the stream are complete) -> an
+//!     immediate `reset` killing the in-flight 4K IDR is forbidden;
+//!     it is moved into the single `draining_gop` slot to finish sending and display, while
+//!     `skip_deltas_until_idr = true` is set to request an IDR for the next frame;
+//!   - when a new IDR is actually dequeued, `draining_gop` is ruled on (not drained:
+//!     `reset(0x1002)` immediately to cut old retransmissions; drained: `finish()`), keeping
+//!     in-flight streams per display `<= 1`.
+//! - **First complete IDR drain protection**: after the first IDR is written, delivery is confirmed
+//!   only once its GoP stream has fully drained;
+//!   redundant new IDRs arriving meanwhile are delayed/merged, never resetting early the lifesaving
+//!   first frame stream still crossing a slow Relay.
 //!
 //! @author kongweiguang
 
@@ -52,10 +62,13 @@ pub(crate) const VIDEO_DELTA_PRIORITY: i32 = 30;
 pub const VIDEO_RESET_ERROR_CODE: u32 = 0x1002;
 const FIRST_IDR_WAIT_POLL: Duration = Duration::from_millis(5);
 
-/// 预算暂停的单调状态：暂停进入时递增 generation，恢复只清除 paused 而保留 generation。
+/// Monotonic budget pause state: entering a pause increments the generation, and resuming only
+/// clears paused while keeping the generation.
 ///
-/// 设计原因：watch 会合并快速连续变化，单独的 bool 可能让 `true → false` 完全不可见；
-/// 单调代次确保发送协程即使只观察到最终的恢复值，也能识别并清理中间发生过的暂停。
+/// Design: watch coalesces rapid consecutive changes, so a lone bool could make `true -> false`
+/// completely invisible;
+/// a monotonic generation ensures that even if the send task only observes the final resumed value,
+/// it can recognize and clean up a pause that happened in between.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BudgetPauseState {
     pub generation: u64,
@@ -63,7 +76,8 @@ pub struct BudgetPauseState {
 }
 
 impl BudgetPauseState {
-    /// 按暂停边界规则计算下一状态：进入暂停递增代次，恢复保持代次不变。
+    /// Computes the next state by the pause boundary rule: entering a pause increments the
+    /// generation, resuming keeps it unchanged.
     pub(crate) fn transition(self, next_paused: bool) -> Self {
         if self.paused == next_paused {
             return self;
@@ -79,8 +93,10 @@ impl BudgetPauseState {
     }
 }
 
-/// 单屏幕发送协程钩子：在既有背压/码率共享状态外增加预算暂停 watch 接收端，
-/// 使显示预算变化可以完整打断阻塞中的打开流、预算等待与帧写入。
+/// Single-display send task hooks: adds a budget pause watch receiver on top of the existing shared
+/// backpressure/bitrate state,
+/// so display budget changes can fully interrupt blocked stream opens, budget waits and frame
+/// writes.
 pub(crate) struct SenderSlotHooks {
     pub(crate) shared_skip_flag: Arc<AtomicBool>,
     pub(crate) bp_handle: Option<Arc<DisplaySlotBackpressureHandle>>,
@@ -90,8 +106,10 @@ pub(crate) struct SenderSlotHooks {
 }
 
 impl SenderSlotHooks {
-    /// 从位于 GoP 流模块的旧版钩子适配预算暂停接收端，保留 `run_video_sender` 旧组合根入口；
-    /// 调用方必须同时保活 watch 发送端，未关心暂停的场景可使用 generation=0 的常闭通道。
+    /// Adapts the budget pause receiver from the legacy hooks in the GoP stream module, keeping the
+    /// old `run_video_sender` composition root entry;
+    /// the caller must keep the watch sender alive too, and cases that do not care about pausing
+    /// can use an always-closed channel with generation=0.
     fn from_legacy(
         legacy: LegacySenderSlotHooks,
         budget_pause_rx: watch::Receiver<BudgetPauseState>,
@@ -106,8 +124,10 @@ impl SenderSlotHooks {
     }
 }
 
-/// 后台 Plane 2 视频帧 GoP 保序发送循环（支持外部注入无耦合 `on_idr_needed` 自愈回调）。
-/// 内部暂停通道使用 generation=0 的常闭状态，保持没有 hub 的旧调用行为不变。
+/// Background Plane 2 video frame GoP order-preserving send loop (supporting an externally injected
+/// decoupled `on_idr_needed` self-healing callback).
+/// The internal pause channel uses an always-closed state with generation=0, keeping the behaviour
+/// of old calls without a hub unchanged.
 pub async fn run_video_sender(
     conn: Connection,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
@@ -136,7 +156,9 @@ pub async fn run_video_sender(
     .await;
 }
 
-/// 发送操作被路由代次或预算暂停打断后的统一结果，保留原操作完成值供既有发送状态机继续处理。
+/// Unified result when a send operation is interrupted by the route generation or a budget pause,
+/// keeping the original operation's completion value for the existing send state machine to
+/// continue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SenderOperationOutcome<T> {
     Completed(T),
@@ -144,8 +166,9 @@ enum SenderOperationOutcome<T> {
     BudgetPaused,
 }
 
-/// 等待预算暂停或 generation 前进：常闭且代次未变的通道必须保持 Pending，
-/// 避免旧版单元测试使用默认 state 时因发送端 dropped 而空转。
+/// Waits for a budget pause or a generation advance: an always-closed channel whose generation has
+/// not changed must stay Pending,
+/// so old unit tests using the default state do not spin because the sender was dropped.
 async fn wait_for_budget_pause(
     budget_pause_rx: &mut watch::Receiver<BudgetPauseState>,
     last_pause_generation: u64,
@@ -162,8 +185,10 @@ async fn wait_for_budget_pause(
     }
 }
 
-/// 暂停清理后等待恢复：返回最新恢复状态；取消或通道关闭时返回 `None`。
-/// 调用方必须比较 generation，若等待期间又发生新暂停，应先回主循环顶部清理最新代次。
+/// After pause cleanup, waits for the resume: returns the latest resume state; returns `None` on
+/// cancellation or channel close.
+/// The caller must compare generations; if another pause happened while waiting, it should first
+/// return to the top of the main loop to clean up the latest generation.
 async fn wait_for_budget_resume(
     budget_pause_rx: &mut watch::Receiver<BudgetPauseState>,
     shutdown: &CancellationToken,
@@ -184,8 +209,10 @@ async fn wait_for_budget_resume(
     }
 }
 
-/// 统一竞争路由代次变化与预算暂停，任何一个先发生都立即丢弃阻塞操作并回到主循环顶部处理。
-/// generation 比较覆盖 watch 合并后的 `暂停 → 恢复`，避免最终 paused=false 漏掉清理。
+/// Races the route generation change and budget pause uniformly; whichever happens first, the
+/// blocked operation is dropped immediately and handled at the top of the main loop.
+/// The generation comparison covers `pause -> resume` coalesced by watch, so a final paused=false
+/// does not skip the cleanup.
 async fn run_until_sender_interrupt<T, F>(
     route: &MediaRoute,
     known_epoch: u64,
@@ -208,10 +235,13 @@ where
     }
 }
 
-/// 预算打断时立即 reset 当前活跃 GOP，并保留已出队关键帧的恢复需求。
+/// On a budget interruption the current active GOP is reset immediately, and the recovery demand of
+/// an already dequeued keyframe is kept.
 ///
-/// 设计约束：即使 `open_uni` 尚未创建 `active_gop`，当前帧是关键帧也必须记录 reset 需求；
-/// 不能让“尚未写出修复 IDR”在恢复准备阶段被误判为无需恢复。
+/// Design constraint: even if `open_uni` has not created `active_gop` yet, a reset demand must be
+/// recorded when the current frame is a keyframe;
+/// "repairing IDR not yet written" must not be mistaken for needing no recovery in the resume
+/// preparation stage.
 fn reset_active_gop_for_budget_pause(
     active_gop: &mut Option<ActiveGopStream>,
     backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -232,11 +262,14 @@ fn reset_active_gop_for_budget_pause(
     }
 }
 
-/// 分组活跃/排空 GOP 的可变引用，避免预算清理入口因代次参数而膨胀到难以调用的程度。
+/// Mutable references grouping the active/draining GOPs, so the budget cleanup entry does not swell
+/// with generation parameters to the point of being hard to call.
 type BudgetPauseGops<'a> = (&'a mut Option<ActiveGopStream>, &'a mut DrainingGopSlot);
 
-/// 预算暂停的统一清理：reset 旧活跃/排空 GOP、清理旧代次队列与 deferred/IDR 状态，并归零背压滞留。
-/// hub 已武装恢复时保留水印后的新帧，直接 sender 路径则完整清空并锁定暂停水印。
+/// Unified budget pause cleanup: resets old active/draining GOPs, clears old generation queues and
+/// deferred/IDR state, and zeroes the backpressure lag.
+/// When the hub has already armed the resume, new frames after the watermark are kept; the direct
+/// sender path clears everything and locks the pause watermark.
 fn cleanup_budget_pause(
     gops: BudgetPauseGops<'_>,
     backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -259,11 +292,16 @@ fn cleanup_budget_pause(
     }
 }
 
-/// 预算恢复的统一重建：只有尚未消费的暂停水印才在这里补武装，避免覆盖 hub 已固定的历史阈值。
+/// Unified rebuild on budget resume: only a pause watermark not yet consumed is armed here, so a
+/// historical threshold already pinned by the hub is not overwritten.
 ///
-/// 设计约束：已经存在修复 IDR 或参考链已经恢复时不重置需求状态；仍需恢复且尚未进入跳过态时才
-/// 重置并唤醒一次 IDR 需求，重复恢复通知不会产生回调风暴。hub 的恢复帧保护标记留给主循环顶部
-/// 核对最新 generation；直接 sender 自行武装后无需再修改 hub 的代次绑定标记。
+/// Design constraint: the demand state is not reset when a repairing IDR already exists or the
+/// reference chain has recovered; only when recovery is still needed and the skip state not yet
+/// entered
+/// is it reset and one IDR demand woken, so repeated resume notifications do not cause a callback
+/// storm. The hub's recovery frame protection marker is left for the top of the main loop
+/// to check against the latest generation; a direct sender that armed itself need not modify the
+/// hub's generation binding marker.
 fn prepare_budget_resume(
     backlog: &Arc<StdMutex<VideoFrameBacklog>>,
     recovery: &mut SenderRecoveryCoordinator,
@@ -279,7 +317,8 @@ fn prepare_budget_resume(
         if had_paused_watermark {
             guard.arm_resume_reference_chain();
         } else if reset_demand {
-            // reset 后补断链但不抬高已有阈值，避免早到修复 IDR 被自己抬高的 max_seen 误杀。
+            // After a reset, the break is added without raising the existing threshold, so an early
+            // repairing IDR is not killed by its own raised max_seen.
             guard.arm_budget_reset_reference_chain();
         }
         let needed = guard.needs_resume_keyframe();
@@ -295,11 +334,15 @@ fn prepare_budget_resume(
     }
 }
 
-/// 内部带屏幕槽位背压上报与单槽 `draining_gop` 保活的发送主循环。
-/// 连接总量按活跃槽数平分，Relay / Connecting 不再对单槽字节预算保留 16 KiB 固定地板。
+/// Internal send main loop with display slot backpressure reporting and single-slot `draining_gop`
+/// keepalive.
+/// The connection total is split evenly by active slot count, and Relay / Connecting no longer keep
+/// a fixed 16 KiB floor on the per-slot byte budget.
 ///
-/// 设计约束：暂停 watch 使用单调 generation 穿透值合并；任何阻塞操作被预算代次打断时先立即
-/// reset 活跃旧流，再由主循环顶部统一清理旧 deferred/队列并武装恢复参考链。
+/// Design constraint: the pause watch uses a monotonic generation to see through value coalescing;
+/// whenever a blocking operation is interrupted by the budget generation, the active old stream is
+/// reset immediately first, then the top of the main loop uniformly cleans up old deferred
+/// items/queues and arms the resume reference chain.
 pub(crate) async fn run_video_sender_with_slot(
     route: MediaRoute,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
@@ -316,8 +359,10 @@ pub(crate) async fn run_video_sender_with_slot(
         target_bitrate_kbps,
         mut budget_pause_rx,
     } = hooks;
-    // 回调出口再读一次最新暂停值：即使暂停发布与 begin_cycle 并发，也能把“暂停期间零 IDR 回调”
-    // 从“下一轮才清理”收紧为回调時点的硬门禁，避免竞态窗口漏发恢复请求。
+    // The callback exit reads the latest pause value once more: even if the pause publication races
+    // with begin_cycle, "zero IDR callbacks during a pause" is tightened
+    // from "cleaned up next round" to a hard gate at callback time, so the race window cannot send
+    // recovery requests.
     let callback_pause_rx = budget_pause_rx.clone();
     let on_idr_needed: IdrNeededCallback = {
         let inner = on_idr_needed.clone();
@@ -348,7 +393,8 @@ pub(crate) async fn run_video_sender_with_slot(
                 reset_code,
                 pause_state.generation,
             );
-            // 清理期间若 hub 已推进更新代次，不得用旧目标执行 prepare 或推进 last_generation。
+            // If the hub advanced to a newer generation during cleanup, prepare must not run with
+            // the old target nor advance last_generation.
             if budget_pause_rx.borrow().generation != pause_state.generation {
                 continue;
             }
@@ -360,11 +406,13 @@ pub(crate) async fn run_video_sender_with_slot(
                     return;
                 };
                 if resume_state.generation != pause_state.generation {
-                    // 等待期间又发生了新暂停：保留 hub 的恢复武装标记，先由顶部处理最新 generation。
+                    // Another pause happened while waiting: the hub's resume arming marker is kept,
+                    // and the latest generation is handled at the top first.
                     continue;
                 }
             }
-            // 即使 watch 已把 `暂停 → 恢复` 合并成 false，generation 仍保证这里执行完整清理和恢复武装。
+            // Even if watch coalesced `pause -> resume` into false, the generation still guarantees
+            // the full cleanup and resume arming run here.
             prepare_budget_resume(&backlog, &mut recovery, &shared_skip_flag, Instant::now());
             continue;
         }
@@ -384,15 +432,19 @@ pub(crate) async fn run_video_sender_with_slot(
                 let mut guard = backlog
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // 与 SidecarMux::switch 双处调用共享同一单调 reset；此处再兜底一次，确保单元路由发布也隔离旧 epoch。
+                // Shares the same monotonic reset with both calls in SidecarMux::switch; this is
+                // one more fallback so unit route publishing also isolates the old epoch.
                 guard.reset_for_route_epoch(epoch);
-                // 代次切换本身已由 on_route_epoch_reset 触发一次新 IDR 请求，消费队列侧重复断链需求避免二次即时回调。
+                // The generation switch itself already triggered one new IDR request via
+                // on_route_epoch_reset, so the queue-side duplicate break demand is consumed to
+                // avoid a second immediate callback.
                 let _ = guard.take_drop_idr_demand();
             }
             recovery.on_route_epoch_reset(now, &shared_skip_flag);
             last_epoch = epoch;
         }
-        // 先完成代次切换清理再进入循环门控，确保旧 epoch 抑制与旧延迟关键帧不会跳过新链路恢复回调。
+        // The generation switch cleanup is finished before entering the loop gate, so old epoch
+        // suppression and old delayed keyframes cannot skip the new link's recovery callback.
         recovery.begin_cycle(&backlog, now, &shared_skip_flag, &on_idr_needed);
         let link_snap = crate::stats::inspect_route(&conn, epoch);
         let slots_now = active_slot_count.load(Ordering::Acquire).max(1);
@@ -452,7 +504,8 @@ pub(crate) async fn run_video_sender_with_slot(
             match recovery.resolve_deferred_keyframe(&backlog, Instant::now()) {
                 SenderDeferredOutcome::Idle | SenderDeferredOutcome::Superseded => {}
                 SenderDeferredOutcome::Stale => {
-                    // resolve 已在队列锁内确认该 deferred IDR 无法修复当前断链，这里只维持恢复请求。
+                    // resolve already confirmed under the queue lock that this deferred IDR cannot
+                    // repair the current break; only the recovery request is kept here.
                     recovery.maintain_idr_request_for_stale_keyframe(
                         Instant::now(),
                         &shared_skip_flag,
@@ -516,7 +569,9 @@ pub(crate) async fn run_video_sender_with_slot(
                     (None, None) => None,
                 };
                 if first_idr_draining_now && wakeup_delay.is_none() {
-                    // 首帧流可能在判定与调度之间刚排空：短轮询回顶确认交付并释放待触发恢复需求。
+                    // The first frame stream may have just drained between the decision and
+                    // scheduling: a short poll back to the top confirms delivery and releases the
+                    // pending recovery demand.
                     wakeup_delay = Some(Duration::from_millis(1));
                 }
                 tokio::select! {
@@ -536,7 +591,8 @@ pub(crate) async fn run_video_sender_with_slot(
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.dequeue_for_sender_if_generation(pop_now, last_pause_generation)
             }) else {
-                // 取锁前已发生预算代次切换：不弹出任何帧，直接回顶部处理新代次。
+                // A budget generation switch happened before taking the lock: pop no frame and go
+                // straight back to the top to handle the new generation.
                 continue;
             };
             if let Some(ref bp) = bp_handle {
@@ -697,7 +753,8 @@ pub(crate) async fn run_video_sender_with_slot(
             .await
             {
                 SenderOperationOutcome::BudgetPaused => {
-                    // 预算等待也可能在快速恢复后才被调度，活跃旧流必须在此立即 reset，不能等顶部。
+                    // The budget wait may also be scheduled only after a fast resume, so the active
+                    // old stream must be reset here immediately rather than waiting for the top.
                     reset_active_gop_for_budget_pause(
                         &mut active_gop,
                         &backlog,
@@ -839,7 +896,8 @@ pub(crate) async fn run_video_sender_with_slot(
         };
         let write_outcome = match write_branch {
             SenderOperationOutcome::BudgetPaused => {
-                // 写 Future 可能已半帧在途；即使 paused 已合并恢复，也必须立即 reset 旧流。
+                // The write future may have a half frame in flight; even if paused has coalesced
+                // into resumed, the old stream must be reset immediately.
                 reset_active_gop_for_budget_pause(
                     &mut active_gop,
                     &backlog,
@@ -849,7 +907,9 @@ pub(crate) async fn run_video_sender_with_slot(
                 continue;
             }
             SenderOperationOutcome::RouteChanged => {
-                // 代次变化时写 Future 可能半帧在途：立即 reset 旧流回到循环顶部重置 epoch 状态并请求新 IDR。
+                // On a generation change the write future may have a half frame in flight: reset
+                // the old stream immediately and return to the top of the loop to reset epoch state
+                // and request a new IDR.
                 if let Some(corrupted) = active_gop.take() {
                     corrupted.reset_corrupted(reset_code);
                 }
@@ -873,7 +933,9 @@ pub(crate) async fn run_video_sender_with_slot(
                 );
             }
             VideoWriteOutcome::Reset => {
-                // 流内帧写半截超时/抢占（流已半帧损坏）：必须立即 reset(0x1002)，绝不迁入 draining_gop。
+                // A frame write in the stream timed out/was preempted halfway (the stream has a
+                // corrupted half frame): `reset(0x1002)` immediately, never moving it into
+                // draining_gop.
                 if let Some(corrupted) = active_gop.take() {
                     corrupted.reset_corrupted(reset_code);
                 }

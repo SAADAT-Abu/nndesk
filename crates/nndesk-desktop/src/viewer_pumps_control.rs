@@ -149,14 +149,14 @@ impl LatestClipboardWriter {
                 let applied_now = match outcome {
                     Ok(Ok(applied_now)) => applied_now,
                     Ok(Err(error)) => {
-                        tracing::warn!(sequence = seq, %error, "写入系统剪贴板失败，粘贴将使用旧内容");
+                        tracing::warn!(sequence = seq, %error, "Failed to write the system clipboard; paste will use the old content");
                         false
                     }
                     Err(_) => {
                         tracing::warn!(
                             sequence = seq,
                             timeout_ms = VIEWER_CLIPBOARD_WRITE_TIMEOUT.as_millis(),
-                            "写入系统剪贴板超时，粘贴将使用旧内容"
+                            "Writing the system clipboard timed out; paste will use the old content"
                         );
                         false
                     }
@@ -195,7 +195,7 @@ pub(crate) async fn barrier_clipboard_before_paste(
             tracing::warn!(
                 session,
                 budget_ms = budget.as_millis(),
-                "等待剪贴板写入落盘超时，继续注入粘贴按键"
+                "Timed out waiting for the clipboard write to land; continuing to inject the paste keys"
             );
             ClipboardWriteOutcome::Failed
         }
@@ -204,7 +204,10 @@ pub(crate) async fn barrier_clipboard_before_paste(
         ClipboardWriteOutcome::Applied => !cancel.is_cancelled(),
         ClipboardWriteOutcome::Failed => {
             // 明确告知：写盘失败时注入粘贴会读到旧内容，不能静默当作已同步。
-            tracing::warn!(session, "粘贴前剪贴板写入未成功，目标应用可能粘贴旧内容");
+            tracing::warn!(
+                session,
+                "The clipboard write before paste did not succeed; the target app may paste old content"
+            );
             !cancel.is_cancelled()
         }
         ClipboardWriteOutcome::Cancelled => false,
@@ -264,8 +267,11 @@ pub fn should_activate_uac_warning_for_rejection(detail: Option<&str>) -> bool {
     match detail.map(str::trim).filter(|s| !s.is_empty()) {
         None => true,
         Some(text) => {
+            let lower = text.to_lowercase();
             !text.contains("观看模式")
                 && !text.contains("系统服务")
+                && !lower.contains("view-only")
+                && !lower.contains("system service")
                 && (text.contains("UIPI") || text.contains("SendInput"))
         }
     }
@@ -273,7 +279,9 @@ pub fn should_activate_uac_warning_for_rejection(detail: Option<&str>) -> bool {
 
 /// 判定一条 `SystemControlAck` 是否代表被控端即将自重启切入 `NNDeskHostService` 服务托管态（兼容旧版文案回退与新版结构化枚举）。
 pub fn should_auto_reconnect_for_service_takeover(detail: Option<&str>) -> bool {
-    detail.is_some_and(|text| text.contains("自动切换至服务托管"))
+    detail.is_some_and(|text| {
+        text.contains("自动切换至服务托管") || text.contains("switching to service hosting")
+    })
 }
 
 /// 统一收尾已中断的主控端媒体会话：取消全部管线任务、停止主/副屏解码线程、
@@ -337,11 +345,11 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                 res = args.transport.recv_control() => match res {
                     Ok(Some(msg)) => msg,
                     Ok(None) => {
-                        remote_disconnect_reason = Some("远端主机已关闭控制通道".to_owned());
+                        remote_disconnect_reason = Some("The remote host closed the control channel".to_owned());
                         break;
                     }
                     Err(err) => {
-                        remote_disconnect_reason = Some(format!("远端控制通道连接中断：{err}"));
+                        remote_disconnect_reason = Some(format!("The remote control channel connection was interrupted: {err}"));
                         break;
                     }
                 }
@@ -630,7 +638,7 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                         .record_pong(client_ts_us, host_rx_us, now_unix_us());
                 }
                 ControlMessage::SessionClosing { reason } => {
-                    info!("收到远端会话关闭通知：{reason}");
+                    info!("Received a remote session close notice: {reason}");
                     remote_disconnect_reason = Some(reason);
                     break;
                 }

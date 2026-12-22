@@ -1,5 +1,6 @@
-//! `WinD3d11vaHevcDecoder` 的底层 D3D11 视频设备创建、硬件 Profile/Config 真实探测、
-//! 128 对齐解码表面池与 DXVA Short Slice 缓冲区提交辅助子模块。
+//! Helper submodule of `WinD3d11vaHevcDecoder` for underlying D3D11 video device creation, real
+//! hardware Profile/Config probing,
+//! the 128-aligned decode surface pool and DXVA Short Slice buffer submission.
 //!
 //! @author kongweiguang
 
@@ -41,7 +42,7 @@ use crate::codec::{
     win_mf_d3d::select_best_hardware_dxgi_adapter,
 };
 
-/// `DXVA_ModeHEVC_VLD_Main_444` 标准 GUID（`{4008018f-f537-4b36-98cf-61af8a2c1a33}`）。
+/// Standard GUID of `DXVA_ModeHEVC_VLD_Main_444` (`{4008018f-f537-4b36-98cf-61af8a2c1a33}`).
 pub const PROFILE_HEVC_VLD_MAIN_444: GUID = GUID::from_u128(0x4008018f_f537_4b36_98cf_61af8a2c1a33);
 
 const HR_E_PENDING: HRESULT = HRESULT(0x8000_000Au32 as i32);
@@ -49,12 +50,13 @@ const HR_DXGI_WAS_STILL_DRAWING: HRESULT = HRESULT(0x887A_000Au32 as i32);
 
 pub(crate) type D3dResult<T> = Result<T, (AppError, Option<HRESULT>)>;
 
-/// 将 Windows COM/D3D 错误封装为 `(AppError, Some(HRESULT))` 以供设备丢失判定。
+/// Wraps Windows COM/D3D errors as `(AppError, Some(HRESULT))` for device-lost decisions.
 pub(crate) fn d3d_err(ctx: &str, err: windows::core::Error) -> (AppError, Option<HRESULT>) {
-    (AppError::Media(format!("{ctx}：{err}")), Some(err.code()))
+    (AppError::Media(format!("{ctx}: {err}")), Some(err.code()))
 }
 
-/// 判断 `HRESULT` 是否属于可通过重建 D3D11 设备恢复的 GPU 设备丢失/重置状态。
+/// Returns whether an `HRESULT` is a GPU device lost/reset state recoverable by rebuilding the
+/// D3D11 device.
 pub const fn is_dxgi_device_lost_hresult(hr: HRESULT) -> bool {
     matches!(
         hr.0 as u32,
@@ -62,14 +64,15 @@ pub const fn is_dxgi_device_lost_hresult(hr: HRESULT) -> bool {
     )
 }
 
-/// 本机默认显卡 D3D11VA HEVC 硬解真实支持度探测快照。
+/// Snapshot of the real D3D11VA HEVC hardware decode support of the local default GPU.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct D3d11vaHevcProbe {
     pub main_nv12: bool,
     pub main_444_ayuv: bool,
 }
 
-/// 进程级缓存校验 `ID3D11VideoDevice` 的 `HEVC_VLD_MAIN (NV12)` 与 `HEVC_VLD_Main_444 (AYUV)` 硬解能力。
+/// Process-wide cached check of the `HEVC_VLD_MAIN (NV12)` and `HEVC_VLD_Main_444 (AYUV)` hardware
+/// decode capability of `ID3D11VideoDevice`.
 pub fn probe_d3d11va_hevc_support() -> D3d11vaHevcProbe {
     static PROBE: OnceLock<D3d11vaHevcProbe> = OnceLock::new();
     *PROBE.get_or_init(|| {
@@ -110,7 +113,8 @@ pub(crate) struct DecoderSurfacePool {
 }
 
 impl DecoderSurfacePool {
-    /// 按 SPS 编码尺寸、DPB 深度与色度格式创建 128 对齐解码纹理数组及输出视图。
+    /// Creates the 128-aligned decode texture array and output views by SPS coded size, DPB depth
+    /// and chroma format.
     pub fn create(
         device: &ID3D11Device,
         vdev: &ID3D11VideoDevice,
@@ -142,7 +146,8 @@ impl DecoderSurfacePool {
             (sps.coded_width + 127) & !127,
             (sps.coded_height + 127) & !127,
         );
-        // SAFETY: 按 DXVA HEVC 规范创建 128 对齐 `D3D11_BIND_DECODER` 纹理数组及逐切片输出视图。
+        // SAFETY: creates a 128-aligned `D3D11_BIND_DECODER` texture array and per-slice output
+        // views per the DXVA HEVC spec.
         unsafe {
             let decoder = vdev
                 .CreateVideoDecoder(&desc, &config)
@@ -165,12 +170,16 @@ impl DecoderSurfacePool {
             let mut texture = None;
             device
                 .CreateTexture2D(&tex_desc, None, Some(&mut texture))
-                .map_err(|e| d3d_err("创建解码表面池", e))?;
-            let texture =
-                texture.ok_or_else(|| (AppError::Media("解码纹理为空".to_owned()), None))?;
+                .map_err(|e| d3d_err("Create the decode surface pool", e))?;
+            let texture = texture.ok_or_else(|| {
+                (
+                    AppError::Media("The decode texture is empty".to_owned()),
+                    None,
+                )
+            })?;
             let tex_res: ID3D11Resource = texture
                 .cast()
-                .map_err(|e| d3d_err("解码纹理转 Resource", e))?;
+                .map_err(|e| d3d_err("Convert the decode texture to Resource", e))?;
             let mut views = Vec::with_capacity(count);
             for slice in 0..count as u32 {
                 let vd = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
@@ -183,7 +192,9 @@ impl DecoderSurfacePool {
                 let mut view = None;
                 vdev.CreateVideoDecoderOutputView(&tex_res, &vd, Some(&mut view))
                     .map_err(|e| d3d_err("CreateVideoDecoderOutputView", e))?;
-                views.push(view.ok_or_else(|| (AppError::Media("VDOV 为空".to_owned()), None))?);
+                views.push(
+                    view.ok_or_else(|| (AppError::Media("The VDOV is empty".to_owned()), None))?,
+                );
             }
             info!(
                 "D3D11VA {label} 就绪：{}x{}（对齐 {aligned_w}x{aligned_h} x {count} 槽）",
@@ -202,8 +213,11 @@ impl DecoderSurfacePool {
     }
 }
 
-/// 创建带 `VIDEO_SUPPORT` 且开启 `ID3D11Multithread::SetMultithreadProtected(true)` 的硬件设备。
-/// 通过 `select_best_hardware_dxgi_adapter(None)` 跳过软件光栅化器与虚拟显示适配器，避免多虚拟屏环境下误选非 GPU 适配器。
+/// Creates a hardware device with `VIDEO_SUPPORT` and
+/// `ID3D11Multithread::SetMultithreadProtected(true)` on.
+/// Skips software rasterizers and virtual display adapters through
+/// `select_best_hardware_dxgi_adapter(None)`, avoiding picking a non-GPU adapter in
+/// multi-virtual-display environments.
 pub(crate) fn create_protected_video_device() -> Result<
     (
         ID3D11Device,
@@ -215,7 +229,8 @@ pub(crate) fn create_protected_video_device() -> Result<
 > {
     let adapter = select_best_hardware_dxgi_adapter(None)?;
     let (mut device, mut context) = (None, None);
-    // SAFETY: 在已过滤虚拟/软件适配器的真实硬件 GPU 上创建支持视频加速的 D3D11 设备并开启多线程锁保护。
+    // SAFETY: creates a video-accelerated D3D11 device on a real hardware GPU with virtual/software
+    // adapters filtered out, enabling multithread lock protection.
     unsafe {
         D3D11CreateDevice(
             &adapter,
@@ -228,24 +243,26 @@ pub(crate) fn create_protected_video_device() -> Result<
             None,
             Some(&mut context),
         )
-        .map_err(|e| AppError::Media(format!("D3D11CreateDevice(VIDEO_SUPPORT) 失败：{e}")))?;
-        let device = device.ok_or_else(|| AppError::Media("D3D11Device 为空".to_owned()))?;
+        .map_err(|e| AppError::Media(format!("D3D11CreateDevice(VIDEO_SUPPORT) failed: {e}")))?;
+        let device =
+            device.ok_or_else(|| AppError::Media("The D3D11Device is empty".to_owned()))?;
         let context =
-            context.ok_or_else(|| AppError::Media("D3D11DeviceContext 为空".to_owned()))?;
+            context.ok_or_else(|| AppError::Media("The D3D11DeviceContext is empty".to_owned()))?;
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
         let vdev = device
             .cast::<ID3D11VideoDevice>()
-            .map_err(|e| AppError::Media(format!("不支持 ID3D11VideoDevice：{e}")))?;
+            .map_err(|e| AppError::Media(format!("ID3D11VideoDevice is not supported: {e}")))?;
         let vctx = context
             .cast::<ID3D11VideoContext>()
-            .map_err(|e| AppError::Media(format!("不支持 ID3D11VideoContext：{e}")))?;
+            .map_err(|e| AppError::Media(format!("ID3D11VideoContext is not supported: {e}")))?;
         Ok((device, context, vdev, vctx))
     }
 }
 
-/// 真实校验 `ID3D11VideoDevice` 是否支持给定解码 Profile、输出格式且至少具备 1 个 `ConfigBitstreamRaw == 1` 配置。
+/// Really checks whether `ID3D11VideoDevice` supports the given decode Profile and output format
+/// with at least 1 `ConfigBitstreamRaw == 1` config.
 pub fn check_decoder_profile_and_config(
     vdev: &ID3D11VideoDevice,
     profile: GUID,
@@ -253,7 +270,8 @@ pub fn check_decoder_profile_and_config(
     width: u32,
     height: u32,
 ) -> D3dResult<(D3D11_VIDEO_DECODER_DESC, D3D11_VIDEO_DECODER_CONFIG)> {
-    // SAFETY: 只读枚举解码 Profile、校验 `CheckVideoDecoderFormat` 返回布尔真值并检索 Short Slice 配置。
+    // SAFETY: enumerates decode Profiles read-only, checks the boolean true value
+    // `CheckVideoDecoderFormat` returns and retrieves the Short Slice config.
     unsafe {
         let has_profile = (0..vdev.GetVideoDecoderProfileCount())
             .any(|i| vdev.GetVideoDecoderProfile(i).is_ok_and(|g| g == profile));
@@ -264,7 +282,7 @@ pub fn check_decoder_profile_and_config(
         if !fmt_ok {
             return Err((
                 AppError::Media(format!(
-                    "显卡不支持解码 Profile {profile:?} / 格式 {format:?}"
+                    "The graphics card does not support decoding profile {profile:?} / format {format:?}"
                 )),
                 None,
             ));
@@ -296,14 +314,17 @@ pub fn check_decoder_profile_and_config(
         }
         best.map(|cfg| (desc, cfg)).ok_or_else(|| {
             (
-                AppError::Media(format!("显卡无 {width}x{height} Short-Slice 解码配置")),
+                AppError::Media(format!(
+                    "The graphics card has no {width}x{height} Short-Slice decode config"
+                )),
                 None,
             )
         })
     }
 }
 
-/// 向 `ID3D11VideoContext` 提交单帧 DXVA 图像参数、可选量化矩阵、128B 对齐 Bitstream 与 Short Slice 控制表。
+/// Submits a single frame's DXVA picture parameters, optional quantization matrix, 128B-aligned
+/// bitstream and Short Slice control table to `ID3D11VideoContext`.
 pub(crate) fn submit_dxva_frame_buffers(
     vctx: &ID3D11VideoContext,
     pool: &DecoderSurfacePool,
@@ -312,7 +333,8 @@ pub(crate) fn submit_dxva_frame_buffers(
     qmatrix: Option<&DxvaQmatrixHevc>,
     slices: &[&[u8]],
 ) -> D3dResult<()> {
-    // SAFETY: 配对 `DecoderBeginFrame` / `DecoderEndFrame` 与每个 `GetDecoderBuffer` / `ReleaseDecoderBuffer`。
+    // SAFETY: pairs `DecoderBeginFrame` / `DecoderEndFrame` and every `GetDecoderBuffer` /
+    // `ReleaseDecoderBuffer`.
     unsafe {
         let mut tries = 0u32;
         loop {
@@ -335,7 +357,8 @@ pub(crate) fn submit_dxva_frame_buffers(
     }
 }
 
-/// 在 `DecoderBeginFrame` 作用域内依次上传图像参数、可选量化矩阵、128B 对齐比特流与短切片控制块。
+/// Within the `DecoderBeginFrame` scope it uploads the picture parameters, optional quantization
+/// matrix, 128B-aligned bitstream and short slice control block in turn.
 unsafe fn upload_all_buffers(
     vctx: &ID3D11VideoContext,
     pool: &DecoderSurfacePool,
@@ -343,7 +366,8 @@ unsafe fn upload_all_buffers(
     qmatrix: Option<&DxvaQmatrixHevc>,
     slices: &[&[u8]],
 ) -> D3dResult<()> {
-    // SAFETY: 调用方已处于 `DecoderBeginFrame` 作用域内，所有映射指针均先校验容量再拷贝并立即释放。
+    // SAFETY: the caller is already inside the `DecoderBeginFrame` scope, and every mapped pointer
+    // has its capacity checked before copying and is released immediately.
     unsafe {
         let mut descs = Vec::with_capacity(4);
         descs.push(upload_single_buffer(
@@ -371,7 +395,7 @@ unsafe fn upload_all_buffers(
         if bs_ptr.is_null() || bs_cap == 0 {
             let _ = vctx.ReleaseDecoderBuffer(&pool.decoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM);
             return Err((
-                AppError::Media("驱动返回空 Bitstream 缓冲区".to_owned()),
+                AppError::Media("The driver returned an empty bitstream buffer".to_owned()),
                 None,
             ));
         }
@@ -400,14 +424,15 @@ unsafe fn upload_all_buffers(
     }
 }
 
-/// 映射单个 DXVA 解码缓冲区、写入字节切片并立即配对 `ReleaseDecoderBuffer`。
+/// Maps a single DXVA decode buffer, writes the byte slice and pairs `ReleaseDecoderBuffer`
+/// immediately.
 unsafe fn upload_single_buffer(
     vctx: &ID3D11VideoContext,
     decoder: &ID3D11VideoDecoder,
     kind: D3D11_VIDEO_DECODER_BUFFER_TYPE,
     bytes: &[u8],
 ) -> D3dResult<D3D11_VIDEO_DECODER_BUFFER_DESC> {
-    // SAFETY: 映射单个驱动缓冲区并配对 `ReleaseDecoderBuffer`。
+    // SAFETY: maps a single driver buffer and pairs `ReleaseDecoderBuffer`.
     unsafe {
         let (mut cap, mut raw) = (0u32, ptr::null_mut());
         vctx.GetDecoderBuffer(decoder, kind, &mut cap, &mut raw)
@@ -416,7 +441,7 @@ unsafe fn upload_single_buffer(
             let _ = vctx.ReleaseDecoderBuffer(decoder, kind);
             return Err((
                 AppError::Media(format!(
-                    "解码缓冲 {:?} 容量不足：{cap} < {}",
+                    "The decode buffer {:?} capacity is insufficient: {cap} < {}",
                     kind.0,
                     bytes.len()
                 )),
@@ -434,7 +459,8 @@ unsafe fn upload_single_buffer(
     }
 }
 
-/// 按需懒分配或复用单层 128 对齐 `DXGI_FORMAT_NV12` CPU 可读 Staging 纹理。
+/// Lazily allocates or reuses on demand a single-layer 128-aligned CPU-readable `DXGI_FORMAT_NV12`
+/// staging texture.
 pub(crate) fn ensure_nv12_staging(
     device: &ID3D11Device,
     cache: &mut Option<(u32, u32, ID3D11Texture2D)>,
@@ -463,18 +489,24 @@ pub(crate) fn ensure_nv12_staging(
         MiscFlags: 0,
     };
     let mut stg = None;
-    // SAFETY: 创建单层 NV12 CPU 可读 Staging 纹理供解码回读复用。
+    // SAFETY: creates a single-layer CPU-readable NV12 staging texture reused for decode readback.
     unsafe {
         device
             .CreateTexture2D(&stg_desc, None, Some(&mut stg))
-            .map_err(|e| d3d_err("创建 NV12 Staging", e))?;
+            .map_err(|e| d3d_err("Create the NV12 staging", e))?;
     }
-    let stg = stg.ok_or_else(|| (AppError::Media("NV12 Staging 为空".to_owned()), None))?;
+    let stg = stg.ok_or_else(|| {
+        (
+            AppError::Media("The NV12 staging is empty".to_owned()),
+            None,
+        )
+    })?;
     *cache = Some((aligned_w, aligned_h, stg.clone()));
     Ok(stg)
 }
 
-/// 在同一解码纹理数组切片间拷贝最新有效参考帧内容到替身参考槽位，防止未初始化显存花屏。
+/// Copies the latest valid reference frame content between slices of the same decode texture array
+/// into the stand-in reference slot, preventing corruption from uninitialized VRAM.
 pub(crate) fn copy_stand_in_texture_slices(
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
@@ -483,7 +515,8 @@ pub(crate) fn copy_stand_in_texture_slices(
 ) {
     if let Ok(tex_res) = texture.cast::<ID3D11Resource>() {
         for dst_slice in dst_slices {
-            // SAFETY: 同一解码纹理数组不同切片间 VRAM 拷贝填充替身帧，杜绝未初始化花屏。
+            // SAFETY: a VRAM copy between different slices of the same decode texture array fills
+            // the stand-in frame, preventing uninitialized corruption.
             unsafe {
                 context
                     .CopySubresourceRegion(&tex_res, dst_slice, 0, 0, 0, &tex_res, src_slice, None);

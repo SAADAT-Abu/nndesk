@@ -458,7 +458,7 @@ async fn clear_session_and_clear_session_if_generation_propagate_vault_delete_er
             .await
             .expect_err("Vault 删除失败时 clear_session 不得静默返回 Ok");
         assert!(
-            err.contains("清除服务 Vault 云端会话失败"),
+            err.contains("Failed to clear the cloud session from the service Vault"),
             "错误信息应包含明确上下文，实际：{err}"
         );
     }
@@ -502,7 +502,7 @@ async fn clear_session_and_clear_session_if_generation_propagate_vault_delete_er
             .await
             .expect_err("Vault 删除失败时 clear_session_if_generation 不得静默返回 Ok");
         assert!(
-            err.contains("清除服务 Vault 云端会话失败"),
+            err.contains("Failed to clear the cloud session from the service Vault"),
             "错误信息应包含明确上下文，实际：{err}"
         );
     }

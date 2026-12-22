@@ -14,22 +14,22 @@ use crate::{
 };
 
 /// 已暂停外部接入时在凭证卡顶部展示的统一安全提示文案。
-const PAUSED_BANNER_TEXT: &str = "外部临时验证码与无人值守密码已暂停，仅已授权的受信任设备可连接本机；本机票据仅提供直连地址与节点身份，不包含访问授权";
+const PAUSED_BANNER_TEXT: &str = "External temporary PINs and the unattended password are paused; only authorized trusted devices can connect to this computer. This computer's ticket only provides the direct address and node identity, with no access authorization";
 
 /// 暂停外部接入时复制票据的成功提示，明确票据只用于离线寻址而非授权。
-pub const PAUSED_TICKET_COPY_SUCCESS_NOTICE: &str =
-    "已复制本机票据，仅用于已信任/同账号设备寻址；外部接入当前已暂停";
+pub const PAUSED_TICKET_COPY_SUCCESS_NOTICE: &str = "Copied this computer's ticket, only for addressing trusted/same-account devices; external access is currently paused";
 
 /// 协助凭证尚未生成或仍为占位值时点击复制统一提示文案。
-pub(super) const CREDENTIAL_NOT_READY_NOTICE: &str = "当前协助凭证尚未就绪，请稍候";
+pub(super) const CREDENTIAL_NOT_READY_NOTICE: &str =
+    "The assist credentials are not ready yet, please wait";
 
 /// 委派模式下后台系统服务尚未收敛就绪时，点击复制/刷新动作的统一拦截提示文案。
-const HOST_SERVICE_CONNECTING_NOTICE: &str =
-    "后台系统服务正在连接或同步配置，就绪前暂不可操作协助凭证";
-const HOST_SERVICE_OFFLINE_NOTICE: &str = "后台系统服务当前未运行，请先恢复服务运行";
-const HOST_SERVICE_DISCONNECTED_NOTICE: &str =
-    "后台系统服务连接异常或端点校验未通过，请等待重连或前往「设置 → 常规」重试";
-const PAUSED_ACTION_NOTICE: &str = "已暂停外部设备接入，暂不可操作协助凭证";
+const HOST_SERVICE_CONNECTING_NOTICE: &str = "The background system service is connecting or syncing its config; assist credentials are unavailable until it is ready";
+const HOST_SERVICE_OFFLINE_NOTICE: &str =
+    "The background system service is not running. Please restore the service first";
+const HOST_SERVICE_DISCONNECTED_NOTICE: &str = "The background system service connection failed or endpoint verification did not pass. Wait for it to reconnect or retry in “Settings → General”";
+const PAUSED_ACTION_NOTICE: &str =
+    "External device access is paused, so assist credentials are unavailable";
 
 /// 左卡标题栏状态胶囊的语义色调，严格映射 `ThemeTokens` 中的强调、警告与中性令牌。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,89 +192,101 @@ pub fn describe_local_assist_card(
         primary_button_label,
     ) = match auth_mode {
         AssistAuthMode::PinOnly => (
-            "可被接入",
+            "Accepting connections",
             LocalAssistStatusTone::Ready,
             true,
             None,
             false,
             false,
             LocalAssistPrimaryAction::CopyShareBundle,
-            "复制分享口令",
+            "Copy share invite",
         ),
         AssistAuthMode::Both => (
-            "可被接入",
+            "Accepting connections",
             LocalAssistStatusTone::Ready,
             true,
             Some(if unattended_configured {
-                "同时支持无人值守密码"
+                "Unattended password also supported"
             } else {
-                "未设无人值守密码"
+                "No unattended password set"
             }),
             false,
             false,
             LocalAssistPrimaryAction::CopyShareBundle,
-            "复制分享口令",
+            "Copy share invite",
         ),
         AssistAuthMode::UnattendedOnly => {
             if unattended_configured {
                 (
-                    "可被接入",
+                    "Accepting connections",
                     LocalAssistStatusTone::Ready,
                     false,
                     None,
                     true,
                     true,
                     LocalAssistPrimaryAction::CopyTicketOnly,
-                    "复制协助票据",
+                    "Copy assist ticket",
                 )
             } else {
                 (
-                    "待设密码",
+                    "Password needed",
                     LocalAssistStatusTone::Warning,
                     false,
                     None,
                     true,
                     false,
                     LocalAssistPrimaryAction::GoToSecuritySettings,
-                    "前往安全设置",
+                    "Go to security settings",
                 )
             }
         }
     };
 
     let (status_tag, status_tone, host_service_banner_text) = if !allow_incoming {
-        ("已暂停", LocalAssistStatusTone::Muted, None)
+        ("Paused", LocalAssistStatusTone::Muted, None)
     } else if !host_service_ready {
         match readiness {
             DelegatedHostReadiness::Connecting => {
                 let banner = if host_service.starting {
-                    "后台系统服务正在启动，就绪前暂不可复制或使用协助凭证"
+                    "The background system service is starting; assist credentials cannot be copied or used until it is ready"
                 } else if host_service.ipc_online
                     && host_service.desired_config_revision > host_service.synced_config_revision
                 {
-                    "后台系统服务正在同步最新配置，就绪前暂不可复制或使用协助凭证"
+                    "The background system service is syncing the latest config; assist credentials cannot be copied or used until it is ready"
                 } else {
-                    "后台系统服务正在建立控制连接，就绪前暂不可复制或使用协助凭证"
+                    "The background system service is establishing its control connection; assist credentials cannot be copied or used until it is ready"
                 };
-                ("服务连接中", LocalAssistStatusTone::Muted, Some(banner))
+                (
+                    "Connecting to service",
+                    LocalAssistStatusTone::Muted,
+                    Some(banner),
+                )
             }
             DelegatedHostReadiness::Offline => {
                 let banner = if host_service.stopping {
-                    "后台系统服务正在停用，完成前无法接收外部接入或复制有效协助凭证"
+                    "The background system service is being disabled; external access and copying valid assist credentials are unavailable until it finishes"
                 } else if host_service.supported && !host_service.installed {
-                    "后台系统服务已卸载，请重启 nnDesk 切回普通模式后再分享协助凭证"
+                    "The background system service has been uninstalled. Restart nnDesk to switch back to normal mode before sharing assist credentials"
                 } else {
-                    "后台系统服务当前未运行，请在「设置 → 常规」启动服务后再分享协助凭证"
+                    "The background system service is not running. Start the service in “Settings → General” before sharing assist credentials"
                 };
-                ("服务离线", LocalAssistStatusTone::Warning, Some(banner))
+                (
+                    "Service offline",
+                    LocalAssistStatusTone::Warning,
+                    Some(banner),
+                )
             }
             DelegatedHostReadiness::Disconnected => (
-                "服务断开",
+                "Service disconnected",
                 LocalAssistStatusTone::Warning,
-                Some("后台系统服务连接异常或端点校验未通过，请等待重连或在「设置 → 常规」重试连接"),
+                Some(
+                    "The background system service connection failed or endpoint verification did not pass. Wait for it to reconnect or retry the connection in “Settings → General”",
+                ),
             ),
             DelegatedHostReadiness::NotDelegated | DelegatedHostReadiness::Ready => {
-                unreachable!("host_service_ready == false 仅覆盖未就绪委派态")
+                unreachable!(
+                    "host_service_ready == false only covers the not-ready delegated state"
+                )
             }
         }
     } else {
@@ -366,7 +378,10 @@ pub fn permission_banner_summary(state: &PlatformPermissionState) -> Option<(Str
         }
     }
     // 旧版 guidance 可能直接拼接 input_injection 等内部键；为保证 UI 零泄漏，这里不复用它。
-    let summary = format!("需授予系统权限（{}）后方可被远控", labels.join("、"));
+    let summary = format!(
+        "System permissions ({}) must be granted before this computer can be controlled",
+        labels.join(", ")
+    );
     Some((summary, primary))
 }
 
@@ -376,9 +391,13 @@ pub(super) fn temp_pin_header_note(
     secondary_note: Option<&'static str>,
 ) -> String {
     let base = match policy {
-        PinRotationPolicy::EveryMinutes(mins) => format!("每 {mins} 分钟自动轮换 · 端到端加密"),
-        PinRotationPolicy::PerSession => "单次连接后自动轮换 · 端到端加密".to_owned(),
-        PinRotationPolicy::Disabled => "手动刷新轮换 · 端到端加密".to_owned(),
+        PinRotationPolicy::EveryMinutes(mins) => {
+            format!("Rotates automatically every {mins} minutes · end-to-end encrypted")
+        }
+        PinRotationPolicy::PerSession => {
+            "Rotates automatically after each connection · end-to-end encrypted".to_owned()
+        }
+        PinRotationPolicy::Disabled => "Rotated manually · end-to-end encrypted".to_owned(),
     };
     match secondary_note {
         Some(note) => format!("{base} · {note}"),

@@ -38,7 +38,7 @@ pub(super) fn render_transfer_card(
     let pct = (ratio * 100.0).round() as u32;
     let remaining = task.total_bytes.saturating_sub(task.transferred_bytes);
     let speed_and_eta = if effective_state == TransferState::Paused {
-        "已暂停".to_owned()
+        "Paused".to_owned()
     } else if effective_state == TransferState::InProgress {
         let speed = format_throughput(item.throughput_bytes_per_sec);
         if let Some(eta) = format_transfer_eta(remaining, item.throughput_bytes_per_sec) {
@@ -163,7 +163,7 @@ pub(super) fn render_transfer_card(
                                 )))
                                 .ghost()
                                 .xsmall()
-                                .label("取消")
+                                .label("Cancel")
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
                                         if needs_confirm {
@@ -184,7 +184,7 @@ pub(super) fn render_transfer_card(
                                     )))
                                     .ghost()
                                     .xsmall()
-                                    .label("返回")
+                                    .label("Back")
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.confirming_cancel_transfer = None;
                                         cx.notify();
@@ -196,7 +196,7 @@ pub(super) fn render_transfer_card(
                                     )))
                                     .danger()
                                     .xsmall()
-                                    .label("确认取消")
+                                    .label("Confirm cancel")
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.confirming_cancel_transfer = None;
                                         view.cancel_transfer(transfer_id, cx);
@@ -211,7 +211,7 @@ pub(super) fn render_transfer_card(
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::RotateCw)
-                                .label("重试")
+                                .label("Retry")
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
                                         view.hidden_finished_transfers.remove(&transfer_id);
@@ -236,13 +236,13 @@ pub(super) fn render_transfer_card(
 /// 组合流式增量 BLAKE3 校验阶段与传输路径的真实说明文本。
 fn format_transfer_integrity(state: TransferState, path: TransportPathKind) -> String {
     let integrity = match state {
-        TransferState::Queued => "等待独立 QUIC 批量流",
-        TransferState::InProgress => "流式增量 BLAKE3 校验中",
-        TransferState::Paused => "传输已暂停（支持断点续传）",
-        TransferState::Verifying => "尾包全量 BLAKE3 核验中",
-        TransferState::Completed => "BLAKE3 校验通过",
-        TransferState::Cancelled => "任务已取消",
-        TransferState::Failed => "传输失败",
+        TransferState::Queued => "Waiting for a separate QUIC bulk stream",
+        TransferState::InProgress => "Streaming incremental BLAKE3 verification",
+        TransferState::Paused => "Transfer paused (resumable)",
+        TransferState::Verifying => "Full BLAKE3 verification of the final chunk",
+        TransferState::Completed => "BLAKE3 verification passed",
+        TransferState::Cancelled => "Task cancelled",
+        TransferState::Failed => "Transfer failed",
     };
     let path_label = match path {
         TransportPathKind::DirectLan => "UDP P2P (LAN)",

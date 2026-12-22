@@ -1,10 +1,17 @@
-//! macOS 宿主机电源与系统控制适配入口：防休眠（`sleep`）、默认输出静音（`mute`）、锁屏/注销/重启/关机（`native`）、
-//! 两阶段零泄密防窥与真熄屏（`mac_privacy_curtain`）、虚拟显示器能力上报与 `.app` 应用枚举。
+//! macOS host power and system control adapter entry: sleep inhibition (`sleep`), default output
+//! mute (`mute`), lock/logout/reboot/shutdown (`native`),
+//! two-phase zero-leak privacy and real screen-off (`mac_privacy_curtain`), virtual display
+//! capability reporting and `.app` enumeration.
 //!
-//! 设计取舍：
-//! - 严禁假开关：`capabilities()` 在运行时动态反射检测 `CGVirtualDisplay` 与两阶段防窥排除协调器绑定状态，诚实上报能力；
-//! - 防窥开启强制执行 `prepare_hidden(alpha=0) -> exclusion_sync(&window_ids) -> reveal_curtain(alpha=1)` 两阶段闭环，
-//!   若未注入采集窗口排除协调器则拒绝裸开，从根源杜绝黑幕窗被 `ScreenCaptureKit` 采入推流造成远端黑屏自锁。
+//! Design trade-offs:
+//! - fake switches are strictly forbidden: `capabilities()` reflects at runtime the binding state
+//!   of `CGVirtualDisplay` and the two-phase privacy exclusion coordinator, reporting capabilities
+//!   honestly;
+//! - enabling privacy forces the two-phase closed loop
+//!   `prepare_hidden(alpha=0) -> exclusion_sync(&window_ids) -> reveal_curtain(alpha=1)`,
+//!   and refuses to enable bare when no capture window exclusion coordinator is injected,
+//!   preventing at the root the black curtain window being captured by `ScreenCaptureKit` into the
+//!   stream and locking the remote into a black screen.
 //!
 //! @author kongweiguang
 
@@ -67,8 +74,10 @@ use crate::{
     },
 };
 
-/// 判定一次 macOS 隐私命令是否已被撤销：仅看生命周期代次/目标与取消凭证，
-/// 绝不使用尚未提交的实际模式槽，避免首次从 Off 开启在显影前被误判为撤销。
+/// Decides whether a macOS privacy command has been revoked: only looking at the lifecycle
+/// generation/target and the cancel token,
+/// never using the actual mode slot not yet committed, so a first enable from Off is not misjudged
+/// as revoked before reveal.
 pub fn mac_privacy_command_revoked(
     lifecycle: &PrivacyLifecycleController,
     token: crate::platform::privacy_lifecycle::PrivacyTransitionToken,
@@ -93,7 +102,9 @@ fn mac_privacy_ticket_error(err: nndesk_application::AppError) -> InfraError {
     }
 }
 
-/// 构造 macOS 宿主机静态基线平台能力声明（运行时动态能力如 `CGVirtualDisplay` 与两阶段防窥由 `MacPowerControl::capabilities` 探测覆盖）。
+/// Builds the macOS host static baseline platform capability declaration (runtime dynamic
+/// capabilities such as `CGVirtualDisplay` and two-phase privacy are probed and overridden by
+/// `MacPowerControl::capabilities`).
 pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCapabilities {
     HostPlatformCapabilities {
         supports_privacy_screen: false,
@@ -113,7 +124,8 @@ pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCa
     }
 }
 
-/// 供布局变更回调与有界重试线程共享的防窥同步运行时状态句柄集合。
+/// Set of privacy sync runtime state handles shared by layout change callbacks and the bounded
+/// retry thread.
 #[derive(Clone)]
 struct MacPrivacySyncRuntime {
     sync_fn: MacWindowExclusionSyncFn,
@@ -131,10 +143,12 @@ struct MacLayoutResyncWorkerState {
     stopped: bool,
 }
 
-/// macOS 屏幕拓扑排除同步失败后的有界重试协调器。
+/// Bounded retry coordinator after a macOS screen topology exclusion sync fails.
 ///
-/// 设计原因：热插拔扩展屏时若 `SCShareableContent` 瞬时超时或失败，必须在保留全屏黑幕遮罩的
-/// 同时通过后台线程按指数退避有界重试同步排除列表，成功后清除 `RecoveryPending` 并主动推送主控端。
+/// Design: when hot plugging an extended display, if `SCShareableContent` transiently times out or
+/// fails, the full-screen black curtain must be kept
+/// while a background thread retries the exclusion list sync with bounded exponential backoff,
+/// clearing `RecoveryPending` and proactively pushing to the controller on success.
 struct MacLayoutResyncCoordinator {
     state: Mutex<MacLayoutResyncWorkerState>,
     wake: Arc<Condvar>,
@@ -158,7 +172,8 @@ impl Default for MacLayoutResyncCoordinator {
 }
 
 impl MacLayoutResyncCoordinator {
-    /// 安排或刷新指定代次的 SCK 排除有界重试，必要时按需拉起唯一后台恢复线程。
+    /// Schedules or refreshes the bounded SCK exclusion retry of the given generation, starting the
+    /// single background recovery thread on demand.
     fn schedule(
         self: &Arc<Self>,
         runtime: &MacPrivacySyncRuntime,
@@ -196,13 +211,13 @@ impl MacLayoutResyncCoordinator {
         }
     }
 
-    /// 检查给定代次是否仍为当前待重试任务。
+    /// Checks whether the given generation is still the current pending retry task.
     fn is_epoch_active(&self, epoch: u64) -> bool {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         !guard.stopped && guard.machine.is_pending() && guard.machine.target_epoch() == epoch
     }
 
-    /// 记录指定代次重试成功并清除待重同步状态。
+    /// Records the successful retry of the given generation and clears the pending resync state.
     fn mark_succeeded(&self, epoch: u64) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if guard.machine.mark_succeeded(epoch) {
@@ -210,7 +225,8 @@ impl MacLayoutResyncCoordinator {
         }
     }
 
-    /// 记录指定代次单次重试失败，返回是否仍有剩余预算可继续重试。
+    /// Records one failed retry of the given generation, returning whether budget remains to keep
+    /// retrying.
     fn mark_failed(&self, epoch: u64, reason: String) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let more = guard.machine.mark_failed(epoch, reason);
@@ -220,7 +236,8 @@ impl MacLayoutResyncCoordinator {
         more
     }
 
-    /// 仅当目标代次匹配时清理待重试状态（用于被新拓扑代次接管后的收尾）。
+    /// Clears the pending retry state only when the target generation matches (for wrap-up after a
+    /// newer topology generation takes over).
     fn clear_if_epoch(&self, epoch: u64) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if guard.machine.target_epoch() == epoch {
@@ -229,14 +246,15 @@ impl MacLayoutResyncCoordinator {
         }
     }
 
-    /// 取消当前待重试任务并立即唤醒休眠中的重试线程。
+    /// Cancels the current pending retry task and wakes the sleeping retry thread immediately.
     fn cancel(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.machine.cancel();
         self.wake.notify_all();
     }
 
-    /// 停止协调器（用于 `MacPowerControl::drop`），通知后台重试线程尽快退出。
+    /// Stops the coordinator (for `MacPowerControl::drop`), telling the background retry thread to
+    /// exit soon.
     fn stop(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.stopped = true;
@@ -244,7 +262,7 @@ impl MacLayoutResyncCoordinator {
         self.wake.notify_all();
     }
 
-    /// 判断当前是否仍有正在排队的拓扑排除重试任务。
+    /// Returns whether a topology exclusion retry task is still queued.
     fn is_pending(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         !guard.stopped && guard.machine.is_pending()
@@ -252,13 +270,15 @@ impl MacLayoutResyncCoordinator {
 }
 
 impl MacLayoutResyncCanceller for MacLayoutResyncCoordinator {
-    /// 供 `⌃⌥P` 物理紧急退出直接取消拓扑重试状态机并唤醒工作线程。
+    /// Lets the `Ctrl+Option+P` physical emergency exit cancel the topology retry state machine
+    /// directly and wake the worker thread.
     fn cancel_resync(&self) {
         self.cancel();
     }
 }
 
-/// 有界重试后台工作循环：在叶子锁 + 条件变量上退避等待，不占用 `layout_lock`。
+/// Bounded retry background worker loop: backs off waiting on a leaf lock + condition variable,
+/// without holding `layout_lock`.
 fn run_layout_resync_worker(
     coordinator: Arc<MacLayoutResyncCoordinator>,
     runtime: MacPrivacySyncRuntime,
@@ -293,7 +313,8 @@ fn run_layout_resync_worker(
     }
 }
 
-/// 执行单次拓扑排除重同步尝试；成功后提交布局、清除 `RecoveryPending` 并主动推送主控端。
+/// Runs a single topology exclusion resync attempt; on success it commits the layout, clears
+/// `RecoveryPending` and proactively pushes to the controller.
 fn attempt_layout_resync_once(
     runtime: &MacPrivacySyncRuntime,
     coordinator: &MacLayoutResyncCoordinator,
@@ -334,7 +355,7 @@ fn attempt_layout_resync_once(
             coordinator.clear_if_epoch(target_epoch);
             return;
         }
-        let reason = format!("macOS 屏幕拓扑排除重试同步失败：{err}");
+        let reason = format!("macOS screen topology exclusion retry sync failed: {err}");
         if let Ok(mut f) = runtime.failure.lock() {
             *f = Some(reason.clone());
         }
@@ -372,7 +393,8 @@ fn attempt_layout_resync_once(
         if target_epoch != current_mac_privacy_layout_epoch() {
             return;
         }
-        let reason = format!("macOS 防窥幕布重同步后确认可见性失败：{err}");
+        let reason =
+            format!("Confirming visibility after the macOS privacy curtain resync failed: {err}");
         if let Ok(mut f) = runtime.failure.lock() {
             *f = Some(reason.clone());
         }
@@ -405,12 +427,15 @@ fn attempt_layout_resync_once(
     set_global_mac_privacy_mode_tag(actual);
     coordinator.mark_succeeded(target_epoch);
     drop(_serial);
-    // 重试同步恢复成功后立即向已连接主控端推送最新权威状态（清除 recovery_pending）。
+    // After a retry sync recovers, pushes the latest authoritative state (clearing
+    // recovery_pending) to the connected controller immediately.
     notify_privacy_state_push_callbacks();
 }
 
-/// 处理一次 macOS 屏幕拓扑热插拔通知：执行排除同步，失败时以覆盖守卫禁止缩回旧集合，
-/// 进入 `RecoveryPending`、立即推送 `recovery_pending = true` 并调度有界重试自愈。
+/// Handles one macOS screen topology hot plug notification: runs the exclusion sync, and on failure
+/// an override guard forbids shrinking back to the old set,
+/// entering `RecoveryPending`, pushing `recovery_pending = true` immediately and scheduling bounded
+/// retry self-healing.
 fn handle_layout_change_event(
     runtime: &MacPrivacySyncRuntime,
     coordinator: &Arc<MacLayoutResyncCoordinator>,
@@ -446,7 +471,8 @@ fn handle_layout_change_event(
             return;
         }
         if let Err(err) = (runtime.sync_fn)(&combined_ids) {
-            // 异步排除等待期间若拓扑代次已推进，旧回调不得回滚或污染新代次生命周期。
+            // If the topology generation advanced while waiting on the async exclusion, the old
+            // callback must not roll back or pollute the new generation's lifecycle.
             if layout_epoch != current_mac_privacy_layout_epoch() {
                 return;
             }
@@ -459,11 +485,13 @@ fn handle_layout_change_event(
             let reason = match rollback_outcome {
                 LayoutRollbackOutcome::PreservedFullCoverage => {
                     format!(
-                        "macOS 屏幕拓扑新增显示器后刷新采集排除失败，已保留全屏防窥遮罩等待重试：{err}"
+                        "Refreshing the capture exclusion after a display was added to the macOS screen topology failed; the full-screen privacy mask is kept while waiting to retry: {err}"
                     )
                 }
                 LayoutRollbackOutcome::RolledBackToPrevious | LayoutRollbackOutcome::StaleEpoch => {
-                    format!("macOS 屏幕拓扑变化后刷新采集排除失败：{err}")
+                    format!(
+                        "Refreshing the capture exclusion after the macOS screen topology changed failed: {err}"
+                    )
                 }
             };
             if let Ok(mut f) = runtime.failure.lock() {
@@ -513,7 +541,7 @@ fn handle_layout_change_event(
                 }
                 let resync_epoch = current_mac_privacy_layout_epoch();
                 let resync_ids = current_mac_privacy_window_ids(&combined_ids);
-                let reason = format!("macOS 防窥幕布遮挡维持失败：{err}");
+                let reason = format!("Keeping the macOS privacy curtain covering failed: {err}");
                 if let Ok(mut f) = runtime.failure.lock() {
                     *f = Some(reason.clone());
                 }
@@ -569,7 +597,8 @@ fn handle_layout_change_event(
     }
 }
 
-/// macOS 宿主机电源、两阶段零泄密防窥真熄屏与外放静音控制适配器。
+/// macOS host power, two-phase zero-leak privacy with real screen-off and speaker mute control
+/// adapter.
 #[derive(Default)]
 pub struct MacPowerControl {
     permission_checker: MacPermissionChecker,
@@ -587,7 +616,8 @@ pub struct MacPowerControl {
 }
 
 impl MacPowerControl {
-    /// 构造默认 macOS 电源与系统控制适配器（自动绑定 `⌃⌥P` 紧急退出状态归零钩子）。
+    /// Builds the default macOS power and system control adapter (automatically binding the
+    /// `Ctrl+Option+P` emergency exit state reset hook).
     pub fn new() -> Self {
         let active_privacy_mode = Arc::new(Mutex::new(PrivacyScreenMode::Off));
         let privacy_lifecycle = Arc::new(Mutex::new(PrivacyLifecycleController::new()));
@@ -619,7 +649,7 @@ impl MacPowerControl {
         }
     }
 
-    /// 绑定显式构造的活动窗口自适应控制器。
+    /// Binds an explicitly constructed active window adaptation controller.
     pub fn with_viewport_fit_controller(
         mut self,
         controller: Arc<HostViewportFitController>,
@@ -628,7 +658,8 @@ impl MacPowerControl {
         self
     }
 
-    /// 绑定两阶段防窥窗口排除同步器（含屏幕热插拔异步重排除、覆盖守卫与有界重试自愈闭环）。
+    /// Binds the two-phase privacy window exclusion synchronizer (including async re-exclusion on
+    /// screen hot plug, the override guard and the bounded retry self-healing loop).
     pub fn with_privacy_exclusion_synchronizer(
         mut self,
         sync_fn: MacWindowExclusionSyncFn,
@@ -663,17 +694,19 @@ impl MacPowerControl {
         self
     }
 
-    /// 查询当前是否仍有正在排队的屏幕拓扑排除有界重试任务（供诊断与回归测试校验）。
+    /// Queries whether a bounded screen topology exclusion retry task is still queued (for
+    /// diagnostics and regression tests).
     pub fn has_pending_layout_resync(&self) -> bool {
         self.resync_coordinator.is_pending()
     }
 
-    /// 返回内部活动窗口自适应控制器引用。
+    /// Returns a reference to the internal active window adaptation controller.
     pub fn viewport_fit_controller(&self) -> &Arc<HostViewportFitController> {
         &self.viewport_fit
     }
 
-    /// 查询当前激活的 macOS 防窥模式（若已被物理 `⌃⌥P` 紧急解除则同步返回 `Off`）。
+    /// Queries the currently active macOS privacy mode (returning `Off` in sync if it was lifted by
+    /// the physical `Ctrl+Option+P` emergency exit).
     pub fn privacy_screen_mode(&self) -> PrivacyScreenMode {
         self.active_privacy_mode
             .lock()
@@ -681,7 +714,9 @@ impl MacPowerControl {
             .unwrap_or(PrivacyScreenMode::Off)
     }
 
-    /// 供跨平台单测注入内存态激活防窥模式标签与生命周期目标（验证 `⌃⌥P` 紧急重置与热插拔二次校验防竞态）。
+    /// Lets cross-platform unit tests inject an in-memory active privacy mode label and lifecycle
+    /// target (verifying the `Ctrl+Option+P` emergency reset and the hot plug second check against
+    /// races).
     pub fn set_simulated_privacy_mode_for_test(&self, mode: PrivacyScreenMode) {
         if let Ok(mut g) = self.active_privacy_mode.lock() {
             *g = mode;
@@ -710,12 +745,14 @@ impl MacPowerControl {
         set_global_mac_privacy_mode_tag(mode);
     }
 
-    /// 执行两阶段零泄密防窥或真熄屏切换：`prepare_hidden(alpha=0) -> sync_exclude(&window_ids) -> reveal_curtain(alpha=1)`。
+    /// Runs the two-phase zero-leak privacy or real screen-off switch:
+    /// `prepare_hidden(alpha=0) -> sync_exclude(&window_ids) -> reveal_curtain(alpha=1)`.
     pub fn apply_two_phase_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), InfraError> {
         self.apply_two_phase_privacy_mode_inner(mode, None)
     }
 
-    /// 带显式安全命令票据的两阶段防窥切换，票据在准备、同步完成与真正显影/撤幕前均复核。
+    /// Two-phase privacy switch with an explicit security command ticket, rechecked at prepare,
+    /// after sync completes and before the actual reveal/curtain removal.
     pub fn apply_two_phase_privacy_mode_with_ticket(
         &self,
         mode: PrivacyScreenMode,
@@ -749,10 +786,11 @@ impl MacPowerControl {
         let Ok(_serial) = self.layout_lock.lock() else {
             return Err(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "macOS 防窥布局事务锁已中毒".to_owned(),
+                reason: "The macOS privacy layout transaction lock is poisoned".to_owned(),
             });
         };
-        // 拿布局串行锁后先校验票据再决定是否 begin：过期票据不得创建/污染全局生命周期事务。
+        // After taking the layout serial lock, the ticket is checked before deciding whether to
+        // begin: an expired ticket must not create/pollute the global lifecycle transaction.
         if let Some(ticket) = ticket
             && let Err(err) = ticket.check()
         {
@@ -765,7 +803,7 @@ impl MacPowerControl {
             .map(|mut c| c.begin(mode, now))
             .map_err(|_| InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "macOS 防窥生命周期锁已中毒".to_owned(),
+                reason: "The macOS privacy lifecycle lock is poisoned".to_owned(),
             })?;
         if mode == PrivacyScreenMode::Off {
             self.resync_coordinator.cancel();
@@ -825,10 +863,11 @@ impl MacPowerControl {
             let Some(ref sync_fn) = self.privacy_exclusion_sync else {
                 let err = InfraError::Unsupported {
                     feature: "privacy_screen",
-                    reason: "macOS 防窥需绑定 ScreenCapturer 窗口排除协调器以防黑幕采入推流"
+                    reason: "macOS privacy mode must be bound to the ScreenCapturer window exclusion coordinator so the black curtain is not captured into the stream"
                         .to_owned(),
                 };
-                // 尚未触碰任何原生 OS 资源，必须直接回退未提交事务而不滞留 RecoveryPending。
+                // No native OS resource has been touched yet, so the uncommitted transaction must
+                // be rolled back directly without lingering in RecoveryPending.
                 if let Ok(mut f) = self.privacy_failure.lock() {
                     *f = Some(err.to_string());
                 }
@@ -858,7 +897,9 @@ impl MacPowerControl {
                         }
                         return Err(mac_privacy_ticket_error(ticket_err));
                     }
-                    // `prepare` 失败尚未创建有效透明窗口，同样直接取消未提交事务，避免虚假 RecoveryPending。
+                    // A failed `prepare` has not created a valid transparent window, so the
+                    // uncommitted transaction is likewise cancelled directly, avoiding a false
+                    // RecoveryPending.
                     if let Ok(mut f) = self.privacy_failure.lock() {
                         *f = Some(err.to_string());
                     }
@@ -879,7 +920,9 @@ impl MacPowerControl {
                 if let Some(ticket) = ticket
                     && let Err(ticket_err) = ticket.check()
                 {
-                    // 已创建隐藏幕布/热键：票据失效必须先回滚销毁本轮原生资源，失败保留 RecoveryPending。
+                    // The hidden curtain/hotkey has been created: on ticket invalidation this
+                    // round's native resources must be rolled back and destroyed first, keeping
+                    // RecoveryPending on failure.
                     self.rollback_stale_enable_after_prepare(
                         layout_epoch,
                         token,
@@ -889,9 +932,11 @@ impl MacPowerControl {
                     );
                     return Err(mac_privacy_ticket_error(ticket_err));
                 }
-                // 采集排除等待期间若已被新拓扑代次接管：回滚旧事务并收尾生命周期，绝不残留 Enabling。
+                // If a newer topology generation took over while waiting for capture exclusion: the
+                // old transaction is rolled back and the lifecycle wrapped up, never leaving
+                // Enabling behind.
                 if layout_epoch != current_mac_privacy_layout_epoch() {
-                    let reason = "macOS 防窥首次开启期间布局代次已推进，已回滚旧代事务";
+                    let reason = "The layout generation advanced while macOS privacy mode was first being enabled; the old generation transaction was rolled back";
                     self.rollback_or_cleanup_enable_failure(
                         layout_epoch,
                         token,
@@ -902,7 +947,7 @@ impl MacPowerControl {
                     );
                     return Err(InfraError::SystemControl {
                         action: "privacy_screen",
-                        reason: format!("{reason}：{err}"),
+                        reason: format!("{reason}: {err}"),
                     });
                 }
                 self.rollback_or_cleanup_enable_failure(
@@ -915,7 +960,9 @@ impl MacPowerControl {
                 );
                 return Err(err);
             }
-            // 排除同步是异步等待窗口：返回后必须复核凭证与目标代次，过期票据先回滚本轮已创建资源。
+            // The exclusion sync is an async wait window: after it returns the token and target
+            // generation must be rechecked, and an expired ticket rolls back resources created this
+            // round first.
             if let Some(ticket) = ticket
                 && let Err(err) = ticket.check()
             {
@@ -929,7 +976,7 @@ impl MacPowerControl {
                 return Err(mac_privacy_ticket_error(err));
             }
             if layout_epoch != current_mac_privacy_layout_epoch() {
-                let reason = "macOS 防窥首次开启期间布局代次已更新，已回滚旧代开启事务";
+                let reason = "The layout generation was updated while macOS privacy mode was first being enabled; the old generation enable transaction was rolled back";
                 self.rollback_or_cleanup_enable_failure(
                     layout_epoch,
                     token,
@@ -961,7 +1008,9 @@ impl MacPowerControl {
                     );
                     let ticket_stale = ticket.is_some_and(|ticket| ticket.check().is_err());
                     if reveal_cancelled || ticket_stale {
-                        // AppKit 主线程显影前已识别票据过期：先回滚隐藏幕布/热键，再返回票据错误。
+                        // The ticket was found expired before the AppKit main thread reveal: the
+                        // hidden curtain/hotkey is rolled back first, then the ticket error
+                        // returned.
                         self.rollback_stale_enable_after_prepare(
                             layout_epoch,
                             token,
@@ -972,7 +1021,7 @@ impl MacPowerControl {
                         return Err(err);
                     }
                     if layout_epoch != current_mac_privacy_layout_epoch() {
-                        let reason = "macOS 防窥首次开启期间布局代次已推进，已回滚显影失败事务";
+                        let reason = "The layout generation advanced while macOS privacy mode was first being enabled; the failed reveal transaction was rolled back";
                         self.rollback_or_cleanup_enable_failure(
                             layout_epoch,
                             token,
@@ -983,7 +1032,7 @@ impl MacPowerControl {
                         );
                         return Err(InfraError::SystemControl {
                             action: "privacy_screen",
-                            reason: format!("{reason}：{err}"),
+                            reason: format!("{reason}: {err}"),
                         });
                     }
                     self.rollback_or_cleanup_enable_failure(
@@ -1000,7 +1049,9 @@ impl MacPowerControl {
             if let Some(ticket) = ticket
                 && let Err(err) = ticket.check()
             {
-                // 显影后票据失效：先恢复原活跃模式或回滚新建资源；本票据未提交全局状态，不触发外层 Off 补偿。
+                // Ticket invalidated after reveal: the original active mode is restored or new
+                // resources rolled back first; this ticket committed no global state, so the outer
+                // Off compensation is not triggered.
                 self.rollback_stale_enable_after_prepare(
                     layout_epoch,
                     token,
@@ -1011,7 +1062,7 @@ impl MacPowerControl {
                 return Err(mac_privacy_ticket_error(err));
             }
             if layout_epoch != current_mac_privacy_layout_epoch() {
-                let reason = "macOS 防窥显影期间布局代次已更新，已回滚旧代显影事务";
+                let reason = "The layout generation was updated during the macOS privacy reveal; the old generation reveal transaction was rolled back";
                 self.rollback_or_cleanup_enable_failure(
                     layout_epoch,
                     token,
@@ -1025,7 +1076,9 @@ impl MacPowerControl {
                     reason: reason.to_owned(),
                 });
             }
-            // 显影期间若发生紧急退出/目标撤销，立即回滚布局并撤幕补偿，绝不提交迟到模式。
+            // If an emergency exit/target revocation happens during reveal, the layout is rolled
+            // back and the curtain removed as compensation immediately, never committing a late
+            // mode.
             if self.privacy_command_revoked(token) {
                 return Err(self.compensate_revoked_privacy_enable(layout_epoch, token, now));
             }
@@ -1042,7 +1095,7 @@ impl MacPowerControl {
                 );
                 return Err(mac_privacy_ticket_error(
                     nndesk_application::AppError::InvalidState(
-                        "安全命令提交前票据已失效，已本地回滚原 macOS 防窥模式".to_owned(),
+                        "The ticket expired before the security command was committed; the original macOS privacy mode was rolled back locally".to_owned(),
                     ),
                 ));
             }
@@ -1083,7 +1136,7 @@ impl MacPowerControl {
                 }
                 _ => Err(InfraError::SystemControl {
                     action: "privacy_screen",
-                    reason: "macOS 防窥显影后状态未确认".to_owned(),
+                    reason: "The macOS privacy state after the reveal is unconfirmed".to_owned(),
                 }),
             }
         }
@@ -1093,7 +1146,8 @@ impl MacPowerControl {
         &self.privacy_lifecycle
     }
 
-    /// 票据在 prepare/sync/reveal 后失效时先销毁本轮新建窗口与热键；回滚失败则由 complete 保留 RecoveryPending。
+    /// When the ticket is invalidated after prepare/sync/reveal, the windows and hotkeys created
+    /// this round are destroyed first; if rollback fails complete keeps RecoveryPending.
     fn rollback_stale_enable_after_prepare(
         &self,
         layout_epoch: u64,
@@ -1129,8 +1183,9 @@ impl MacPowerControl {
                     }
                 }
                 Err(err) => {
-                    let reason =
-                        format!("票据失效回滚原 macOS 防窥模式失败，保留恢复责任待巡检：{err}");
+                    let reason = format!(
+                        "Rolling back to the original macOS privacy mode after the ticket expired failed; restore responsibility is kept for the patrol: {err}"
+                    );
                     self.mark_apply_failed(token, &reason, now);
                 }
             }
@@ -1158,16 +1213,21 @@ impl MacPowerControl {
             Err(err) => {
                 self.actual_gamma_dark.store(false, Ordering::Release);
                 self.actual_cursor_hidden.store(false, Ordering::Release);
-                let reason =
-                    format!("票据失效且回滚新建 macOS 防窥资源失败，保留恢复责任待巡检：{err}");
+                let reason = format!(
+                    "The ticket expired and rolling back the newly created macOS privacy resources failed; restore responsibility is kept for the patrol: {err}"
+                );
                 self.mark_apply_failed(token, &reason, now);
             }
         }
     }
 
-    /// 开启/切换失败后统一收尾：
-    /// 已有活跃防窥幕时优先恢复 `prior_mode` 防止物理屏幕瞬间暴露，失败再撤幕并同步归零 `active_privacy_mode`；
-    /// 首次开启失败且撤幕完全成功时立即确认资源恢复并退出 `RecoveryPending`，绝不无端锁死恢复状态。
+    /// Unified wrap-up after an enable/switch failure:
+    /// when a privacy curtain was already active, `prior_mode` is restored first so the physical
+    /// screen is never exposed even briefly, falling back to removing the curtain and resetting
+    /// `active_privacy_mode` in sync;
+    /// when a first enable fails and the curtain removal fully succeeds, resource recovery is
+    /// confirmed immediately and `RecoveryPending` left, never locking the recovery state for no
+    /// reason.
     fn rollback_or_cleanup_enable_failure(
         &self,
         layout_epoch: u64,
@@ -1241,7 +1301,7 @@ impl MacPowerControl {
             }
             Err(err) => {
                 self.actual_gamma_dark.store(false, Ordering::Release);
-                let combined = format!("{reason}；撤除残留幕布失败：{err}");
+                let combined = format!("{reason}; removing the leftover curtain failed: {err}");
                 self.mark_apply_failed(token, &combined, now);
                 if let Ok(mut lc) = self.lifecycle().lock() {
                     lc.note_layout_failure(err.to_string(), now);
@@ -1263,7 +1323,8 @@ impl MacPowerControl {
         }
     }
 
-    /// 判断一次两阶段开启代次是否仍为当前有效命令（目标仍非 Off 且模式未被紧急重置）。
+    /// Returns whether a two-phase enable generation is still the current valid command (the target
+    /// is still not Off and the mode was not emergency reset).
     fn privacy_command_revoked(
         &self,
         token: crate::platform::privacy_lifecycle::PrivacyTransitionToken,
@@ -1276,7 +1337,8 @@ impl MacPowerControl {
         !lifecycle_ok
     }
 
-    /// 对已撤销但已进入准备/显影的开启事务执行布局回滚、撤幕与 Gamma/光标补偿恢复。
+    /// Runs layout rollback, curtain removal and Gamma/cursor compensating restoration for a
+    /// revoked enable transaction that already entered prepare/reveal.
     fn compensate_revoked_privacy_enable(
         &self,
         layout_epoch: u64,
@@ -1304,12 +1366,14 @@ impl MacPowerControl {
                 }
                 InfraError::SystemControl {
                     action: "privacy_screen",
-                    reason: "防窥命令已撤销，已回滚布局并补偿关闭迟到显影".to_owned(),
+                    reason: "The privacy command was revoked; the layout was rolled back and the late reveal was closed as compensation".to_owned(),
                 }
             }
             Err(err) => {
                 self.actual_gamma_dark.store(false, Ordering::Release);
-                let reason = format!("防窥命令已撤销且补偿撤幕失败：{err}");
+                let reason = format!(
+                    "The privacy command was revoked and the compensating curtain removal failed: {err}"
+                );
                 self.mark_apply_failed(token, &reason, now);
                 InfraError::SystemControl {
                     action: "privacy_screen",
@@ -1319,14 +1383,16 @@ impl MacPowerControl {
         }
     }
 
-    /// 最近的隐私屏失效原因（供宿主 ACK 与诊断如实上报）。
+    /// The most recent privacy screen invalidation reason (for host ACKs and diagnostics to report
+    /// faithfully).
     pub fn last_privacy_failure(&self) -> Option<String> {
         self.privacy_failure.lock().ok().and_then(|g| g.clone())
     }
 }
 
 impl Drop for MacPowerControl {
-    /// 实例释放时停止拓扑重试线程，若仍处于防窥激活态则自动撤除遮罩幕布并还原 Gamma/光标。
+    /// When the instance is released it stops the topology retry thread, and if privacy is still
+    /// active it automatically removes the curtain and restores Gamma/the cursor.
     fn drop(&mut self) {
         self.resync_coordinator.stop();
         if (self.privacy_screen_mode() != PrivacyScreenMode::Off
@@ -1346,12 +1412,14 @@ impl Drop for MacPowerControl {
 }
 
 impl HostPowerControlPort for MacPowerControl {
-    /// 如实返回当前实际生效的隐私模式（零显示器降级为黑幕后不再伪报已关物理屏）。
+    /// Faithfully returns the privacy mode actually in effect (after degrading to a black curtain
+    /// with zero displays it no longer falsely reports the physical screen as off).
     fn effective_privacy_mode(&self) -> PrivacyScreenMode {
         self.privacy_screen_mode()
     }
 
-    /// 如实返回拓扑换代/恢复是否处于待确认失效状态。
+    /// Faithfully returns whether a topology generation change/recovery is in a pending
+    /// invalidation state.
     fn privacy_recovery_pending(&self) -> bool {
         self.lifecycle()
             .lock()
@@ -1359,7 +1427,8 @@ impl HostPowerControlPort for MacPowerControl {
             .unwrap_or(true)
     }
 
-    /// 按真实资源账本兜底关闭仍残留的 macOS 防窥幕、Gamma 与光标（忽略会话布尔标记）。
+    /// Closes leftover macOS privacy curtains, Gamma and cursors as a fallback by the real resource
+    /// ledger (ignoring session boolean flags).
     fn reconcile_security_resources(&self) -> Result<(), AppError> {
         self.resync_coordinator.cancel();
         let needs_cleanup = self.privacy_screen_mode() != PrivacyScreenMode::Off
@@ -1374,7 +1443,7 @@ impl HostPowerControlPort for MacPowerControl {
         let Ok(_serial) = self.layout_lock.lock() else {
             return Err(AppError::from(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "macOS 防窥布局事务锁已中毒".to_owned(),
+                reason: "The macOS privacy layout transaction lock is poisoned".to_owned(),
             }));
         };
         let now = std::time::Instant::now();
@@ -1383,7 +1452,10 @@ impl HostPowerControlPort for MacPowerControl {
         }
         let _ = self.lifecycle().lock().map(|mut c| {
             c.begin_all_recovery();
-            let _ = c.force_target_off("宿主退出兜底恢复 macOS 防窥资源", now);
+            let _ = c.force_target_off(
+                "Fallback restore of macOS privacy resources on host exit",
+                now,
+            );
         });
         let hide_res = hide_mac_privacy_curtain();
         if hide_res.is_ok() {
@@ -1404,12 +1476,13 @@ impl HostPowerControlPort for MacPowerControl {
                 *f = None;
             }
         } else if let Ok(mut f) = self.privacy_failure.lock() {
-            *f = Some("macOS 退出兜底恢复防窥幕布失败".to_owned());
+            *f = Some("Fallback restore of the macOS privacy curtain on exit failed".to_owned());
         }
         hide_res.map_err(AppError::from)
     }
 
-    /// 诚实上报 macOS 宿主机支持能力与实时缺失的 TCC 权限列表。
+    /// Honestly reports the macOS host's supported capabilities and the live list of missing TCC
+    /// permissions.
     fn capabilities(&self) -> HostPlatformCapabilities {
         let permissions = self.permission_checker.check_permissions();
         #[cfg(target_os = "macos")]
@@ -1438,12 +1511,14 @@ impl HostPowerControlPort for MacPowerControl {
         }
     }
 
-    /// 执行锁屏、注销、重启或关机；对 macOS 不存在的 `SendCtrlAltDel` 明确返回不支持错误。
+    /// Locks the screen, logs out, reboots or shuts down; for `SendCtrlAltDel`, which does not
+    /// exist on macOS, it explicitly returns an unsupported error.
     fn execute_power_action(&self, action: RemotePowerAction) -> Result<(), AppError> {
         if matches!(action, RemotePowerAction::SendCtrlAltDel) {
             return Err(AppError::from(InfraError::Unsupported {
                 feature: "send_ctrl_alt_del",
-                reason: "macOS 不支持 Windows Ctrl+Alt+Del 安全注意序列".to_owned(),
+                reason: "macOS does not support the Windows Ctrl+Alt+Del secure attention sequence"
+                    .to_owned(),
             }));
         }
         #[cfg(target_os = "macos")]
@@ -1461,12 +1536,14 @@ impl HostPowerControlPort for MacPowerControl {
         {
             Err(AppError::from(InfraError::Unsupported {
                 feature: "mac_power_action",
-                reason: format!("当前非 macOS 平台，无法执行 macOS 电源动作 {action:?}"),
+                reason: format!(
+                    "This is not macOS, so the macOS power action {action:?} cannot run"
+                ),
             }))
         }
     }
 
-    /// 开关 macOS 被控端隐私防窥保护幕（默认映射到 `BlackoutCurtain` / `Off`）。
+    /// Toggles the macOS host privacy curtain (mapped to `BlackoutCurtain` / `Off` by default).
     fn set_privacy_screen(&self, enabled: bool) -> Result<(), AppError> {
         let mode = if enabled {
             PrivacyScreenMode::BlackoutCurtain
@@ -1491,7 +1568,8 @@ impl HostPowerControlPort for MacPowerControl {
             .map_err(AppError::from)
     }
 
-    /// 精细切换 macOS 被控端防窥模式（`Off` / `BlackoutCurtain` / `MonitorPowerOff` 全黑 Gamma 真熄屏）。
+    /// Fine-grained switching of the macOS host privacy mode (`Off` / `BlackoutCurtain` /
+    /// `MonitorPowerOff` all-black Gamma real screen-off).
     fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), AppError> {
         self.apply_two_phase_privacy_mode(mode)
             .map_err(AppError::from)
@@ -1506,35 +1584,41 @@ impl HostPowerControlPort for MacPowerControl {
             .map_err(AppError::from)
     }
 
-    /// macOS 无 Win32 `BlockInput` 等价安全物理输入锁定接口，诚实拒绝而非假成功。
+    /// macOS has no safe physical input lock interface equivalent to Win32 `BlockInput`, so it
+    /// honestly refuses instead of faking success.
     fn set_input_locked(&self, _locked: bool) -> Result<(), AppError> {
         Err(AppError::from(InfraError::Unsupported {
             feature: "lock_remote_input",
-            reason: "macOS 暂不支持系统级物理键鼠输入锁定".to_owned(),
+            reason:
+                "macOS does not support system-level physical keyboard and mouse input locking yet"
+                    .to_owned(),
         }))
     }
 
-    /// 通过 CoreAudio 开关默认输出设备静音，并记录首次静音前的原始状态以便自动恢复。
+    /// Toggles the default output device mute through CoreAudio, recording the original state
+    /// before the first mute for automatic restoration.
     fn set_host_audio_muted(&self, muted: bool) -> Result<(), AppError> {
         self.mute.set_muted(muted)
     }
 
-    /// 断开会话时恢复连接前的 macOS 默认音频输出静音态。
+    /// On disconnect, restores the macOS default audio output mute state from before the
+    /// connection.
     fn restore_host_audio_state(&self) -> Result<(), AppError> {
         self.mute.restore()
     }
 
-    /// 用户选择断开后不恢复远端声音设置时放弃已捕获的 CoreAudio 基线，防止 `Drop` 反向取消静音。
+    /// Gives up the captured CoreAudio baseline when the user chooses not to restore remote sound
+    /// settings after disconnecting, so `Drop` does not reverse-unmute.
     fn discard_saved_audio_state(&self) -> Result<(), AppError> {
         self.mute.discard_saved_audio_state()
     }
 
-    /// 枚举 `/Applications` 与 `~/Applications` 下已安装的 `.app` 应用列表。
+    /// Enumerates the installed `.app` list under `/Applications` and `~/Applications`.
     fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
         Ok(apps::list_mac_installed_apps())
     }
 
-    /// 通过 macOS `open` 非阻塞启动目标 `.app` 或可执行程序。
+    /// Launches the target `.app` or executable non-blockingly through macOS `open`.
     fn launch_remote_app(
         &self,
         name: &str,
@@ -1552,7 +1636,7 @@ impl HostPowerControlPort for MacPowerControl {
             cmd.spawn().map(|_| ()).map_err(|err| {
                 AppError::from(InfraError::SystemControl {
                     action: "launch_remote_app",
-                    reason: format!("macOS 启动应用 {name}（{trimmed}）失败：{err}"),
+                    reason: format!("macOS failed to launch app {name} ({trimmed}): {err}"),
                 })
             })
         }
@@ -1561,12 +1645,12 @@ impl HostPowerControlPort for MacPowerControl {
             let _ = (name, trimmed, args);
             Err(AppError::from(InfraError::Unsupported {
                 feature: "quick_launch",
-                reason: "当前非 macOS 平台，无法调用 macOS open 启动应用".to_owned(),
+                reason: "This is not macOS, so macOS open cannot be used to launch apps".to_owned(),
             }))
         }
     }
 
-    /// 枚举 macOS 增强应用目录 V2。
+    /// Enumerates the macOS enhanced app directory V2.
     fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
         let entries = apps::list_mac_installed_apps_v2().map_err(AppError::from)?;
         Ok(entries
@@ -1582,7 +1666,7 @@ impl HostPowerControlPort for MacPowerControl {
             .collect())
     }
 
-    /// 执行 macOS 活动窗口就地自适应或全量还原。
+    /// Runs macOS active window in-place adaptation or a full restore.
     fn apply_mobile_viewport_fit(
         &self,
         params: MobileViewportFitParams,

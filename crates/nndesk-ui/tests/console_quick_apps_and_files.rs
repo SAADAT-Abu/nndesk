@@ -144,14 +144,14 @@ fn file_pane_state_navigation_history_selection_and_send_guards() {
             parent: None,
             entries: vec![
                 RemoteFsEntry {
-                    name: "本地磁盘 (C:)".to_owned(),
+                    name: "Local Disk (C:)".to_owned(),
                     path: r"C:\".to_owned(),
                     kind: RemoteFsEntryKind::Drive,
                     size_bytes: 0,
                     modified_unix_secs: 0,
                 },
                 RemoteFsEntry {
-                    name: "桌面".to_owned(),
+                    name: "Desktop".to_owned(),
                     path: r"C:\Users\Local\Desktop".to_owned(),
                     kind: RemoteFsEntryKind::Directory,
                     size_bytes: 0,

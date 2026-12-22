@@ -36,7 +36,7 @@ pub(super) fn extract_token_user_sid(
     }
     if needed == 0 || needed > 4096 {
         return Err(AppError::PermissionDenied(
-            "读取令牌用户信息长度异常".to_owned(),
+            "Abnormal length reading the token user information".to_owned(),
         ));
     }
     let mut buf = vec![0u8; needed as usize];
@@ -52,7 +52,7 @@ pub(super) fn extract_token_user_sid(
     };
     if ok == 0 {
         return Err(AppError::PermissionDenied(
-            "提取令牌用户信息失败".to_owned(),
+            "Failed to extract the token user information".to_owned(),
         ));
     }
     // SAFETY: `GetTokenInformation(TokenUser)` 成功后缓冲区起始即为有效 `TOKEN_USER`。
@@ -62,7 +62,7 @@ pub(super) fn extract_token_user_sid(
     let conv_ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide_ptr) };
     if conv_ok == 0 || sid_wide_ptr.is_null() {
         return Err(AppError::PermissionDenied(
-            "转换令牌 SID 字符串失败".to_owned(),
+            "Failed to convert the token SID string".to_owned(),
         ));
     }
     let mut len = 0usize;
@@ -104,7 +104,7 @@ pub(super) fn spawn_strict_user_terminal_helper(
     let ok = unsafe { WTSQueryUserToken(session_id, &mut raw_user_token) };
     if ok == 0 || raw_user_token.is_null() {
         return Err(AppError::PermissionDenied(format!(
-            "会话 {session_id} 无已登录交互用户令牌，拒绝创建 --terminal-helper"
+            "Session {session_id} has no signed-in interactive user token; refusing to create --terminal-helper"
         )));
     }
     let user_token = WinHandleGuard(raw_user_token);
@@ -113,7 +113,7 @@ pub(super) fn spawn_strict_user_terminal_helper(
         || !actual_sid.eq_ignore_ascii_case(expected_user_sid)
     {
         return Err(AppError::PermissionDenied(format!(
-            "会话 {session_id} 令牌 SID（{actual_sid}）未通过非 SYSTEM 登录用户一致性核验"
+            "The token SID ({actual_sid}) of session {session_id} did not pass the non-SYSTEM signed-in user consistency check"
         )));
     }
 
@@ -131,7 +131,7 @@ pub(super) fn spawn_strict_user_terminal_helper(
     };
     if dup_ok == 0 || primary_raw.is_null() {
         return Err(AppError::PermissionDenied(
-            "复制交互登录用户主令牌失败".to_owned(),
+            "Failed to duplicate the interactive logon user primary token".to_owned(),
         ));
     }
     let primary_token = WinHandleGuard(primary_raw);
@@ -161,7 +161,7 @@ pub(super) fn spawn_strict_user_terminal_helper(
         )
         .map_err(|err| {
             AppError::Internal(format!(
-                "在用户会话 {session_id} 派生 --terminal-helper 失败：{err}"
+                "Spawning --terminal-helper in user session {session_id} failed: {err}"
             ))
         })?;
     let (pid, process_raw, thread_raw) = launched.into_raw_handles();

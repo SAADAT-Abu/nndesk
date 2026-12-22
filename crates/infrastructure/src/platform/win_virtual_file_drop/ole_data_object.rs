@@ -74,7 +74,7 @@ impl VirtualFileDataObject {
         if validated.len() > i32::MAX as usize {
             return Err(InfraError::invalid_input(
                 "files",
-                "虚拟文件数量超出 Win32 lindex 上限",
+                "The virtual file count exceeds the Win32 lindex limit",
             ));
         }
         Ok(Self {

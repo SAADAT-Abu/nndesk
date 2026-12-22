@@ -32,7 +32,7 @@ pub fn decode_app_icon_png(png: &[u8]) -> Result<RgbaImage, String> {
     reader
         .decode()
         .map(|image| image.into_rgba8())
-        .map_err(|error| format!("应用图标解码失败：{error}"))
+        .map_err(|error| format!("Failed to decode the app icon: {error}"))
 }
 
 /// 仅在 PNG 变化时解码为 GPUI 的 BGRA 纹理，异常时让标题栏走矢量回退。
@@ -40,7 +40,7 @@ pub(super) fn icon_image(png: Option<&[u8]>) -> Option<Arc<RenderImage>> {
     let mut pixels = match decode_app_icon_png(png?) {
         Ok(image) => image,
         Err(error) => {
-            tracing::debug!(%error, "使用默认应用图标");
+            tracing::debug!(%error, "Using the default app icon");
             return None;
         }
     };
@@ -121,7 +121,7 @@ pub(super) fn render(
                     div()
                         .id("app-menu")
                         .role(Role::Button)
-                        .aria_label("更多操作")
+                        .aria_label("More actions")
                         .flex()
                         .items_center()
                         .justify_center()
@@ -135,7 +135,7 @@ pub(super) fn render(
                             button.bg(theme.selected)
                         })
                         .tooltip(|window, cx| {
-                            Tooltip::new("更多操作 (Ctrl+Alt+M)").build(window, cx)
+                            Tooltip::new("More actions (Ctrl+Alt+M)").build(window, cx)
                         })
                         .titlebar_interactive()
                         .on_click(cx.listener(|view, _, window, cx| view.toggle_menu(window, cx)))

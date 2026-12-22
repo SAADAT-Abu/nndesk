@@ -72,7 +72,7 @@ pub(super) fn render_terminal_canvas(
             .justify_center()
             .text_size(theme.text_sm)
             .child(bounds_probe)
-            .child("当前无打开的终端会话，点击上方 + 新建持久化终端")
+            .child("No terminal sessions are open. Click + above to create a persistent terminal")
             .into_any_element();
     };
 
@@ -228,7 +228,9 @@ pub(super) fn render_terminal_canvas(
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.scroll_to_bottom(cx);
                     }))
-                    .child(format!("↓ 回到底部（已上翻 {scroll_offset} 行）")),
+                    .child(format!(
+                        "↓ Back to bottom (scrolled up {scroll_offset} lines)"
+                    )),
             )
         })
         .into_any_element()

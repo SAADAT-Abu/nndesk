@@ -1,4 +1,5 @@
-//! `ViewerMediaRunner` 的零冻结 IDR 自愈状态机、原地重建参数集预热与解码帧发布辅助子模块。
+//! `ViewerMediaRunner` helper submodule for the zero-freeze IDR self-healing state machine,
+//! parameter set prewarming on in-place rebuilds and decoded frame publishing.
 //!
 //! @author kongweiguang
 
@@ -22,17 +23,22 @@ use crate::{
     },
 };
 
-/// 解码线程触发 `on_idr_needed` 回调的最小节流合并窗口（150ms），避免同一受损 GOP 制造重复 IDR 风暴。
+/// Minimum throttle merge window (150ms) for the decode thread firing the `on_idr_needed` callback,
+/// so the same damaged GOP cannot create a storm of duplicate IDRs.
 const VIEWER_IDR_CALLBACK_COALESCE: Duration = Duration::from_millis(150);
 
-/// 尚未收到任何 IDR 参考帧时连续非关键帧返回 `Ok(None)` 触发即时 IDR 请求的门限（2 帧）。
+/// Threshold (2 frames) of consecutive non-keyframes returning `Ok(None)` before any IDR reference
+/// frame arrives that triggers an immediate IDR request.
 pub(crate) const ORPHAN_NONE_STREAK_THRESHOLD: u32 = 2;
-/// 连续收到有效非空视频包却始终返回 `Ok(None)`（零输出帧）触发静默卡死重建的包数门限。
+/// Packet count threshold of consecutive valid non-empty video packets always returning `Ok(None)`
+/// (zero output frames) that triggers a silent hang rebuild.
 pub const DECODER_SILENT_STALL_PACKET_THRESHOLD: u32 = 12;
-/// 连续收到带 IDR 关键帧的有效包却仍返回 `Ok(None)` 触发静默卡死重建的关键帧门限。
+/// Keyframe threshold of consecutive valid packets carrying IDR keyframes still returning
+/// `Ok(None)` that triggers a silent hang rebuild.
 pub const DECODER_SILENT_STALL_IDR_THRESHOLD: u32 = 2;
 
-/// 解码侧零冻结 IDR 自愈追踪器：统一覆盖报错、入站丢包、孤立 P 帧 `Ok(None)`、`Flush` 空窗及 `500ms` 周期重试。
+/// Decode side zero-freeze IDR self-healing tracker: uniformly covers errors, inbound packet drops,
+/// orphan P frame `Ok(None)`, the `Flush` empty window and `500ms` periodic retries.
 #[derive(Default)]
 pub(crate) struct ViewerIdrRecoveryState {
     pub(crate) awaiting_idr: bool,
@@ -43,7 +49,8 @@ pub(crate) struct ViewerIdrRecoveryState {
 }
 
 impl ViewerIdrRecoveryState {
-    /// 处理切屏或重连 `Flush`：重置参考帧标志并挂载 `500ms` 无帧兜底催促计时器。
+    /// Handles a display switch or reconnect `Flush`: resets the reference frame flag and mounts
+    /// the `500ms` no-frame fallback nudge timer.
     pub(crate) fn on_flush(&mut self, now: Instant) {
         self.awaiting_idr = false;
         self.saw_idr_since_reset = false;
@@ -52,7 +59,8 @@ impl ViewerIdrRecoveryState {
         self.last_idr_cb_at = None;
     }
 
-    /// 记录成功解码出一帧真实 IDR 关键帧，彻底清除等待标志与周期催促计时器。
+    /// Records that a real IDR keyframe was decoded successfully, fully clearing the wait flag and
+    /// periodic nudge timer.
     pub(crate) fn on_idr_decoded(&mut self, needs_idr: &AtomicBool) {
         self.awaiting_idr = false;
         self.saw_idr_since_reset = true;
@@ -62,7 +70,8 @@ impl ViewerIdrRecoveryState {
         needs_idr.store(false, Ordering::Release);
     }
 
-    /// 置位 `awaiting_idr` 并在 `150ms` 节流合并窗口内立即调用 `on_idr_needed`。
+    /// Sets `awaiting_idr` and calls `on_idr_needed` immediately within the `150ms` throttle merge
+    /// window.
     pub(crate) fn mark_idr_needed(
         &mut self,
         needs_idr: &AtomicBool,
@@ -85,7 +94,8 @@ impl ViewerIdrRecoveryState {
         }
     }
 
-    /// 在 `20ms` 轮询或包尾检查是否命中 `Flush` 超时或 `500ms` 周期催促窗口。
+    /// On the `20ms` poll or packet tail, checks whether the `Flush` timeout or the `500ms`
+    /// periodic nudge window was hit.
     pub(crate) fn poll_periodic_retry(
         &mut self,
         needs_idr: &AtomicBool,
@@ -115,7 +125,8 @@ impl ViewerIdrRecoveryState {
     }
 }
 
-/// 记录成功解码帧及其编码+解码耗时，并原子推入最新帧槽。
+/// Records a successfully decoded frame and its encode+decode time, and pushes it atomically into
+/// the latest-frame slot.
 pub(crate) fn publish_decoded_frame(
     decoded: DecodedFrame,
     encode_time_us: u32,
@@ -140,10 +151,14 @@ pub(crate) fn publish_decoded_frame(
     }
 }
 
-/// 计算本次原地重建应尝试的硬件偏好序列：
-/// - 首次硬件解码器重建先保持硬件直通，快速自愈瞬态 TDR / DPB 错乱；
-/// - 若已连续原地重建过硬件解码器仍未产出任何有效帧，优先回退软件解码器避免在故障硬件 MFT 中死循环，
-///   若该编解码格式无软件实现（如 HEVC）再兜底重试硬件重建。
+/// Computes the hardware preference sequence this in-place rebuild should try:
+/// - the first hardware decoder rebuild keeps hardware passthrough, quickly self-healing transient
+///   TDR / DPB corruption;
+/// - if hardware decoders were already rebuilt in place repeatedly and still produced no valid
+///   frame, it falls back to the software decoder first to avoid looping forever in a faulty
+///   hardware MFT,
+///   and if that codec format has no software implementation (such as HEVC) it finally retries a
+///   hardware rebuild.
 pub(crate) fn rebuild_hardware_preference_order(
     current_is_hardware: bool,
     consecutive_hw_rebuilds: u32,
@@ -157,7 +172,8 @@ pub(crate) fn rebuild_hardware_preference_order(
     }
 }
 
-/// 使用已缓存的 `VPS/SPS/PPS` 预热刚刚原地重建的新解码器，并在当前包自身为 IDR 时立即重试解码。
+/// Prewarms the decoder just rebuilt in place with the cached `VPS/SPS/PPS`, retrying the decode
+/// immediately when the current packet itself is an IDR.
 pub(crate) fn prime_rebuilt_decoder(
     decoder: &mut dyn VideoDecoder,
     codec: VideoCodecKind,

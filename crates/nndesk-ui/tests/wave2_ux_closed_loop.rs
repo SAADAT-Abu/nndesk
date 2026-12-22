@@ -50,7 +50,7 @@ fn port_forward_feedback_is_honest_for_disconnected_vs_listening_rules() {
     let (add_ok_kind, add_ok_msg) = resolve_port_forward_add_feedback(&view);
     assert_eq!(add_ok_kind, NoticeKind::Success);
     assert!(
-        add_ok_msg.contains("端口映射已启动：127.0.0.1:15432 → 127.0.0.1:5432"),
+        add_ok_msg.contains("Port forwarding started: 127.0.0.1:15432 → 127.0.0.1:5432"),
         "真实监听建立后应报告具体绑定地址，实际：{add_ok_msg}"
     );
 
@@ -61,7 +61,7 @@ fn port_forward_feedback_is_honest_for_disconnected_vs_listening_rules() {
     let (offline_kind, offline_msg) = resolve_port_forward_add_feedback(&offline_saved);
     assert_eq!(offline_kind, NoticeKind::Info);
     assert!(
-        offline_msg.contains("已保存端口映射规则") && !offline_msg.contains("已启动"),
+        offline_msg.contains("Port forwarding rule saved") && !offline_msg.contains("started"),
         "离线未建链时应诚实告知仅保存规则，实际：{offline_msg}"
     );
 
@@ -75,16 +75,16 @@ fn port_forward_feedback_is_honest_for_disconnected_vs_listening_rules() {
     // 开关切换反馈校验：关闭 -> Info；离线开启失败 -> Info；在线开启成功 -> Success
     let (off_kind, off_msg) = resolve_port_forward_toggle_feedback(&offline_saved, false);
     assert_eq!(off_kind, NoticeKind::Info);
-    assert_eq!(off_msg, "端口映射隧道已停止");
+    assert_eq!(off_msg, "Port forwarding tunnel stopped");
 
     let (unavail_kind, unavail_msg) =
         resolve_port_forward_toggle_feedback(&enabled_without_socket, true);
     assert_eq!(unavail_kind, NoticeKind::Info);
-    assert!(unavail_msg.contains("当前设备未建链"));
+    assert!(unavail_msg.contains("The device is not connected"));
 
     let (on_kind, on_msg) = resolve_port_forward_toggle_feedback(&view, true);
     assert_eq!(on_kind, NoticeKind::Success);
-    assert!(on_msg.contains("端口映射已启动：127.0.0.1:15432"));
+    assert!(on_msg.contains("Port forwarding started: 127.0.0.1:15432"));
 }
 
 /// 验证关闭「使用硬件编解码」处于软编解码模式时，请求 `HEVC`、`AV1`、`真彩 4:4:4` 或 `HDR` 会被明确拦截并返回引导文案，
@@ -107,7 +107,7 @@ fn software_codec_guard_blocks_hevc_444_hdr_with_clear_guidance_and_allows_h264(
         guard_software_codec_profile_change(false, None, None, Some(true)),
         Some(SOFTWARE_CODEC_LIMIT_NOTE)
     );
-    assert!(SOFTWARE_CODEC_LIMIT_NOTE.contains("硬件编解码加速"));
+    assert!(SOFTWARE_CODEC_LIMIT_NOTE.contains("Hardware encoding acceleration"));
 
     // 软编解码允许切回 H.264、YUV420 与关闭 HDR
     assert_eq!(
@@ -195,21 +195,21 @@ fn escape_disconnect_covers_connecting_failed_and_error_closed_without_touching_
     ] {
         assert_eq!(
             resolve_escape_disconnect_reason(phase, false),
-            Some("用户按 Esc 取消连接")
+            Some("User pressed Esc to cancel the connection")
         );
     }
 
     assert_eq!(
         resolve_escape_disconnect_reason(SessionPhase::Failed, false),
-        Some("用户按 Esc 关闭失败会话")
+        Some("User pressed Esc to close the failed session")
     );
     assert_eq!(
         resolve_escape_disconnect_reason(SessionPhase::Failed, true),
-        Some("用户按 Esc 关闭失败会话")
+        Some("User pressed Esc to close the failed session")
     );
     assert_eq!(
         resolve_escape_disconnect_reason(SessionPhase::Closed, true),
-        Some("用户按 Esc 关闭失败会话")
+        Some("User pressed Esc to close the failed session")
     );
 
     assert_eq!(

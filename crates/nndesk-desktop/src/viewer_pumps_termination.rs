@@ -187,7 +187,7 @@ impl ViewerTerminationCoordinator {
             return None;
         }
         let reason = self.control_reason().unwrap_or(video_reason);
-        warn!(%reason, "主控端视频接收通道提前结束，转入统一终止收尾与服务恢复判定");
+        warn!(%reason, "The controller video receive channel ended early; moving to unified termination and service recovery decisions");
         self.finish_remote_termination(reason).await
     }
 }

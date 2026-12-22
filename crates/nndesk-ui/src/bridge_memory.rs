@@ -40,8 +40,11 @@ impl UiAppBridge for InMemoryUiBridge {
             .lock()
             .map(|g| g.node_status.clone())
             .unwrap_or_else(|_| {
-                let fallback = EndpointIdentity::parse("nnd1local0000")
-                    .unwrap_or_else(|_| unreachable!("静态标识满足长度与字符集约束"));
+                let fallback = EndpointIdentity::parse("nnd1local0000").unwrap_or_else(|_| {
+                    unreachable!(
+                        "The static identifier meets the length and character set constraints"
+                    )
+                });
                 LocalNodeStatus::ready_direct(fallback)
             })
     }
@@ -113,7 +116,7 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String> {
         if request.target_input.trim().is_empty() && request.device_id.is_none() {
-            return Err("请输入对端 EndpointId 或协助票据".to_owned());
+            return Err("Please enter the peer EndpointId or an assist ticket".to_owned());
         }
         self.with_mut(|guard| {
             if let Some(device_id) = request.device_id {
@@ -146,7 +149,7 @@ impl UiAppBridge for InMemoryUiBridge {
             guard.devices.retain(|item| item.id != device_id);
             (guard.devices.len() != before)
                 .then_some(())
-                .ok_or_else(|| "未找到目标设备".to_owned())
+                .ok_or_else(|| "Target device not found".to_owned())
         })
     }
 
@@ -212,7 +215,7 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn focus_device_session(&self, device_id: &DeviceId) -> Result<(), String> {
         if self.active_session_count(device_id) == 0 {
-            return Err("当前未找到该设备的活跃远控窗口".to_owned());
+            return Err("No active remote control window found for this device".to_owned());
         }
         Ok(())
     }
@@ -220,7 +223,7 @@ impl UiAppBridge for InMemoryUiBridge {
     fn disconnect_device_sessions(&self, device_id: &DeviceId) -> Result<(), String> {
         self.with_mut(|guard| {
             if guard.active_sessions.remove(device_id).unwrap_or(0) == 0 {
-                return Err("当前无活跃远控会话可断开".to_owned());
+                return Err("No active remote control session to disconnect".to_owned());
             }
             Ok(())
         })
@@ -258,7 +261,9 @@ impl UiAppBridge for InMemoryUiBridge {
         invite_code: Option<&str>,
     ) -> Result<AccountSessionSnapshot, RegistrationError> {
         if password.len() < 6 {
-            return Err(RegistrationError::other("密码长度至少为 6 位"));
+            return Err(RegistrationError::other(
+                "The password must be at least 6 characters",
+            ));
         }
         let _normalized_invite = invite_code.map(str::trim).filter(|s| !s.is_empty());
         self.login_account(server_url, username, password)
@@ -312,7 +317,7 @@ impl UiAppBridge for InMemoryUiBridge {
             });
         }
         if trimmed.chars().count() < 6 {
-            return Err("无人值守密码长度至少需要 6 位".to_owned());
+            return Err("The unattended password must be at least 6 characters".to_owned());
         }
         self.with_mut(|guard| {
             guard.unattended_password_configured = true;
@@ -408,14 +413,14 @@ impl UiAppBridge for InMemoryUiBridge {
                 .devices
                 .iter_mut()
                 .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
+                .ok_or("Target device not found")?;
             let mut draft = device.clone();
             for app in apps {
                 if app.launch_mode != mode
                     || (mode == QuickAppLaunchMode::StandaloneApp
                         && app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()))
                 {
-                    return Err("应用模式不匹配或缺少远端目录标识".into());
+                    return Err("App mode mismatch or missing remote directory identifier".into());
                 }
                 draft
                     .upsert_quick_app(app, chrono::Utc::now())
@@ -438,7 +443,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 .devices
                 .iter_mut()
                 .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
+                .ok_or("Target device not found")?;
             device
                 .reorder_quick_apps_for_mode(mode, &ordered_ids, chrono::Utc::now())
                 .map_err(|err| err.to_string())?;
@@ -457,7 +462,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 .devices
                 .iter_mut()
                 .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
+                .ok_or("Target device not found")?;
             device.last_app_tab = mode;
             Ok(())
         })
@@ -486,7 +491,7 @@ impl UiAppBridge for InMemoryUiBridge {
         self.state
             .lock()
             .map(|g| g.local_hostname.clone())
-            .unwrap_or_else(|_| "本机".to_owned())
+            .unwrap_or_else(|_| "This computer".to_owned())
     }
 
     fn list_local_roots(&self) -> Result<FsDirectoryListing, String> {
@@ -601,13 +606,13 @@ impl UiAppBridge for InMemoryUiBridge {
     fn install_virtual_display_driver(&self) -> Result<String, String> {
         self.with_mut(|guard| {
             if !guard.peripheral_drivers.virtual_display.can_install_bundled {
-                let err = "未检测到随包虚拟显示器驱动安装包".to_owned();
+                let err = "The bundled virtual display driver installer was not found".to_owned();
                 guard.peripheral_drivers.last_error = Some(err.clone());
                 return Err(err);
             }
             guard.peripheral_drivers.virtual_display.readiness = DriverReadiness::Ready;
             guard.peripheral_drivers.virtual_display.driver_label = "MttVDD".to_owned();
-            guard.peripheral_drivers.virtual_display.detail = "已就绪 · MttVDD".to_owned();
+            guard.peripheral_drivers.virtual_display.detail = "Ready · MttVDD".to_owned();
             guard.peripheral_drivers.virtual_display.can_install_bundled = false;
             guard
                 .peripheral_drivers
@@ -629,13 +634,14 @@ impl UiAppBridge for InMemoryUiBridge {
                         DriverChoiceOption {
                             id: "mtt_vdd".to_owned(),
                             label: "Virtual Display Driver (MttVDD)".to_owned(),
-                            detail: "支持动态插拔与高刷虚拟屏".to_owned(),
+                            detail: "Supports hot-plug and high refresh rate virtual displays"
+                                .to_owned(),
                             ready: true,
                         },
                     );
             }
             guard.peripheral_drivers.last_error = None;
-            Ok("虚拟显示器驱动已安装就绪".to_owned())
+            Ok("The virtual display driver is installed and ready".to_owned())
         })
     }
 
@@ -646,13 +652,13 @@ impl UiAppBridge for InMemoryUiBridge {
                 .virtual_audio
                 .can_enable_steam_audio
             {
-                let err = "本机未检测到可启用的 Steam 虚拟声卡驱动".to_owned();
+                let err = "No Steam virtual sound card driver that can be enabled was found on this computer".to_owned();
                 guard.peripheral_drivers.last_error = Some(err.clone());
                 return Err(err);
             }
             guard.peripheral_drivers.virtual_audio.readiness = DriverReadiness::Ready;
-            guard.peripheral_drivers.virtual_audio.driver_label = "Steam 虚拟声卡".to_owned();
-            guard.peripheral_drivers.virtual_audio.detail = "已就绪 · Steam 虚拟声卡".to_owned();
+            guard.peripheral_drivers.virtual_audio.driver_label = "Steam virtual sound card".to_owned();
+            guard.peripheral_drivers.virtual_audio.detail = "Ready · Steam virtual sound card".to_owned();
             guard
                 .peripheral_drivers
                 .virtual_audio
@@ -672,21 +678,21 @@ impl UiAppBridge for InMemoryUiBridge {
                         0,
                         DriverChoiceOption {
                             id: "steam_streaming".to_owned(),
-                            label: "Steam 虚拟声卡 · Steam Streaming Microphone".to_owned(),
+                            label: "Steam virtual sound card · Steam Streaming Microphone".to_owned(),
                             detail: "Steam Streaming Microphone".to_owned(),
                             ready: true,
                         },
                     );
             }
             guard.peripheral_drivers.last_error = None;
-            Ok("Steam 虚拟声卡已启用就绪".to_owned())
+            Ok("The Steam virtual sound card is enabled and ready".to_owned())
         })
     }
 
     fn open_external_driver_url(&self, url: &str) -> Result<(), String> {
         let trimmed = url.trim();
         if !trimmed.starts_with("https://") {
-            return Err("仅允许打开安全的 HTTPS 外部驱动页面".to_owned());
+            return Err("Only secure HTTPS external driver pages may be opened".to_owned());
         }
         self.with_mut(|guard| {
             guard.opened_driver_urls.push(trimmed.to_owned());
@@ -705,15 +711,15 @@ impl UiAppBridge for InMemoryUiBridge {
                     .update_status
                     .unavailable_reason
                     .clone()
-                    .unwrap_or_else(|| "当前构建未配置更新信任根".to_owned()));
+                    .unwrap_or_else(|| "This build has no update trust root configured".to_owned()));
             }
             match guard.update_status.phase {
                 crate::bridge::UpdatePhase::Checking => Ok(()),
                 crate::bridge::UpdatePhase::Downloading { .. } => {
-                    Err("正在下载更新包，请等待下载完成或先取消下载".to_owned())
+                    Err("Downloading the update package. Please wait for the download to finish or cancel it first".to_owned())
                 }
                 crate::bridge::UpdatePhase::Installing { .. } => {
-                    Err("正在安装更新并准备重启，请稍候".to_owned())
+                    Err("Installing the update and preparing to restart, please wait".to_owned())
                 }
                 _ => {
                     guard.update_status.phase = crate::bridge::UpdatePhase::Checking;
@@ -730,7 +736,10 @@ impl UiAppBridge for InMemoryUiBridge {
                     .update_status
                     .manual_update_reason
                     .clone()
-                    .unwrap_or_else(|| "当前安装形态需前往发布页手动更新".to_owned()));
+                    .unwrap_or_else(|| {
+                        "This installation type must be updated manually from the releases page"
+                            .to_owned()
+                    }));
             }
             match &guard.update_status.phase {
                 crate::bridge::UpdatePhase::Available {
@@ -747,7 +756,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 }
                 crate::bridge::UpdatePhase::Downloading { .. }
                 | crate::bridge::UpdatePhase::ReadyToInstall { .. } => Ok(()),
-                _ => Err("当前无待下载的更新版本".to_owned()),
+                _ => Err("No update version to download".to_owned()),
             }
         })
     }
@@ -784,7 +793,7 @@ impl UiAppBridge for InMemoryUiBridge {
                 Ok(())
             }
             crate::bridge::UpdatePhase::Installing { .. } => Ok(()),
-            _ => Err("当前无已就绪的更新包可供安装".to_owned()),
+            _ => Err("No ready update package to install".to_owned()),
         })
     }
 

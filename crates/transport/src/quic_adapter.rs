@@ -1,4 +1,5 @@
-//! 四平面共用的静态分派接口。保留底层错误类型，使流复位、正常关闭与连接故障仍可区分。
+//! Static dispatch interface shared by the four planes. Keeps the underlying error types, so stream
+//! resets, normal closes and connection failures can still be told apart.
 //! @author kongweiguang
 
 use bytes::Bytes;
@@ -10,7 +11,8 @@ use noq::{
     WriteError,
 };
 
-/// 只从主连接的 ALPN 恢复用途，旁路媒体连接不得改变认证边界。
+/// The purpose is only recovered from the main connection's ALPN; sidecar media connections must
+/// not change the authentication boundary.
 pub(crate) fn negotiated_purpose(conn: &iroh_quic::Connection) -> Option<ConnectionPurpose> {
     match conn.alpn() {
         PROTOCOL_ALPN => Some(ConnectionPurpose::Desktop),
@@ -36,14 +38,15 @@ pub enum QuicRecvStream {
 }
 
 impl QuicConn {
-    /// 单向流保留所属连接标记，供视频分片独立复位。
+    /// Uni-streams keep their owning connection marker, so video fragments can be reset
+    /// independently.
     pub async fn open_uni(&self) -> Result<QuicSendStream, ConnectionError> {
         match self {
             Self::Iroh(conn) => conn.open_uni().await.map(QuicSendStream::Iroh),
             Self::Noq(conn) => conn.open_uni().await.map(QuicSendStream::Noq),
         }
     }
-    /// 双工流的两半始终来自同一条 QUIC 连接。
+    /// Both halves of a duplex stream always come from the same QUIC connection.
     pub async fn open_bi(&self) -> Result<(QuicSendStream, QuicRecvStream), ConnectionError> {
         match self {
             Self::Iroh(conn) => conn
@@ -56,14 +59,15 @@ impl QuicConn {
                 .map(|(send, recv)| (QuicSendStream::Noq(send), QuicRecvStream::Noq(recv))),
         }
     }
-    /// 直接等待底层接收队列，避免额外的转发任务。
+    /// Waits on the underlying receive queue directly, avoiding an extra forwarding task.
     pub async fn accept_uni(&self) -> Result<QuicRecvStream, ConnectionError> {
         match self {
             Self::Iroh(conn) => conn.accept_uni().await.map(QuicRecvStream::Iroh),
             Self::Noq(conn) => conn.accept_uni().await.map(QuicRecvStream::Noq),
         }
     }
-    /// 同时交付读写所有权，让控制平面自行安排并发。
+    /// Hands over read and write ownership together, letting the control plane arrange concurrency
+    /// itself.
     pub async fn accept_bi(&self) -> Result<(QuicSendStream, QuicRecvStream), ConnectionError> {
         match self {
             Self::Iroh(conn) => conn
@@ -76,35 +80,35 @@ impl QuicConn {
                 .map(|(send, recv)| (QuicSendStream::Noq(send), QuicRecvStream::Noq(recv))),
         }
     }
-    /// 转移 Bytes 所有权，避免复制实时数据报。
+    /// Moves Bytes ownership, avoiding copying real-time datagrams.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
         match self {
             Self::Iroh(conn) => conn.send_datagram(data),
             Self::Noq(conn) => conn.send_datagram(data),
         }
     }
-    /// 保持报文边界与 QUIC 原生丢包语义。
+    /// Keeps packet boundaries and QUIC's native loss semantics.
     pub async fn read_datagram(&self) -> Result<Bytes, ConnectionError> {
         match self {
             Self::Iroh(conn) => conn.read_datagram().await,
             Self::Noq(conn) => conn.read_datagram().await,
         }
     }
-    /// 从当前路径读取预算，以便切换后重新计算分片。
+    /// Reads the budget from the current path, so fragmentation is recomputed after a switch.
     pub fn max_datagram_size(&self) -> Option<usize> {
         match self {
             Self::Iroh(conn) => conn.max_datagram_size(),
             Self::Noq(conn) => conn.max_datagram_size(),
         }
     }
-    /// 保留应用关闭码及传输错误，供切换策略分类。
+    /// Keeps the application close code and transport error for the cutover policy to classify.
     pub fn close_reason(&self) -> Option<ConnectionError> {
         match self {
             Self::Iroh(conn) => conn.close_reason(),
             Self::Noq(conn) => conn.close_reason(),
         }
     }
-    /// 只关闭此逻辑连接，端点生命周期由组合方控制。
+    /// Only closes this logical connection; the endpoint lifetime is controlled by the composer.
     pub fn close(&self, code: VarInt, reason: &[u8]) {
         match self {
             Self::Iroh(conn) => conn.close(code, reason),
@@ -114,35 +118,37 @@ impl QuicConn {
 }
 
 impl QuicSendStream {
-    /// 两种端点使用同一版本的流类型，交给已有 GoP 调度器后无需重复适配。
+    /// Both endpoint kinds use the same stream types, so they can be handed to the existing GoP
+    /// scheduler without adapting twice.
     pub(crate) fn into_inner(self) -> noq::SendStream {
         match self {
             Self::Iroh(stream) | Self::Noq(stream) => stream,
         }
     }
-    /// 当前版本的 Iroh 重导出同一 noq 流，使用可变借用即可零分配复用操作。
+    /// The current Iroh version re-exports the same noq streams, so mutable borrows reuse
+    /// operations with zero allocation.
     fn inner(&mut self) -> &mut noq::SendStream {
         match self {
             Self::Iroh(stream) | Self::Noq(stream) => stream,
         }
     }
-    /// 完整写入一帧，保留底层流控与复位错误。
+    /// Writes a whole frame, keeping underlying flow control and reset errors.
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
         self.inner().write_all(bytes).await
     }
-    /// 发出 FIN，允许对端读尽已排队字节。
+    /// Sends FIN, letting the peer read all queued bytes.
     pub fn finish(&mut self) -> Result<(), ClosedStream> {
         self.inner().finish()
     }
-    /// 透传复位码使接收方可以判定丢弃原因。
+    /// Passes through the reset code so the receiver can tell why data was dropped.
     pub fn reset(&mut self, code: VarInt) -> Result<(), ClosedStream> {
         self.inner().reset(code)
     }
-    /// 复用连接内的优先级调度，隔离批量流与控制流。
+    /// Reuses in-connection priority scheduling to isolate bulk streams from the control stream.
     pub fn set_priority(&mut self, priority: i32) -> Result<(), ClosedStream> {
         self.inner().set_priority(priority)
     }
-    /// 返回去除方向与发起端位的序号。
+    /// Returns the sequence number with the direction and initiator bits removed.
     pub fn stream_index(&self) -> u64 {
         match self {
             Self::Iroh(stream) | Self::Noq(stream) => stream.id().index(),
@@ -151,27 +157,27 @@ impl QuicSendStream {
 }
 
 impl QuicRecvStream {
-    /// 保留原生流的分段读取和复位语义。
+    /// Keeps the native stream's chunked reads and reset semantics.
     pub(crate) fn into_inner(self) -> noq::RecvStream {
         match self {
             Self::Iroh(stream) | Self::Noq(stream) => stream,
         }
     }
-    /// 两种来源共享底层读取约束，避免类型擦除。
+    /// Both sources share the underlying read constraints, avoiding type erasure.
     pub(crate) fn inner(&mut self) -> &mut noq::RecvStream {
         match self {
             Self::Iroh(stream) | Self::Noq(stream) => stream,
         }
     }
-    /// 强制调用方声明上限，防止不可信流撑大缓冲。
+    /// Forces callers to declare a limit, so untrusted streams cannot grow the buffer.
     pub async fn read_to_end(&mut self, limit: usize) -> Result<Vec<u8>, ReadToEndError> {
         self.inner().read_to_end(limit).await
     }
-    /// 定长帧遇到提前结束时保留明确错误。
+    /// A fixed-length frame that ends early keeps an explicit error.
     pub async fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), ReadExactError> {
         self.inner().read_exact(bytes).await
     }
-    /// 接收侧与发送侧使用相同的流序号语义。
+    /// The receive side uses the same stream sequence number semantics as the send side.
     pub fn stream_index(&self) -> u64 {
         match self {
             Self::Iroh(stream) | Self::Noq(stream) => stream.id().index(),

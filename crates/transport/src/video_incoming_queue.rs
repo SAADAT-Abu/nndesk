@@ -1,7 +1,10 @@
-//! Plane 2 接收端按 `display_id` 独立分槽的有界保序视频帧队列与 `StreamReset` 500ms 周期催促自愈状态机。
+//! Plane 2 receiver-side bounded order-preserving video frame queue with separate slots per
+//! `display_id`, and the `StreamReset` 500ms periodic nag self-healing state machine.
 //!
-//! 每个 `display_id` 拥有独立交付水位、缓冲配额、等待 IDR 标记、最新关键帧流序号与催促计时器，
-//! 彻底隔离多屏淘汰与催促状态，并严密丢弃 `draining_gop` 晚于新一代 IDR 到达的过期旧帧。
+//! Each `display_id` has its own delivery watermark, buffer quota, waiting-for-IDR flag, latest
+//! keyframe stream sequence and nag timer,
+//! fully isolating multi-display eviction and nag state, and strictly dropping expired old frames
+//! from a `draining_gop` that arrive after the new generation's IDR.
 //!
 //! @author kongweiguang
 
@@ -19,32 +22,37 @@ use crate::{
     video_incoming_slot::{BufferedIncomingFrame, IncomingVideoState, is_incoming_keyframe},
 };
 
-/// 单个屏幕允许缓冲的最大入站帧数（与旧版单屏窗口一致）。
+/// Maximum inbound frames a single display may buffer (matching the old single-display window).
 pub const MAX_BUFFERED_FRAMES_PER_DISPLAY: usize = 6;
-/// 单连接最多同时跟踪的屏幕槽位数，防止异常 `display_id` 无限增长。
+/// Maximum display slots a single connection tracks at once, so abnormal `display_id`s cannot grow
+/// without bound.
 pub const MAX_TRACKED_DISPLAYS: usize = 16;
-/// 某屏幕持续无帧而其它屏幕仍在出帧超过该时长时，视为已被放弃，停止对其周期催促。
+/// When a display keeps producing no frames while other displays keep producing for longer than
+/// this, it is considered abandoned and periodic nagging for it stops.
 const ABANDONED_DISPLAY_TIMEOUT: Duration = Duration::from_secs(8);
-/// 跨流轻微乱序到达时的最大重排宽限（8ms）。
+/// Maximum reorder grace for slightly out-of-order arrivals across streams (8ms).
 const INCOMING_REORDER_GRACE: Duration = Duration::from_millis(8);
 
-/// 主控端从 Plane 2 视频队列消费的强类型接收事件，显式暴露 `StreamReset` 断链信号。
+/// Strongly typed receive event the viewer consumes from the Plane 2 video queue, explicitly
+/// exposing the `StreamReset` break signal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VideoRecvEvent {
-    /// 一帧已通过重排校验的完整视频包。
+    /// A complete video packet that passed the reorder check.
     Frame(IncomingVideoFrame),
-    /// 入站 GoP 视频流被对端 `reset()`、半截截断或持续等待 IDR 超时催促（携带受影响屏幕）。
+    /// An inbound GoP video stream was `reset()` by the peer, truncated halfway, or nagged after
+    /// waiting too long for an IDR (carrying the affected display).
     StreamReset { display_id: Option<u16> },
 }
 
-/// 接收端按屏幕分槽的有界保序视频帧与 `StreamReset` 自愈事件队列。
+/// Receiver-side bounded order-preserving video frame and `StreamReset` self-healing event queue
+/// slotted per display.
 pub struct IncomingVideoQueue {
     state: StdMutex<IncomingVideoState>,
     notify: Notify,
 }
 
 impl IncomingVideoQueue {
-    /// 创建空的分槽入站视频帧队列。
+    /// Creates an empty slotted inbound video frame queue.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: StdMutex::new(IncomingVideoState::default()),
@@ -52,20 +60,23 @@ impl IncomingVideoQueue {
         })
     }
 
-    /// 获取内部状态互斥锁（容忍中毒恢复以杜绝级联崩溃）。
+    /// Acquires the internal state mutex (tolerating poison recovery to prevent cascading crashes).
     fn lock(&self) -> std::sync::MutexGuard<'_, IncomingVideoState> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 推入完整解码输入帧（无流序号快捷入口，保持既有单测兼容）。
+    /// Pushes a complete decode input frame (shortcut entry without a stream sequence, keeping
+    /// existing unit tests compatible).
     pub fn push(&self, frame: IncomingVideoFrame) {
         self.push_from_stream(None, frame);
     }
 
-    /// 按可选 QUIC 单调流序号推入完整视频帧：在同一屏幕内执行 `draining_gop` 旧流迟到帧严密丢弃、
-    /// 新 IDR 清旧帧与满队淘汰，绝不触碰其它屏幕的缓冲帧、交付水位或等待 IDR 状态。
+    /// Pushes a complete video frame with an optional QUIC monotonic stream sequence: within the
+    /// same display it strictly drops late frames of an old `draining_gop` stream,
+    /// clears old frames on a new IDR and evicts on a full queue, never touching other displays'
+    /// buffered frames, delivery watermark or waiting-for-IDR state.
     pub fn push_from_stream(&self, stream_id: Option<u64>, frame: IncomingVideoFrame) {
         let mut state = self.lock();
         if state.closed {
@@ -141,13 +152,17 @@ impl IncomingVideoQueue {
         self.notify.notify_waiters();
     }
 
-    /// 记录一次入站视频 GoP 流被 `reset()` 或半截断开事件（保持既有调用签名兼容）。
+    /// Records one inbound video GoP stream being `reset()` or cut off halfway (keeping the
+    /// existing call signature compatible).
     pub fn record_stream_reset(&self, display_id: Option<u16>) {
         let _ = self.record_stream_reset_from_stream(None, display_id, None);
     }
 
-    /// 携带可选 QUIC 流序号与最后帧序号记录 `StreamReset`：若该流已被更高流序号的新 IDR 接替则静默忽略并返回 `false`，
-    /// 防止 `draining_gop` 被新 IDR 斩断时反向误触发多余的 `RequestIdr` 风暴。
+    /// Records `StreamReset` with an optional QUIC stream sequence and last frame number: if the
+    /// stream has already been taken over by a new IDR with a higher stream sequence, it is
+    /// silently ignored and `false` returned,
+    /// so a `draining_gop` cut by a new IDR does not trigger a storm of redundant `RequestIdr`s in
+    /// reverse.
     pub fn record_stream_reset_from_stream(
         &self,
         stream_id: Option<u64>,
@@ -194,7 +209,8 @@ impl IncomingVideoQueue {
         true
     }
 
-    /// 返回是否存在任一屏幕因 `StreamReset` 或满队溢出正处于等待全新 IDR 恢复状态。
+    /// Returns whether any display is waiting for a brand-new IDR recovery because of `StreamReset`
+    /// or queue overflow.
     pub fn is_awaiting_idr_after_reset(&self) -> bool {
         let state = self.lock();
         !state.closed
@@ -202,7 +218,7 @@ impl IncomingVideoQueue {
                 || state.slots.values().any(|s| s.awaiting_idr_after_reset))
     }
 
-    /// 返回指定屏幕是否正处于等待全新 IDR 恢复状态。
+    /// Returns whether a given display is waiting for a brand-new IDR recovery.
     pub fn is_display_awaiting_idr(&self, display_id: u16) -> bool {
         let state = self.lock();
         !state.closed
@@ -212,13 +228,16 @@ impl IncomingVideoQueue {
                 .is_some_and(|s| s.awaiting_idr_after_reset)
     }
 
-    /// 返回指定屏幕当前缓冲的待交付帧数（供多屏隔离回归测试精确断言）。
+    /// Returns the number of frames a display currently has buffered for delivery (for precise
+    /// assertions in multi-display isolation regression tests).
     pub fn buffered_frames_for(&self, display_id: u16) -> usize {
         self.lock().buffered_count(display_id)
     }
 
-    /// 预注册即将接收首帧的已订阅屏幕槽位：若该屏幕首帧在 0 字节到达前即遭 `RESET_STREAM`，
-    /// 接收队列可将其精确归因至该待首帧屏幕而非退化为无归属广播或误伤已出画主屏。
+    /// Pre-registers a subscribed display slot about to receive its first frame: if that display's
+    /// first frame is hit by `RESET_STREAM` before 0 bytes arrive,
+    /// the receive queue can attribute it precisely to the display awaiting its first frame instead
+    /// of degrading to an unowned broadcast or hurting the primary already on screen.
     pub fn register_display(&self, display_id: u16) {
         let mut state = self.lock();
         if !state.closed {
@@ -226,7 +245,9 @@ impl IncomingVideoQueue {
         }
     }
 
-    /// 退订屏幕时清理其全部缓冲帧、挂起信号与状态槽（幂等），避免已退订副屏持续催促 IDR。
+    /// Clears all of a display's buffered frames, pending signals and state slot when it is
+    /// unsubscribed (idempotent), so an unsubscribed secondary display does not keep nagging for
+    /// IDR.
     pub fn release_display(&self, display_id: u16) {
         let mut state = self.lock();
         state.purge_display(display_id);
@@ -234,17 +255,18 @@ impl IncomingVideoQueue {
         self.notify.notify_waiters();
     }
 
-    /// 暴露内部唤醒通知器，供 `run_video_receiver` 在新流重置挂载时即时重算 `500ms` 催促倒计时。
+    /// Exposes the internal wakeup notifier, so `run_video_receiver` can recompute the `500ms` nag
+    /// countdown immediately when a new stream reset is attached.
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
     }
 
-    /// 非阻塞原子取出最早挂起的 `StreamReset` 信号。
+    /// Non-blockingly and atomically takes the earliest pending `StreamReset` signal.
     pub fn take_stream_reset(&self) -> Option<Option<u16>> {
         self.lock().pending_resets.pop_front()
     }
 
-    /// 计算距离任一屏幕下一次 `500ms` 未收到 IDR 周期催促还需等待的最短时长。
+    /// Computes the shortest wait until the next `500ms` no-IDR periodic nag of any display.
     pub(crate) fn next_reset_reminder_delay(&self, now: Instant) -> Option<Duration> {
         let state = self.lock();
         if state.closed {
@@ -264,8 +286,10 @@ impl IncomingVideoQueue {
             .map(|due| due.saturating_duration_since(now))
     }
 
-    /// 推进各屏幕独立的 `500ms` 催促计时器：到期屏幕重挂 `StreamReset` 并返回 `true`；
-    /// 已缓冲关键帧的屏幕自动解除等待；被放弃的屏幕（其它屏幕持续出帧而它 8 秒无帧）停止催促。
+    /// Advances each display's own `500ms` nag timer: an expired display re-attaches `StreamReset`
+    /// and returns `true`;
+    /// displays with a buffered keyframe stop waiting automatically; abandoned displays (8 seconds
+    /// without frames while others keep producing) stop nagging.
     pub(crate) fn poll_reset_reminder(&self, now: Instant) -> bool {
         let mut state = self.lock();
         if state.closed {
@@ -316,18 +340,20 @@ impl IncomingVideoQueue {
         fired
     }
 
-    /// 标记入站队列关闭并唤醒所有已注册的等待者。
+    /// Marks the inbound queue closed and wakes every registered waiter.
     pub fn close(&self) {
         self.lock().closed = true;
         self.notify.notify_waiters();
     }
 
-    /// 等待并弹出下一条强类型接收事件（完整视频帧或 `StreamReset` 信号）。
+    /// Waits for and pops the next strongly typed receive event (a complete video frame or a
+    /// `StreamReset` signal).
     pub async fn pop_event(&self) -> Option<VideoRecvEvent> {
         self.pop_internal(true).await
     }
 
-    /// 等待并按序弹出下一帧完整视频包（保持 `PeerTransport::recv_video_frame` 兼容语义）。
+    /// Waits for and pops the next complete video packet in order (keeping the compatible semantics
+    /// of `PeerTransport::recv_video_frame`).
     pub async fn pop(&self) -> Option<IncomingVideoFrame> {
         match self.pop_internal(false).await {
             Some(VideoRecvEvent::Frame(frame)) => Some(frame),
@@ -335,7 +361,8 @@ impl IncomingVideoQueue {
         }
     }
 
-    /// 重置优先；仅比较各屏队首的等待时间，就绪者从上次交付的下一屏开始轮转。
+    /// Resets come first; only the wait times of each display's queue head are compared, and ready
+    /// displays rotate starting from the one after the last delivered.
     async fn pop_internal(&self, emit_reset_events: bool) -> Option<VideoRecvEvent> {
         loop {
             let notified = self.notify.notified();

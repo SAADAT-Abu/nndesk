@@ -71,8 +71,8 @@ const fn disable_secondary_action(
 ) -> HostServiceActionPresentation {
     HostServiceActionPresentation {
         kind: HostServiceActionKind::Disable,
-        label: "停用…",
-        busy_label: "停用中…",
+        label: "Disable…",
+        busy_label: "Disabling…",
         primary: false,
         disabled: busy.is_some(),
     }
@@ -90,7 +90,7 @@ pub fn describe_host_service_setting(
     }
     if status.starting {
         return Some(HostServiceRowPresentation {
-            status_label: "启动中…",
+            status_label: "Starting…",
             tone: HostServiceTone::Muted,
             action: None,
             secondary_action: None,
@@ -98,7 +98,7 @@ pub fn describe_host_service_setting(
     }
     if status.stopping {
         return Some(HostServiceRowPresentation {
-            status_label: "停用中…",
+            status_label: "Disabling…",
             tone: HostServiceTone::Muted,
             action: None,
             secondary_action: None,
@@ -107,12 +107,12 @@ pub fn describe_host_service_setting(
     if status.running {
         if !status.delegated_active {
             return Some(HostServiceRowPresentation {
-                status_label: "需重启生效",
+                status_label: "Restart required",
                 tone: HostServiceTone::Warning,
                 action: Some(HostServiceActionPresentation {
                     kind: HostServiceActionKind::Enable,
-                    label: "重启生效",
-                    busy_label: "重启中…",
+                    label: "Restart to apply",
+                    busy_label: "Restarting…",
                     primary: true,
                     disabled: busy.is_some(),
                 }),
@@ -121,17 +121,17 @@ pub fn describe_host_service_setting(
         }
         if !status.ipc_online {
             let (status_label, tone) = if status.ipc_connection_failed {
-                ("连接异常", HostServiceTone::Warning)
+                ("Connection error", HostServiceTone::Warning)
             } else {
-                ("连接中…", HostServiceTone::Muted)
+                ("Connecting…", HostServiceTone::Muted)
             };
             return Some(HostServiceRowPresentation {
                 status_label,
                 tone,
                 action: Some(HostServiceActionPresentation {
                     kind: HostServiceActionKind::RetryConnect,
-                    label: "重试连接",
-                    busy_label: "重试中…",
+                    label: "Retry connection",
+                    busy_label: "Retrying…",
                     primary: false,
                     disabled: busy.is_some(),
                 }),
@@ -141,7 +141,7 @@ pub fn describe_host_service_setting(
             });
         }
         return Some(HostServiceRowPresentation {
-            status_label: "运行中",
+            status_label: "Running",
             tone: HostServiceTone::Success,
             action: None,
             secondary_action: Some(disable_secondary_action(busy)),
@@ -149,12 +149,12 @@ pub fn describe_host_service_setting(
     }
     if status.installed {
         return Some(HostServiceRowPresentation {
-            status_label: "已停止",
+            status_label: "Stopped",
             tone: HostServiceTone::Warning,
             action: Some(HostServiceActionPresentation {
                 kind: HostServiceActionKind::Enable,
-                label: "启动服务",
-                busy_label: "启动中…",
+                label: "Start service",
+                busy_label: "Starting…",
                 primary: true,
                 disabled: busy.is_some(),
             }),
@@ -165,12 +165,12 @@ pub fn describe_host_service_setting(
     }
     if status.delegated_active {
         return Some(HostServiceRowPresentation {
-            status_label: "已卸载（需重启）",
+            status_label: "Uninstalled (restart required)",
             tone: HostServiceTone::Warning,
             action: Some(HostServiceActionPresentation {
                 kind: HostServiceActionKind::Disable,
-                label: "切回普通模式",
-                busy_label: "切换中…",
+                label: "Switch back to normal mode",
+                busy_label: "Switching…",
                 primary: true,
                 disabled: busy.is_some(),
             }),
@@ -178,12 +178,12 @@ pub fn describe_host_service_setting(
         });
     }
     Some(HostServiceRowPresentation {
-        status_label: "未安装",
+        status_label: "Not installed",
         tone: HostServiceTone::Muted,
         action: Some(HostServiceActionPresentation {
             kind: HostServiceActionKind::Enable,
-            label: "启用系统服务",
-            busy_label: "启用中…",
+            label: "Enable system service",
+            busy_label: "Enabling…",
             primary: true,
             disabled: busy.is_some(),
         }),
@@ -293,8 +293,8 @@ pub(crate) fn render_host_service_row(
         ));
     }
     Some(setting_row(
-        "后台系统服务",
-        "支持息屏唤醒、锁屏界面远程解锁及操作 UAC 管理员窗口",
+        "Background system service",
+        "Supports waking from screen-off, remote unlock at the lock screen and operating UAC administrator windows",
         show_divider,
         theme,
         controls.into_any_element(),

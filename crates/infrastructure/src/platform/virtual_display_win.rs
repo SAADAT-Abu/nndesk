@@ -453,7 +453,7 @@ pub(crate) fn apply_in_memory_display_mode(
         if rc != DISP_CHANGE_SUCCESSFUL {
             return Err(InfraError::VirtualDisplay {
                 reason: format!(
-                    "内存态切换虚拟显示器 {device_name} 至 {}x{}@{}Hz 失败：{}",
+                    "In-memory switch of virtual display {device_name} to {}x{}@{}Hz failed: {}",
                     chosen.width,
                     chosen.height,
                     chosen.refresh_hz,
@@ -522,7 +522,7 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
                 break Ok(found);
             }
             break Err(InfraError::VirtualDisplay {
-                reason: "IddCx 驱动已受理插屏指令，但在超时窗口内 Windows 未枚举出可用虚拟显示输出（若使用旧版 usbmmidd_v2 运行于 Windows 11 24H2+，建议改装 WHQL 签名 MttVDD 驱动）".to_owned(),
+                reason: "The IddCx driver accepted the plug-in command, but Windows did not enumerate a usable virtual display output within the timeout (if you use the old usbmmidd_v2 on Windows 11 24H2+, switch to the WHQL-signed MttVDD driver)".to_owned(),
             });
         }
         if let Some(ev) = wait_event {
@@ -547,7 +547,8 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
     _timeout: Duration,
 ) -> Result<DisplayAdapterInfo, InfraError> {
     Err(InfraError::VirtualDisplay {
-        reason: "当前操作系统不支持 Windows IddCx 虚拟显示器挂载".to_owned(),
+        reason: "This operating system does not support mounting Windows IddCx virtual displays"
+            .to_owned(),
     })
 }
 

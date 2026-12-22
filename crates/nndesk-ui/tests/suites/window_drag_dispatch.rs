@@ -85,7 +85,7 @@ impl gpui_kit::Render for DragDispatchHarness {
                         .child(
                             Button::new("test-button")
                                 .xsmall()
-                                .label("详情")
+                                .label("Details")
                                 .titlebar_interactive()
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.button_clicks += 1;

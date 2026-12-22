@@ -93,7 +93,7 @@ impl MainConsoleView {
                             view.app_icons.images.insert(key, image);
                         }
                     }
-                    Err(error) => tracing::debug!(%error, "应用图标不可用，保留语义占位"),
+                    Err(error) => tracing::debug!(%error, "App icon unavailable; keeping the semantic placeholder"),
                 }
                 cx.notify();
             });

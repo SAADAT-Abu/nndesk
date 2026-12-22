@@ -1,6 +1,9 @@
-//! macOS VideoToolbox 编码会话公共生命周期守卫、Apple Silicon 2.4x 提速属性配置器
-//!（含 `"HEVC_Main444_AutoLevel"` 4:4:4 协商回退、`"ThroughputMode" = 5`、`0.5s / 1.35x` `DataRateLimits`）
-//! 及 `CMSampleBuffer` -> Annex-B 提取辅助模块（供 `MacVtEncoder` 与 `MacVtZeroCopyEncoder` 共享）。
+//! macOS module for the shared VideoToolbox encode session lifetime guard, the Apple Silicon 2.4x
+//! speedup property configurator
+//! (including `"HEVC_Main444_AutoLevel"` 4:4:4 negotiation fallback, `"ThroughputMode" = 5` and
+//! `0.5s / 1.35x` `DataRateLimits`)
+//! and `CMSampleBuffer` -> Annex-B extraction helpers (shared by `MacVtEncoder` and
+//! `MacVtZeroCopyEncoder`).
 //!
 //! @author kongweiguang
 
@@ -36,14 +39,18 @@ use crate::codec::{
     },
 };
 
-/// 显式长 GOP 关键帧间隔（60,000 帧），防止 VideoToolbox 使用默认 ~120 帧（2s）自动插入大体积非请求 IDR。
+/// Explicit long GOP keyframe interval (60,000 frames), preventing VideoToolbox from automatically
+/// inserting large unrequested IDRs at the default ~120 frames (2s).
 const VT_EXPLICIT_LONG_GOP_FRAMES: i32 = 60_000;
 
-/// Apple Silicon 硬件媒体引擎满频吞吐档位（私有最佳努力属性 `"ThroughputMode" = 5`）。
+/// Apple Silicon hardware media engine full-frequency throughput tier (the private best-effort
+/// property `"ThroughputMode" = 5`).
 const VT_APPLE_SILICON_THROUGHPUT_MODE: i32 = 5;
 
-/// `VTCompressionSessionRef` RAII 守卫：常规析构严格按 `CompleteFrames → Invalidate → CFRelease` 销毁；
-/// 当会话因超时或 `-12903` 损坏废弃时，跳过可能阻塞的 `CompleteFrames` 直接 `Invalidate → CFRelease`。
+/// `VTCompressionSessionRef` RAII guard: normal drop destroys strictly in the order
+/// `CompleteFrames -> Invalidate -> CFRelease`;
+/// when the session is discarded as broken after a timeout or `-12903`, the possibly blocking
+/// `CompleteFrames` is skipped and it goes straight to `Invalidate -> CFRelease`.
 pub(crate) struct VtCompressionSessionGuard {
     pub(crate) raw: VtCompressionSessionRef,
     pub(crate) skip_complete_on_drop: bool,
@@ -52,7 +59,8 @@ pub(crate) struct VtCompressionSessionGuard {
 impl Drop for VtCompressionSessionGuard {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            // SAFETY: 先使会话失效终止一切在途回调，再释放 CoreFoundation 引用。
+            // SAFETY: invalidates the session first to stop every in-flight callback, then releases
+            // the CoreFoundation reference.
             unsafe {
                 if !self.skip_complete_on_drop {
                     vt_compression_session_complete_frames(self.raw, CM_TIME_INVALID);
@@ -65,21 +73,25 @@ impl Drop for VtCompressionSessionGuard {
     }
 }
 
-/// 创建并完成全部属性配置的硬件编码会话返回摘要。
+/// Summary returned for a created hardware encode session with all properties configured.
 pub(crate) struct ConfiguredVtSession {
     pub(crate) guard: VtCompressionSessionGuard,
     pub(crate) low_latency_active: bool,
     pub(crate) flush_each_frame: bool,
     pub(crate) is_hdr10: bool,
     pub(crate) actual_chroma_444: bool,
-    /// 会话实际是否运行在硬件编码器；宽松 `EnableHW` 创建成功不等于真正使用硬件。
+    /// Whether the session actually runs on a hardware encoder; a successful lenient `EnableHW`
+    /// creation does not mean hardware is really used.
     pub(crate) using_hardware: bool,
 }
 
-/// 按 Wave 3 提速策略创建并配置 `VTCompressionSession`：
-/// - 仅 H.264 `<= 2560x1600` 尝试 `EnableLowLatencyRateControl`；HEVC 走异步实时流水；
-/// - HEVC 请求 `ChromaSubsampling::Yuv444` 时优先配置 `"HEVC_Main444_AutoLevel"`，不支持时优雅回退 `Main` 4:2:0；
-/// - 配置 `PrioritizeEncodingSpeedOverQuality = true`、`AllowOpenGOP = false`、`"ThroughputMode" = 5` 与 `0.5s / 1.35x` `DataRateLimits`。
+/// Creates and configures `VTCompressionSession` per the Wave 3 speedup strategy:
+/// - only H.264 `<= 2560x1600` tries `EnableLowLatencyRateControl`; HEVC uses the async real-time
+///   pipeline;
+/// - when HEVC requests `ChromaSubsampling::Yuv444` it prefers configuring
+///   `"HEVC_Main444_AutoLevel"`, falling back gracefully to `Main` 4:2:0 when unsupported;
+/// - configures `PrioritizeEncodingSpeedOverQuality = true`, `AllowOpenGOP = false`,
+///   `"ThroughputMode" = 5` and `0.5s / 1.35x` `DataRateLimits`.
 pub(crate) fn build_configured_vt_session(
     codec: VideoCodecKind,
     config: &EncoderConfig,
@@ -88,7 +100,7 @@ pub(crate) fn build_configured_vt_session(
     refcon: *mut c_void,
 ) -> Result<ConfiguredVtSession, AppError> {
     let codec_type = vt_codec_type(codec)
-        .ok_or_else(|| AppError::Media(format!("不支持的 VideoToolbox 编解码器：{codec:?}")))?;
+        .ok_or_else(|| AppError::Media(format!("Unsupported VideoToolbox codec: {codec:?}")))?;
     let try_ll = should_try_low_latency(codec, config.width, config.height);
 
     let (guard, low_latency_active) = if try_ll {
@@ -145,7 +157,9 @@ pub(crate) fn build_configured_vt_session(
         low_latency_active,
     )?;
 
-    // 宽松 EnableHW 创建可能落到软件编码器：按实际会话属性判定硬软，避免上层虚报硬件加速。
+    // A lenient EnableHW creation may land on a software encoder: hardware vs. software is judged
+    // by the actual session properties, so the upper layer does not falsely report hardware
+    // acceleration.
     let using_hardware = unsafe {
         let mut value = std::ptr::null();
         let st = vt_session_copy_property(
@@ -163,7 +177,7 @@ pub(crate) fn build_configured_vt_session(
         }
     };
 
-    // SAFETY: `guard.raw` 为刚完成属性写入的有效硬件会话。
+    // SAFETY: `guard.raw` is a valid hardware session whose properties were just written.
     let prep_st = unsafe { vt_compression_session_prepare_to_encode_frames(guard.raw) };
     if prep_st != 0 {
         warn!(
@@ -183,7 +197,8 @@ pub(crate) fn build_configured_vt_session(
     })
 }
 
-/// 优先以 `RequireHardwareAcceleratedVideoEncoder` 创建硬件会话，必要时回落 `EnableHW`。
+/// Prefers creating a hardware session with `RequireHardwareAcceleratedVideoEncoder`, falling back
+/// to `EnableHW` when needed.
 fn create_raw_vt_session(
     codec: VideoCodecKind,
     codec_type: u32,
@@ -196,7 +211,7 @@ fn create_raw_vt_session(
     let mut last_status: OsStatus = 0;
     for require_hw in [true, false] {
         let mut spec = CfDictBuilder::new(3)?;
-        // SAFETY: 系统静态键常量只读。
+        // SAFETY: system static key constants are read-only.
         unsafe {
             spec.set_bool(K_VT_ENC_SPEC_ENABLE_HW, true);
             if require_hw {
@@ -207,7 +222,8 @@ fn create_raw_vt_session(
             }
         }
         let mut raw_session: VtCompressionSessionRef = ptr::null_mut();
-        // SAFETY: `refcon` 堆地址稳定且生命周期严格长于会话。
+        // SAFETY: the `refcon` heap address is stable with a lifetime strictly longer than the
+        // session.
         let status = unsafe {
             vt_compression_session_create(
                 K_CF_ALLOCATOR_DEFAULT,
@@ -237,11 +253,12 @@ fn create_raw_vt_session(
         last_status = status;
     }
     Err(AppError::Media(format!(
-        "VTCompressionSessionCreate 失败（low_latency={low_latency}）：OSStatus={last_status}"
+        "VTCompressionSessionCreate failed (low_latency={low_latency}): OSStatus={last_status}"
     )))
 }
 
-/// 写入实时、零重排、速度优先、禁 OpenGOP、4:4:4 / 10-bit ProfileLevel、ThroughputMode、码率与色彩属性。
+/// Writes the real-time, zero reorder, speed priority, no OpenGOP, 4:4:4 / 10-bit ProfileLevel,
+/// ThroughputMode, bitrate and color properties.
 fn configure_session_properties(
     raw: VtCompressionSessionRef,
     codec: VideoCodecKind,
@@ -254,7 +271,7 @@ fn configure_session_properties(
         codec == VideoCodecKind::Hevc && !is_10bit && config.chroma == ChromaSubsampling::Yuv444;
     let mut actual_444 = false;
 
-    // SAFETY: 所有系统静态属性键常量只读。
+    // SAFETY: every system static property key constant is read-only.
     unsafe {
         log_if_rejected(
             "RealTime",
@@ -303,7 +320,7 @@ fn configure_session_properties(
                     );
                     if st != 0 {
                         return Err(AppError::Media(format!(
-                            "VideoToolbox 拒绝 HEVC Main10 Profile：OSStatus={st}"
+                            "VideoToolbox rejected the HEVC Main10 profile: OSStatus={st}"
                         )));
                     }
                 } else if want_444 {
@@ -336,7 +353,8 @@ fn configure_session_properties(
                         ),
                     );
                 }
-                // 最佳努力请求 Apple Silicon 媒体引擎最高吞吐频点，不支持机型静默忽略。
+                // Best-effort request for the Apple Silicon media engine's highest throughput
+                // frequency, silently ignored on unsupported models.
                 let _ = vt_set_named_i32_property(
                     raw,
                     "ThroughputMode",
@@ -355,7 +373,9 @@ fn configure_session_properties(
                 );
             }
             VideoCodecKind::Av1 => {
-                return Err(AppError::Media("VideoToolbox 不支持 AV1 编码".to_owned()));
+                return Err(AppError::Media(
+                    "VideoToolbox does not support AV1 encoding".to_owned(),
+                ));
             }
         }
 
@@ -388,9 +408,12 @@ fn configure_session_properties(
     }
 }
 
-/// 应用或热更新码率（含 `0.5s / 1.35x` `DataRateLimits` 升降序保护）与 Level 5.2 封顶帧率。
-/// 约束：平均码率 kbps 与 `AverageBitRate` bps 统一经共享编码器码率契约归一，保留 51/106 kbps 多屏低份额；
-/// `DataRateLimits` 维持既有的 `0.5s / 1.35x` 突发策略，但必须使用同一归一 kbps，避免独立下限抬高预算。
+/// Applies or hot updates the bitrate (including `0.5s / 1.35x` `DataRateLimits`
+/// ascending/descending order protection) and the Level 5.2 frame rate cap.
+/// Constraint: the average kbps and `AverageBitRate` bps are normalized uniformly through the
+/// shared encoder bitrate contract, keeping the 51/106 kbps low multi-display shares;
+/// `DataRateLimits` keeps the existing `0.5s / 1.35x` burst strategy, but must use the same
+/// normalized kbps, so a separate floor cannot raise the budget.
 pub(crate) fn apply_vt_rate_and_fps(
     raw: VtCompressionSessionRef,
     codec: VideoCodecKind,
@@ -399,7 +422,8 @@ pub(crate) fn apply_vt_rate_and_fps(
     low_latency: bool,
 ) {
     let clamped_kbps = clamp_encoder_bitrate_kbps(config.bitrate_kbps);
-    // 上限 500_000 kbps -> 500_000_000 bps，正值且小于 i32::MAX，显式钳制保证转换绝对安全。
+    // The cap 500_000 kbps -> 500_000_000 bps is positive and below i32::MAX, and the explicit
+    // clamp keeps the conversion absolutely safe.
     let bitrate_bps = clamp_encoder_bitrate_bps(config.bitrate_kbps).min(i32::MAX as u32) as i32;
     let limit = compute_data_rate_limit(clamped_kbps);
     let apply_limits = should_apply_data_rate_limits(low_latency);
@@ -416,7 +440,7 @@ pub(crate) fn apply_vt_rate_and_fps(
         );
     }
 
-    // SAFETY: 系统静态键只读。
+    // SAFETY: system static keys are read-only.
     unsafe {
         if lowering && apply_limits {
             log_if_rejected("DataRateLimits", vt_set_data_rate_limit(raw, limit));
@@ -444,31 +468,32 @@ pub(crate) fn apply_vt_rate_and_fps(
     }
 }
 
-/// 校验 VideoToolbox 硬件编码器输入标准、位深与分辨率合法性。
+/// Validates the input codec, bit depth and resolution for the VideoToolbox hardware encoder.
 pub(crate) fn validate_vt_encoder_config(
     codec: VideoCodecKind,
     config: &EncoderConfig,
 ) -> Result<(), AppError> {
     if vt_codec_type(codec).is_none() {
         return Err(AppError::Media(format!(
-            "macOS VideoToolbox 硬件编码器不支持 {codec:?}"
+            "The macOS VideoToolbox hardware encoder does not support {codec:?}"
         )));
     }
     if codec == VideoCodecKind::H264 && config.color_depth == ColorDepth::Bit10 {
         return Err(AppError::Media(
-            "macOS VideoToolbox 不支持 10-bit H.264 编码".to_owned(),
+            "macOS VideoToolbox does not support 10-bit H.264 encoding".to_owned(),
         ));
     }
     if config.width == 0 || config.height == 0 {
         return Err(AppError::Media(format!(
-            "非法编码分辨率：{}x{}",
+            "Invalid encoding resolution: {}x{}",
             config.width, config.height
         )));
     }
     Ok(())
 }
 
-/// 按需构造 `kVTEncodeFrameOptionKey_ForceKeyFrame = true` 帧级选项字典。
+/// Builds the `kVTEncodeFrameOptionKey_ForceKeyFrame = true` frame-level options dictionary on
+/// demand.
 pub(crate) fn build_force_keyframe_options(
     force_idr: bool,
 ) -> Result<Option<CfDictBuilder>, AppError> {
@@ -476,12 +501,12 @@ pub(crate) fn build_force_keyframe_options(
         return Ok(None);
     }
     let mut dict = CfDictBuilder::new(1)?;
-    // SAFETY: 系统静态键常量只读。
+    // SAFETY: system static key constants are read-only.
     unsafe { dict.set_bool(K_VT_ENCODE_FRAME_OPTION_FORCE_KEY_FRAME, true) };
     Ok(Some(dict))
 }
 
-/// 当 VideoToolbox 拒绝非致命可选属性时记录诊断日志。
+/// Logs a diagnostic when VideoToolbox refuses a non-fatal optional property.
 fn log_if_rejected(name: &str, status: OsStatus) {
     if status != 0 {
         warn!(property = name, status, "VideoToolbox 拒绝编码属性设置");

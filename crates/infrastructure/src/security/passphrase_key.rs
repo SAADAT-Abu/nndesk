@@ -76,7 +76,7 @@ impl PassphraseKeyFileProvider {
         if passphrase.as_ref().is_empty() {
             return Err(InfraError::invalid_input(
                 "passphrase",
-                "加密保险库口令不能为空",
+                "The encrypted vault passphrase cannot be empty",
             ));
         }
         validate_kdf_params(memory_kib, iterations, parallelism)?;
@@ -98,34 +98,34 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
         };
         let dto: WrappedKeyFileDto =
             toml::from_str(&raw).map_err(|_| InfraError::VaultCorrupt {
-                reason: "口令保护主密钥文件格式损坏".to_owned(),
+                reason: "The passphrase-protected master key file format is corrupted".to_owned(),
             })?;
         if dto.schema_version != VAULT_KEY_SCHEMA_VERSION || dto.kdf != "argon2id-v19" {
             return Err(InfraError::VaultCorrupt {
-                reason: "不支持的口令保护主密钥版本或 KDF".to_owned(),
+                reason: "Unsupported passphrase-protected master key version or KDF".to_owned(),
             });
         }
         let salt = BASE64
             .decode(&dto.salt_b64)
             .map_err(|_| InfraError::VaultCorrupt {
-                reason: "主密钥盐值 Base64 无效".to_owned(),
+                reason: "Invalid master key salt Base64".to_owned(),
             })?;
         let nonce_bytes = BASE64
             .decode(&dto.nonce_b64)
             .map_err(|_| InfraError::VaultCorrupt {
-                reason: "主密钥 nonce Base64 无效".to_owned(),
+                reason: "Invalid master key nonce Base64".to_owned(),
             })?;
         let nonce: [u8; XNONCE_BYTES] =
             nonce_bytes
                 .try_into()
                 .map_err(|_| InfraError::VaultCorrupt {
-                    reason: "主密钥 nonce 长度无效".to_owned(),
+                    reason: "Invalid master key nonce length".to_owned(),
                 })?;
         let wrapped =
             BASE64
                 .decode(&dto.wrapped_key_b64)
                 .map_err(|_| InfraError::VaultCorrupt {
-                    reason: "主密钥密文 Base64 无效".to_owned(),
+                    reason: "Invalid master key ciphertext Base64".to_owned(),
                 })?;
 
         let kek = derive_kek_argon2id(
@@ -137,7 +137,7 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
         )?;
         let cipher =
             XChaCha20Poly1305::new_from_slice(kek.as_slice()).map_err(|_| InfraError::Crypto {
-                reason: "初始化主密钥解封密码器失败".to_owned(),
+                reason: "Failed to initialize the master key unsealing cipher".to_owned(),
             })?;
         let plaintext = Zeroizing::new(
             cipher
@@ -149,7 +149,7 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
                     },
                 )
                 .map_err(|_| InfraError::VaultKeyMismatch {
-                    reason: "口令错误或主密钥文件已被篡改".to_owned(),
+                    reason: "Wrong passphrase or the master key file was tampered with".to_owned(),
                 })?,
         );
         Ok(Some(bytes_to_master_key(&plaintext)?))
@@ -159,11 +159,11 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
     fn store_master_key(&self, key: &[u8; MASTER_KEY_BYTES]) -> Result<(), InfraError> {
         let mut salt = [0u8; SALT_BYTES];
         getrandom::fill(&mut salt).map_err(|err| InfraError::Crypto {
-            reason: format!("生成 KDF 随机盐值失败：{err}"),
+            reason: format!("Failed to generate the KDF random salt: {err}"),
         })?;
         let mut nonce = [0u8; XNONCE_BYTES];
         getrandom::fill(&mut nonce).map_err(|err| InfraError::Crypto {
-            reason: format!("生成封装随机 nonce 失败：{err}"),
+            reason: format!("Failed to generate the sealing random nonce: {err}"),
         })?;
         let kek = derive_kek_argon2id(
             &self.passphrase,
@@ -174,7 +174,7 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
         )?;
         let cipher =
             XChaCha20Poly1305::new_from_slice(kek.as_slice()).map_err(|_| InfraError::Crypto {
-                reason: "初始化主密钥封装密码器失败".to_owned(),
+                reason: "Failed to initialize the master key sealing cipher".to_owned(),
             })?;
         let wrapped = cipher
             .encrypt(
@@ -185,7 +185,7 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
                 },
             )
             .map_err(|_| InfraError::Crypto {
-                reason: "加密封装主密钥失败".to_owned(),
+                reason: "Failed to seal the master key with encryption".to_owned(),
             })?;
 
         let dto = WrappedKeyFileDto {
@@ -199,7 +199,7 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
             wrapped_key_b64: BASE64.encode(wrapped),
         };
         let encoded = toml::to_string_pretty(&dto).map_err(|err| InfraError::Crypto {
-            reason: format!("序列化加密主密钥文件失败：{err}"),
+            reason: format!("Failed to serialize the encrypted master key file: {err}"),
         })?;
         atomic_write_secret_file(&self.key_path, encoded.as_bytes())
     }
@@ -209,7 +209,10 @@ impl MasterKeyProvider for PassphraseKeyFileProvider {
         match fs::remove_file(&self.key_path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(InfraError::storage_io("删除加密主密钥文件", err)),
+            Err(err) => Err(InfraError::storage_io(
+                "Deleting the encrypted master key file",
+                err,
+            )),
         }
     }
 
@@ -231,13 +234,13 @@ fn validate_kdf_params(
     {
         return Err(InfraError::VaultCorrupt {
             reason: format!(
-                "主密钥 Argon2id 代价参数超出安全上限（m={memory_kib}, t={iterations}, p={parallelism}）"
+                "The master key Argon2id cost parameters exceed the safety limit (m={memory_kib}, t={iterations}, p={parallelism})"
             ),
         });
     }
     Params::new(memory_kib, iterations, parallelism, Some(MASTER_KEY_BYTES)).map_err(|err| {
         InfraError::VaultCorrupt {
-            reason: format!("主密钥 Argon2id 参数无效：{err}"),
+            reason: format!("Invalid master key Argon2id parameters: {err}"),
         }
     })
 }
@@ -252,7 +255,7 @@ fn derive_kek_argon2id(
 ) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>, InfraError> {
     if salt.len() < 8 || salt.len() > 64 {
         return Err(InfraError::VaultCorrupt {
-            reason: format!("主密钥 KDF 盐值长度非法（{} 字节）", salt.len()),
+            reason: format!("Invalid master key KDF salt length ({} bytes)", salt.len()),
         });
     }
     let params = validate_kdf_params(memory_kib, iterations, parallelism)?;
@@ -261,7 +264,7 @@ fn derive_kek_argon2id(
     argon2
         .hash_password_into(passphrase, salt, kek.as_mut_slice())
         .map_err(|err| InfraError::Crypto {
-            reason: format!("Argon2id 密钥派生失败：{err}"),
+            reason: format!("Argon2id key derivation failed: {err}"),
         })?;
     Ok(kek)
 }

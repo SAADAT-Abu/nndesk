@@ -1,5 +1,6 @@
-//! Wave 0 应用层契约闭环测试：验证 `AssistAuthMode` 鉴权门控、`HostInfo` 握手透传、
-//! H.264 档次协商与跨平台系统端口对象安全性。
+//! Wave 0 application-layer contract loop tests: verifies the `AssistAuthMode` authentication gate,
+//! `HostInfo` handshake passthrough,
+//! H.264 profile negotiation and object safety of the cross-platform system ports.
 //!
 //! @author kongweiguang
 
@@ -41,12 +42,12 @@ use nndesk_protocol::{HandshakeHello, ReliableInputEvent};
 
 use crate::support::{MemoryEndpoint, MemoryPeerTransport};
 
-/// 构造测试用合法节点标识。
+/// Builds a valid test node identity.
 fn make_endpoint_id(label: &str) -> EndpointIdentity {
     EndpointIdentity::parse(format!("node-{label}-01")).expect("valid endpoint id")
 }
 
-/// 构造标准测试用被控端会话配置。
+/// Builds the standard test host session config.
 fn sample_host_config(host_os: DeviceOs, host_name: &str) -> HostSessionConfig {
     HostSessionConfig {
         host_name: host_name.to_owned(),
@@ -70,7 +71,8 @@ fn sample_host_config(host_os: DeviceOs, host_name: &str) -> HostSessionConfig {
     }
 }
 
-/// 不同凭据用例之间主动释放桌面槽位，避免把互斥拒绝误判为认证失败。
+/// Releases the desktop slot between different credential cases, so a mutual exclusion refusal is
+/// not mistaken for an authentication failure.
 #[tokio::test]
 async fn assist_auth_mode_strictly_gates_pin_and_unattended_methods() {
     let viewer_id = make_endpoint_id("viewer-auth-mode");
@@ -98,7 +100,8 @@ async fn assist_auth_mode_strictly_gates_pin_and_unattended_methods() {
     let unattended_secret = b"strong-unattended-pass".to_vec();
     host.set_unattended_secret(Some(unattended_secret.clone()));
 
-    // 1. UnattendedOnly 下即使内存中存在未过期临时 PIN，PIN 登录也必须被彻底拦截
+    // 1. Under UnattendedOnly, PIN login must be blocked completely even if an unexpired temporary
+    //    PIN exists in memory
     host.set_assist_auth_mode(AssistAuthMode::UnattendedOnly);
     assert_eq!(host.assist_auth_mode(), AssistAuthMode::UnattendedOnly);
 
@@ -146,7 +149,7 @@ async fn assist_auth_mode_strictly_gates_pin_and_unattended_methods() {
     );
     let _ = host_task.await;
 
-    // 2. UnattendedOnly 下固定无人值守密码应正常放行
+    // 2. Under UnattendedOnly, the fixed unattended password should be allowed normally
     let host_clone = Arc::clone(&host);
     let host_ep_clone = Arc::clone(&host_ep);
     let host_task = tokio::spawn(async move {
@@ -195,7 +198,8 @@ async fn assist_auth_mode_strictly_gates_pin_and_unattended_methods() {
     .await
     .expect("release desktop slot");
 
-    // 3. 热切换到 TempPinOnly 后，无人值守密码必须被拦截，而临时 PIN 应立刻生效
+    // 3. After hot-switching to TempPinOnly, the unattended password must be blocked and the
+    //    temporary PIN takes effect immediately
     host.set_assist_auth_mode(AssistAuthMode::TempPinOnly);
     assert_eq!(host.assist_auth_mode(), AssistAuthMode::TempPinOnly);
 
@@ -369,7 +373,7 @@ async fn host_info_propagates_to_viewer_snapshot_and_enforces_generation_guard()
     assert_eq!(host_record.client_os, DeviceOs::Windows);
     assert!(!host_record.client_name.is_empty());
 
-    // 过期代次更新 HostInfo 必须被拒
+    // A HostInfo update from an expired generation must be refused
     let stale_gen = SessionGeneration(snap.generation.0.saturating_sub(1));
     let stale_err = viewer.update_remote_host_info(
         stale_gen,
@@ -379,7 +383,8 @@ async fn host_info_propagates_to_viewer_snapshot_and_enforces_generation_guard()
     );
     assert!(matches!(stale_err, Err(AppError::Cancelled(_))));
 
-    // 当前代次增量刷新 HostInfo 应立即体现在 snapshot 中（含真实主机名且拒绝 NNDesk-Host 占位名）
+    // An incremental HostInfo refresh at the current generation should show up in the snapshot
+    // immediately (including the real hostname, refusing the NNDesk-Host placeholder)
     let updated_caps = HostPlatformCapabilities {
         supports_clipboard: true,
         supports_system_audio: true,
@@ -533,7 +538,7 @@ fn h264_profile_hint_and_system_media_ports_work_as_object_safe_contracts() {
         }
     }
 
-    // 验证 Trait 默认方法与动态分发对象安全性
+    // Verifies trait default methods and dynamic dispatch object safety
     let mut injector: Box<dyn InputInjector> = Box::new(DummyInjector);
     injector.update_displays(vec![DisplayInfo {
         id: 0,
@@ -572,11 +577,14 @@ fn h264_profile_hint_and_system_media_ports_work_as_object_safe_contracts() {
     assert!(sleep_port.is_inhibited());
 }
 
-/// 验证应用层对 `SetVoiceIntercom` 的权限守卫（观看模式拒绝、完全控制放行）
-/// 及 `HostPlatformCapabilities` 缺失 `supports_voice_intercom` 的 JSON 向后兼容反序列化。
+/// Verifies the application layer's permission guard for `SetVoiceIntercom` (refused in view mode,
+/// allowed with full control)
+/// and backward compatible JSON deserialization of `HostPlatformCapabilities` missing
+/// `supports_voice_intercom`.
 #[tokio::test]
 async fn view_only_rejects_set_voice_intercom_and_capabilities_json_defaults_false() {
-    // 1. JSON 缺字段向后兼容反序列化：`supports_voice_intercom` 缺省必须回退 false
+    // 1. Backward compatible JSON deserialization with a missing field: a missing
+    //    `supports_voice_intercom` must fall back to false
     let legacy_json = r#"{
         "supports_privacy_screen": true,
         "supports_lock_input": false,
@@ -609,7 +617,7 @@ async fn view_only_rejects_set_voice_intercom_and_capabilities_json_defaults_fal
         }
     }
 
-    // 2. ViewOnly 会话必须拒绝 SetVoiceIntercom
+    // 2. A ViewOnly session must refuse SetVoiceIntercom
     let viewer_ro_id = make_endpoint_id("viewer-intercom-ro");
     let host_ro_id = make_endpoint_id("host-intercom-ro");
     let (viewer_ro_ep, host_ro_ep) = MemoryEndpoint::pair(viewer_ro_id, host_ro_id.clone());
@@ -683,13 +691,13 @@ async fn view_only_rejects_set_voice_intercom_and_capabilities_json_defaults_fal
         .expect_err("ViewOnly mode must reject SetVoiceIntercom");
     match err {
         AppError::PermissionDenied(msg) => assert!(
-            msg.contains("切换语音对讲"),
+            msg.contains("Toggle voice chat"),
             "拒绝原因应包含“切换语音对讲”，实际：{msg}"
         ),
         other => panic!("期望 PermissionDenied，实际：{other:?}"),
     }
 
-    // 3. FullControl 会话放行 SetVoiceIntercom 开/关
+    // 3. A FullControl session allows turning SetVoiceIntercom on/off
     let viewer_fc_id = make_endpoint_id("viewer-intercom-fc");
     let host_fc_id = make_endpoint_id("host-intercom-fc");
     let (viewer_fc_ep, host_fc_ep) = MemoryEndpoint::pair(viewer_fc_id, host_fc_id.clone());
@@ -765,10 +773,11 @@ async fn view_only_rejects_set_voice_intercom_and_capabilities_json_defaults_fal
         .expect("FullControl should allow disabling SetVoiceIntercom");
 }
 
-/// 回归测试：验证 `HostSessionOrchestrator::new` 根据 `policy.allow_unattended`
-/// 正确推导初始 `assist_auth_mode`（`false -> TempPinOnly`，`true -> Both`），
-/// 且 `set_assist_auth_mode` 同步驱动 `policy.allow_unattended`，后续调用
-/// `update_access_policy` 时不会把 `allow_unattended` 覆盖回退导致状态脑裂。
+/// Regression test: verifies `HostSessionOrchestrator::new` derives the initial `assist_auth_mode`
+/// correctly from `policy.allow_unattended`
+/// (`false -> TempPinOnly`, `true -> Both`),
+/// and that `set_assist_auth_mode` drives `policy.allow_unattended` in sync, so a later call to
+/// `update_access_policy` cannot overwrite `allow_unattended` back and split the state.
 #[test]
 fn host_orchestrator_derives_initial_auth_mode_and_prevents_policy_overwrite() {
     // 1. allow_unattended == false -> TempPinOnly
@@ -802,8 +811,9 @@ fn host_orchestrator_derives_initial_auth_mode_and_prevents_policy_overwrite() {
     assert_eq!(both_host.assist_auth_mode(), AssistAuthMode::Both);
     assert!(both_host.access_policy().allow_unattended);
 
-    // 3. set_assist_auth_mode(UnattendedOnly) 同步将 policy.allow_unattended 置为 true，
-    //    后续 update_access_policy 携带旧的 allow_unattended = false 也不得回退覆盖
+    // 3. set_assist_auth_mode(UnattendedOnly) sets policy.allow_unattended to true in sync,
+    //    and a later update_access_policy carrying the old allow_unattended = false must not
+    //    overwrite it back
     pin_only_host.set_assist_auth_mode(AssistAuthMode::UnattendedOnly);
     assert_eq!(
         pin_only_host.assist_auth_mode(),
@@ -828,7 +838,8 @@ fn host_orchestrator_derives_initial_auth_mode_and_prevents_policy_overwrite() {
         "update_access_policy 不得把 UnattendedOnly 下的 allow_unattended 覆盖回 false"
     );
 
-    // 4. 反向校验：切回 TempPinOnly 后，update_access_policy 携带 allow_unattended = true 也不得回升
+    // 4. Reverse check: after switching back to TempPinOnly, update_access_policy carrying
+    //    allow_unattended = true must not raise it again
     pin_only_host.set_assist_auth_mode(AssistAuthMode::TempPinOnly);
     assert!(!pin_only_host.access_policy().allow_unattended);
     pin_only_host
@@ -848,15 +859,17 @@ fn host_orchestrator_derives_initial_auth_mode_and_prevents_policy_overwrite() {
     );
 }
 
-/// 回归测试：`UnattendedOnly` 且尚未设置无人值守密码（或密码为空）时，
-/// 入站握手直接拒绝（返回 `AppError::AuthFailed` 且包含 `"尚未设置无人值守密码"`），
-/// 既不下发空 `AuthChallenge`，也不计入防爆破失败次数。
+/// Regression test: under `UnattendedOnly` with no unattended password set yet (or an empty one),
+/// the inbound handshake is refused directly (returning `AppError::AuthFailed` with the
+/// unattended-password-not-set reason),
+/// neither sending an empty `AuthChallenge` nor counting a brute-force failure.
 #[tokio::test]
 async fn unattended_only_without_password_rejects_before_challenge_and_skips_brute_force() {
     let viewer_id = make_endpoint_id("viewer-unattended-unset");
     let host_id = make_endpoint_id("host-unattended-unset");
 
-    // 故意将失败锁定阈值设为 1：一旦误计入任何防爆破失败，后续合法连接必被锁定
+    // The failure lockout threshold is deliberately 1: if any brute-force failure were miscounted,
+    // later legitimate connections would be locked out
     let host = Arc::new(
         HostSessionOrchestrator::new(
             AccessPolicy {
@@ -873,7 +886,8 @@ async fn unattended_only_without_password_rejects_before_challenge_and_skips_bru
     host.set_assist_auth_mode(AssistAuthMode::UnattendedOnly);
     let now = Utc::now();
 
-    // 场景 1（None）与场景 2（空切片）：均应在预检阶段直接拒绝，不下发空 AuthChallenge
+    // Scenario 1 (None) and scenario 2 (empty slice): both should be refused directly at the
+    // precheck stage without sending an empty AuthChallenge
     for empty_secret in [None, Some(Vec::new())] {
         host.set_unattended_secret(empty_secret);
         let (viewer_transport, host_transport) =
@@ -892,13 +906,14 @@ async fn unattended_only_without_password_rejects_before_challenge_and_skips_bru
         let host_res = host_task.await.expect("host task join");
         match host_res {
             Err(AppError::AuthFailed(msg)) => assert!(
-                msg.contains("尚未设置无人值守密码"),
+                msg.contains("no unattended password has been set"),
                 "拒绝消息应包含“尚未设置无人值守密码”，实际：{msg}"
             ),
             other => panic!("期望返回 AppError::AuthFailed，实际：{other:?}"),
         }
 
-        // 客户端侧只应收到拒绝 AuthResult，绝不能收到空 methods 的 AuthChallenge
+        // The client side should only receive a refusing AuthResult, never an AuthChallenge with
+        // empty methods
         let msg = viewer_transport
             .recv_control()
             .await
@@ -910,14 +925,15 @@ async fn unattended_only_without_password_rejects_before_challenge_and_skips_bru
                 reason: Some(reason),
                 ..
             } => assert!(
-                reason.contains("尚未设置无人值守密码"),
+                reason.contains("no unattended password has been set"),
                 "下发拒绝原因应包含“尚未设置无人值守密码”，实际：{reason}"
             ),
             other => panic!("不得下发空 AuthChallenge，期望 AuthResult(false)，实际：{other:?}"),
         }
     }
 
-    // 配置合法无人值守密码后，同一 viewer_id 必须直接成功（证明未误记防爆破失败）
+    // After configuring a valid unattended password, the same viewer_id must succeed directly
+    // (proving no brute-force failure was miscounted)
     let secret = b"configured-unattended-pass".to_vec();
     host.set_unattended_secret(Some(secret.clone()));
     let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
@@ -962,9 +978,10 @@ async fn unattended_only_without_password_rejects_before_challenge_and_skips_bru
     host_task.await.expect("join").expect("host accept");
 }
 
-/// 回归测试：`TrustedDirect` 且 `allow_incoming == false` 时，
-/// 即使本机已配置有效临时 PIN 与无人值守密码，挑战下发也只能包含 `AuthMethod::TrustedPeerKey`，
-/// 绝不能混入 `TemporaryPin` 或 `UnattendedPassword`。
+/// Regression test: with `TrustedDirect` and `allow_incoming == false`,
+/// even if this machine has a valid temporary PIN and unattended password configured, the challenge
+/// may only contain `AuthMethod::TrustedPeerKey`,
+/// never mixing in `TemporaryPin` or `UnattendedPassword`.
 #[tokio::test]
 async fn trusted_direct_with_allow_incoming_false_only_offers_trusted_peer_key() {
     let viewer_id = make_endpoint_id("viewer-trusted-only");
@@ -1038,7 +1055,7 @@ async fn trusted_direct_with_allow_incoming_false_only_offers_trusted_peer_key()
         other => panic!("期望 AuthChallenge，实际：{other:?}"),
     };
 
-    // 使用 TrustedPeerKey 完成握手收尾
+    // Completes the handshake with TrustedPeerKey
     let client_nonce = [0x33u8; 16];
     let proof_bytes = compute_auth_proof_digest(&nonce, &client_nonce, b"trusted-peer");
     viewer_transport
@@ -1076,14 +1093,17 @@ async fn trusted_direct_with_allow_incoming_false_only_offers_trusted_peer_key()
     assert_eq!(record.granted_mode, AccessMode::FullControl);
 }
 
-/// 回归测试：握手 TOCTOU 防护。
-/// 若对端开始握手拿到挑战后、在提交 `AuthResponse` 前服务端关闭 `allow_incoming`
-/// 或切换鉴权模式禁用原方法，`handle_incoming_peer` 最终必须拒绝接入，且不会误计入防爆破失败次数。
+/// Regression test: handshake TOCTOU protection.
+/// If the server turns off `allow_incoming` after the peer receives the challenge but before it
+/// submits `AuthResponse`,
+/// or switches the auth mode to disable the original method, `handle_incoming_peer` must finally
+/// refuse access without miscounting a brute-force failure.
 #[tokio::test]
 async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_force_penalty() {
     let now = Utc::now();
 
-    // 场景 A：拿到挑战后、提交 AuthResponse 前关闭 allow_incoming
+    // Scenario A: turn off allow_incoming after receiving the challenge, before submitting
+    // AuthResponse
     let viewer_a = make_endpoint_id("viewer-toctou-incoming");
     let host_a_id = make_endpoint_id("host-toctou-incoming");
     let host_a = Arc::new(
@@ -1140,7 +1160,8 @@ async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_forc
         other => panic!("期望 AuthChallenge，实际：{other:?}"),
     };
 
-    // 挑战发出后、AuthResponse 到达前关闭入站协助开关
+    // Turn off the inbound assistance switch after the challenge is sent, before AuthResponse
+    // arrives
     let mut closed_policy = host_a.access_policy();
     closed_policy.allow_incoming = false;
     host_a
@@ -1175,7 +1196,8 @@ async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_forc
         "关闭 allow_incoming 后必须拒绝接入，实际：{res_a:?}"
     );
 
-    // 重新打开 allow_incoming，同一 viewer_a（阈值=1）再次使用有效 PIN 必须直接通过
+    // Turn allow_incoming back on; the same viewer_a (threshold=1) using a valid PIN again must
+    // pass directly
     let mut reopened_policy = host_a.access_policy();
     reopened_policy.allow_incoming = true;
     host_a
@@ -1220,7 +1242,8 @@ async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_forc
     .expect("TOCTOU 拒绝不得误计入防爆破失败，重开开关后应允许接入");
     reconnect_a_task.await.expect("join").expect("accept");
 
-    // 场景 B：拿到挑战后、提交 AuthResponse 前切换 assist_auth_mode 禁用 TemporaryPin
+    // Scenario B: switch assist_auth_mode to disable TemporaryPin after receiving the challenge,
+    // before submitting AuthResponse
     let viewer_b = make_endpoint_id("viewer-toctou-mode");
     let host_b_id = make_endpoint_id("host-toctou-mode");
     let host_b = Arc::new(
@@ -1280,7 +1303,8 @@ async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_forc
         other => panic!("期望 AuthChallenge，实际：{other:?}"),
     };
 
-    // 挑战发出后、AuthResponse 到达前切换为 UnattendedOnly，禁用 TemporaryPin
+    // Switch to UnattendedOnly after the challenge is sent, before AuthResponse arrives, disabling
+    // TemporaryPin
     host_b.set_assist_auth_mode(AssistAuthMode::UnattendedOnly);
 
     let client_nonce_b = [0x55u8; 16];
@@ -1305,7 +1329,7 @@ async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_forc
             reason: Some(reason),
             ..
         } => assert!(
-            reason.contains("已被被控端关闭"),
+            reason.contains("turned off by the host"),
             "禁用原方法后拒绝消息应明确提示，实际：{reason}"
         ),
         other => panic!("期望 AuthResult(false)，实际：{other:?}"),
@@ -1316,7 +1340,8 @@ async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_forc
         "切换鉴权模式禁用原方法后必须拒绝接入，实际：{res_b:?}"
     );
 
-    // 同一 viewer_b（阈值=1）改用当前允许的无人值守密码接入，验证未触发防爆破锁定
+    // The same viewer_b (threshold=1) connects with the currently allowed unattended password
+    // instead, verifying no brute-force lockout was triggered
     let (viewer_ep_b, host_ep_b) = MemoryEndpoint::pair(viewer_b, host_b_id.clone());
     let host_b_clone = Arc::clone(&host_b);
     let host_ep_b_clone = Arc::clone(&host_ep_b);
@@ -1357,8 +1382,10 @@ async fn handshake_toctou_rejects_after_policy_or_mode_change_without_brute_forc
     reconnect_b_task.await.expect("join").expect("accept");
 }
 
-/// 回归测试：注入可控时钟后，挑战发出与提交核验之间时间推进导致临时 PIN 或信任过期时，
-/// 必须在核验阶段被拒绝，且防爆破锁定时间戳按核验时刻 `verify_now` 计算而非入站基准时间 `now`。
+/// Regression test: with a controllable clock injected, when time advancing between the challenge
+/// and the verification makes the temporary PIN or trust expire,
+/// it must be refused at verification, and the brute-force lockout timestamp is computed from the
+/// verification time `verify_now` rather than the inbound baseline `now`.
 #[tokio::test]
 async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_time_lockout() {
     let t0 = Utc::now();
@@ -1368,7 +1395,8 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
         Arc::new(move || *clock_ref.lock().expect("clock mutex poisoned"))
     };
 
-    // 1. 临时 PIN 在挑战发出后、AuthResponse 核验前过期，核验必须拒绝且不触发防爆破锁定
+    // 1. The temporary PIN expires after the challenge is sent and before AuthResponse
+    //    verification; verification must refuse without triggering a brute-force lockout
     let viewer_pin_id = make_endpoint_id("viewer-clock-pin");
     let host_pin_id = make_endpoint_id("host-clock-pin");
     let host_pin = Arc::new(
@@ -1427,7 +1455,8 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
         other => panic!("期望 AuthChallenge，实际：{other:?}"),
     };
 
-    // 挑战已发出但尚未提交 AuthResponse：推进模拟时钟越过 60s 有效期
+    // The challenge has been sent but AuthResponse not yet submitted: advance the simulated clock
+    // past the 60s validity
     *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(61);
 
     let client_nonce = [0x12u8; 16];
@@ -1459,7 +1488,8 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
         "核验时刻 PIN 已过期必须拒绝，实际：{pin_res:?}"
     );
 
-    // 签发新 PIN 后同一对端立即重连应直接放行（证明过期撤销未误记防爆破失败）
+    // After issuing a new PIN, an immediate reconnect from the same peer should be allowed directly
+    // (proving the expiry revocation did not miscount a brute-force failure)
     let fresh_now = *clock_time.lock().expect("clock");
     let fresh_pin = host_pin
         .rotate_temporary_pin([8, 7, 6, 5, 4, 3, 2, 1], fresh_now, 300, false)
@@ -1503,7 +1533,8 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
     .expect("PIN 过期拒绝不得误计入防爆破锁定");
     reconnect_pin_task.await.expect("join").expect("accept");
 
-    // 2. 受信任设备授权在挑战发出后、核验前过期，核验时刻必须按最新时间拒绝
+    // 2. The trusted device authorization expires after the challenge is sent and before
+    //    verification; verification must refuse based on the latest time
     *clock_time.lock().expect("clock") = t0;
     let viewer_trust_id = make_endpoint_id("viewer-clock-trust");
     let host_trust_id = make_endpoint_id("host-clock-trust");
@@ -1566,7 +1597,7 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
         other => panic!("期望 AuthChallenge，实际：{other:?}"),
     };
 
-    // 推进模拟时钟使信任记录在核验时刻过期
+    // Advance the simulated clock so the trust record expires at verification time
     *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(61);
 
     let trust_client_nonce = [0x24u8; 16];
@@ -1597,7 +1628,8 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
         "核验时刻信任记录已过期必须拒绝接入，实际：{trust_res:?}"
     );
 
-    // 3. 验证防爆破锁定时间戳基于 verify_now（t0 + 100s）而非入口 fallback now（t0）
+    // 3. Verifies the brute-force lockout timestamp is based on verify_now (t0 + 100s) rather than
+    //    the entry fallback now (t0)
     *clock_time.lock().expect("clock") = t0;
     let viewer_bf_id = make_endpoint_id("viewer-clock-bf");
     let host_bf_id = make_endpoint_id("host-clock-bf");
@@ -1657,7 +1689,8 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
         other => panic!("期望 AuthChallenge，实际：{other:?}"),
     };
 
-    // 挑战发出后推进时钟至 t0 + 100s，再提交错误 PIN：锁定截止应为 (t0 + 100s) + 30s = t0 + 130s
+    // After the challenge is sent, advance the clock to t0 + 100s and submit a wrong PIN: the
+    // lockout should end at (t0 + 100s) + 30s = t0 + 130s
     *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(100);
     let wrong_client_nonce = [0x36u8; 16];
     let wrong_proof = compute_auth_proof_digest(&bf_nonce, &wrong_client_nonce, b"000000");
@@ -1684,7 +1717,8 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
     let bf_fail_res = bf_fail_task.await.expect("join bf fail");
     assert!(matches!(bf_fail_res, Err(AppError::AuthFailed(_))));
 
-    // 推进至 t0 + 110s：若错误使用 t0 则 30s 锁定期早已过去；基于 verify_now(t0 + 100s) 此时仍剩 20s 锁定
+    // Advance to t0 + 110s: if t0 were wrongly used the 30s lockout would long be over; based on
+    // verify_now(t0 + 100s) 20s of lockout remain
     *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(110);
     let (viewer_locked_tx, host_locked_tx) =
         MemoryPeerTransport::pair(viewer_bf_id.clone(), host_bf_id.clone());
@@ -1718,7 +1752,7 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
         other => panic!("期望 AuthLockedOut，实际：{other:?}"),
     }
 
-    // 推进至 t0 + 130s（锁定期刚好届满）后，使用正确 PIN 必须成功解锁接入
+    // After advancing to t0 + 130s (lockout just expired), the correct PIN must unlock and connect
     *clock_time.lock().expect("clock") = t0 + ChronoDuration::seconds(130);
     let (viewer_ok_ep, host_ok_ep) = MemoryEndpoint::pair(viewer_bf_id, host_bf_id.clone());
     let host_bf_clone = Arc::clone(&host_bf);
@@ -1760,15 +1794,19 @@ async fn with_clock_rejects_expired_pin_or_trust_at_verify_and_tracks_verify_tim
     bf_ok_task.await.expect("join ok").expect("accept ok");
 }
 
-/// 回归测试：区分“提交挑战未提供的方法（`!method_in_challenge`）”与
-/// “提交挑战已提供但核验前被撤销的方法（`method_in_challenge && !method_still_allowed`）”——
-/// 前者返回未启用拒绝原因并计入防爆破失败（触发锁定），后者返回方式被关闭原因且不计入防爆破惩罚。
+/// Regression test: distinguishes "submitting a method the challenge did not offer
+/// (`!method_in_challenge`)" from
+/// "submitting a method the challenge offered but that was revoked before verification
+/// (`method_in_challenge && !method_still_allowed`)":
+/// the former returns a not-enabled refusal reason and counts a brute-force failure (triggering
+/// lockout), the latter returns a method-closed reason without a brute-force penalty.
 #[tokio::test]
 async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_force_behavior() {
     let now = Utc::now();
 
-    // 1. 方法未在 AuthChallenge 中提供（TempPinOnly 下强行提交 UnattendedPassword）：
-    //    必须返回“被控端未启用所选鉴权方式”并计入防爆破失败（阈值=1 立即锁定）。
+    // 1. Method not offered in AuthChallenge (forcing UnattendedPassword under TempPinOnly):
+    //    must return the "host has not enabled the selected method" reason and count a brute-force
+    //    failure (threshold=1 locks immediately).
     let viewer_unoffered = make_endpoint_id("viewer-unoffered-method");
     let host_unoffered_id = make_endpoint_id("host-unoffered-method");
     let host_unoffered = Arc::new(
@@ -1855,14 +1893,18 @@ async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_
         } => reason,
         other => panic!("期望 AuthResult(false, reason)，实际：{other:?}"),
     };
-    assert_eq!(unoffered_reason, "被控端未启用所选鉴权方式");
+    assert_eq!(
+        unoffered_reason,
+        "The host has not enabled the selected authentication method"
+    );
     let res_a = task_a.await.expect("join a");
     assert!(
-        matches!(res_a, Err(AppError::AuthFailed(ref msg)) if msg == "被控端未启用所选鉴权方式"),
+        matches!(res_a, Err(AppError::AuthFailed(ref msg)) if msg == "The host has not enabled the selected authentication method"),
         "未提供的方法必须返回 AuthFailed(被控端未启用所选鉴权方式)，实际：{res_a:?}"
     );
 
-    // 同一对端紧接着改用合法 TemporaryPin 必须被防爆破锁定拦截
+    // The same peer then switching to a legitimate TemporaryPin must be blocked by the brute-force
+    // lockout
     let (viewer_ep_a, host_ep_a) =
         MemoryEndpoint::pair(viewer_unoffered, host_unoffered_id.clone());
     let host_a_clone = Arc::clone(&host_unoffered);
@@ -1914,8 +1956,10 @@ async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_
         "被控端应以 AuthLockedOut 拦截后续连接，实际：{host_locked_res:?}"
     );
 
-    // 2. 方法已在 AuthChallenge 中提供（TrustedPeerKey），但在 AuthResponse 核验前信任被撤销：
-    //    必须返回“所选鉴权方式已被被控端关闭或当前不可用”且不计入防爆破失败。
+    // 2. Method offered in AuthChallenge (TrustedPeerKey), but trust is revoked before AuthResponse
+    //    verification:
+    //    must return the "selected method was turned off by the host or is currently unavailable"
+    //    reason without counting a brute-force failure.
     let viewer_revoked = make_endpoint_id("viewer-revoked-method");
     let host_revoked_id = make_endpoint_id("host-revoked-method");
     let host_revoked = Arc::new(
@@ -1984,7 +2028,7 @@ async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_
         other => panic!("期望 AuthChallenge，实际：{other:?}"),
     };
 
-    // 挑战发出后、核验提交前撤销该对端信任记录
+    // Revoke the peer's trust record after the challenge is sent, before the verification submit
     let mut revoked_policy = host_revoked.access_policy();
     assert!(revoked_policy.revoke_trust(&viewer_revoked));
     host_revoked
@@ -2015,15 +2059,19 @@ async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_
         } => reason,
         other => panic!("期望 AuthResult(false, reason)，实际：{other:?}"),
     };
-    assert_eq!(revoked_reason, "所选鉴权方式已被被控端关闭或当前不可用");
+    assert_eq!(
+        revoked_reason,
+        "The selected authentication method was turned off by the host or is currently unavailable"
+    );
     assert_ne!(revoked_reason, unoffered_reason);
     let res_b = task_b.await.expect("join b");
     assert!(
-        matches!(res_b, Err(AppError::AuthFailed(ref msg)) if msg == "所选鉴权方式已被被控端关闭或当前不可用"),
+        matches!(res_b, Err(AppError::AuthFailed(ref msg)) if msg == "The selected authentication method was turned off by the host or is currently unavailable"),
         "挑战后被撤销的方法必须返回 AuthFailed(所选鉴权方式已被被控端关闭或当前不可用)，实际：{res_b:?}"
     );
 
-    // 同一对端紧接着改用仍在挑战列表内的合法 TemporaryPin，应直接通过（未触发防爆破惩罚）
+    // The same peer then switching to a legitimate TemporaryPin still in the challenge list should
+    // pass directly (no brute-force penalty triggered)
     let (viewer_ep_b, host_ep_b) = MemoryEndpoint::pair(viewer_revoked, host_revoked_id.clone());
     let host_b_clone = Arc::clone(&host_revoked);
     let host_ep_b_clone = Arc::clone(&host_ep_b);
@@ -2064,14 +2112,19 @@ async fn unoffered_vs_revoked_auth_method_produces_distinct_rejection_and_brute_
     ok_task_b.await.expect("join ok b").expect("accept ok b");
 }
 
-/// 验证主控端在本地发现挑战未提供所选方式时只返回中文业务名称，
-/// 不泄漏 Rust 枚举、不发送 `AuthResponse`，也不改动服务端信任或防爆破状态。
+/// Verifies that when the viewer finds locally that the challenge did not offer the chosen method,
+/// it only returns the localized business name,
+/// without leaking the Rust enum, without sending `AuthResponse`, and without changing the server's
+/// trust or brute-force state.
 #[tokio::test]
 async fn unoffered_viewer_auth_method_errors_are_localized_without_enum_leaks() {
     let cases = [
-        (AuthMethod::TrustedPeerKey, "受信任设备免密接入"),
-        (AuthMethod::TemporaryPin, "临时验证码"),
-        (AuthMethod::UnattendedPassword, "无人值守密码"),
+        (
+            AuthMethod::TrustedPeerKey,
+            "Trusted device passwordless access",
+        ),
+        (AuthMethod::TemporaryPin, "Temporary PIN"),
+        (AuthMethod::UnattendedPassword, "Unattended password"),
     ];
 
     for (method, expected_label) in cases {
@@ -2124,7 +2177,9 @@ async fn unoffered_viewer_auth_method_errors_are_localized_without_enum_leaks() 
         };
         assert_eq!(
             message,
-            format!("被控端未启用所选鉴权方式：{expected_label}")
+            format!(
+                "The host has not enabled the selected authentication method: {expected_label}"
+            )
         );
         for enum_name in ["TrustedPeerKey", "TemporaryPin", "UnattendedPassword"] {
             assert!(

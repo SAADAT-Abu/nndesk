@@ -1,10 +1,15 @@
-//! Linux `/dev/uinput` 可选零弹窗内核级键鼠输入注入器（基于 `evdev 0.13`）。
+//! Optional prompt-free kernel-level Linux `/dev/uinput` keyboard/mouse input injector (based on
+//! `evdev 0.13`).
 //!
-//! 当进程具备 `/dev/uinput` 读写权限（如已配置 udev 规则或加入 `input` 组）时可启用，
-//! 全程无需 XDG Portal 弹窗：
-//! - 绝对指针虚拟设备的 `ABS_X`/`ABS_Y` 范围精确覆盖全桌面多屏联合包围盒，防止多屏偏移；
-//! - 键盘事件经 `nndesk_protocol::hid::hid_to_linux_evdev` 直接注入裸 `evdev` 键码（**不加 8**）；
-//! - 支持五键鼠标、高精度/离散滚轮、`update_displays` 拓扑热重建及 `release_all_modifiers` 防卡键。
+//! Can be enabled when the process has read/write permission on `/dev/uinput` (such as with a
+//! configured udev rule or membership in the `input` group),
+//! needing no XDG Portal prompt at all:
+//! - the `ABS_X`/`ABS_Y` range of the absolute pointer virtual device covers the combined bounding
+//!   box of the whole multi-display desktop exactly, preventing multi-display offsets;
+//! - keyboard events are injected directly as raw `evdev` keycodes through
+//!   `nndesk_protocol::hid::hid_to_linux_evdev` (**without adding 8**);
+//! - supports five-button mice, high-resolution/discrete scrolling, hot topology rebuilds through
+//!   `update_displays` and stuck key prevention through `release_all_modifiers`.
 //!
 //! @author kongweiguang
 
@@ -34,10 +39,11 @@ use crate::{
     input::DesktopRect,
 };
 
-/// 全部 8 个标准修饰键的裸 Linux `evdev` 键码集合。
+/// Set of raw Linux `evdev` keycodes for all 8 standard modifier keys.
 const ALL_MODIFIER_EVDEV_CODES: [u16; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
 
-/// 检测当前进程是否对 `/dev/uinput` 具备可读可写权限，用于决定是否可启用零弹窗 uinput 后端。
+/// Detects whether the current process has read/write permission on `/dev/uinput`, deciding whether
+/// the prompt-free uinput backend can be enabled.
 pub fn is_uinput_accessible() -> bool {
     OpenOptions::new()
         .read(true)
@@ -46,7 +52,7 @@ pub fn is_uinput_accessible() -> bool {
         .is_ok()
 }
 
-/// 基于 Linux `/dev/uinput` 内核虚拟设备的零弹窗键鼠输入注入器。
+/// Prompt-free keyboard/mouse input injector based on Linux `/dev/uinput` kernel virtual devices.
 pub struct LinuxUinputInjector {
     keyboard: VirtualDevice,
     rel_mouse: VirtualDevice,
@@ -60,11 +66,12 @@ pub struct LinuxUinputInjector {
 }
 
 impl LinuxUinputInjector {
-    /// 检测 `/dev/uinput` 权限并创建虚拟键盘、相对鼠标与覆盖全桌面联合包围盒的绝对指针设备。
+    /// Checks `/dev/uinput` permission and creates the virtual keyboard, relative mouse and an
+    /// absolute pointer device covering the combined bounding box of the whole desktop.
     pub fn new(displays: Vec<DisplayInfo>) -> Result<Self, AppError> {
         if !is_uinput_accessible() {
             return Err(AppError::PermissionDenied(
-                "当前进程无 `/dev/uinput` 读写权限，无法启用零弹窗 uinput 输入后端".to_owned(),
+                "This process has no read/write permission on `/dev/uinput`, so the no-dialog uinput input backend cannot be enabled".to_owned(),
             ));
         }
 
@@ -96,7 +103,8 @@ impl LinuxUinputInjector {
         Ok(injector)
     }
 
-    /// 刷新显示器映射表，若全桌面联合包围盒变化则同步重建绝对指针虚拟设备以维持 1:1 映射。
+    /// Refreshes the display mapping table, rebuilding the absolute pointer virtual device in sync
+    /// when the whole desktop's combined bounding box changes, keeping a 1:1 mapping.
     pub fn refresh_displays(&mut self, displays: Vec<DisplayInfo>) {
         self.apply_display_map(&displays);
         let next_union = compute_virtual_desktop_union(&displays).unwrap_or((0, 0, 1920, 1080));
@@ -120,7 +128,7 @@ impl LinuxUinputInjector {
         }
     }
 
-    /// 内部刷新 `displays` 与 `primary_display_id` 索引。
+    /// Internally refreshes the `displays` and `primary_display_id` indexes.
     fn apply_display_map(&mut self, displays: &[DisplayInfo]) {
         self.displays.clear();
         self.primary_display_id = None;
@@ -136,7 +144,8 @@ impl LinuxUinputInjector {
         }
     }
 
-    /// 解析目标显示器桌面矩形，未命中时回退主显示器或全桌面联合包围盒。
+    /// Resolves the target display's desktop rect, falling back to the primary display or the whole
+    /// desktop's combined bounding box on a miss.
     fn resolve_display_rect(&self, display_id: u16) -> DesktopRect {
         if let Some(rect) = self.displays.get(&display_id) {
             return *rect;
@@ -155,15 +164,17 @@ impl LinuxUinputInjector {
         }
     }
 
-    /// 向虚拟键盘发送单个裸 Linux `evdev` 按键事件（`1` 按下 / `0` 抬起）。
+    /// Sends a single raw Linux `evdev` key event to the virtual keyboard (`1` press / `0`
+    /// release).
     fn emit_key(&mut self, evdev_code: u16, pressed: bool) -> Result<(), AppError> {
         let ev = InputEvent::new(EventType::KEY.0, evdev_code, i32::from(pressed));
-        self.keyboard
-            .emit(&[ev])
-            .map_err(|err| AppError::Media(format!("uinput 发送按键 {evdev_code} 失败：{err}")))
+        self.keyboard.emit(&[ev]).map_err(|err| {
+            AppError::Media(format!("uinput failed to send key {evdev_code}: {err}"))
+        })
     }
 
-    /// 注入 Unicode 文本：借助剪贴板 + `Shift+Insert` 实现跨 Wayland/X11 应用通用粘贴。
+    /// Injects Unicode text: uses the clipboard + `Shift+Insert` for a paste that works across
+    /// Wayland/X11 apps.
     fn send_unicode_text(&mut self, text: &str) -> Result<(), AppError> {
         if text.is_empty() {
             return Ok(());
@@ -239,9 +250,9 @@ impl InputInjector for LinuxUinputInjector {
                 } else {
                     self.pressed_mouse_buttons.remove(&code);
                 }
-                self.rel_mouse
-                    .emit(&[ev])
-                    .map_err(|err| AppError::Media(format!("uinput 发送鼠标按钮失败：{err}")))
+                self.rel_mouse.emit(&[ev]).map_err(|err| {
+                    AppError::Media(format!("uinput failed to send the mouse button: {err}"))
+                })
             }
             ReliableInputEvent::MouseWheel {
                 delta_x,
@@ -283,7 +294,7 @@ impl InputInjector for LinuxUinputInjector {
                 }
                 if !events.is_empty() {
                     self.rel_mouse.emit(&events).map_err(|err| {
-                        AppError::Media(format!("uinput 发送滚轮事件失败：{err}"))
+                        AppError::Media(format!("uinput failed to send the scroll event: {err}"))
                     })?;
                 }
                 Ok(())
@@ -318,9 +329,9 @@ impl InputInjector for LinuxUinputInjector {
             InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, abs_x),
             InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Y.0, abs_y),
         ];
-        self.abs_mouse
-            .emit(&events)
-            .map_err(|err| AppError::Media(format!("uinput 绝对指针移动失败：{err}")))
+        self.abs_mouse.emit(&events).map_err(|err| {
+            AppError::Media(format!("uinput absolute pointer movement failed: {err}"))
+        })
     }
 
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError> {
@@ -342,9 +353,9 @@ impl InputInjector for LinuxUinputInjector {
                 i32::from(dy),
             ));
         }
-        self.rel_mouse
-            .emit(&events)
-            .map_err(|err| AppError::Media(format!("uinput 相对指针移动失败：{err}")))
+        self.rel_mouse.emit(&events).map_err(|err| {
+            AppError::Media(format!("uinput relative pointer movement failed: {err}"))
+        })
     }
 
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
@@ -368,9 +379,9 @@ impl InputInjector for LinuxUinputInjector {
             events.push(InputEvent::new(EventType::KEY.0, code, 0));
         }
         if !events.is_empty() {
-            self.keyboard
-                .emit(&events)
-                .map_err(|err| AppError::Media(format!("uinput 释放修饰键失败：{err}")))?;
+            self.keyboard.emit(&events).map_err(|err| {
+                AppError::Media(format!("uinput failed to release modifier keys: {err}"))
+            })?;
         }
         Ok(())
     }
@@ -380,22 +391,35 @@ impl InputInjector for LinuxUinputInjector {
     }
 }
 
-/// 构造支持全部标准 Linux `evdev` 按键（`1..=248`）的 uinput 虚拟键盘设备。
+/// Builds a uinput virtual keyboard device supporting every standard Linux `evdev` key (`1..=248`).
 fn build_virtual_keyboard() -> Result<VirtualDevice, AppError> {
     let mut keys = AttributeSet::<KeyCode>::new();
     for code in 1u16..=248u16 {
         keys.insert(KeyCode::new(code));
     }
     VirtualDevice::builder()
-        .map_err(|err| AppError::Media(format!("初始化 uinput 虚拟键盘构建器失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to initialize the uinput virtual keyboard builder: {err}"
+            ))
+        })?
         .name("NNDesk Virtual Keyboard")
         .with_keys(&keys)
-        .map_err(|err| AppError::Media(format!("注册 uinput 键盘按键集合失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to register the uinput keyboard key set: {err}"
+            ))
+        })?
         .build()
-        .map_err(|err| AppError::Media(format!("创建 uinput 虚拟键盘设备失败：{err}")))
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to create the uinput virtual keyboard device: {err}"
+            ))
+        })
 }
 
-/// 构造支持相对位移、五键点击与高精度/离散滚轮的 uinput 虚拟鼠标设备。
+/// Builds a uinput virtual mouse device supporting relative motion, five-button clicks and
+/// high-resolution/discrete scrolling.
 fn build_virtual_relative_mouse() -> Result<VirtualDevice, AppError> {
     let mut keys = AttributeSet::<KeyCode>::new();
     keys.insert(KeyCode::BTN_LEFT);
@@ -413,17 +437,34 @@ fn build_virtual_relative_mouse() -> Result<VirtualDevice, AppError> {
     rel_axes.insert(RelativeAxisCode::REL_HWHEEL_HI_RES);
 
     VirtualDevice::builder()
-        .map_err(|err| AppError::Media(format!("初始化 uinput 相对鼠标构建器失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to initialize the uinput relative mouse builder: {err}"
+            ))
+        })?
         .name("NNDesk Virtual Relative Mouse")
         .with_keys(&keys)
-        .map_err(|err| AppError::Media(format!("注册 uinput 鼠标按键失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to register the uinput mouse buttons: {err}"
+            ))
+        })?
         .with_relative_axes(&rel_axes)
-        .map_err(|err| AppError::Media(format!("注册 uinput 相对轴失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to register the uinput relative axes: {err}"
+            ))
+        })?
         .build()
-        .map_err(|err| AppError::Media(format!("创建 uinput 相对鼠标设备失败：{err}")))
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to create the uinput relative mouse device: {err}"
+            ))
+        })
 }
 
-/// 构造 `ABS_X`/`ABS_Y` 严格覆盖全桌面多屏联合包围盒 `(left, top, width, height)` 的绝对指针设备。
+/// Builds an absolute pointer device whose `ABS_X`/`ABS_Y` strictly cover the whole multi-display
+/// desktop's combined bounding box `(left, top, width, height)`.
 fn build_virtual_absolute_mouse(union: (i32, i32, u32, u32)) -> Result<VirtualDevice, AppError> {
     let (left, top, width, height) = union;
     let max_x = left.saturating_add(width.max(1).saturating_sub(1) as i32);
@@ -442,19 +483,35 @@ fn build_virtual_absolute_mouse(union: (i32, i32, u32, u32)) -> Result<VirtualDe
     );
 
     VirtualDevice::builder()
-        .map_err(|err| AppError::Media(format!("初始化 uinput 绝对指针构建器失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to initialize the uinput absolute pointer builder: {err}"
+            ))
+        })?
         .name("NNDesk Virtual Absolute Pointer")
         .with_keys(&keys)
-        .map_err(|err| AppError::Media(format!("注册 uinput 绝对指针按钮失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to register the uinput absolute pointer buttons: {err}"
+            ))
+        })?
         .with_absolute_axis(&abs_x)
-        .map_err(|err| AppError::Media(format!("注册 uinput ABS_X 范围失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!("Failed to register the uinput ABS_X range: {err}"))
+        })?
         .with_absolute_axis(&abs_y)
-        .map_err(|err| AppError::Media(format!("注册 uinput ABS_Y 范围失败：{err}")))?
+        .map_err(|err| {
+            AppError::Media(format!("Failed to register the uinput ABS_Y range: {err}"))
+        })?
         .build()
-        .map_err(|err| AppError::Media(format!("创建 uinput 绝对指针设备失败：{err}")))
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to create the uinput absolute pointer device: {err}"
+            ))
+        })
 }
 
-/// 通过 `wl-copy` / `xclip` / `xsel` 将 UTF-8 文本写入当前会话剪贴板。
+/// Writes UTF-8 text to the current session clipboard through `wl-copy` / `xclip` / `xsel`.
 fn write_linux_clipboard_text(text: &str) -> bool {
     let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &["--type", "text/plain;charset=utf-8"]),

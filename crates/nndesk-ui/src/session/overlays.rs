@@ -50,11 +50,10 @@ use waiting::render_waiting_first_frame_card;
 use crate::{session::RemoteSessionView, theme::ThemeTokens};
 
 /// UIPI / 安全桌面高权限提示横幅的简明左侧说明文案。
-pub const UIPI_WARNING_BANNER_COPY: &str =
-    "远端当前为高权限窗口（如任务管理器），需启用被控端系统服务方可操控";
+pub const UIPI_WARNING_BANNER_COPY: &str = "The remote is showing an elevated window (such as Task Manager); enable the host system service to control it";
 
 /// UIPI 高权限提示横幅的一键提权动作按钮文案。
-pub const UIPI_ELEVATION_ACTION_LABEL: &str = "启用高权限控制";
+pub const UIPI_ELEVATION_ACTION_LABEL: &str = "Enable elevated control";
 
 /// 根据当前会话阶段与首帧到达态渲染连接中、等待首帧、断线重连或失败恢复覆盖层。
 ///
@@ -72,9 +71,9 @@ pub fn render_phase_overlay(
         SessionPhase::Streaming if view.frame_store.current_image().is_none() => {
             Some(render_waiting_first_frame_card(view, theme, cx))
         }
-        SessionPhase::Failed => Some(render_failed_card(view, "连接失败", theme, cx)),
+        SessionPhase::Failed => Some(render_failed_card(view, "Connection failed", theme, cx)),
         SessionPhase::Closed if view.snapshot.last_error.is_some() => {
-            Some(render_failed_card(view, "会话已中断", theme, cx))
+            Some(render_failed_card(view, "Session interrupted", theme, cx))
         }
         _ => None,
     }
@@ -138,7 +137,7 @@ pub fn render_uac_warning_bar(
                         .xsmall()
                         .disabled(elevation_pending)
                         .label(if elevation_pending {
-                            "正在请求…"
+                            "Requesting…"
                         } else {
                             UIPI_ELEVATION_ACTION_LABEL
                         })
@@ -151,7 +150,7 @@ pub fn render_uac_warning_bar(
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
-                        .tooltip("收起提示")
+                        .tooltip("Hide tip")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.dismiss_uac_warning_bar(window, cx);
                         })),
@@ -167,10 +166,14 @@ fn render_connecting_card(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let stage_text = match view.snapshot.phase {
-        SessionPhase::ResolvingPeer => "正在解析对端节点地址…",
-        SessionPhase::ConnectingTransport => "正在执行 P2P 打洞直连（失败自动回退加密中继）…",
-        SessionPhase::Authenticating => "正在校验身份凭据与访问权限…",
-        SessionPhase::NegotiatingStream => "正在协商显示器拓扑与硬件编解码参数…",
+        SessionPhase::ResolvingPeer => "Resolving the peer node address…",
+        SessionPhase::ConnectingTransport => {
+            "Running P2P hole punching for a direct connection (falls back to an encrypted relay automatically on failure)…"
+        }
+        SessionPhase::Authenticating => "Verifying identity credentials and access permissions…",
+        SessionPhase::NegotiatingStream => {
+            "Negotiating display topology and hardware codec parameters…"
+        }
         _ => "",
     };
 
@@ -204,7 +207,7 @@ fn render_connecting_card(
                     div()
                         .text_size(theme.text_heading)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("正在连接 {}", view.device_name)),
+                        .child(format!("Connecting to {}", view.device_name)),
                 )
                 .child(
                     div()
@@ -216,9 +219,9 @@ fn render_connecting_card(
                     div().flex().justify_end().pt(px(4.0)).child(
                         Button::new("session-connect-cancel")
                             .small()
-                            .label("取消")
+                            .label("Cancel")
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.disconnect_session("用户取消连接", cx);
+                                view.disconnect_session("User cancelled the connection", cx);
                             })),
                     ),
                 ),
@@ -247,12 +250,12 @@ pub fn render_reconnecting_bar(
         .gap(px(10.0))
         .text_size(theme.text_xs)
         .child(format!(
-            "连接中断，正在第 {attempt} 次重连（已保留最后一帧）"
+            "Connection interrupted, reconnect attempt {attempt} (last frame kept)"
         ))
         .child(
             Button::new("session-reconnect-now")
                 .xsmall()
-                .label("立即重试")
+                .label("Retry now")
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.trigger_reconnect_from_overlay(cx);
                 })),
@@ -261,9 +264,9 @@ pub fn render_reconnecting_bar(
             Button::new("session-reconnect-exit")
                 .xsmall()
                 .ghost()
-                .label("退出")
+                .label("Exit")
                 .on_click(cx.listener(|view, _, _, cx| {
-                    view.disconnect_session("用户在重连期间退出", cx);
+                    view.disconnect_session("User exited during reconnection", cx);
                 })),
         )
         .into_any_element()

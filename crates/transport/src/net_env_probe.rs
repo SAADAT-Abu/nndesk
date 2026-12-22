@@ -1,4 +1,5 @@
-//! 操作系统网卡枚举（Android 11+ SELinux 沙箱隔离）、8ms 本地代理端口快检与 Cloudflare 无 QAD 中继探测。
+//! OS NIC enumeration (Android 11+ SELinux sandbox isolation), 8ms local proxy port fast check and
+//! Cloudflare no-QAD relay probing.
 //!
 //! @author kongweiguang
 
@@ -20,7 +21,8 @@ use crate::{
     proxy::resolve_system_http_proxy,
 };
 
-/// 通过零发包 UDP `connect()` 查询内核路由表选出的出站本地 IPv4（全平台含 Android 11+ 安全可用）。
+/// Queries the outbound local IPv4 chosen by the kernel route table via a zero-packet UDP
+/// `connect()` (safe on every platform including Android 11+).
 fn probe_route_ipv4s() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     for target in [
@@ -42,7 +44,8 @@ fn probe_route_ipv4s() -> Vec<Ipv4Addr> {
     out
 }
 
-/// 通过零发包 UDP `connect()` 查询内核默认 IPv6 路由选出的本地源地址（供 Android 沙箱回退检测公网 IPv6 与 TUN）。
+/// Queries the local source address chosen by the kernel's default IPv6 route via a zero-packet UDP
+/// `connect()` (for the Android sandbox fallback to detect public IPv6 and TUN).
 fn probe_route_ipv6() -> Option<Ipv6Addr> {
     let sock = UdpSocket::bind("[::]:0").ok()?;
     sock.connect("[2400:3200::1]:53").ok()?;
@@ -52,7 +55,8 @@ fn probe_route_ipv6() -> Option<Ipv6Addr> {
     }
 }
 
-/// 枚举本机网卡地址采样：非 Android 平台通过 `if-addrs` 获取完整物理/虚拟网卡列表，Android 返回空集合触发路由回退。
+/// Enumerates local NIC address samples: non-Android platforms get the full physical/virtual NIC
+/// list via `if-addrs`, while Android returns an empty set to trigger the route fallback.
 #[cfg(not(target_os = "android"))]
 pub fn collect_os_interface_samples() -> Vec<InterfaceAddrSample> {
     match if_addrs::get_if_addrs() {
@@ -72,15 +76,18 @@ pub fn collect_os_interface_samples() -> Vec<InterfaceAddrSample> {
     }
 }
 
-/// Android 11+ SELinux 禁止 `NETLINK_ROUTE` `getifaddrs`：编译期彻底隔离 `if-addrs`，返回空集合交由 UDP 路由回退。
+/// Android 11+ SELinux forbids `NETLINK_ROUTE` `getifaddrs`: `if-addrs` is fully isolated at
+/// compile time, returning an empty set for the UDP route fallback.
 #[cfg(target_os = "android")]
 pub fn collect_os_interface_samples() -> Vec<InterfaceAddrSample> {
     Vec::new()
 }
 
-/// 返回当前主机明确允许承载 mDNS 的私网 LAN IPv4，Android 空枚举时返回空列表。
+/// Returns the private LAN IPv4 addresses this host explicitly allows to carry mDNS; an empty list
+/// on Android's empty enumeration.
 ///
-/// 路由探测只对已通过接口/地址过滤的结果排序，绝不把 WSL、VPN、TUN 或公网路由地址重新加入。
+/// Route probing only sorts results that already passed interface/address filtering, never adding
+/// WSL, VPN, TUN or public route addresses back.
 pub(crate) fn local_mdns_ipv4s() -> Vec<Ipv4Addr> {
     let mut selected = mdns_ipv4s_from_samples(&collect_os_interface_samples());
     if selected.is_empty() {
@@ -96,8 +103,10 @@ pub(crate) fn local_mdns_ipv4s() -> Vec<Ipv4Addr> {
     selected
 }
 
-/// 返回本机可用的全部可路由非环回 IPv4 地址列表（含私网 LAN、CGNAT `100.64/10` 及直连公网/PPPoE IPv4，
-/// 物理网卡排在虚拟网卡前），确保无 RFC1918 私网网卡的公网宿主机也能绑定 WebRTC ICE 套接字并探测 STUN `srflx`。
+/// Returns every routable non-loopback IPv4 address available locally (including private LAN, CGNAT
+/// `100.64/10` and directly attached public/PPPoE IPv4,
+/// with physical NICs before virtual ones), so public hosts without an RFC1918 private NIC can
+/// still bind WebRTC ICE sockets and probe STUN `srflx`.
 pub fn local_routable_ipv4s() -> Vec<Ipv4Addr> {
     let route_probed = probe_route_ipv4s();
     let samples = collect_os_interface_samples();
@@ -137,19 +146,22 @@ pub fn local_routable_ipv4s() -> Vec<Ipv4Addr> {
     ordered
 }
 
-/// 返回本机可用的私网局域网 IPv4 地址列表（桌面端保证物理网卡排在虚拟网卡前，Android 安全走 UDP 路由探测）。
+/// Returns the private LAN IPv4 addresses available locally (desktop guarantees physical NICs
+/// before virtual ones; Android safely uses UDP route probing).
 pub fn local_private_ipv4s() -> Vec<Ipv4Addr> {
     let route_probed = probe_route_ipv4s();
     let samples = collect_os_interface_samples();
     rank_private_ipv4_from_samples(&route_probed, &samples)
 }
 
-/// ICE 可绑定宿主网桥上的公网 IPv6，默认路由只影响优先级，仍须经过接口归属过滤。
+/// ICE may bind public IPv6 on host bridges; the default route only affects priority and interface
+/// ownership filtering still applies.
 pub fn local_global_ipv6s() -> Vec<Ipv6Addr> {
     rank_global_ipv6_from_samples(probe_route_ipv6(), &collect_os_interface_samples())
 }
 
-/// 判断两个私网 IPv4 地址是否位于同一 `/24` 局域网广播域（用于判定同局域网 mDNS 被 AP 隔离或 TUN 劫持）。
+/// Returns whether two private IPv4 addresses are in the same `/24` LAN broadcast domain (to judge
+/// whether same-LAN mDNS is blocked by AP isolation or TUN hijacking).
 pub fn shares_ipv4_lan_subnet(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     if !a.is_private() || !b.is_private() {
         return false;
@@ -159,7 +171,8 @@ pub fn shares_ipv4_lan_subnet(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     oa[0] == ob[0] && oa[1] == ob[1] && oa[2] == ob[2]
 }
 
-/// 在给定超时预算内快检指定环回/本地主机上的代理端口列表，命中首个活跃 TCP 监听时返回可读描述。
+/// Fast-checks a list of proxy ports on the given loopback/local host within the timeout budget,
+/// returning a readable description on the first active TCP listener.
 pub fn probe_proxy_ports_with_timeout(
     host: Ipv4Addr,
     ports: &[(u16, &str)],
@@ -174,7 +187,8 @@ pub fn probe_proxy_ports_with_timeout(
     None
 }
 
-/// 检测本机是否配置了代理环境变量、系统 HTTP 代理或运行着常见本地代理监听端口（8ms 快检）。
+/// Detects whether this machine has proxy environment variables, a system HTTP proxy or common
+/// local proxy listen ports configured (8ms fast check).
 pub fn detect_local_proxy_listener() -> Option<String> {
     for key in [
         "HTTPS_PROXY",
@@ -201,7 +215,8 @@ pub fn detect_local_proxy_listener() -> Option<String> {
     )
 }
 
-/// 只枚举接口和查询内核路由，供 UI 刷新和对端快照零发包采样；空枚举时也检查 IPv4 隧道路由。
+/// Only enumerates interfaces and queries kernel routes, for zero-packet sampling in UI refreshes
+/// and peer snapshots; IPv4 tunnel routes are also checked on empty enumeration.
 pub fn detect_local_interface_env() -> LocalNetEnvProbe {
     let samples = collect_os_interface_samples();
     let mut probe = inspect_interface_samples_with_route(&samples, probe_route_ipv6);
@@ -217,7 +232,8 @@ pub fn detect_local_interface_env() -> LocalNetEnvProbe {
     probe
 }
 
-/// 在快缓存同源的接口快照上补充代理状态，将 TCP 监听探测限制在完整诊断路径。
+/// Adds proxy state on top of the same interface snapshot as the fast cache, limiting TCP listener
+/// probing to the full diagnostics path.
 pub fn detect_local_network_env() -> LocalNetEnvProbe {
     let mut probe = detect_local_interface_env();
     if let Some(proxy) = detect_local_proxy_listener() {
@@ -227,11 +243,14 @@ pub fn detect_local_network_env() -> LocalNetEnvProbe {
     probe
 }
 
-/// 判断给定 `iroh-relay` 地址与可选 HTTP 响应头是否位于仅转发 HTTPS/WebSocket、不转发原始 UDP 7842 QAD
-/// 的 Cloudflare Tunnel / Edge 或同源 `/relay` 反向代理网关之后。
+/// Returns whether a given `iroh-relay` address and optional HTTP response headers sit behind a
+/// Cloudflare Tunnel / Edge or same-origin `/relay` reverse proxy gateway
+/// that only forwards HTTPS/WebSocket and not raw UDP 7842 QAD.
 ///
-/// 命中时传输层在构造 `RelayConfig` 时通过 `RelayConfig::new(url, None)` 显式关闭 QUIC QAD，
-/// 消除向 Cloudflare Anycast IP 发送无效 UDP 7842 探针引发的多秒建链等待。
+/// On a match the transport layer explicitly disables QUIC QAD via `RelayConfig::new(url, None)`
+/// when building `RelayConfig`,
+/// eliminating multi-second connection waits caused by sending useless UDP 7842 probes to
+/// Cloudflare Anycast IPs.
 pub fn is_cloudflare_no_qad_relay(
     url: &RelayUrl,
     server_header: Option<&str>,
@@ -256,8 +275,10 @@ pub fn is_cloudflare_no_qad_relay(
     false
 }
 
-/// 对自定义中继 URL 执行有界 HTTP `/ping` 响应头嗅探（静态域名已命中时 0ms 直接返回），
-/// 自动识别隐藏在自定义域名后的 Cloudflare CDN / Tunnel 反代并关闭 UDP 7842 QAD；探测超时或失败时绝不丢弃中继。
+/// Runs a bounded HTTP `/ping` response header sniff against custom relay URLs (returning in 0ms
+/// directly when a static domain already matches),
+/// automatically recognizing Cloudflare CDN / Tunnel reverse proxies hidden behind custom domains
+/// and disabling UDP 7842 QAD; a probe timeout or failure never drops the relay.
 pub async fn probe_relay_disables_qad(
     url: &RelayUrl,
     extra_root_certs_der: &[Vec<u8>],

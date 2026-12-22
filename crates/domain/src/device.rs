@@ -1,4 +1,5 @@
-//! 设备聚合与网络标识值对象：涵盖 `EndpointIdentity`、WoL 魔术包、快速启动预设与设备簿不变量。
+//! Device aggregate and network identity value objects: `EndpointIdentity`, WoL magic packets,
+//! quick-launch presets and device book invariants.
 //!
 //! @author kongweiguang
 
@@ -13,10 +14,11 @@ use crate::{
     session::{AccessMode, StreamProfile},
 };
 
-/// 单台设备允许保存的最大快速启动预设数量，防止界面与存储无界膨胀。
+/// Maximum quick-launch presets stored per device, so the UI and storage cannot grow without bound.
 pub const MAX_QUICK_LAUNCH_PRESETS: usize = 16;
 
-/// 每台设备的每个启动模式独享额度，切换模式不挤占另一列表。
+/// Each launch mode on each device has its own quota, so switching modes does not eat into the
+/// other list.
 pub const MAX_QUICK_LAUNCH_APPS: usize = 24;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -28,7 +30,7 @@ pub enum QuickAppLaunchMode {
 }
 
 impl QuickAppLaunchMode {
-    /// 固定持久化拼写，避免重命名 Rust 枚举破坏旧设备簿。
+    /// Fixed persisted spelling, so renaming the Rust enum does not break existing device books.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DesktopQuick => "desktop_quick",
@@ -37,12 +39,13 @@ impl QuickAppLaunchMode {
     }
 }
 
-/// 设备簿条目的稳定主键。
+/// Stable primary key of a device book entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct DeviceId(pub Uuid);
 
 impl DeviceId {
-    /// 生成新的随机设备主键，用于首次保存设备或离线导入。
+    /// Generates a new random device primary key, used when a device is first saved or imported
+    /// offline.
     pub fn new() -> Self {
         Self(Uuid::new_v4())
     }
@@ -60,19 +63,21 @@ impl fmt::Display for DeviceId {
     }
 }
 
-/// 对端 Iroh 节点的规范化公钥标识，保持领域层不直接耦合 `iroh` 具体类型。
+/// Normalized public-key identity of a peer Iroh node, keeping the domain layer free of concrete
+/// `iroh` types.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct EndpointIdentity(String);
 
 impl EndpointIdentity {
-    /// 校验并规范化节点标识：去除首尾空白，拒绝空串、空白字符及非 ASCII 标识字符。
+    /// Validates and normalizes a node identity: trims surrounding whitespace and rejects empty
+    /// strings, whitespace and non-ASCII identifier characters.
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, DomainError> {
         let trimmed = raw.as_ref().trim();
         if trimmed.len() < 8 || trimmed.len() > 128 {
             return Err(DomainError::invalid_argument(
                 "endpoint_id",
-                "长度必须在 8 到 128 个字符之间",
+                "The length must be between 8 and 128 characters",
             ));
         }
         if !trimmed
@@ -81,18 +86,20 @@ impl EndpointIdentity {
         {
             return Err(DomainError::invalid_argument(
                 "endpoint_id",
-                "仅允许 ASCII 字母、数字、'-' 与 '_'",
+                "Only ASCII letters, digits, '-' and '_' are allowed",
             ));
         }
         Ok(Self(trimmed.to_ascii_lowercase()))
     }
 
-    /// 返回规范化后的字符串切片，供传输层解析为 `iroh::EndpointId` 或 UI 复制展示。
+    /// Returns the normalized string slice, for the transport layer to parse as an
+    /// `iroh::EndpointId` or for UI copy/display.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// 生成紧凑短标签（前 6 位 + 省略号 + 后 4 位），供侧栏和胶囊徽标展示而不撑爆布局。
+    /// Builds a compact short label (first 6 chars + ellipsis + last 4), for the sidebar and pill
+    /// badges without breaking the layout.
     pub fn short_label(&self) -> String {
         if self.0.len() <= 12 {
             return self.0.clone();
@@ -121,7 +128,8 @@ impl From<EndpointIdentity> for String {
     }
 }
 
-/// 远端设备操作系统类型，用于在侧栏显示 OS 徽标及指导按键映射策略。
+/// Remote device operating system type, used for the sidebar OS badge and to guide the key mapping
+/// strategy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum DeviceOs {
     Windows,
@@ -131,7 +139,7 @@ pub enum DeviceOs {
     Unknown,
 }
 
-/// 设备当前在线可达状态，严禁伪造在线态。
+/// Current online reachability of a device; online state must never be faked.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum DeviceStatus {
     Online,
@@ -140,7 +148,8 @@ pub enum DeviceStatus {
     Busy,
 }
 
-/// 设备条目来源，区分已持久保存设备、局域网 mDNS 发现设备与临时协助目标。
+/// Source of a device entry: a persisted device, a LAN mDNS discovery, or a temporary assistance
+/// target.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum DeviceDiscoverySource {
     #[default]
@@ -149,12 +158,13 @@ pub enum DeviceDiscoverySource {
     QuickAssist,
 }
 
-/// 6 字节以太网 MAC 地址值对象，封装格式解析与 Wake-on-LAN 魔术包构造。
+/// 6-byte Ethernet MAC address value object, covering format parsing and Wake-on-LAN magic packet
+/// construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct MacAddress(pub [u8; 6]);
 
 impl MacAddress {
-    /// 解析标准 `AA:BB:CC:DD:EE:FF` 或 `AA-BB-CC-DD-EE-FF` 格式的 MAC 地址。
+    /// Parses a MAC address in the standard `AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF` format.
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         let trimmed = raw.trim();
         let separator = if trimmed.contains(':') {
@@ -164,14 +174,14 @@ impl MacAddress {
         } else {
             return Err(DomainError::invalid_argument(
                 "mac_address",
-                "必须使用 ':' 或 '-' 分隔 6 组十六进制字节",
+                "Must use ':' or '-' to separate 6 groups of hexadecimal bytes",
             ));
         };
         let parts: Vec<&str> = trimmed.split(separator).collect();
         if parts.len() != 6 {
             return Err(DomainError::invalid_argument(
                 "mac_address",
-                "必须包含恰好 6 组字节",
+                "Must contain exactly 6 groups of bytes",
             ));
         }
         let mut bytes = [0u8; 6];
@@ -179,17 +189,21 @@ impl MacAddress {
             if part.len() != 2 {
                 return Err(DomainError::invalid_argument(
                     "mac_address",
-                    "每组字节必须为两位十六进制字符",
+                    "Each byte group must be two hexadecimal characters",
                 ));
             }
             *slot = u8::from_str_radix(part, 16).map_err(|_| {
-                DomainError::invalid_argument("mac_address", "包含非法十六进制字符")
+                DomainError::invalid_argument(
+                    "mac_address",
+                    "Contains illegal hexadecimal characters",
+                )
             })?;
         }
         Ok(Self(bytes))
     }
 
-    /// 构造标准 102 字节 Wake-on-LAN 魔术包（6 字节 0xFF 前导 + 16 次 MAC 重复）。
+    /// Builds the standard 102-byte Wake-on-LAN magic packet (6 bytes of 0xFF followed by the MAC
+    /// repeated 16 times).
     pub fn magic_packet(&self) -> [u8; 102] {
         let mut packet = [0u8; 102];
         packet[..6].fill(0xFF);
@@ -208,7 +222,7 @@ impl fmt::Display for MacAddress {
     }
 }
 
-/// 局域网唤醒（Wake-on-LAN）配置，绑定目标 MAC、广播地址与 UDP 端口（默认 9）。
+/// Wake-on-LAN configuration, binding the target MAC, broadcast address and UDP port (default 9).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WakeOnLanConfig {
     pub mac_address: MacAddress,
@@ -217,7 +231,7 @@ pub struct WakeOnLanConfig {
 }
 
 impl WakeOnLanConfig {
-    /// 创建带标准广播地址与端口 9 的 WoL 配置。
+    /// Creates a WoL configuration with the standard broadcast address and port 9.
     pub fn new(mac_address: MacAddress) -> Self {
         Self {
             mac_address,
@@ -226,22 +240,26 @@ impl WakeOnLanConfig {
         }
     }
 
-    /// 校验广播地址非空且端口不为 0，防止运行时无效发送。
+    /// Validates that the broadcast address is non-empty and the port is not 0, preventing invalid
+    /// sends at runtime.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.broadcast_addr.trim().is_empty() {
             return Err(DomainError::invalid_argument(
                 "broadcast_addr",
-                "广播地址不能为空",
+                "The broadcast address cannot be empty",
             ));
         }
         if self.port == 0 {
-            return Err(DomainError::invalid_argument("port", "WoL 端口不能为 0"));
+            return Err(DomainError::invalid_argument(
+                "port",
+                "The WoL port cannot be 0",
+            ));
         }
         Ok(())
     }
 }
 
-/// 绑定特定画质档位、访问模式与目标显示器的快速启动预设。
+/// Quick-launch preset bound to a specific quality tier, access mode and target display.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QuickLaunchPreset {
     pub id: Uuid,
@@ -253,20 +271,22 @@ pub struct QuickLaunchPreset {
 }
 
 impl QuickLaunchPreset {
-    /// 校验预设名称与内嵌串流配置均合法，防止把损坏预设写入设备簿。
+    /// Validates the preset name and its embedded stream profile, so a corrupt preset is never
+    /// written to the device book.
     pub fn validate(&self) -> Result<(), DomainError> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 48 {
             return Err(DomainError::invalid_argument(
                 "preset.name",
-                "预设名称长度必须在 1 到 48 个字符之间",
+                "The preset name must be between 1 and 48 characters",
             ));
         }
         self.profile.validate()
     }
 }
 
-/// 绑定远端可执行程序路径的快速启动应用条目，供主控制台设备详情页一键进入桌面并拉起应用。
+/// Quick-launch application entry bound to a remote executable path, letting the console device
+/// page open the desktop and launch the app in one click.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QuickLaunchApp {
     pub id: Uuid,
@@ -283,7 +303,8 @@ pub struct QuickLaunchApp {
 }
 
 impl QuickLaunchApp {
-    /// 旧目录没有稳定标识，以路径补齐匹配；不能让两个空标识互相命中。
+    /// Old catalogs have no stable identifier, so match on path; two empty identifiers must never
+    /// match each other.
     fn matches(&self, other: &Self) -> bool {
         self.launch_mode == other.launch_mode
             && (self.id == other.id
@@ -300,33 +321,35 @@ impl QuickLaunchApp {
                         .to_lowercase())
     }
 
-    /// 校验快速启动应用名称与可执行路径非空且长度受控，防止恶意超长参数污染设备簿。
+    /// Validates that the quick-launch app name and executable path are non-empty and
+    /// length-bounded, so oversized malicious values cannot pollute the device book.
     pub fn validate(&self) -> Result<(), DomainError> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 64 {
             return Err(DomainError::invalid_argument(
                 "quick_app.name",
-                "应用名称长度必须在 1 到 64 个字符之间",
+                "The app name must be between 1 and 64 characters",
             ));
         }
         let path = self.executable_path.trim();
         if path.is_empty() || path.chars().count() > 512 {
             return Err(DomainError::invalid_argument(
                 "quick_app.executable_path",
-                "应用路径长度必须在 1 到 512 个字符之间",
+                "The app path must be between 1 and 512 characters",
             ));
         }
         if self.args.len() > 32 {
             return Err(DomainError::invalid_argument(
                 "quick_app.args",
-                "启动参数数量不能超过 32 项",
+                "There cannot be more than 32 launch arguments",
             ));
         }
         Ok(())
     }
 }
 
-/// 设备簿中的远端设备聚合根，负责维护名称、WoL 配置、快速启动应用与预设的一致性不变量。
+/// Aggregate root for a remote device in the device book, maintaining invariants across name, WoL
+/// config, quick-launch apps and presets.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     pub id: DeviceId,
@@ -351,7 +374,8 @@ pub struct Device {
 }
 
 impl Device {
-    /// 创建新设备聚合，统一校验设备名称并初始化默认均衡画质档位。
+    /// Creates a new device aggregate, validating the device name and initializing the default
+    /// balanced quality tier.
     pub fn new(
         name: impl Into<String>,
         endpoint_id: EndpointIdentity,
@@ -380,7 +404,7 @@ impl Device {
         })
     }
 
-    /// 重命名设备并刷新修改时间，拒绝空白或超长名称。
+    /// Renames the device and refreshes the modification time, rejecting blank or overlong names.
     pub fn rename(
         &mut self,
         name: impl Into<String>,
@@ -391,7 +415,8 @@ impl Device {
         Ok(())
     }
 
-    /// 更新设备默认串流画质档位，先做范围校验再提交变更。
+    /// Updates the device's default stream quality tier, validating the range before committing the
+    /// change.
     pub fn set_default_profile(
         &mut self,
         profile: StreamProfile,
@@ -403,7 +428,8 @@ impl Device {
         Ok(())
     }
 
-    /// 设置或清除局域网唤醒配置；设置时校验广播地址与端口有效性。
+    /// Sets or clears the Wake-on-LAN configuration; setting validates the broadcast address and
+    /// port.
     pub fn set_wol(
         &mut self,
         wol: Option<WakeOnLanConfig>,
@@ -417,7 +443,8 @@ impl Device {
         Ok(())
     }
 
-    /// 新增或按 ID 覆盖快速启动预设，同时限制单设备预设总数避免界面溢出。
+    /// Adds or overwrites (by ID) a quick-launch preset, capping the per-device total to keep the
+    /// UI from overflowing.
     pub fn upsert_preset(
         &mut self,
         mut preset: QuickLaunchPreset,
@@ -430,7 +457,9 @@ impl Device {
         } else {
             if self.presets.len() >= MAX_QUICK_LAUNCH_PRESETS {
                 return Err(DomainError::RuleConflict {
-                    reason: format!("单台设备最多保留 {MAX_QUICK_LAUNCH_PRESETS} 个快速启动预设"),
+                    reason: format!(
+                        "Each device keeps at most {MAX_QUICK_LAUNCH_PRESETS} quick launch presets"
+                    ),
                 });
             }
             self.presets.push(preset);
@@ -439,7 +468,8 @@ impl Device {
         Ok(())
     }
 
-    /// 按主键移除快速启动预设，返回是否确实移除了条目。
+    /// Removes a quick-launch preset by primary key, returning whether an entry was actually
+    /// removed.
     pub fn remove_preset(&mut self, preset_id: Uuid, now: DateTime<Utc>) -> bool {
         let before = self.presets.len();
         self.presets.retain(|item| item.id != preset_id);
@@ -450,7 +480,8 @@ impl Device {
         removed
     }
 
-    /// 保留列表内的相对次序，不向调用者暴露可绕过容量约束的可变引用。
+    /// Keeps the relative order within the list and never exposes a mutable reference that could
+    /// bypass the capacity limit.
     pub fn quick_apps_for_mode(
         &self,
         mode: QuickAppLaunchMode,
@@ -460,7 +491,8 @@ impl Device {
             .filter(move |item| item.launch_mode == mode)
     }
 
-    /// 只接受完整排列，拒绝过期拖动覆盖期间新增的条目，且不移动另一模式的槽位。
+    /// Only accepts a complete permutation, rejecting entries added while a stale drag was in
+    /// flight, and never moves slots of the other mode.
     pub fn reorder_quick_apps_for_mode(
         &mut self,
         mode: QuickAppLaunchMode,
@@ -474,7 +506,7 @@ impl Device {
         let sorted: Option<Vec<_>> = ordered_ids.iter().map(|id| remaining.remove(id)).collect();
         let Some(sorted) = sorted.filter(|_| remaining.is_empty()) else {
             return Err(DomainError::RuleConflict {
-                reason: "应用列表已变化或排序包含重复项".to_owned(),
+                reason: "The app list changed or the ordering contains duplicates".to_owned(),
             });
         };
         for (slot, item) in self
@@ -489,7 +521,8 @@ impl Device {
         Ok(())
     }
 
-    /// 同模式按行号、稳定标识或路径匹配并保留原行号；跨模式共享软件但不共享行号。
+    /// Within a mode, match by row number, stable identifier or path and keep the original row
+    /// number; across modes, share the app but not the row number.
     pub fn upsert_quick_app(
         &mut self,
         mut app: QuickLaunchApp,
@@ -506,7 +539,7 @@ impl Device {
         let existing = matches.next();
         if matches.next().is_some() {
             return Err(DomainError::RuleConflict {
-                reason: "应用标识与路径命中了不同条目".to_owned(),
+                reason: "The app identifier and path matched different entries".to_owned(),
             });
         }
         let row_id;
@@ -517,7 +550,9 @@ impl Device {
         } else {
             if self.quick_apps_for_mode(app.launch_mode).count() >= MAX_QUICK_LAUNCH_APPS {
                 return Err(DomainError::RuleConflict {
-                    reason: format!("每个模式最多保留 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
+                    reason: format!(
+                        "Each mode keeps at most {MAX_QUICK_LAUNCH_APPS} quick launch apps"
+                    ),
                 });
             }
             if self.quick_apps.iter().any(|item| item.id == app.id) {
@@ -530,7 +565,8 @@ impl Device {
         Ok(row_id)
     }
 
-    /// 用全局唯一行号删除，避免按共享的软件标识误删另一模式的条目。
+    /// Deletes by globally unique row number, so a shared app identifier cannot delete the other
+    /// mode's entry by mistake.
     pub fn remove_quick_app(&mut self, app_id: Uuid, now: DateTime<Utc>) -> bool {
         let before = self.quick_apps.len();
         self.quick_apps.retain(|item| item.id != app_id);
@@ -541,7 +577,8 @@ impl Device {
         removed
     }
 
-    /// 标记设备在线并记录最近活跃时间与局域网直连地址列表。
+    /// Marks the device online and records the last-active time and its LAN direct-connect address
+    /// list.
     pub fn mark_online(&mut self, lan_addresses: Vec<String>, now: DateTime<Utc>) {
         self.status = DeviceStatus::Online;
         self.lan_addresses = lan_addresses;
@@ -549,20 +586,22 @@ impl Device {
         self.updated_at = now;
     }
 
-    /// 标记设备离线，保留 `last_seen_at` 供离线 Hero 卡片展示最后在线时间。
+    /// Marks the device offline, keeping `last_seen_at` so the offline hero card can show when it
+    /// was last online.
     pub fn mark_offline(&mut self, now: DateTime<Utc>) {
         self.status = DeviceStatus::Offline;
         self.updated_at = now;
     }
 }
 
-/// 统一裁剪并校验设备名称，保证侧栏与会话标题栏不出现空名称或异常超长文本。
+/// Trims and validates device names in one place, so the sidebar and session title bar never show
+/// empty or abnormally long text.
 fn normalize_device_name(raw: String) -> Result<String, DomainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 64 {
         return Err(DomainError::invalid_argument(
             "device.name",
-            "设备名称长度必须在 1 到 64 个字符之间",
+            "The device name must be between 1 and 64 characters",
         ));
     }
     Ok(trimmed.to_owned())

@@ -126,19 +126,19 @@ pub(crate) fn parse_settings_toml(raw: &str, path_label: &str) -> Result<AppSett
     let header: SettingsHeaderDto =
         toml::from_str(raw).map_err(|err| InfraError::CorruptConfiguration {
             path: path_label.to_owned(),
-            reason: format!("TOML 语法或结构无效：{err}"),
+            reason: format!("Invalid TOML syntax or structure: {err}"),
         })?;
 
     let version = header
         .schema_version
         .ok_or_else(|| InfraError::CorruptConfiguration {
             path: path_label.to_owned(),
-            reason: "缺少必需字段 schema_version".to_owned(),
+            reason: "Missing the required field schema_version".to_owned(),
         })?;
 
     if version > CURRENT_SETTINGS_SCHEMA_VERSION {
         return Err(InfraError::UnsupportedSchemaVersion {
-            target: "settings.toml 配置文件",
+            target: "settings.toml config file",
             found: version,
             supported: CURRENT_SETTINGS_SCHEMA_VERSION,
         });
@@ -146,14 +146,14 @@ pub(crate) fn parse_settings_toml(raw: &str, path_label: &str) -> Result<AppSett
     if version == 0 {
         return Err(InfraError::CorruptConfiguration {
             path: path_label.to_owned(),
-            reason: "schema_version 不能为 0".to_owned(),
+            reason: "schema_version cannot be 0".to_owned(),
         });
     }
 
     let dto: SettingsDocumentDto =
         toml::from_str(raw).map_err(|err| InfraError::CorruptConfiguration {
             path: path_label.to_owned(),
-            reason: format!("配置字段解析失败：{err}"),
+            reason: format!("Failed to parse a config field: {err}"),
         })?;
     dto.into_app_settings(path_label)
 }
@@ -166,7 +166,7 @@ pub(crate) fn encode_settings_toml(
     let dto = SettingsDocumentDto::from_app_settings(settings, next_revision)?;
     toml::to_string_pretty(&dto).map_err(|err| InfraError::InvalidInput {
         field: "settings",
-        reason: format!("序列化 TOML 失败：{err}"),
+        reason: format!("Failed to serialize TOML: {err}"),
     })
 }
 
@@ -176,7 +176,7 @@ pub(crate) fn validate_app_settings(settings: &AppSettings) -> Result<(), InfraE
     if name.is_empty() || name.chars().count() > 64 {
         return Err(InfraError::invalid_input(
             "device_name",
-            "设备名称长度必须在 1 到 64 个字符之间",
+            "The device name must be 1 to 64 characters long",
         ));
     }
     if let RelayPolicy::Custom(urls) = &settings.relay_policy
@@ -184,7 +184,7 @@ pub(crate) fn validate_app_settings(settings: &AppSettings) -> Result<(), InfraE
     {
         return Err(InfraError::invalid_input(
             "relay_policy",
-            "自定义中继列表不能为空且不得包含空白地址",
+            "The custom relay list cannot be empty and cannot contain blank addresses",
         ));
     }
     settings
@@ -330,30 +330,30 @@ impl StreamProfileDto {
             "balanced" => QualityPreset::Balanced,
             "low_latency_game" => QualityPreset::LowLatencyGame,
             "custom" => QualityPreset::Custom,
-            other => return Err(format!("未知的 quality_preset：{other}")),
+            other => return Err(format!("Unknown quality_preset: {other}")),
         };
         let preferred_codec = match self.preferred_codec.as_str() {
             "h264" => VideoCodecKind::H264,
             "hevc" => VideoCodecKind::Hevc,
             "av1" => VideoCodecKind::Av1,
-            other => return Err(format!("未知的 preferred_codec：{other}")),
+            other => return Err(format!("Unknown preferred_codec: {other}")),
         };
         let chroma = match self.chroma.as_str() {
             "yuv420" => ChromaSubsampling::Yuv420,
             "yuv444" => ChromaSubsampling::Yuv444,
-            other => return Err(format!("未知的 chroma：{other}")),
+            other => return Err(format!("Unknown chroma: {other}")),
         };
         let color_depth = match self.color_depth.as_str() {
             "bit8" => ColorDepth::Bit8,
             "bit10" => ColorDepth::Bit10,
-            other => return Err(format!("未知的 color_depth：{other}")),
+            other => return Err(format!("Unknown color_depth: {other}")),
         };
         let cursor_mode = match self.cursor_mode.as_str() {
             "smart" => nndesk_domain::CursorMode::Smart,
             "desktop_local" => nndesk_domain::CursorMode::DesktopLocal,
             "remote_rendered" => nndesk_domain::CursorMode::RemoteRendered,
             "game_relative_locked" => nndesk_domain::CursorMode::GameRelativeLocked,
-            other => return Err(format!("未知的 cursor_mode：{other}")),
+            other => return Err(format!("Unknown cursor_mode: {other}")),
         };
         Ok(StreamProfile {
             quality_preset,
@@ -440,7 +440,7 @@ impl TrustRecordDto {
     /// 解码单条受信任对端记录并校验节点标识与时间格式。
     fn into_domain(self) -> Result<TrustRecord, String> {
         let peer_endpoint = EndpointIdentity::parse(&self.peer_endpoint)
-            .map_err(|err| format!("受信任节点标识无效：{err}"))?;
+            .map_err(|err| format!("Invalid trusted node identifier: {err}"))?;
         let granted_mode = decode_access_mode(&self.granted_mode)?;
         let trusted_at = parse_utc(&self.trusted_at)?;
         let expires_at = self.expires_at.as_deref().map(parse_utc).transpose()?;
@@ -468,7 +468,7 @@ fn decode_access_mode(raw: &str) -> Result<AccessMode, String> {
     match raw {
         "full_control" => Ok(AccessMode::FullControl),
         "view_only" => Ok(AccessMode::ViewOnly),
-        other => Err(format!("未知的 access_mode：{other}")),
+        other => Err(format!("Unknown access_mode: {other}")),
     }
 }
 
@@ -476,5 +476,5 @@ fn decode_access_mode(raw: &str) -> Result<AccessMode, String> {
 fn parse_utc(raw: &str) -> Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|err| format!("时间戳格式无效（{raw}）：{err}"))
+        .map_err(|err| format!("Invalid timestamp format ({raw}): {err}"))
 }

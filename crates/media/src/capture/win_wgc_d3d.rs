@@ -1,4 +1,4 @@
-//! WGC 设备桥接、四槽显存租约及按需 CPU 回读。
+//! WGC device bridging, four-slot VRAM leases and on-demand CPU readback.
 //! @author kongweiguang
 
 use super::win_wgc_popup::{aligned_size, clip};
@@ -23,7 +23,8 @@ use windows::{
     core::{Interface, Result},
 };
 
-/// 编码完成前保留整个租约，禁止只复制裸纹理指针后释放槽位。
+/// The whole lease is kept until encoding finishes; copying only the raw texture pointer and then
+/// releasing the slot is forbidden.
 pub struct WgcGpuFrame {
     texture: Arc<ID3D11Texture2D>,
     pub width: u32,
@@ -32,7 +33,8 @@ pub struct WgcGpuFrame {
 }
 
 impl WgcGpuFrame {
-    /// 以借用方式交给同设备编码器，持有帧期间环形缓冲不会覆盖该槽。
+    /// Lent to a same-device encoder, and while the frame is held the ring buffer will not
+    /// overwrite that slot.
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
     }
@@ -54,7 +56,8 @@ pub(super) struct Device {
 }
 
 impl Device {
-    /// 优先复用编码设备；自由线程帧池要求即时上下文支持多线程保护。
+    /// Prefers reusing the encode device; the free-threaded frame pool requires the immediate
+    /// context to support multithread protection.
     pub fn new(shared: Option<&ID3D11Device>, size: SizeInt32) -> Result<Self> {
         unsafe {
             let device = if let Some(device) = shared {
@@ -96,7 +99,8 @@ impl Device {
         }
     }
 
-    /// 新环完整创建后再替换旧环，仍被编码器持有的纹理独立存活。
+    /// The old ring is only replaced after the new ring is fully created, and textures still held
+    /// by the encoder survive independently.
     pub fn resize(&mut self, size: SizeInt32) -> Result<()> {
         let dimensions = aligned_size(size.Width, size.Height).ok_or(E_INVALIDARG)?;
         if self.dimensions == dimensions {
@@ -122,7 +126,8 @@ impl Device {
         Ok(())
     }
 
-    /// CPU 读权限只赋给暂存纹理，编码环保持 DEFAULT 与 SRV/RTV 绑定。
+    /// CPU read access is only given to staging textures, while the encode ring keeps DEFAULT with
+    /// SRV/RTV bindings.
     fn create_texture(
         &self,
         (width, height): (u32, u32),
@@ -163,7 +168,8 @@ impl Device {
         texture.ok_or_else(|| E_FAIL.into())
     }
 
-    /// 不信任重配期间的表面尺寸；先清零再只拷贝有效区域，忙槽全部跳过。
+    /// The surface size during reconfiguration is not trusted; it is cleared first and only the
+    /// valid region copied, skipping every busy slot.
     pub fn copy(
         &mut self,
         frame: &Direct3D11CaptureFrame,
@@ -215,7 +221,8 @@ impl Device {
         }))
     }
 
-    /// 仅上传裁剪后的弹窗像素，不把父窗口拉回系统内存。
+    /// Only the clipped popup pixels are uploaded, without pulling the parent window back into
+    /// system memory.
     pub fn overlay(&self, frame: &WgcGpuFrame, parent: Rect, popup: Rect, data: &[u8]) {
         let Some(patch) = clip(parent, popup) else {
             return;
@@ -244,7 +251,8 @@ impl Device {
         }
     }
 
-    /// 仅软件编码请求时才分配暂存区；映射跨度可能包含驱动填充。
+    /// Staging is only allocated when software encoding is requested; the mapped span may include
+    /// driver padding.
     pub fn read(&mut self, frame: &WgcGpuFrame) -> Result<Vec<u8>> {
         if self.staging.is_none() {
             self.staging = Some(self.create_texture(self.dimensions, true)?);
@@ -276,7 +284,7 @@ impl Device {
     }
 }
 
-/// 与现有媒体帧统一使用 Unix 微秒时间戳。
+/// Uses Unix microsecond timestamps, consistent with the existing media frames.
 pub(super) fn timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -1,4 +1,5 @@
-//! macOS VideoToolbox 两阶段硬件编解码能力探测（含 `HEVC_Main444_AutoLevel` 4:4:4 真实会话校验）。
+//! macOS VideoToolbox two-stage hardware codec capability probe (including a real session check of
+//! `HEVC_Main444_AutoLevel` 4:4:4).
 //!
 //! @author kongweiguang
 
@@ -15,7 +16,8 @@ use super::{
     vt_session_copy_property, vt_set_property,
 };
 
-/// macOS VideoToolbox 硬件编解码探测结果摘要（含 HEVC 4:4:4 RExt 真实支持标志）。
+/// Summary of the macOS VideoToolbox hardware codec probe result (including the real HEVC 4:4:4
+/// RExt support flag).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MacVtCodecSupport {
     pub h264_encoder: bool,
@@ -26,16 +28,18 @@ pub struct MacVtCodecSupport {
     pub hevc_444_decoder: bool,
 }
 
-/// 两阶段探测本机 macOS VideoToolbox 硬件编解码可用性（含 `HEVC_Main444_AutoLevel` 4:4:4 能力实测）。
+/// Probes local macOS VideoToolbox hardware codec availability in two stages (including a measured
+/// test of `HEVC_Main444_AutoLevel` 4:4:4 capability).
 pub fn probe_macos_vt_codecs() -> MacVtCodecSupport {
     let h264_encoder = probe_hardware_encoder_two_stage(K_CM_VIDEO_CODEC_TYPE_H264);
     let hevc_encoder = probe_hardware_encoder_two_stage(K_CM_VIDEO_CODEC_TYPE_HEVC);
-    // SAFETY: `VTIsHardwareDecodeSupported` 为线程安全纯查询 C API。
+    // SAFETY: `VTIsHardwareDecodeSupported` is a thread-safe pure query C API.
     let h264_decoder = unsafe { vt_is_hardware_decode_supported(K_CM_VIDEO_CODEC_TYPE_H264) != 0 };
-    // SAFETY: 同上。
+    // SAFETY: as above.
     let hevc_decoder = unsafe { vt_is_hardware_decode_supported(K_CM_VIDEO_CODEC_TYPE_HEVC) != 0 };
     let hevc_444_encoder = hevc_encoder && probe_vt_hevc_444_encoder();
-    // Apple Silicon M 系列在硬件支持 HEVC_Main444 编码的媒体引擎上对称支持 HEVC Main 4:4:4 硬解输出 444v。
+    // Apple Silicon M series media engines that support HEVC_Main444 hardware encoding
+    // symmetrically support HEVC Main 4:4:4 hardware decode output as 444v.
     let hevc_444_decoder = hevc_decoder && (cfg!(target_arch = "aarch64") || hevc_444_encoder);
 
     MacVtCodecSupport {
@@ -48,7 +52,8 @@ pub fn probe_macos_vt_codecs() -> MacVtCodecSupport {
     }
 }
 
-/// 实测当前设备的硬件 HEVC 编码会话是否接受 `"HEVC_Main444_AutoLevel"` ProfileLevel。
+/// Tests whether the current device's hardware HEVC encode session accepts the
+/// `"HEVC_Main444_AutoLevel"` ProfileLevel.
 pub fn probe_vt_hevc_444_encoder() -> bool {
     let Ok(mut spec) = CfDictBuilder::new(2) else {
         return false;
@@ -56,14 +61,15 @@ pub fn probe_vt_hevc_444_encoder() -> bool {
     let Ok(profile_444) = create_cf_str("HEVC_Main444_AutoLevel") else {
         return false;
     };
-    // SAFETY: 系统静态键只读。
+    // SAFETY: system static keys are read-only.
     unsafe {
         spec.set_bool(K_VT_ENC_SPEC_ENABLE_HW, true);
         spec.set_bool(K_VT_ENC_SPEC_REQUIRE_HW, true);
     }
 
     let mut session: VtCompressionSessionRef = ptr::null_mut();
-    // SAFETY: 纯探测无回调会话，作用域结束前严格 `Invalidate -> CFRelease`。
+    // SAFETY: a pure probe session with no callbacks, strictly `Invalidate -> CFRelease` before the
+    // scope ends.
     let create_st = unsafe {
         vt_compression_session_create(
             K_CF_ALLOCATOR_DEFAULT,
@@ -82,7 +88,7 @@ pub fn probe_vt_hevc_444_encoder() -> bool {
         return false;
     }
 
-    // SAFETY: `session` 为刚创建的独占探测会话。
+    // SAFETY: `session` is the exclusive probe session just created.
     unsafe {
         let st = vt_set_property(session, K_VT_COMP_PROP_PROFILE_LEVEL, profile_444.as_ptr());
         vt_compression_session_invalidate(session);
@@ -91,20 +97,22 @@ pub fn probe_vt_hevc_444_encoder() -> bool {
     }
 }
 
-/// 按 Path A（属性表直查）→ Path B（会话级实测）两阶段确认指定编解码器是否存在硬件编码器。
+/// Confirms whether a hardware encoder exists for the given codec in two stages: Path A (direct
+/// property table lookup) -> Path B (session-level test).
 fn probe_hardware_encoder_two_stage(codec_type: u32) -> bool {
     const PROBE_W: i32 = 1280;
     const PROBE_H: i32 = 720;
 
     if let Ok(mut spec) = CfDictBuilder::new(2) {
-        // SAFETY: 静态字符串常量只读。
+        // SAFETY: static string constants are read-only.
         unsafe {
             spec.set_bool(K_VT_ENC_SPEC_ENABLE_HW, true);
             spec.set_bool(K_VT_ENC_SPEC_REQUIRE_HW, true);
         }
         let mut out_id: CfStringRef = ptr::null();
         let mut out_props: super::CfDictionaryRef = ptr::null();
-        // SAFETY: 输出指针有效，返回对象立即交给 `CfRef` 释放。
+        // SAFETY: the output pointer is valid, and the returned object is handed to `CfRef` for
+        // release immediately.
         let status = unsafe {
             vt_copy_supported_property_dictionary_for_encoder(
                 PROBE_W,
@@ -125,11 +133,12 @@ fn probe_hardware_encoder_two_stage(codec_type: u32) -> bool {
     let Ok(mut enable_only) = CfDictBuilder::new(1) else {
         return false;
     };
-    // SAFETY: 静态字符串常量只读。
+    // SAFETY: static string constants are read-only.
     unsafe { enable_only.set_bool(K_VT_ENC_SPEC_ENABLE_HW, true) };
 
     let mut session: VtCompressionSessionRef = ptr::null_mut();
-    // SAFETY: 无回调纯探测会话，结束前严格执行 `Invalidate -> CFRelease`。
+    // SAFETY: a pure probe session with no callbacks, strictly running `Invalidate -> CFRelease`
+    // before ending.
     let create_st = unsafe {
         vt_compression_session_create(
             K_CF_ALLOCATOR_DEFAULT,
@@ -148,7 +157,7 @@ fn probe_hardware_encoder_two_stage(codec_type: u32) -> bool {
         return false;
     }
 
-    // SAFETY: `session` 为本函数独占创建的有效 `VTCompressionSessionRef`。
+    // SAFETY: `session` is a valid `VTCompressionSessionRef` created exclusively by this function.
     unsafe {
         let prep_st = vt_compression_session_prepare_to_encode_frames(session);
         let mut hw = false;

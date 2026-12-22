@@ -84,29 +84,37 @@ pub async fn load_vault_service_secrets(vault: &dyn SecretVault) -> LoadedVaultS
         }
         Ok(_) => (None, nndesk_infrastructure::PatchValue::Clear),
         Err(err) => {
-            warn!("读取加密 Vault 无人值守密钥失败，保留服务现有密钥不变：{err}");
+            warn!(
+                "Failed to read the unattended key from the encrypted Vault; keeping the service's existing key: {err}"
+            );
             (None, nndesk_infrastructure::PatchValue::Unchanged)
         }
     };
-    let (account_session_json, account_session_patch) =
-        match vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await {
-            Ok(Some(raw)) => match decode_stored_account_session_json(&raw) {
-                Ok(Some(text)) => (
-                    Some(text.clone()),
-                    nndesk_infrastructure::PatchValue::Set(text),
-                ),
-                Ok(None) => (None, nndesk_infrastructure::PatchValue::Clear),
-                Err(err) => {
-                    warn!("解码加密 Vault 云端会话失败，保留服务现有会话不变：{err}");
-                    (None, nndesk_infrastructure::PatchValue::Unchanged)
-                }
-            },
+    let (account_session_json, account_session_patch) = match vault
+        .load_secret(ACCOUNT_SESSION_VAULT_KEY)
+        .await
+    {
+        Ok(Some(raw)) => match decode_stored_account_session_json(&raw) {
+            Ok(Some(text)) => (
+                Some(text.clone()),
+                nndesk_infrastructure::PatchValue::Set(text),
+            ),
             Ok(None) => (None, nndesk_infrastructure::PatchValue::Clear),
             Err(err) => {
-                warn!("读取加密 Vault 云端会话失败，保留服务现有会话不变：{err}");
+                warn!(
+                    "Failed to decode the encrypted Vault cloud session; keeping the service's existing session: {err}"
+                );
                 (None, nndesk_infrastructure::PatchValue::Unchanged)
             }
-        };
+        },
+        Ok(None) => (None, nndesk_infrastructure::PatchValue::Clear),
+        Err(err) => {
+            warn!(
+                "Failed to read the encrypted Vault cloud session; keeping the service's existing session: {err}"
+            );
+            (None, nndesk_infrastructure::PatchValue::Unchanged)
+        }
+    };
     LoadedVaultServiceSecrets {
         unattended_secret,
         unattended_secret_patch,
@@ -481,12 +489,12 @@ pub(super) async fn init_lan_discovery(
             if let Err(err) =
                 initialize_lan_advertising(mdns.as_ref(), settings, is_service_delegated).await
             {
-                warn!("初始化局域网 mDNS 广播状态失败：{err}");
+                warn!("Failed to initialize the LAN mDNS broadcast state: {err}");
             }
             Some(mdns)
         }
         Err(err) => {
-            warn!("局域网 mDNS 发现初始化失败，已降级继续运行：{err}");
+            warn!("LAN mDNS discovery failed to initialize; continuing in degraded mode: {err}");
             None
         }
     }
@@ -531,7 +539,7 @@ pub(super) fn init_transfer_and_port_forward(
             ..persisted.rule
         };
         if let Err(err) = port_forward.upsert_rule(restored) {
-            warn!("恢复持久化端口映射规则失败，已跳过：{err}");
+            warn!("Failed to restore a persisted port forwarding rule; skipped: {err}");
         }
     }
     TransferAndPortForwardServices {
@@ -579,8 +587,11 @@ async fn load_or_create_viewer_seed(
         return Ok(zeroize::Zeroizing::new(existing));
     }
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    getrandom::fill(seed.as_mut_slice())
-        .map_err(|err| AppError::Internal(format!("生成桌面主控端随机身份种子失败：{err}")))?;
+    getrandom::fill(seed.as_mut_slice()).map_err(|err| {
+        AppError::Internal(format!(
+            "Failed to generate the desktop controller random identity seed: {err}"
+        ))
+    })?;
     vault
         .store_secret(VIEWER_IDENTITY_SEED_VAULT_KEY, seed.as_slice())
         .await?;

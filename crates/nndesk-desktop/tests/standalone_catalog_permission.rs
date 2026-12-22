@@ -10,7 +10,7 @@ use nndesk_application::AppError;
 fn view_only_never_enumerates_standalone_apps() {
     let rejected = permission::authorized_catalog::<()>(false, || panic!("不应枚举"));
     assert!(
-        matches!(rejected, Err(AppError::PermissionDenied(message)) if message == "观看模式不能查询单应用目录")
+        matches!(rejected, Err(AppError::PermissionDenied(message)) if message == "View-only mode cannot query the single app directory")
     );
     assert_eq!(permission::authorized_catalog(true, || Ok(42)).unwrap(), 42);
 }

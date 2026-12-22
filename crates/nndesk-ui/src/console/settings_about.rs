@@ -87,7 +87,7 @@ pub(crate) fn render_about_tab(
                                         .text_size(theme.text_xs)
                                         .text_color(theme.muted)
                                         .truncate()
-                                        .child("开源端到端加密远程桌面 · 原生低延迟 P2P 直连"),
+                                        .child("Open source end-to-end encrypted remote desktop · native low-latency P2P direct connection"),
                                 ),
                         ),
                 )
@@ -96,12 +96,12 @@ pub(crate) fn render_about_tab(
                         .ghost()
                         .small()
                         .icon(IconName::Copy)
-                        .label("复制版本信息")
+                        .label("Copy version info")
                         .on_click(cx.listener(move |view, _, _, cx| {
                             match view.bridge.copy_to_clipboard(&copy_payload) {
                                 Ok(()) => view.show_notice(
                                     NoticeKind::Success,
-                                    format!("已复制版本信息：{copy_payload}"),
+                                    format!("Copied version info: {copy_payload}"),
                                     cx,
                                 ),
                                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
@@ -110,14 +110,14 @@ pub(crate) fn render_about_tab(
                 ),
         )
         .child(about_meta_row(
-            "运行平台",
+            "Platform",
             platform_label,
             false,
             true,
             theme,
         ))
         .child(about_meta_row(
-            "开源协议",
+            "License",
             "GPL-3.0-or-later",
             true,
             false,

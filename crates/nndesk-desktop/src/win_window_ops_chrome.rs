@@ -156,7 +156,9 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
             if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
-                tracing::warn!("为被控悬浮胶囊窗设置 WDA_EXCLUDEFROMCAPTURE 防录屏标志失败");
+                tracing::warn!(
+                    "Failed to set the WDA_EXCLUDEFROMCAPTURE anti-capture flag on the controlled floating capsule window"
+                );
             }
         }
     }

@@ -2,7 +2,8 @@
 
 use super::{Launch, LaunchBook, LaunchPermit, Message, WindowSession, window};
 
-/// 同一连接反复取消和摘窗，不允许靠重建整个会话掩盖迟到启动、旧槽复用或兄弟窗口掉线。
+/// Repeated cancellation and window removal on the same connection; rebuilding the whole session
+/// must not be used to mask late launches, old slot reuse or sibling windows dropping.
 #[test]
 fn hundred_cancel_and_reattach_cycles_keep_sibling_bound() {
     let mut book = LaunchBook::default();

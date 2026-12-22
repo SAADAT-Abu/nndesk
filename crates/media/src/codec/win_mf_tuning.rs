@@ -1,8 +1,12 @@
-//! Windows Media Foundation 硬件编码器超低延迟调优、4:4:4 / 10-bit 格式协商与降级辅助模块。
+//! Windows Media Foundation hardware encoder helper module for ultra-low-latency tuning, 4:4:4 /
+//! 10-bit format negotiation and degradation.
 //!
-//! 针对 RTX 5080 (NVENC) 与 AMD Radeon (AMF) 硬件编码器定制零 B 帧、2 帧紧缩 VBV 缓冲、
-//! 1.5x 瞬时突发码率上限（优化静动切换锐度）及 CABAC 高清晰文本模式；在驱动不支持
-//! P010（10-bit HDR）或 AYUV（4:4:4）时透明安全降级至 NV12 并如实回报协商状态。
+//! Tailors zero B-frames, a 2-frame tight VBV buffer,
+//! a 1.5x momentary burst bitrate cap (optimizing sharpness on still/motion switches) and the CABAC
+//! high-clarity text mode for RTX 5080 (NVENC) and AMD Radeon (AMF) hardware encoders; when the
+//! driver does not support
+//! P010 (10-bit HDR) or AYUV (4:4:4) it degrades transparently and safely to NV12 and reports the
+//! negotiated state faithfully.
 //!
 //! @author kongweiguang
 
@@ -65,7 +69,8 @@ use crate::{
     },
 };
 
-/// 硬件编码器最终协商落地的输入表面格式与色深/色度元信息（供 `EncodedPacketMeta` 如实上报）。
+/// The input surface format and bit depth/chroma metadata the hardware encoder finally negotiated
+/// (for `EncodedPacketMeta` to report faithfully).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NegotiatedInputFormat {
     pub dxgi_format: DXGI_FORMAT,
@@ -74,7 +79,7 @@ pub struct NegotiatedInputFormat {
 }
 
 impl NegotiatedInputFormat {
-    /// 返回标准 8-bit 4:2:0 NV12 基线格式。
+    /// Returns the standard 8-bit 4:2:0 NV12 baseline format.
     pub const fn nv12() -> Self {
         Self {
             dxgi_format: DXGI_FORMAT_NV12,
@@ -83,17 +88,19 @@ impl NegotiatedInputFormat {
         }
     }
 
-    /// 返回当前协商格式是否真正运行在 10-bit HDR 管线。
+    /// Returns whether the currently negotiated format really runs in the 10-bit HDR pipeline.
     pub const fn is_hdr10(self) -> bool {
         matches!(self.color_depth, ColorDepth::Bit10)
     }
 
-    /// 返回当前协商格式是否真正运行在 4:4:4 无色度抽样管线。
+    /// Returns whether the currently negotiated format really runs in the 4:4:4 pipeline without
+    /// chroma subsampling.
     pub const fn is_chroma_444(self) -> bool {
         matches!(self.chroma, ChromaSubsampling::Yuv444)
     }
 
-    /// 实际协商结果是否为真实 GPU 硬件输入路径；NVENC 当前不支持时为 false。
+    /// Whether the actual negotiation result is a real GPU hardware input path; false when NVENC
+    /// currently does not support it.
     pub const fn is_hardware(self) -> bool {
         let _ = self;
         true
@@ -105,20 +112,24 @@ pub use crate::codec::win_mf_probe::{
     probe_hardware_encoder_format_support, probe_mft_input_format_support,
 };
 
-/// MF H.264 档次与熵编码配置决策（供硬件 MFT 配置与外置单测共同验证）。
+/// MF H.264 profile and entropy coding config decision (verified by both hardware MFT configuration
+/// and external unit tests).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MfH264ProfileSettings {
-    /// 写入 `MF_MT_MPEG2_PROFILE` 的目标 H.264 档次值；`None` 表示沿用驱动默认 High 档次。
+    /// The target H.264 profile value written to `MF_MT_MPEG2_PROFILE`; `None` means keeping the
+    /// driver's default High profile.
     pub mpeg2_profile: Option<u32>,
-    /// 是否启用 H.264 CABAC 熵编码（Constrained Baseline 必须关闭以保证 OpenH264 兼容）。
+    /// Whether H.264 CABAC entropy coding is enabled (Constrained Baseline must turn it off to stay
+    /// compatible with OpenH264).
     pub enable_cabac: bool,
-    /// 是否允许协商 4:4:4 AYUV 输入（Constrained Baseline 强制 4:2:0）。
+    /// Whether negotiating 4:4:4 AYUV input is allowed (Constrained Baseline forces 4:2:0).
     pub allow_yuv444: bool,
 }
 
-/// 根据对端 `H264ProfileHint` 推导 Windows MF H.264 档次与 CABAC 策略：
-/// - `ConstrainedBaseline`：写入 `eAVEncH264VProfile_Base (66)`、关闭 CABAC、禁用 8x8 DCT 与 4:4:4；
-/// - `High`：开启 CABAC 并允许按能力协商高清晰 4:4:4。
+/// Derives the Windows MF H.264 profile and CABAC policy from the peer's `H264ProfileHint`:
+/// - `ConstrainedBaseline`: writes `eAVEncH264VProfile_Base (66)`, turns off CABAC, disables 8x8
+///   DCT and 4:4:4;
+/// - `High`: turns on CABAC and allows negotiating high-clarity 4:4:4 by capability.
 pub fn resolve_mf_h264_profile_settings(hint: H264ProfileHint) -> MfH264ProfileSettings {
     match hint {
         H264ProfileHint::ConstrainedBaseline => MfH264ProfileSettings {
@@ -134,8 +145,10 @@ pub fn resolve_mf_h264_profile_settings(hint: H264ProfileHint) -> MfH264ProfileS
     }
 }
 
-/// 按协商分辨率上限等比缩放到正偶数编码尺寸，避免 4K 采集纹理无视对端 1080P `max_width/max_height` 强推超限帧。
-/// 当源尺寸已在上限内时原样保持（仅对齐正偶数，绝不无谓放大）。
+/// Scales proportionally to a positive even encode size by the negotiated resolution cap, so 4K
+/// capture textures do not force over-cap frames on a peer with a 1080P `max_width/max_height`.
+/// When the source size is already within the cap it is kept as-is (only aligned to positive even
+/// numbers, never enlarged needlessly).
 pub fn clamp_encode_dimensions(
     src_width: u32,
     src_height: u32,
@@ -172,7 +185,8 @@ pub fn clamp_encode_dimensions(
     )
 }
 
-/// 应用面向 RTX 5080 (NVENC) 与 AMD Radeon (AMF) 的超低延迟编码参数调优（默认 `High` 档次）。
+/// Applies the ultra-low-latency encode parameter tuning for RTX 5080 (NVENC) and AMD Radeon (AMF)
+/// (default `High` profile).
 pub fn apply_low_latency_codec_api(
     api: &ICodecAPI,
     codec: VideoCodecKind,
@@ -182,10 +196,12 @@ pub fn apply_low_latency_codec_api(
     apply_low_latency_codec_api_with_hint(api, codec, cfg, negotiated, H264ProfileHint::High);
 }
 
-/// 兼容旧调用方的 MF 码率预算三元组 `(mean_bps, max_bps, vbv_bytes)`（32 kbps／8 KiB 口径）。
+/// The MF bitrate budget triple `(mean_bps, max_bps, vbv_bytes)` for compatibility with old callers
+/// (32 kbps / 8 KiB semantics).
 ///
-/// 约束：公共 helper 仅保持存量 API 行为；MF 会话初始化与热重配必须使用
-/// `compute_canonical_mf_rate_control_budget` 的 64 kbps／16 KiB 生产真源。
+/// Constraint: the public helper only keeps the existing API behaviour; MF session initialization
+/// and hot reconfiguration must use
+/// the 64 kbps / 16 KiB production source of truth in `compute_canonical_mf_rate_control_budget`.
 pub fn resolve_mf_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     (
         resolve_encoder_bitrate_bps(bitrate_kbps),
@@ -194,10 +210,13 @@ pub fn resolve_mf_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     )
 }
 
-/// 计算实际 MF 会话使用的平均码率、1.5x 突发上限及 0.5 秒 VBV 字节数。
+/// Computes the average bitrate, 1.5x burst cap and 0.5 second VBV byte count the actual MF session
+/// uses.
 ///
-/// 设计原因：生产路径与 NVENC 共用 64 kbps／16 KiB canonical 真源，兼容 wrapper
-/// 不得反向把低预算多屏份额抬高；CPU 与 VRAM 热重配均复用此函数。
+/// Design: the production path shares the 64 kbps / 16 KiB canonical source of truth with NVENC,
+/// and the compatibility wrapper
+/// must not raise low-budget multi-display shares in reverse; both CPU and VRAM hot
+/// reconfigurations reuse this function.
 pub(crate) fn compute_canonical_mf_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     let mean_bps = clamp_encoder_bitrate_bps(bitrate_kbps);
     let max_bps = clamp_encoder_max_bitrate_bps(bitrate_kbps);
@@ -205,7 +224,8 @@ pub(crate) fn compute_canonical_mf_rate_control_budget(bitrate_kbps: u32) -> (u3
     (mean_bps, max_bps, vbv_bytes)
 }
 
-/// 按给定 `H264ProfileHint` 应用超低延迟 `ICodecAPI` 参数调优（`ConstrainedBaseline` 自动关闭 CABAC）。
+/// Applies the ultra-low-latency `ICodecAPI` parameter tuning for the given `H264ProfileHint`
+/// (`ConstrainedBaseline` turns off CABAC automatically).
 pub fn apply_low_latency_codec_api_with_hint(
     api: &ICodecAPI,
     codec: VideoCodecKind,
@@ -214,14 +234,20 @@ pub fn apply_low_latency_codec_api_with_hint(
     h264_profile_hint: H264ProfileHint,
 ) {
     let fps = u32::from(cfg.target_fps.clamp(1, 240));
-    // 生产路径统一使用 64 kbps / 16 KiB 真源，低码率多屏保留约 0.5~1 秒突发空间。
+    // The production path uniformly uses the 64 kbps / 16 KiB source of truth, keeping about 0.5~1
+    // seconds of burst room for low-bitrate multi-display.
     let (mean_bps, max_bps, vbv_bytes) = compute_canonical_mf_rate_control_budget(cfg.bitrate_kbps);
-    // 60 秒长 GOP：在按需 `RequestIdr` 保障下避免每 2 秒平白强插大 I 帧制造清晰↔模糊呼吸效应。
+    // 60-second long GOP: backed by on-demand `RequestIdr`, it avoids forcing a large I-frame in
+    // every 2 seconds for no reason and creating a sharp <-> blurry breathing effect.
     let gop_size = fps.saturating_mul(60).clamp(300, 7_200);
-    // `CODECAPI_AVEncCommonQualityVsSpeed` 取值 0(最快/最低延迟)..100(最慢/最高压缩率)：
-    // - 常规 4:2:0 8-bit 远控采用 33（均衡偏速，对应 QSV TU4 / AMF Balanced），避免局域网高码率下误入 70 档
-    //   触发 AMD AMF Quality 或 Intel QSV TU2/TU3 慢编码（单帧平白多耗 8~18ms）；
-    // - 仅在显式请求 4:4:4 或 10-bit HDR 高精模式时抬升至 50（均衡档），兼顾细文字锐度与实时性。
+    // `CODECAPI_AVEncCommonQualityVsSpeed` takes values 0 (fastest/lowest latency)..100
+    // (slowest/highest compression):
+    // - ordinary 4:2:0 8-bit remote control uses 33 (balanced leaning to speed, matching QSV TU4 /
+    //   AMF Balanced), avoiding the 70 tier at high LAN bitrates
+    //   that triggers AMD AMF Quality or Intel QSV TU2/TU3 slow encoding (8~18ms more per frame for
+    //   nothing);
+    // - only when 4:4:4 or the 10-bit HDR high precision mode is explicitly requested is it raised
+    //   to 50 (balanced), weighing fine text sharpness against real-time performance.
     let quality_vs_speed =
         if cfg.chroma == ChromaSubsampling::Yuv444 || cfg.color_depth == ColorDepth::Bit10 {
             50u32
@@ -255,7 +281,8 @@ pub fn apply_low_latency_codec_api_with_hint(
 
     if codec == VideoCodecKind::H264 {
         let h264_settings = resolve_mf_h264_profile_settings(h264_profile_hint);
-        // High 档次开启 CABAC 提升文本锐度；ConstrainedBaseline 显式关闭 CABAC 兼容 OpenH264 软解。
+        // The High profile turns on CABAC to improve text sharpness; ConstrainedBaseline explicitly
+        // turns off CABAC for OpenH264 software decode compatibility.
         let _ = codec_api_set_bool(
             api,
             &CODECAPI_AVEncH264CABACEnable,
@@ -275,7 +302,8 @@ pub fn apply_low_latency_codec_api_with_hint(
     );
 }
 
-/// 按 MF 规范先配置编码器输出媒体类型，再按请求优先级尝试 P010 / AYUV 输入类型并在驱动不支持时优雅降级至 NV12。
+/// Configures the encoder output media type first per the MF spec, then tries P010 / AYUV input
+/// types in requested priority, degrading gracefully to NV12 when the driver does not support them.
 pub fn configure_encoder_types(
     transform: &IMFTransform,
     codec: VideoCodecKind,
@@ -284,8 +312,9 @@ pub fn configure_encoder_types(
     configure_encoder_types_with_hint(transform, codec, cfg, H264ProfileHint::High)
 }
 
-/// 按给定 `H264ProfileHint` 配置 MF 编码器输出与输入媒体类型；
-/// 当对端请求 `ConstrainedBaseline` 时自动写入 `eAVEncH264VProfile_Base` 并强制 8-bit 4:2:0 NV12 输入。
+/// Configures the MF encoder output and input media types for the given `H264ProfileHint`;
+/// when the peer requests `ConstrainedBaseline` it writes `eAVEncH264VProfile_Base` automatically
+/// and forces 8-bit 4:2:0 NV12 input.
 pub fn configure_encoder_types_with_hint(
     transform: &IMFTransform,
     codec: VideoCodecKind,
@@ -297,7 +326,8 @@ pub fn configure_encoder_types_with_hint(
     let bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let h264_settings = resolve_mf_h264_profile_settings(h264_profile_hint);
 
-    // 1. 尝试 10-bit HEVC（Main10 + P010）；若驱动或平台 MFT 拒绝则自动回退至 8-bit 路径。
+    // 1. tries 10-bit HEVC (Main10 + P010); if the driver or platform MFT refuses, it falls back to
+    //    the 8-bit path automatically.
     if cfg.color_depth == ColorDepth::Bit10 {
         if codec == VideoCodecKind::Hevc {
             if let Ok(negotiated) = try_set_hevc_p010(transform, &subtype, cfg, fps, bps) {
@@ -312,13 +342,15 @@ pub fn configure_encoder_types_with_hint(
         }
     }
 
-    // 2. 设置标准 8-bit 输出媒体类型；对 H.264 ConstrainedBaseline 优先写入 Baseline Profile。
+    // 2. sets the standard 8-bit output media type; for H.264 ConstrainedBaseline it prefers
+    //    writing the Baseline Profile.
     let out_type = build_video_media_type(&subtype, cfg.width, cfg.height, fps, Some(bps))?;
     let mut profile_applied = false;
     if codec == VideoCodecKind::H264
         && let Some(profile_val) = h264_settings.mpeg2_profile
     {
-        // SAFETY: 向新创建的输出 `IMFMediaType` 写入 `MF_MT_MPEG2_PROFILE = eAVEncH264VProfile_Base`。
+        // SAFETY: writes `MF_MT_MPEG2_PROFILE = eAVEncH264VProfile_Base` into the newly created
+        // output `IMFMediaType`.
         unsafe {
             if out_type
                 .SetUINT32(&MF_MT_MPEG2_PROFILE, profile_val)
@@ -328,7 +360,9 @@ pub fn configure_encoder_types_with_hint(
             }
         }
     }
-    // SAFETY: 遵循 MF 编码器规范先设输出类型；若个别驱动拒绝显式 Baseline 属性则回退标准输出类型（保留 CABAC=false 与零 B 帧）。
+    // SAFETY: sets the output type first per the MF encoder spec; if an individual driver refuses
+    // the explicit Baseline attribute it falls back to the standard output type (keeping
+    // CABAC=false and zero B-frames).
     let set_out_res = unsafe { transform.SetOutputType(0, &out_type, 0) };
     if let Err(err) = set_out_res {
         if profile_applied {
@@ -337,25 +371,27 @@ pub fn configure_encoder_types_with_hint(
             );
             let fallback_out =
                 build_video_media_type(&subtype, cfg.width, cfg.height, fps, Some(bps))?;
-            // SAFETY: 回退至不带 `MF_MT_MPEG2_PROFILE` 的标准 H.264 输出媒体类型。
+            // SAFETY: falls back to the standard H.264 output media type without
+            // `MF_MT_MPEG2_PROFILE`.
             unsafe {
-                transform
-                    .SetOutputType(0, &fallback_out, 0)
-                    .map_err(|e| AppError::Media(format!("硬件编码器 SetOutputType 失败：{e}")))?;
+                transform.SetOutputType(0, &fallback_out, 0).map_err(|e| {
+                    AppError::Media(format!("Hardware encoder SetOutputType failed: {e}"))
+                })?;
             }
         } else {
             return Err(AppError::Media(format!(
-                "硬件编码器 SetOutputType 失败：{err}"
+                "Hardware encoder SetOutputType failed: {err}"
             )));
         }
     }
 
-    // 3. 若调用方请求 4:4:4 且当前档次允许，尝试 AYUV 输入；不支持则透明降级 NV12。
+    // 3. if the caller requests 4:4:4 and the current profile allows it, tries AYUV input; when
+    //    unsupported it degrades transparently to NV12.
     let allow_444 = codec != VideoCodecKind::H264 || h264_settings.allow_yuv444;
     if cfg.chroma == ChromaSubsampling::Yuv444 && allow_444 {
         let ayuv_type =
             build_video_media_type(&MFVideoFormat_AYUV, cfg.width, cfg.height, fps, None)?;
-        // SAFETY: 探测 MFT 是否接受 AYUV（4:4:4）输入媒体类型。
+        // SAFETY: probes whether the MFT accepts the AYUV (4:4:4) input media type.
         if unsafe { transform.SetInputType(0, &ayuv_type, 0) }.is_ok() {
             return Ok(NegotiatedInputFormat {
                 dxgi_format: DXGI_FORMAT_AYUV,
@@ -370,16 +406,16 @@ pub fn configure_encoder_types_with_hint(
     }
 
     let nv12_type = build_video_media_type(&MFVideoFormat_NV12, cfg.width, cfg.height, fps, None)?;
-    // SAFETY: 设置最广泛支持的 NV12 硬件编码输入类型。
+    // SAFETY: sets the most widely supported NV12 hardware encode input type.
     unsafe {
-        transform
-            .SetInputType(0, &nv12_type, 0)
-            .map_err(|err| AppError::Media(format!("硬件编码器 SetInputType(NV12) 失败：{err}")))?;
+        transform.SetInputType(0, &nv12_type, 0).map_err(|err| {
+            AppError::Media(format!("Hardware encoder SetInputType(NV12) failed: {err}"))
+        })?;
     }
     Ok(NegotiatedInputFormat::nv12())
 }
 
-/// 尝试为 HEVC 硬件编码器协商 Main10 输出与 P010 输入媒体类型。
+/// Tries to negotiate Main10 output and P010 input media types for the HEVC hardware encoder.
 pub(crate) fn try_set_hevc_p010(
     transform: &IMFTransform,
     hevc_subtype: &GUID,
@@ -388,7 +424,8 @@ pub(crate) fn try_set_hevc_p010(
     bps: u32,
 ) -> Result<NegotiatedInputFormat, AppError> {
     let out_type = build_video_media_type(hevc_subtype, cfg.width, cfg.height, fps, Some(bps))?;
-    // SAFETY: 设置 HEVC Main10 Profile 并测试 MFT 是否同时接受 Main10 输出与 P010 输入。
+    // SAFETY: sets the HEVC Main10 Profile and tests whether the MFT accepts both Main10 output and
+    // P010 input.
     unsafe {
         let _ = out_type.SetUINT32(
             &MF_MT_MPEG2_PROFILE,
@@ -396,12 +433,12 @@ pub(crate) fn try_set_hevc_p010(
         );
         transform
             .SetOutputType(0, &out_type, 0)
-            .map_err(|err| AppError::Media(format!("SetOutputType(HEVC Main10) 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("SetOutputType(HEVC Main10) failed: {err}")))?;
         let p010_type =
             build_video_media_type(&MFVideoFormat_P010, cfg.width, cfg.height, fps, None)?;
         transform
             .SetInputType(0, &p010_type, 0)
-            .map_err(|err| AppError::Media(format!("SetInputType(P010) 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("SetInputType(P010) failed: {err}")))?;
     }
     Ok(NegotiatedInputFormat {
         dxgi_format: DXGI_FORMAT_P010,
@@ -410,21 +447,28 @@ pub(crate) fn try_set_hevc_p010(
     })
 }
 
-/// 在编码器触发 `MF_E_TRANSFORM_STREAM_CHANGE` 后重新采纳首个可用输出媒体类型。
+/// Re-adopts the first available output media type after the encoder triggers
+/// `MF_E_TRANSFORM_STREAM_CHANGE`.
 pub fn renegotiate_encoder_output_type(transform: &IMFTransform) -> Result<(), AppError> {
-    // SAFETY: 从 MFT 枚举更新后的可用输出类型并设回流 0。
+    // SAFETY: enumerates the updated available output types from the MFT and sets them back on
+    // stream 0.
     unsafe {
         let next_type = transform.GetOutputAvailableType(0, 0).map_err(|err| {
-            AppError::Media(format!("编码器 STREAM_CHANGE 获取输出类型失败：{err}"))
+            AppError::Media(format!(
+                "Encoder STREAM_CHANGE failed to get the output type: {err}"
+            ))
         })?;
         transform.SetOutputType(0, &next_type, 0).map_err(|err| {
-            AppError::Media(format!("编码器 STREAM_CHANGE 设置输出类型失败：{err}"))
+            AppError::Media(format!(
+                "Encoder STREAM_CHANGE failed to set the output type: {err}"
+            ))
         })?;
     }
     Ok(())
 }
 
-/// 将 CPU 采集帧转换为硬件编码器当前协商的目标格式（NV12 / P010 / AYUV），复用暂存缓冲实现零每帧分配。
+/// Converts a CPU capture frame into the target format the hardware encoder currently negotiated
+/// (NV12 / P010 / AYUV), reusing scratch buffers for zero per-frame allocation.
 pub fn prepare_cpu_input_bytes<'a>(
     frame: &CapturedFrame,
     negotiated: NegotiatedInputFormat,
@@ -445,7 +489,7 @@ pub fn prepare_cpu_input_bytes<'a>(
             return Ok(alt_scratch.as_slice());
         }
         return Err(AppError::Media(format!(
-            "AYUV 4:4:4 编码路径仅支持 BGRA8 CPU 输入，实际 {:?}",
+            "The AYUV 4:4:4 encoding path only supports BGRA8 CPU input, actual {:?}",
             frame.pixel_format
         )));
     }
@@ -458,7 +502,8 @@ pub fn prepare_cpu_input_bytes<'a>(
     Ok(nv12_scratch.as_slice())
 }
 
-/// 将输入帧准备为紧凑 NV12 字节数据（复用内部暂存区，避免每帧分配）。
+/// Prepares the input frame as compact NV12 byte data (reusing the internal scratch area, avoiding
+/// per-frame allocation).
 fn prepare_nv12_scratch(
     frame: &CapturedFrame,
     nv12_scratch: &mut Vec<u8>,
@@ -486,7 +531,9 @@ fn prepare_nv12_scratch(
                     frame.stride,
                 )?;
                 if frame.data.len() < src_layout.total_len {
-                    return Err(AppError::Media("输入 NV12 帧字节长度不足".to_owned()));
+                    return Err(AppError::Media(
+                        "The input NV12 frame byte length is insufficient".to_owned(),
+                    ));
                 }
                 nv12_scratch.resize(layout.total_len, 0);
                 let w = frame.width as usize;
@@ -509,25 +556,28 @@ fn prepare_nv12_scratch(
         }
         other => {
             return Err(AppError::Media(format!(
-                "MF 硬件编码器暂不支持输入像素格式 {other:?}"
+                "The MF hardware encoder does not support input pixel format {other:?} yet"
             )));
         }
     }
     Ok(layout)
 }
 
-/// 将紧凑 8-bit NV12 平面高位对齐提升为 16-bit 小端 P010（供 10-bit 编码器的 CPU 回退路径复用）。
+/// Promotes compact 8-bit NV12 planes, high-bit aligned, into 16-bit little-endian P010 (reused by
+/// the CPU fallback path of 10-bit encoders).
 pub fn expand_nv12_to_p010_into(nv12: &[u8], dst_p010: &mut Vec<u8>) {
     dst_p010.clear();
     dst_p010.reserve(nv12.len() * 2);
     for &sample in nv12 {
-        // P010 将 10-bit 采样存放在 16-bit 字的高位，8-bit 值左移 8 位即可无损映射为 [0, sample]。
+        // P010 stores 10-bit samples in the high bits of 16-bit words, so shifting an 8-bit value
+        // left by 8 maps it losslessly to [0, sample].
         dst_p010.push(0);
         dst_p010.push(sample);
     }
 }
 
-/// 将紧凑平面 YUV444（Y + U + V）打包为 Media Foundation `AYUV`（每像素 4 字节：`[V, U, Y, 255]`）。
+/// Packs compact planar YUV444 (Y + U + V) into Media Foundation `AYUV` (4 bytes per pixel:
+/// `[V, U, Y, 255]`).
 pub fn pack_yuv444_to_ayuv_into(yuv444: &[u8], width: u32, height: u32, dst_ayuv: &mut Vec<u8>) {
     let plane_len = (width as usize) * (height as usize);
     if yuv444.len() < plane_len * 3 {
@@ -547,7 +597,8 @@ pub fn pack_yuv444_to_ayuv_into(yuv444: &[u8], width: u32, height: u32, dst_ayuv
     }
 }
 
-/// 将超出协商分辨率上限的 CPU `CapturedFrame`（BGRA8 / NV12 / I420）缩放至目标偶数尺寸（复用暂存缓冲）。
+/// Scales a CPU `CapturedFrame` (BGRA8 / NV12 / I420) exceeding the negotiated resolution cap to
+/// the target even size (reusing scratch buffers).
 pub fn downscale_captured_frame_into(
     frame: &CapturedFrame,
     dst_w: u32,
@@ -556,7 +607,7 @@ pub fn downscale_captured_frame_into(
 ) -> Result<CapturedFrame, AppError> {
     if dst_w == 0 || dst_h == 0 || !dst_w.is_multiple_of(2) || !dst_h.is_multiple_of(2) {
         return Err(AppError::Media(format!(
-            "CPU 缩放目标分辨率必须为正偶数，实际 {dst_w}x{dst_h}"
+            "The CPU scaling target resolution must be positive and even, actual {dst_w}x{dst_h}"
         )));
     }
     let dst_stride = match frame.pixel_format {
@@ -597,7 +648,7 @@ pub fn downscale_captured_frame_into(
         }
         other => {
             return Err(AppError::Media(format!(
-                "MF CPU 分辨率缩放暂不支持像素格式 {other:?}"
+                "MF CPU resolution scaling does not support pixel format {other:?} yet"
             )));
         }
     };
@@ -614,7 +665,8 @@ pub fn downscale_captured_frame_into(
     })
 }
 
-/// 对 BGRA8 帧执行快速定点双线性缩放（用于 CPU 回退路径将 4K 画面压至协商上限）。
+/// Runs fast fixed-point bilinear scaling on a BGRA8 frame (used by the CPU fallback path to shrink
+/// 4K pictures to the negotiated cap).
 fn downscale_bgra8_into(
     src: &[u8],
     src_w: u32,
@@ -626,17 +678,21 @@ fn downscale_bgra8_into(
 ) -> Result<(), AppError> {
     let min_row = (src_w as usize)
         .checked_mul(4)
-        .ok_or_else(|| AppError::Media("BGRA8 行宽溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("BGRA8 row width overflowed".to_owned()))?;
     let stride = src_stride as usize;
     if src_w == 0 || src_h == 0 || stride < min_row {
-        return Err(AppError::Media("BGRA8 源帧尺寸或步长非法".to_owned()));
+        return Err(AppError::Media(
+            "Invalid BGRA8 source frame size or stride".to_owned(),
+        ));
     }
     let need = (src_h as usize - 1)
         .checked_mul(stride)
         .and_then(|v| v.checked_add(min_row))
-        .ok_or_else(|| AppError::Media("BGRA8 源帧总字节溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("BGRA8 source frame total bytes overflowed".to_owned()))?;
     if src.len() < need {
-        return Err(AppError::Media("BGRA8 源帧缓冲长度不足".to_owned()));
+        return Err(AppError::Media(
+            "The BGRA8 source frame buffer is too short".to_owned(),
+        ));
     }
     let dst_row = (dst_w as usize) * 4;
     dst.resize(dst_row * (dst_h as usize), 0);
@@ -668,7 +724,7 @@ fn downscale_bgra8_into(
     Ok(())
 }
 
-/// 对 NV12 帧按 Y 与交错 UV 平面分别执行缩放。
+/// Scales an NV12 frame separately for the Y and interleaved UV planes.
 fn downscale_nv12_into(
     src: &[u8],
     src_w: u32,
@@ -680,7 +736,9 @@ fn downscale_nv12_into(
 ) -> Result<(), AppError> {
     let src_layout = Nv12Layout::with_strides(src_w, src_h, src_stride, src_stride)?;
     if src.len() < src_layout.total_len {
-        return Err(AppError::Media("NV12 源帧缓冲长度不足".to_owned()));
+        return Err(AppError::Media(
+            "The NV12 source frame buffer is too short".to_owned(),
+        ));
     }
     let dst_layout = Nv12Layout::packed(dst_w, dst_h)?;
     dst.resize(dst_layout.total_len, 0);
@@ -715,7 +773,7 @@ fn downscale_nv12_into(
     Ok(())
 }
 
-/// 对紧凑 I420 帧按 Y/U/V 三平面分别执行缩放。
+/// Scales a compact I420 frame separately for the three Y/U/V planes.
 fn downscale_i420_into(
     src: &[u8],
     src_w: u32,
@@ -726,7 +784,9 @@ fn downscale_i420_into(
 ) -> Result<(), AppError> {
     let src_layout = I420Layout::packed(src_w, src_h)?;
     if src.len() < src_layout.total_len {
-        return Err(AppError::Media("I420 源帧缓冲长度不足".to_owned()));
+        return Err(AppError::Media(
+            "The I420 source frame buffer is too short".to_owned(),
+        ));
     }
     let dst_layout = I420Layout::packed(dst_w, dst_h)?;
     dst.resize(dst_layout.total_len, 0);
@@ -761,7 +821,7 @@ fn downscale_i420_into(
     Ok(())
 }
 
-/// 单通道 8-bit 平面快速缩放到目标尺寸。
+/// Fast scaling of a single-channel 8-bit plane to the target size.
 fn scale_plane(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
     for y in 0..dh {
         let sy = (y * sh) / dh;
@@ -773,11 +833,12 @@ fn scale_plane(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: 
     }
 }
 
-/// D3D11 VideoProcessor 缩放输出纹理环深度，避免异步硬编读前一帧时被覆盖。
+/// Depth of the D3D11 VideoProcessor scaled output texture ring, preventing overwrites while the
+/// async hardware encoder reads the previous frame.
 const SCALER_RING_LEN: usize = 3;
-/// 输入 RGB 全范围 + BT.709 色彩空间位图。
+/// Input RGB full range + BT.709 color space bitmap.
 const SCALER_CS_RGB_FULL_709: u32 = (1 << 2) | (2 << 4);
-/// 输入/输出 YUV 有限范围 + BT.709 色彩空间位图。
+/// Input/output YUV limited range + BT.709 color space bitmap.
 const SCALER_CS_YUV_LIMITED_709: u32 = (1 << 2) | (1 << 4);
 
 struct ScalerOutputSlot {
@@ -791,7 +852,8 @@ struct CachedScalerInput {
     view: ID3D11VideoProcessorInputView,
 }
 
-/// GPU 缩放与色彩转换规格参数（避免长参数列表并支持精确缓存匹配）。
+/// GPU scaling and color conversion spec parameters (avoiding long parameter lists and supporting
+/// exact cache matching).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct VideoScaleSpec {
     pub(crate) input_width: u32,
@@ -802,8 +864,9 @@ pub(crate) struct VideoScaleSpec {
     pub(crate) output_format: DXGI_FORMAT,
 }
 
-/// 基于 `ID3D11VideoProcessor` 的纯显存硬件缩放与色彩转换器：
-/// 当采集纹理（如 4K）超出协商分辨率上限（如 1080P）时，在 GPU 单次 `VideoProcessorBlt` 内同步完成缩放与 BGRA→NV12/P010 转换。
+/// `ID3D11VideoProcessor`-based pure VRAM hardware scaler and color converter:
+/// when the capture texture (such as 4K) exceeds the negotiated resolution cap (such as 1080P),
+/// scaling and BGRA->NV12/P010 conversion finish together in a single GPU `VideoProcessorBlt`.
 pub(crate) struct D3d11VideoScalingConverter {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
@@ -817,11 +880,12 @@ pub(crate) struct D3d11VideoScalingConverter {
     cached_input: Option<CachedScalerInput>,
 }
 
-// SAFETY: 仅由所属编码器线程独占访问，底层 `ID3D11Device` 已启用多线程保护。
+// SAFETY: accessed exclusively by the owning encoder thread, and the underlying `ID3D11Device` has
+// multithread protection enabled.
 unsafe impl Send for D3d11VideoScalingConverter {}
 
 impl D3d11VideoScalingConverter {
-    /// 创建按 `spec` 执行 GPU 硬件缩放并输出 `NV12/P010` 的显存转换器。
+    /// Creates a VRAM converter that runs GPU hardware scaling per `spec` and outputs `NV12/P010`.
     pub(crate) fn new(
         device: ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -829,15 +893,19 @@ impl D3d11VideoScalingConverter {
     ) -> Result<Self, AppError> {
         if spec.output_format != DXGI_FORMAT_NV12 && spec.output_format != DXGI_FORMAT_P010 {
             return Err(AppError::Media(format!(
-                "D3D11VideoProcessor 缩放器仅支持 NV12/P010 输出，实际 {:?}",
+                "The D3D11VideoProcessor scaler only supports NV12/P010 output, actual {:?}",
                 spec.output_format
             )));
         }
-        let video_device: ID3D11VideoDevice = device
-            .cast()
-            .map_err(|err| AppError::Media(format!("D3D11 设备不支持 ID3D11VideoDevice：{err}")))?;
+        let video_device: ID3D11VideoDevice = device.cast().map_err(|err| {
+            AppError::Media(format!(
+                "The D3D11 device does not support ID3D11VideoDevice: {err}"
+            ))
+        })?;
         let video_context: ID3D11VideoContext = context.cast().map_err(|err| {
-            AppError::Media(format!("D3D11 上下文不支持 ID3D11VideoContext：{err}"))
+            AppError::Media(format!(
+                "The D3D11 context does not support ID3D11VideoContext: {err}"
+            ))
         })?;
 
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -857,17 +925,20 @@ impl D3d11VideoScalingConverter {
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
 
-        // SAFETY: 创建支持跨分辨率缩放的 VideoProcessor 与 3 槽位 GPU 输出环，显式配置源/目标矩形。
+        // SAFETY: creates a VideoProcessor supporting cross-resolution scaling and a 3-slot GPU
+        // output ring, configuring the source/target rects explicitly.
         let (enumerator, processor, ring) = unsafe {
             let enumerator = video_device
                 .CreateVideoProcessorEnumerator(&content_desc)
                 .map_err(|err| {
-                    AppError::Media(format!("CreateVideoProcessorEnumerator(scale) 失败：{err}"))
+                    AppError::Media(format!(
+                        "CreateVideoProcessorEnumerator(scale) failed: {err}"
+                    ))
                 })?;
             let processor = video_device
                 .CreateVideoProcessor(&enumerator, 0)
                 .map_err(|err| {
-                    AppError::Media(format!("CreateVideoProcessor(scale) 失败：{err}"))
+                    AppError::Media(format!("CreateVideoProcessor(scale) failed: {err}"))
                 })?;
 
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
@@ -882,7 +953,8 @@ impl D3d11VideoScalingConverter {
             };
             video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
             video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
-            // 显式关闭驱动自动视频增强后处理，避免缩放桌面画面时涂抹文字锐度。
+            // Explicitly turns off driver automatic video enhancement post-processing, so scaling
+            // the desktop picture does not smear text sharpness.
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
             let src_rect = RECT {
@@ -929,23 +1001,24 @@ impl D3d11VideoScalingConverter {
         })
     }
 
-    /// 判断当前 GPU 缩放器配置是否完全匹配本次输入/输出规格。
+    /// Returns whether the current GPU scaler config exactly matches this input/output spec.
     pub(crate) fn matches(&self, spec: VideoScaleSpec) -> bool {
         self.spec == spec
     }
 
-    /// 在显存内将同设备输入纹理缩放并转换为目标格式，返回轮转环中的 GPU 纹理句柄。
+    /// Scales a same-device input texture in VRAM and converts it to the target format, returning
+    /// the GPU texture handle from the rotating ring.
     pub(crate) fn scale_and_convert(
         &mut self,
         src_tex: &ID3D11Texture2D,
     ) -> Result<ID3D11Texture2D, AppError> {
         if !crate::codec::win_d3d11_vp::texture_belongs_to_device(src_tex, &self.device) {
             return Err(AppError::Media(
-                "缩放输入纹理不属于当前 D3D11VideoProcessor 所在 GPU 设备".to_owned(),
+                "The scaling input texture does not belong to the GPU device of the current D3D11VideoProcessor".to_owned(),
             ));
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `src_tex` 为有效 COM 纹理引用。
+        // SAFETY: `src_tex` is a valid COM texture reference.
         unsafe { src_tex.GetDesc(&mut desc) };
         let is_supported_fmt = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
             || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
@@ -953,7 +1026,7 @@ impl D3d11VideoScalingConverter {
             || desc.Format == DXGI_FORMAT_P010;
         if !is_supported_fmt {
             return Err(AppError::Media(format!(
-                "D3D11VideoProcessor 缩放器不支持输入格式 {:?}",
+                "The D3D11VideoProcessor scaler does not support input format {:?}",
                 desc.Format
             )));
         }
@@ -977,7 +1050,8 @@ impl D3d11VideoScalingConverter {
             ppFutureSurfacesRight: ptr::null_mut(),
         };
 
-        // SAFETY: 调用 `VideoProcessorBlt` 后立即取出并释放 `ManuallyDrop` 中的 COM 视图引用。
+        // SAFETY: takes and releases the COM view references in `ManuallyDrop` right after calling
+        // `VideoProcessorBlt`.
         let blt_res = unsafe {
             let res = self.video_context.VideoProcessorBlt(
                 &self.processor,
@@ -989,13 +1063,15 @@ impl D3d11VideoScalingConverter {
             let _ = ManuallyDrop::take(&mut stream.pInputSurfaceRight);
             res
         };
-        blt_res.map_err(|err| AppError::Media(format!("VideoProcessorBlt(scale) 失败：{err}")))?;
-        // SAFETY: 立即提交命令队列，保证后续异步硬编读取到最新缩放像素。
+        blt_res
+            .map_err(|err| AppError::Media(format!("VideoProcessorBlt(scale) failed: {err}")))?;
+        // SAFETY: submits the command queue immediately, guaranteeing later async hardware encoding
+        // reads the latest scaled pixels.
         unsafe { self.device_context.Flush() };
         Ok(slot.texture.clone())
     }
 
-    /// 获取或复用缩放输入纹理对应的 `ID3D11VideoProcessorInputView`。
+    /// Gets or reuses the `ID3D11VideoProcessorInputView` for the scaling input texture.
     fn get_or_create_input_view(
         &mut self,
         src_tex: &ID3D11Texture2D,
@@ -1017,10 +1093,12 @@ impl D3d11VideoScalingConverter {
             },
         };
         let mut created = None;
-        // SAFETY: `src_tex` 与 `self.video_device` 同属当前编码器设备。
+        // SAFETY: `src_tex` and `self.video_device` both belong to the current encoder device.
         unsafe {
             let src_res: ID3D11Resource = src_tex.cast().map_err(|err| {
-                AppError::Media(format!("缩放输入纹理转 ID3D11Resource 失败：{err}"))
+                AppError::Media(format!(
+                    "Converting the scaling input texture to ID3D11Resource failed: {err}"
+                ))
             })?;
             self.video_device
                 .CreateVideoProcessorInputView(
@@ -1030,11 +1108,15 @@ impl D3d11VideoScalingConverter {
                     Some(&mut created),
                 )
                 .map_err(|err| {
-                    AppError::Media(format!("CreateVideoProcessorInputView(scale) 失败：{err}"))
+                    AppError::Media(format!(
+                        "CreateVideoProcessorInputView(scale) failed: {err}"
+                    ))
                 })?;
         }
         let view = created.ok_or_else(|| {
-            AppError::Media("CreateVideoProcessorInputView(scale) 返回空句柄".to_owned())
+            AppError::Media(
+                "CreateVideoProcessorInputView(scale) returned a null handle".to_owned(),
+            )
         })?;
         self.cached_input = Some(CachedScalerInput {
             source_raw: raw_ptr,
@@ -1045,7 +1127,8 @@ impl D3d11VideoScalingConverter {
     }
 }
 
-/// 为 GPU 缩放环创建单个目标输出纹理及其 `ID3D11VideoProcessorOutputView`。
+/// Creates a single target output texture and its `ID3D11VideoProcessorOutputView` for the GPU
+/// scaling ring.
 unsafe fn create_scaler_output_slot(
     device: &ID3D11Device,
     video_device: &ID3D11VideoDevice,
@@ -1070,16 +1153,24 @@ unsafe fn create_scaler_output_slot(
         MiscFlags: 0,
     };
     let mut texture = None;
-    // SAFETY: 在有效 D3D11 设备上创建缩放输出默认显存纹理与输出视图。
+    // SAFETY: creates the scaling output default VRAM texture and output view on a valid D3D11
+    // device.
     unsafe {
         device
             .CreateTexture2D(&tex_desc, None, Some(&mut texture))
-            .map_err(|err| AppError::Media(format!("创建缩放输出纹理失败：{err}")))?;
-        let texture =
-            texture.ok_or_else(|| AppError::Media("创建缩放输出纹理返回空".to_owned()))?;
-        let out_res: ID3D11Resource = texture
-            .cast()
-            .map_err(|err| AppError::Media(format!("缩放输出纹理转 ID3D11Resource 失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to create the scaling output texture: {err}"
+                ))
+            })?;
+        let texture = texture.ok_or_else(|| {
+            AppError::Media("Creating the scaling output texture returned null".to_owned())
+        })?;
+        let out_res: ID3D11Resource = texture.cast().map_err(|err| {
+            AppError::Media(format!(
+                "Converting the scaling output texture to ID3D11Resource failed: {err}"
+            ))
+        })?;
         let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -1095,10 +1186,14 @@ unsafe fn create_scaler_output_slot(
                 Some(&mut output_view),
             )
             .map_err(|err| {
-                AppError::Media(format!("CreateVideoProcessorOutputView(scale) 失败：{err}"))
+                AppError::Media(format!(
+                    "CreateVideoProcessorOutputView(scale) failed: {err}"
+                ))
             })?;
         let output_view = output_view.ok_or_else(|| {
-            AppError::Media("CreateVideoProcessorOutputView(scale) 返回空句柄".to_owned())
+            AppError::Media(
+                "CreateVideoProcessorOutputView(scale) returned a null handle".to_owned(),
+            )
         })?;
         Ok(ScalerOutputSlot {
             texture,

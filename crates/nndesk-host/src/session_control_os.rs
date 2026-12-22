@@ -42,8 +42,7 @@ use crate::session_control::{
 pub(crate) const OS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// 物理屏分辨率超限且未启用虚拟屏驱动时返回给主控端的人性化中文引导（严禁裸露内部英文标识）。
-pub(super) const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
-    "被控端物理屏不支持该分辨率，请在被控端「设置 → 驱动」启用虚拟屏驱动后使用超高分或窗口自适应";
+pub(super) const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str = "The host physical display does not support this resolution. Enable the virtual display driver in “Settings → Drivers” on the host to use ultra high resolutions or window adaptation";
 
 /// 在阻塞线程池中有界执行同步 OS 操作。
 pub(crate) async fn run_blocking_bounded<T, F>(op_label: &'static str, op: F) -> Result<T, String>
@@ -54,8 +53,8 @@ where
     match tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, tokio::task::spawn_blocking(op)).await {
         Ok(Ok(Ok(val))) => Ok(val),
         Ok(Ok(Err(err))) => Err(err.to_string()),
-        Ok(Err(err)) => Err(format!("{op_label}任务执行异常：{err}")),
-        Err(_) => Err(format!("{op_label}执行超时（6s）")),
+        Ok(Err(err)) => Err(format!("The {op_label} task failed: {err}")),
+        Err(_) => Err(format!("{op_label} timed out (6s)")),
     }
 }
 
@@ -124,12 +123,14 @@ fn spawn_security_control_op<F, M, C>(
                 (true, None)
             }
             SecurityCommandOutcome::Failed(reason) => {
-                warn!(session_id = %ctx.session_id, action = ?kind, "{op_label}失败：{reason}");
+                warn!(session_id = %ctx.session_id, action = ?kind, "{op_label} failed: {reason}");
                 (false, Some(reason))
             }
             SecurityCommandOutcome::AbortedBeforeEffect => (
                 false,
-                Some(format!("{op_label}在产生系统副作用前已超时/撤销，未执行")),
+                Some(format!(
+                    "{op_label} timed out/was revoked before producing system side effects and did not run"
+                )),
             ),
             SecurityCommandOutcome::RevokedAfterEffect {
                 op_error,
@@ -148,21 +149,21 @@ fn spawn_security_control_op<F, M, C>(
                     action = ?kind,
                     op_error = op_error.as_deref().unwrap_or(""),
                     compensation_error = compensation_error.as_deref().unwrap_or(""),
-                    "{op_label}调用后凭证已撤销，已触发补偿恢复"
+                    "The token was revoked after calling {op_label}; compensating recovery triggered"
                 );
                 let detail = match (op_error, compensation_error) {
-                    (_, Some(comp)) => format!("安全命令已撤销，且补偿恢复失败：{comp}"),
-                    (Some(op), None) => format!("安全命令已撤销且原操作失败：{op}"),
-                    (None, None) => "安全命令已撤销，迟到副作用已补偿恢复".to_owned(),
+                    (_, Some(comp)) => format!("The security command was revoked and the compensating recovery failed: {comp}"),
+                    (Some(op), None) => format!("The security command was revoked and the original operation failed: {op}"),
+                    (None, None) => "The security command was revoked; the late side effect was compensated and recovered".to_owned(),
                 };
                 (false, Some(detail))
             }
             SecurityCommandOutcome::TimedOut => {
-                warn!(session_id = %ctx.session_id, action = ?kind, "{op_label}执行超时，已撤销命令凭证");
+                warn!(session_id = %ctx.session_id, action = ?kind, "{op_label} timed out; the command token was revoked");
                 (
                     false,
                     Some(format!(
-                        "{op_label}执行超时（6s），已撤销凭证并禁止迟到生效"
+                        "{op_label} timed out (6s); the token was revoked and late effects are blocked"
                     )),
                 )
             }
@@ -242,7 +243,7 @@ fn spawn_system_ack_op_inner<F, M>(
                 }
             }
             Err(reason) => {
-                warn!(session_id = %ctx.session_id, action = ?kind, "{op_label}失败：{reason}");
+                warn!(session_id = %ctx.session_id, action = ?kind, "{op_label} failed: {reason}");
                 match request_seq {
                     Some(seq) => {
                         crate::session_control::send_system_control_ack_tracked(
@@ -289,7 +290,7 @@ pub(crate) fn spawn_privacy_screen_op(ctx: Arc<ControlContext>, enabled: bool) {
         SecurityControlOpMeta {
             kind: SystemControlKind::PrivacyScreen,
             request_seq: None,
-            op_label: "开关远端防窥黑屏",
+            op_label: "Toggle the remote privacy black screen",
             owner,
         },
         move |state| state.privacy_screen_active.store(enabled, Ordering::SeqCst),
@@ -312,7 +313,7 @@ pub(crate) fn spawn_privacy_mode_op(ctx: Arc<ControlContext>, mode: PrivacyScree
         SecurityControlOpMeta {
             kind: SystemControlKind::PrivacyScreen,
             request_seq: None,
-            op_label: "切换远端防窥模式",
+            op_label: "Switch the remote privacy mode",
             owner,
         },
         move |state| {
@@ -344,7 +345,7 @@ pub(crate) fn spawn_tracked_privacy_mode_op(
         SecurityControlOpMeta {
             kind: SystemControlKind::PrivacyScreen,
             request_seq: Some(request_seq),
-            op_label: "切换远端防窥模式",
+            op_label: "Switch the remote privacy mode",
             owner,
         },
         move |state| {
@@ -371,7 +372,7 @@ pub(crate) fn spawn_lock_remote_input_op(ctx: Arc<ControlContext>, locked: bool)
         SecurityControlOpMeta {
             kind: SystemControlKind::LockRemoteInput,
             request_seq: None,
-            op_label: "切换远端物理键鼠锁定状态",
+            op_label: "Switch the remote physical keyboard & mouse lock",
             owner,
         },
         move |state| state.input_locked_active.store(locked, Ordering::SeqCst),
@@ -398,7 +399,7 @@ pub(crate) fn spawn_tracked_lock_remote_input_op(
         SecurityControlOpMeta {
             kind: SystemControlKind::LockRemoteInput,
             request_seq: Some(request_seq),
-            op_label: "切换远端物理键鼠锁定状态",
+            op_label: "Switch the remote physical keyboard & mouse lock",
             owner,
         },
         move |state| state.input_locked_active.store(locked, Ordering::SeqCst),
@@ -502,7 +503,7 @@ pub(super) async fn attach_virtual_display_locked(
     // 本次尝试的确认状态：提交成功后即使后续缺屏/送达失败也不再允许回滚。
     let mut attempt = PendingDisplayAttach::begin(&ctx.orchestrator, ctx.session_id);
 
-    handle_control_blocking(ctx, "激活虚拟显示器", req_msg).await?;
+    handle_control_blocking(ctx, "Activate the virtual display", req_msg).await?;
     if ctx.cancel.is_cancelled() {
         return Ok(());
     }
@@ -510,7 +511,7 @@ pub(super) async fn attach_virtual_display_locked(
     let sid = ctx.session_id;
     let Some((mut base_gen, mut handle)) = ctx.orchestrator.active_display_attachment(sid) else {
         rollback_attach_attempt(ctx, &attempt).await;
-        return Err("未找到当前会话的虚拟屏".into());
+        return Err("No virtual display found for the current session".into());
     };
     for _ in 0..2 {
         let handle_display_id = handle.display_id;
@@ -572,7 +573,7 @@ pub(super) async fn attach_virtual_display_locked(
         handle = current;
     }
     rollback_attach_attempt(ctx, &attempt).await;
-    Err("虚拟屏尚未完成同步，请刷新显示器列表".into())
+    Err("The virtual display has not finished syncing. Please refresh the display list".into())
 }
 
 /// 挂载最终未被系统确认时，按本次新增句柄定向回收并交还原主流；已确认的尝试直接跳过。
@@ -584,14 +585,14 @@ async fn rollback_attach_attempt(ctx: &Arc<ControlContext>, attempt: &PendingDis
     let attempt = attempt.clone();
     let orchestrator = Arc::clone(&ctx.orchestrator);
     let sid = ctx.session_id;
-    let result = run_blocking_bounded("回收未确认虚拟屏", move || {
+    let result = run_blocking_bounded("Reclaim unconfirmed virtual displays", move || {
         attempt.rollback(&orchestrator, sid)
     })
     .await;
     if let Err(error) = result {
         warn!(
             session_id = %sid,
-            "未确认虚拟屏定向回收失败，已保留句柄等待还原重试：{error}"
+            "Targeted reclaim of an unconfirmed virtual display failed; keeping the handle for a restore retry: {error}"
         );
     }
 }
@@ -602,7 +603,7 @@ fn run_attach_virtual_display_task(ctx: Arc<ControlContext>, req_msg: ControlMes
         if let Err(reason) =
             attach_virtual_display_locked(&ctx, req_msg, SystemControlKind::VirtualDisplay).await
         {
-            warn!(session_id = %ctx.session_id, "激活虚拟显示器失败：{reason}");
+            warn!(session_id = %ctx.session_id, "Failed to activate the virtual display: {reason}");
             send_system_control_ack(
                 &ctx.peer,
                 &ctx.webrtc_slot,
@@ -624,7 +625,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
             .await;
         if let Err(reason) = handle_control_blocking(
             &ctx,
-            "卸载虚拟显示器",
+            "Unmount the virtual display",
             ControlMessage::DetachVirtualDisplay { display_id },
         )
         .await
@@ -655,13 +656,18 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlContext>) {
                 Duration::from_secs(2),
             ))
             .await;
-        let virtual_res =
-            handle_control_blocking(&ctx, "还原虚拟显示器", ControlMessage::RestoreDisplays).await;
+        let virtual_res = handle_control_blocking(
+            &ctx,
+            "Restore the virtual display",
+            ControlMessage::RestoreDisplays,
+        )
+        .await;
 
         let control = Arc::clone(&ctx.system_control);
-        let mode_res = run_blocking_bounded("还原物理分辨率与缩放设置", move || {
-            control.restore_display_settings()
-        })
+        let mode_res = run_blocking_bounded(
+            "Restore the physical resolution and scaling settings",
+            move || control.restore_display_settings(),
+        )
         .await;
 
         let mut errors = Vec::new();
@@ -703,7 +709,7 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlContext>) {
             &ctx.webrtc_slot,
             SystemControlKind::RestoreDisplays,
             false,
-            Some(errors.join("；")),
+            Some(errors.join("; ")),
         )
         .await;
     });

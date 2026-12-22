@@ -1,4 +1,6 @@
-//! 主控端会话编排器：负责建链、鉴权、流协商、代次防串扰、多屏订阅快照与有界断开回收。
+//! Viewer session orchestrator: connection setup, authentication, stream negotiation,
+//! generation-based cross-talk prevention, multi-display subscription snapshots and bounded
+//! disconnect reclamation.
 //!
 //! @author kongweiguang
 
@@ -25,10 +27,11 @@ use crate::{
     viewer::handshake::{execute_viewer_auth, execute_viewer_stream_negotiation},
 };
 
-/// 旧连接释放修饰键与有界回收的独立微超时（200ms），严禁耗尽外层 10s 重连握手或关闭总预算。
+/// Separate micro-timeout (200ms) for releasing modifiers and bounded reclamation of the old
+/// connection, so it never exhausts the outer 10s reconnect handshake or total close budget.
 pub const OLD_TRANSPORT_MICRO_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// 发起主控端远程桌面连接所需的完整请求参数。
+/// Complete request parameters needed to start a viewer remote desktop connection.
 #[derive(Clone, Debug)]
 pub struct ViewerConnectRequest {
     pub target: PeerAddress,
@@ -42,7 +45,8 @@ pub struct ViewerConnectRequest {
     pub client_os: DeviceOs,
 }
 
-/// 面向 UI 渲染层的只读会话快照，避免 UI 直接锁住领域状态机或接触传输句柄。
+/// Read-only session snapshot for the UI rendering layer, so the UI never locks the domain state
+/// machine or touches transport handles directly.
 #[derive(Clone, Debug)]
 pub struct ViewerSessionSnapshot {
     pub session_id: SessionId,
@@ -77,7 +81,8 @@ pub(crate) struct ViewerRuntimeState {
     pub remote_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
 }
 
-/// 主控端远程会话用例编排器，串行推进状态机并与 `PeerTransport` 协作执行四平面协议。
+/// Viewer remote session use case orchestrator, advancing the state machine serially and running
+/// the four-plane protocol together with `PeerTransport`.
 pub struct ViewerSessionOrchestrator {
     pub(crate) endpoint: Arc<dyn TransportEndpoint>,
     pub(crate) state: Mutex<ViewerRuntimeState>,
@@ -85,7 +90,7 @@ pub struct ViewerSessionOrchestrator {
 }
 
 impl ViewerSessionOrchestrator {
-    /// 基于初始目标与画质档位创建处于 `Idle` 状态的会话编排器。
+    /// Creates a session orchestrator in the `Idle` state from the initial target and quality tier.
     pub fn new(
         endpoint: Arc<dyn TransportEndpoint>,
         target_endpoint: EndpointIdentity,
@@ -114,13 +119,15 @@ impl ViewerSessionOrchestrator {
         })
     }
 
-    /// 返回当前会话只读快照，供 GPUI 会话窗顶栏、控制中心与 HUD 消费。
+    /// Returns the current read-only session snapshot, consumed by the GPUI session window top bar,
+    /// control center and HUD.
     pub fn snapshot(&self) -> ViewerSessionSnapshot {
         let guard = self.state.lock().expect("viewer state mutex poisoned");
         self.snapshot_locked(&guard)
     }
 
-    /// 获取当前活跃传输连接引用，供媒体解码管线读取 Plane 2 视频帧与 Plane 1 音频包。
+    /// Gets a reference to the current active transport connection, for the media decode pipeline
+    /// to read Plane 2 video frames and Plane 1 audio packets.
     pub fn active_transport(&self) -> Option<Arc<dyn PeerTransport>> {
         self.state
             .lock()
@@ -129,12 +136,15 @@ impl ViewerSessionOrchestrator {
             .clone()
     }
 
-    /// 采样底层本机端点当前已观测到的直连地址列表，供遥测按活跃路径域提取本机（控制端）真实 IP。
+    /// Samples the direct address list the local endpoint has observed, so telemetry can extract
+    /// this machine's (viewer's) real IP for the active path domain.
     pub fn local_direct_addrs(&self) -> Vec<String> {
         self.endpoint.local_direct_addrs()
     }
 
-    /// 执行完整建链生命周期：先脱离终态并推进代次，再更新画质档位、建链、鉴权、流协商并进入 `Streaming`。
+    /// Runs the full connection lifecycle: leaves the terminal state and advances the generation
+    /// first, then updates the quality tier, connects, authenticates, negotiates streams and enters
+    /// `Streaming`.
     pub async fn connect(
         &self,
         request: ViewerConnectRequest,
@@ -156,7 +166,8 @@ impl ViewerSessionOrchestrator {
             .await
     }
 
-    /// 在断线或网络切换后推进会话代次、更新最新画质档位、尽力释放修饰键并执行有界重连。
+    /// After a disconnect or network switch, advances the session generation, updates the latest
+    /// quality tier, makes a best effort to release modifiers and reconnects within bounds.
     pub async fn reconnect(
         &self,
         reason: impl Into<String>,
@@ -213,7 +224,8 @@ impl ViewerSessionOrchestrator {
             .await
     }
 
-    /// 按会话代次写入最新遥测指标，拒绝任何来自历史连接的迟到遥测数据。
+    /// Writes the latest telemetry metrics per session generation, refusing any late telemetry from
+    /// earlier connections.
     pub fn record_telemetry(
         &self,
         generation: SessionGeneration,
@@ -226,7 +238,7 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
-    /// 按会话代次动态更新远端推送的最新显示器拓扑。
+    /// Dynamically updates the latest display topology pushed by the remote per session generation.
     pub fn update_displays(
         &self,
         generation: SessionGeneration,
@@ -251,7 +263,8 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
-    /// 按会话代次动态更新远端热切编码器/色度/分辨率后的最新流协商参数。
+    /// Dynamically updates the latest stream negotiation parameters after the remote hot-switched
+    /// encoder/chroma/resolution, per session generation.
     pub fn update_negotiated(
         &self,
         generation: SessionGeneration,
@@ -265,7 +278,9 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
-    /// 有界优雅断开（对 `Disconnecting`/终态幂等）：递增代次、尽力释放修饰键并在共享截止时间内关闭传输。
+    /// Bounded graceful disconnect (idempotent for `Disconnecting`/terminal states): increments the
+    /// generation, makes a best effort to release modifiers and closes the transport within the
+    /// shared deadline.
     pub async fn disconnect(
         &self,
         reason: &str,
@@ -323,7 +338,8 @@ impl ViewerSessionOrchestrator {
         Ok(self.snapshot_locked(&guard))
     }
 
-    /// 首次登记逻辑身份，重连只递增代次，禁止以设备身份隐式抢占。
+    /// The logical identity is registered the first time; a reconnect only increments the
+    /// generation, and implicit takeover by device identity is forbidden.
     async fn run_handshake_pipeline(
         &self,
         request: ViewerConnectRequest,
@@ -424,19 +440,18 @@ impl ViewerSessionOrchestrator {
         let guard = self.state.lock().expect("viewer state mutex poisoned");
         if guard.session.access_mode() == AccessMode::ViewOnly {
             return Err(AppError::PermissionDenied(
-                "当前为观看模式，禁止向远端执行控制操作".to_owned(),
+                "View-only mode: control operations on the remote are not allowed".to_owned(),
             ));
         }
         if !guard.session.can_send_input() {
             return Err(AppError::InvalidState(format!(
-                "当前阶段 {:?} 不允许发送远端控制指令",
+                "The current phase {:?} does not allow sending remote control commands",
                 guard.session.phase()
             )));
         }
-        guard
-            .transport
-            .clone()
-            .ok_or_else(|| AppError::InvalidState("活动传输连接不存在".to_owned()))
+        guard.transport.clone().ok_or_else(|| {
+            AppError::InvalidState("The active transport connection does not exist".to_owned())
+        })
     }
 
     pub(crate) fn ensure_generation(
@@ -446,7 +461,7 @@ impl ViewerSessionOrchestrator {
     ) -> Result<(), AppError> {
         if !session.is_generation_current(expected) {
             return Err(AppError::Cancelled(format!(
-                "会话代次已更新（期望 {}，当前 {}）",
+                "The session generation was updated (expected {}, current {})",
                 expected.0,
                 session.generation().0
             )));

@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// 通过替身模拟投递和 UIPI 失败，验证重试批次仍含普通键及鼠标释放。
+/// Simulates delivery and UIPI failures with doubles, verifying the retry batch still contains
+/// ordinary keys and mouse releases.
 #[test]
 fn failed_edges_and_release_batch_remain_retryable() {
     let failed = || Err(AppError::Media("UIPI".into()));

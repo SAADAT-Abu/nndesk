@@ -338,7 +338,11 @@ fn virtual_attach_ack_without_topology_still_expires() {
     let expired = tracker.expire_stale_pending(deadline);
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].tone, BannerTone::Error);
-    assert!(expired[0].message.contains("重试"));
+    assert!(
+        expired[0].message.contains("retry"),
+        "{}",
+        expired[0].message
+    );
     assert!(!tracker.has_any_pending());
     assert!(tracker.pending_attach.is_none());
     assert_eq!(slots, HashMap::from([(8, 0)]));
@@ -371,20 +375,20 @@ fn virtual_attach_wait_follows_the_active_operation() {
     tracker.begin_virtual_attach_at(0, &[], start);
     assert_eq!(
         tracker.virtual_display_wait_message(),
-        Some("正在等待虚拟屏操作确认…")
+        Some("Waiting for the virtual display operation to be confirmed…")
     );
     let accepted = tracker.apply_ack(&ack(SystemControlKind::VirtualDisplay, true));
     assert_eq!(accepted.tone, BannerTone::Info);
-    assert!(!accepted.message.contains("已启用"));
+    assert!(!accepted.message.contains("enabled"));
     assert_eq!(
         tracker.virtual_display_wait_message(),
-        Some("请求已确认，等待新增虚拟屏…")
+        Some("Request confirmed, waiting for the new virtual display…")
     );
     tracker.begin_restore_displays_at(start + Duration::from_secs(1));
     assert!(tracker.pending_attach.is_none());
     assert_eq!(
         tracker.virtual_display_wait_message(),
-        Some("正在恢复显示器，请稍候…")
+        Some("Restoring displays, please wait…")
     );
     let restored = tracker.apply_ack(&ack(SystemControlKind::RestoreDisplays, true));
     assert!(restored.displays_restored);

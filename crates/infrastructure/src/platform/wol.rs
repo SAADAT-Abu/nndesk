@@ -40,13 +40,13 @@ impl UdpWakeOnLanPort {
         let ip: IpAddr = host.parse().map_err(|_| {
             InfraError::invalid_input(
                 "broadcast_addr",
-                format!("广播地址必须为合法的 IPv4 或 IPv6 地址：{host}"),
+                format!("The broadcast address must be a valid IPv4 or IPv6 address: {host}"),
             )
         })?;
         if ip.is_unspecified() {
             return Err(InfraError::invalid_input(
                 "broadcast_addr",
-                "广播地址不能为未指定地址（0.0.0.0 / ::）",
+                "The broadcast address cannot be the unspecified address (0.0.0.0 / ::)",
             ));
         }
         Ok(SocketAddr::new(ip, config.port))
@@ -66,27 +66,27 @@ impl WakeOnLanPort for UdpWakeOnLanPort {
         };
         let socket = UdpSocket::bind(bind_addr).await.map_err(|err| {
             AppError::from(InfraError::WakeOnLan {
-                reason: format!("绑定本地 UDP 套接字失败：{err}"),
+                reason: format!("Failed to bind the local UDP socket: {err}"),
             })
         })?;
 
         if target.is_ipv4() {
             socket.set_broadcast(true).map_err(|err| {
                 AppError::from(InfraError::WakeOnLan {
-                    reason: format!("启用 UDP 广播选项失败：{err}"),
+                    reason: format!("Failed to enable the UDP broadcast option: {err}"),
                 })
             })?;
         }
 
         let sent = socket.send_to(&packet, target).await.map_err(|err| {
             AppError::from(InfraError::WakeOnLan {
-                reason: format!("发送 WoL 魔术包至 {target} 失败：{err}"),
+                reason: format!("Failed to send the WoL magic packet to {target}: {err}"),
             })
         })?;
         if sent != MAGIC_PACKET_LEN {
             return Err(AppError::from(InfraError::WakeOnLan {
                 reason: format!(
-                    "WoL 魔术包发送截断：期望 {MAGIC_PACKET_LEN} 字节，实际发送 {sent} 字节"
+                    "The WoL magic packet was truncated: expected {MAGIC_PACKET_LEN} bytes, actually sent {sent} bytes"
                 ),
             }));
         }

@@ -1,8 +1,12 @@
-//! 后台长静置防拥塞塌缩与 Plane 0 有界 FIFO 原子控制发送回归测试：
-//! 1. 绑定生产 `default_congestion_controller_factory()` 验证静置低速率保活期 `cwnd` 零衰减、
-//!    不出现实验性 BBRv3 的显式低速 `pacing_rate` 塌缩；
-//! 2. 验证真实双 `IrohTransportEndpoint` 环回下，静置后切回的点击与 400 KiB IDR 快速送达且零 Reset；
-//! 3. 验证 `IrohPeerTransport::try_enqueue_control` 严格 FIFO 保序（防止 UIPI 状态边沿乱序卡死）。
+//! Regression tests against congestion collapse after long background idle, and Plane 0 bounded
+//! FIFO atomic control sending:
+//! 1. binds the production `default_congestion_controller_factory()` to verify `cwnd` has zero
+//!    decay during idle low-rate keepalive,
+//!    with no explicit low `pacing_rate` collapse like experimental BBRv3;
+//! 2. verifies on real dual `IrohTransportEndpoint` loopback that clicks and a 400 KiB IDR after
+//!    switching back from idle arrive quickly with zero Resets;
+//! 3. verifies `IrohPeerTransport::try_enqueue_control` keeps strict FIFO order (preventing
+//!    out-of-order UIPI state edges from getting stuck).
 //!
 //! @author kongweiguang
 
@@ -34,7 +38,8 @@ use noq_proto::{
     congestion::{Controller, ControllerFactory, ControllerMetrics},
 };
 
-/// 单个路径控制器的独立观测槽，避免 `iroh` 多路径探测时辅路径初始窗口或探测丢包污染主路径统计。
+/// Separate observation slot of a single path controller, so the auxiliary path's initial window or
+/// probe loss during `iroh` multipath probing cannot pollute the main path's statistics.
 struct PathObservation {
     last_cwnd: AtomicU64,
     active_cwnd: AtomicU64,
@@ -53,7 +58,8 @@ impl PathObservation {
     }
 }
 
-/// 观测包装器：透传生产拥塞控制器并采样静置期最低 `cwnd` 与显式 `pacing_rate`。
+/// Observation wrapper: passes through the production congestion controller and samples the lowest
+/// `cwnd` and explicit `pacing_rate` during idle.
 struct ObservingController {
     inner: Box<dyn Controller>,
     slot: Arc<PathObservation>,
@@ -178,10 +184,13 @@ impl Controller for ObservingController {
     }
 }
 
-/// 包装生产 `default_congestion_controller_factory()` 的观测工厂（直接锁死生产拥塞控制选择）。
+/// Observation factory wrapping the production `default_congestion_controller_factory()` (pinning
+/// the production congestion control choice directly).
 ///
-/// 设计原因：每次 `ControllerFactory::build` 都分配独立 `PathObservation`，隔离多路径或迁移路径的窗口统计；
-/// `begin_idle_observation` 冻结当前各路径活跃 `cwnd` 后再开始采集静置期最小值，彻底消除辅路径探测干扰。
+/// Design: each `ControllerFactory::build` allocates a separate `PathObservation`, isolating window
+/// statistics of multipath or migrated paths;
+/// `begin_idle_observation` freezes each path's current active `cwnd` before collecting the idle
+/// minimum, fully removing auxiliary path probe interference.
 struct ObservingProductionFactory {
     inner: Arc<dyn ControllerFactory + Send + Sync>,
     slots: Mutex<Vec<Arc<PathObservation>>>,
@@ -260,8 +269,9 @@ fn make_observed_quic_config(
         .build()
 }
 
-/// 回归测试 1：直接包装生产 `default_congestion_controller_factory()`，
-/// 断言活跃推流后经历低速率空闲保活时双向 `cwnd` 不衰减且不会出现 BBRv3 式的低速 `pacing_rate` 塌缩。
+/// Regression test 1: wraps the production `default_congestion_controller_factory()` directly,
+/// asserting that after active streaming and low-rate idle keepalive, `cwnd` in both directions
+/// does not decay and no BBRv3-style low `pacing_rate` collapse occurs.
 #[tokio::test]
 async fn production_congestion_controller_does_not_collapse_during_idle_keepalive()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -269,7 +279,8 @@ async fn production_congestion_controller_does_not_collapse_during_idle_keepaliv
     let viewer_obs = ObservingProductionFactory::wrap_production();
 
     let alpn = b"nndesk/prod-cc-idle-test";
-    // 显式绑定 127.0.0.1 环回，防止多网卡 CI 宿主（如 Ubuntu runner 的 docker0/eth0）触发无关辅路径探测与丢包。
+    // Binds 127.0.0.1 loopback explicitly, so multi-NIC CI hosts (such as docker0/eth0 on Ubuntu
+    // runners) cannot trigger unrelated auxiliary path probes and loss.
     let host_ep = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .bind_addr((Ipv4Addr::LOCALHOST, 0))?
@@ -316,7 +327,8 @@ async fn production_congestion_controller_does_not_collapse_during_idle_keepaliv
     r3?;
     r4?;
 
-    // 额外做一次轻量双向握手，确保突发流尾包 ACK 均已落盘后再冻结活跃 cwnd 并进入静置观测期。
+    // One more lightweight two-way handshake, making sure the ACKs of the burst's tail packets have
+    // all landed before freezing the active cwnd and entering the idle observation period.
     v_send.write_all(b"ok").await?;
     h_recv.read_exact(&mut tmp).await?;
     h_send.write_all(b"ok").await?;
@@ -366,7 +378,8 @@ async fn production_congestion_controller_does_not_collapse_during_idle_keepaliv
     Ok(())
 }
 
-/// 回归测试 2：真实双 `IrohTransportEndpoint` 环回下，验证静置保活切回后的点击与 400 KiB IDR 快速送达且零 Reset。
+/// Regression test 2: on real dual `IrohTransportEndpoint` loopback, verifies that clicks and a 400
+/// KiB IDR after switching back from idle keepalive arrive quickly with zero Resets.
 #[tokio::test]
 async fn production_endpoint_click_and_large_idr_stay_fast_after_idle_keepalive()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -549,8 +562,10 @@ async fn production_endpoint_click_and_large_idr_stay_fast_after_idle_keepalive(
     Ok(())
 }
 
-/// 回归测试 3：验证 `IrohPeerTransport::try_enqueue_control` 在连续高速状态边沿切换下严格 FIFO 保序，
-/// 杜绝 `InputElevationRequired(accepted=false)` 与 `(accepted=true)` 并发乱序导致 UI 永久卡在 UAC 告警态。
+/// Regression test 3: verifies that `IrohPeerTransport::try_enqueue_control` keeps strict FIFO
+/// order under rapid consecutive state edge switches,
+/// so concurrent reordering of `InputElevationRequired(accepted=false)` and `(accepted=true)` can
+/// never leave the UI stuck in the UAC warning state forever.
 #[tokio::test]
 async fn try_enqueue_control_preserves_strict_fifo_order_for_state_edges()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -232,7 +232,7 @@ impl DesktopRuntime {
         let (endpoint_id, transport, lightweight) = self
             .get_or_connect_file_transport(device_id)
             .await
-            .map_err(|err| format!("无法连接远端应用目录：{err}"))?;
+            .map_err(|err| format!("Cannot connect to the remote app directory: {err}"))?;
         if !lightweight {
             let session = self
                 .find_viewer_session_for_effective_device(device_id)
@@ -243,7 +243,7 @@ impl DesktopRuntime {
                         .active_transport()
                         .is_some_and(|active| Arc::ptr_eq(&active, &transport))
                 })
-                .ok_or_else(|| "桌面会话已断开".to_owned())?;
+                .ok_or_else(|| "Desktop session disconnected".to_owned())?;
             session.catalog.capabilities.send_replace(
                 session
                     .orchestrator
@@ -264,7 +264,7 @@ impl DesktopRuntime {
                     .filter(|entry| {
                         !entry.cancel.is_cancelled() && Arc::ptr_eq(&entry.transport, &transport)
                     })
-                    .ok_or_else(|| "轻量会话连接已断开，请重试或手动填写应用路径".to_owned())?;
+                    .ok_or_else(|| "The lightweight session connection was disconnected. Please retry or fill in the app path manually".to_owned())?;
                 Arc::clone(&entry.catalog)
             };
             query(&catalog, transport).await
@@ -312,11 +312,11 @@ impl DesktopRuntime {
                 .directory
                 .list_merged_devices()
                 .await
-                .map_err(|err| format!("查询目标设备失败：{err}"))?
+                .map_err(|err| format!("Failed to query the target device: {err}"))?
                 .into_iter()
                 .find(|dev| dev.id == device_id)
                 .ok_or_else(|| {
-                    "未找到目标设备或当前一次性远程协助会话已断开，请重新建立连接".to_owned()
+                    "The target device was not found or the one-time remote assistance session was disconnected. Please connect again".to_owned()
                 })?,
         };
         let endpoint_id = device.endpoint_id.clone();
@@ -333,7 +333,7 @@ impl DesktopRuntime {
 
         if self.is_local_self_endpoint(&endpoint_id) {
             return Err(
-                "目标设备指向本机自身节点，请先通过本机协助码建立回环桌面会话后再打开文件传输、端口映射或远程终端"
+                "The target device points to this computer's own node. Establish a loopback desktop session with this computer's assist code first, then open file transfer, port forwarding or the remote terminal"
                     .to_owned(),
             );
         }
@@ -374,7 +374,9 @@ impl DesktopRuntime {
             endpoint_port
                 .connect(peer_addr.clone(), deadline.as_instant())
                 .await
-                .map_err(|err| format!("建立轻量 Plane 0+3 会话失败：{err}"))?,
+                .map_err(|err| {
+                    format!("Failed to establish the lightweight Plane 0+3 session: {err}")
+                })?,
         );
 
         let settings = self.cached_settings();
@@ -402,7 +404,7 @@ impl DesktopRuntime {
             let granted = execute_viewer_auth(&transport, &connect_req, deadline).await?;
             if granted != AccessMode::FullControl {
                 return Err(AppError::PermissionDenied(
-                    "对端仅授予观看权限，无法开启文件传输、端口映射或远程终端".to_owned(),
+                    "The peer only granted view permission, so file transfer, port forwarding and the remote terminal cannot be opened".to_owned(),
                 ));
             }
             transport
@@ -428,7 +430,7 @@ impl DesktopRuntime {
                     )
                     .await;
                 return Err(format!(
-                    "轻量会话通道鉴权失败（若尚未配对信任请先建立一次远控连接）：{err}"
+                    "Lightweight session channel authentication failed (if not paired and trusted yet, establish one remote control connection first): {err}"
                 ));
             }
         };

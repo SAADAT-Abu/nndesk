@@ -1,4 +1,5 @@
-//! Mobile #3 Annex-B IDR 参数集规范顺序回归：H.264 `[SPS, PPS, ...]`、HEVC `[VPS, SPS, PPS, ...]`。
+//! Mobile #3 regression for the canonical order of Annex-B IDR parameter sets: H.264
+//! `[SPS, PPS, ...]`, HEVC `[VPS, SPS, PPS, ...]`.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -6,7 +7,8 @@
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::codec::annex_b::{ANNEX_B_START_CODE, ParameterSetCache, iter_annex_b_nals};
 
-/// IDR 已内联部分参数集时必须补齐并重排为严格规范顺序，绝不能把缓存参数集插到已有参数集之前。
+/// When an IDR already inlines some parameter sets they must be completed and reordered into strict
+/// canonical order, never inserting cached parameter sets before existing ones.
 #[test]
 fn annex_b_idr_parameter_set_prepend_preserves_canonical_order() {
     let sps = [0x67u8, 0x42, 0xE0, 0x1F];
@@ -24,7 +26,8 @@ fn annex_b_idr_parameter_set_prepend_preserves_canonical_order() {
     cache.ensure_parameter_sets_on_idr(VideoCodecKind::H264, summary, &mut canonical);
     assert_eq!(canonical, frame, "已规范的完整 IDR 必须逐字节保持不变");
 
-    // IDR 已带 SPS、缺 PPS：必须补齐到 SPS 之后而非插到 SPS 之前。
+    // IDR already carries SPS but lacks PPS: it must be completed after the SPS rather than
+    // inserted before it.
     let mut missing_pps = Vec::new();
     for nal in [&sps[..], &idr[..]] {
         missing_pps.extend_from_slice(&ANNEX_B_START_CODE);
@@ -40,7 +43,7 @@ fn annex_b_idr_parameter_set_prepend_preserves_canonical_order() {
         .collect();
     assert_eq!(bodies, vec![&sps[..], &pps[..], &idr[..]]);
 
-    // IDR 已带 PPS、缺 SPS：补齐 SPS 仍必须在 PPS 之前。
+    // IDR already carries PPS but lacks SPS: the completed SPS must still come before the PPS.
     let mut missing_sps = Vec::new();
     for nal in [&pps[..], &idr[..]] {
         missing_sps.extend_from_slice(&ANNEX_B_START_CODE);
@@ -68,7 +71,8 @@ fn annex_b_idr_parameter_set_prepend_preserves_canonical_order() {
     let mut hevc_cache = ParameterSetCache::new();
     let _ = hevc_cache.inspect_and_update(VideoCodecKind::Hevc, &hevc_frame);
 
-    // HEVC 已带 VPS+PPS、缺 SPS：补齐后必须为 `[VPS, SPS, PPS, IDR]`。
+    // HEVC already carries VPS+PPS but lacks SPS: after completion it must be
+    // `[VPS, SPS, PPS, IDR]`.
     let mut hevc_missing_sps = Vec::new();
     for nal in [&vps[..], &hpps[..], &hidr[..]] {
         hevc_missing_sps.extend_from_slice(&ANNEX_B_START_CODE);
@@ -84,7 +88,7 @@ fn annex_b_idr_parameter_set_prepend_preserves_canonical_order() {
         .collect();
     assert_eq!(bodies, vec![&vps[..], &hsps[..], &hpps[..], &hidr[..]]);
 
-    // HEVC 已带 SPS+PPS、缺 VPS：缓存补齐 VPS 仍必须在最前。
+    // HEVC already carries SPS+PPS but lacks VPS: the cache-completed VPS must still come first.
     let mut hevc_missing_vps = Vec::new();
     for nal in [&hsps[..], &hpps[..], &hidr[..]] {
         hevc_missing_vps.extend_from_slice(&ANNEX_B_START_CODE);
@@ -101,7 +105,8 @@ fn annex_b_idr_parameter_set_prepend_preserves_canonical_order() {
     assert_eq!(bodies, vec![&vps[..], &hsps[..], &hpps[..], &hidr[..]]);
 }
 
-/// 同类型参数集允许合法重复；规范排序不得把后续 SPS/PPS 静默丢弃。
+/// Parameter sets of the same type may legally repeat; canonical ordering must not silently drop
+/// later SPS/PPS.
 #[test]
 fn annex_b_idr_parameter_set_reorder_preserves_duplicate_sets() {
     let sps_a = [0x67u8, 0x42, 0x00, 0x1F];
@@ -110,7 +115,7 @@ fn annex_b_idr_parameter_set_reorder_preserves_duplicate_sets() {
     let pps_b = [0x68u8, 0xEE, 0x3C, 0x80];
     let idr = [0x65u8, 0x88, 0x80, 0x01];
     let mut frame = Vec::new();
-    // 故意打乱组间顺序，并把第二份 PPS 放在 IDR 之后。
+    // Deliberately shuffles the order between groups and places the second PPS after the IDR.
     for nal in [&pps_a[..], &sps_a[..], &idr[..], &sps_b[..], &pps_b[..]] {
         frame.extend_from_slice(&ANNEX_B_START_CODE);
         frame.extend_from_slice(nal);
@@ -129,7 +134,8 @@ fn annex_b_idr_parameter_set_reorder_preserves_duplicate_sets() {
     );
 }
 
-/// Leading AUD 是访问单元前缀，补齐/重排参数集时不得把它移到 SPS/PPS 之后。
+/// A leading AUD is the access unit prefix, and completing/reordering parameter sets must not move
+/// it after the SPS/PPS.
 #[test]
 fn annex_b_leading_aud_stays_before_canonical_parameter_sets() {
     let aud = [0x09u8, 0xF0];

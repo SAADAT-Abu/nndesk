@@ -49,7 +49,7 @@ impl LiveViewerSession {
         reset_token: bool,
     ) -> Result<(CancellationToken, tokio::sync::MutexGuard<'_, ()>), AppError> {
         if self.closed_by_user.load(Ordering::Acquire) {
-            return Err(AppError::Transport("会话已关闭".to_owned()));
+            return Err(AppError::Transport("Session closed".to_owned()));
         }
         let existing_token = self
             .connect_cancel
@@ -60,14 +60,14 @@ impl LiveViewerSession {
             biased;
             _ = existing_token.cancelled() => {
                 if !reset_token || self.closed_by_user.load(Ordering::Acquire) {
-                    return Err(AppError::Transport("用户取消连接".to_owned()));
+                    return Err(AppError::Transport("User cancelled the connection".to_owned()));
                 }
                 self.lifecycle_lock.lock().await
             }
             guard = self.lifecycle_lock.lock() => guard,
         };
         if self.closed_by_user.load(Ordering::Acquire) {
-            return Err(AppError::Transport("会话已关闭".to_owned()));
+            return Err(AppError::Transport("Session closed".to_owned()));
         }
         let token = {
             let mut slot = self
@@ -77,7 +77,9 @@ impl LiveViewerSession {
             if reset_token {
                 *slot = CancellationToken::new();
             } else if slot.is_cancelled() {
-                return Err(AppError::Transport("用户取消连接".to_owned()));
+                return Err(AppError::Transport(
+                    "User cancelled the connection".to_owned(),
+                ));
             }
             slot.clone()
         };
@@ -97,8 +99,8 @@ impl LiveViewerSession {
         let snapshot = tokio::select! {
             biased;
             _ = connect_token.cancelled() => {
-                let _ = self.orchestrator.disconnect("用户取消连接", ShutdownDeadline::from_timeout(Duration::from_millis(500))).await;
-                return Err(AppError::Transport("用户取消连接".to_owned()));
+                let _ = self.orchestrator.disconnect("User cancelled the connection", ShutdownDeadline::from_timeout(Duration::from_millis(500))).await;
+                return Err(AppError::Transport("User cancelled the connection".to_owned()));
             }
             res = self.connect_or_reconnect_with_fallback(false, "", deadline) => res?,
         };
@@ -143,8 +145,8 @@ impl LiveViewerSession {
         let snapshot = tokio::select! {
             biased;
             _ = connect_token.cancelled() => {
-                let _ = self.orchestrator.disconnect("用户取消重连", ShutdownDeadline::from_timeout(Duration::from_millis(500))).await;
-                return Err(AppError::Transport("用户取消重连".to_owned()));
+                let _ = self.orchestrator.disconnect("User cancelled the reconnection", ShutdownDeadline::from_timeout(Duration::from_millis(500))).await;
+                return Err(AppError::Transport("User cancelled the reconnection".to_owned()));
             }
             res = self.connect_or_reconnect_with_fallback(true, reason, deadline) => res?,
         };
@@ -379,7 +381,9 @@ impl LiveViewerSession {
             })
             .await
         {
-            warn!("建链后派发快速启动应用指令失败：{err}");
+            warn!(
+                "Failed to dispatch the quick launch app command after the link was established: {err}"
+            );
         }
     }
 
@@ -465,7 +469,9 @@ impl LiveViewerSession {
                         Ok(snapshot)
                     }
                     Err(AppError::AuthFailed(second_err))
-                        if second_err.contains("未启用所选鉴权方式") =>
+                        if second_err.contains("未启用所选鉴权方式")
+                            || second_err
+                                .contains("not enabled the selected authentication method") =>
                     {
                         Err(AppError::AuthFailed(first_err))
                     }
@@ -509,7 +515,7 @@ impl LiveViewerSession {
                 self.release_unused_expected_video_display(target_id);
                 warn!(
                     preferred_display_id = target_id,
-                    "建链后切换预设目标显示器失败：{err}"
+                    "Failed to switch to the preset target display after the link was established: {err}"
                 );
                 snapshot
             }

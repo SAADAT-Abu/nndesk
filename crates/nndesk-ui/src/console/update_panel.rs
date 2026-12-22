@@ -59,37 +59,37 @@ pub fn render(
         } => (
             IconName::CircleArrowUp,
             theme.accent,
-            format!("发现新版本 {}", format_version_tag(version)),
+            format!("New version available: {}", format_version_tag(version)),
             Some(format_bytes(*size_bytes)),
         ),
         UpdatePhase::Checking => (
             IconName::RefreshCw,
             theme.accent,
-            "正在检查更新…".to_owned(),
+            "Checking for updates…".to_owned(),
             None,
         ),
         UpdatePhase::Downloading { version, .. } => (
             IconName::Download,
             theme.accent,
-            format!("正在下载 {}", format_version_tag(version)),
+            format!("Downloading {}", format_version_tag(version)),
             None,
         ),
         UpdatePhase::ReadyToInstall { version, .. } => (
             IconName::Shield,
             theme.success,
-            format!("更新 {} 已就绪", format_version_tag(version)),
+            format!("Update {} is ready", format_version_tag(version)),
             None,
         ),
         UpdatePhase::Installing { version } => (
             IconName::RotateCw,
             theme.accent,
-            format!("正在安装 {}…", format_version_tag(version)),
+            format!("Installing {}…", format_version_tag(version)),
             None,
         ),
         UpdatePhase::Error { .. } => (
             IconName::CircleAlert,
             theme.danger,
-            "应用更新遇到问题".to_owned(),
+            "The app update ran into a problem".to_owned(),
             None,
         ),
         UpdatePhase::Idle | UpdatePhase::UpToDate { .. } => return None,
@@ -157,7 +157,7 @@ pub fn render(
                             .ghost()
                             .xsmall()
                             .icon(IconName::X)
-                            .tooltip("稍后处理 (Esc)")
+                            .tooltip("Later (Esc)")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.dismiss_update_panel(cx);
                             })),
@@ -180,7 +180,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("新版本已通过安全签名校验，可一键下载并在重启后完成安装。"),
+                        .child("The new version passed the security signature check and can be downloaded with one click and installed after restart."),
                 );
             } else {
                 for line in lines {
@@ -198,7 +198,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("当前安装方式需前往发布页手动下载安装。");
+                    .unwrap_or("This installation type must be downloaded and installed manually from the releases page.");
                 col = col.child(
                     div()
                         .mt(px(2.0))
@@ -212,7 +212,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
         UpdatePhase::Checking => div()
             .text_size(theme.text_xs)
             .text_color(theme.muted)
-            .child("正在连接更新服务器检查最新版本…")
+            .child("Connecting to the update server to check for the latest version…")
             .into_any_element(),
         UpdatePhase::Downloading {
             received_bytes,
@@ -235,7 +235,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                     pct
                 )
             } else {
-                format!("已下载 {}", format_bytes(*received_bytes))
+                format!("Downloaded {}", format_bytes(*received_bytes))
             };
             div()
                 .flex()
@@ -270,7 +270,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                 div()
                     .text_size(theme.text_xs)
                     .text_color(theme.foreground)
-                    .child("更新包已通过完整性校验，重启应用即可完成升级。"),
+                    .child("The update package passed the integrity check; restart the app to finish upgrading."),
             );
             for line in summarize_release_notes(notes).into_iter().take(2) {
                 col = col.child(
@@ -285,11 +285,11 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
         UpdatePhase::Installing { .. } => div()
             .text_size(theme.text_xs)
             .text_color(theme.muted)
-            .child("正在应用更新并准备重启应用…")
+            .child("Applying the update and preparing to restart the app…")
             .into_any_element(),
         UpdatePhase::Error { message } => {
             let text = if message.trim().is_empty() {
-                "检查或下载更新失败，请稍后重试或前往发布页手动下载。"
+                "Failed to check or download updates. Please retry later or download manually from the releases page."
             } else {
                 message.trim()
             };
@@ -311,7 +311,7 @@ fn render_panel_footer(
     let detail_btn = Button::new("update-panel-open-about")
         .ghost()
         .small()
-        .label("更新详情")
+        .label("Update details")
         .on_click(cx.listener(|view, _, _, cx| {
             view.open_about_settings_tab(cx);
         }));
@@ -325,7 +325,7 @@ fn render_panel_footer(
                 Button::new("update-panel-later")
                     .ghost()
                     .small()
-                    .label("稍后")
+                    .label("Later")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.dismiss_update_panel(cx);
                     })),
@@ -335,7 +335,7 @@ fn render_panel_footer(
                     .primary()
                     .small()
                     .icon(IconName::Download)
-                    .label("下载更新")
+                    .label("Download update")
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.download_update();
                         run_update_action(view, res, cx);
@@ -349,7 +349,7 @@ fn render_panel_footer(
                 Button::new("update-panel-later-manual")
                     .ghost()
                     .small()
-                    .label("稍后")
+                    .label("Later")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.dismiss_update_panel(cx);
                     })),
@@ -359,7 +359,7 @@ fn render_panel_footer(
                     .primary()
                     .small()
                     .icon(IconName::ArrowRight)
-                    .label("前往发布页")
+                    .label("Go to releases page")
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.open_releases_page();
                         run_update_action(view, res, cx);
@@ -370,7 +370,7 @@ fn render_panel_footer(
                 .small()
                 .disabled(true)
                 .icon(IconName::RefreshCw)
-                .label("正在检查…"),
+                .label("Checking…"),
         ),
         UpdatePhase::Downloading { .. } => div()
             .flex()
@@ -380,7 +380,7 @@ fn render_panel_footer(
                 Button::new("update-panel-background")
                     .ghost()
                     .small()
-                    .label("后台下载")
+                    .label("Download in background")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.dismiss_update_panel(cx);
                     })),
@@ -389,7 +389,7 @@ fn render_panel_footer(
                 Button::new("update-panel-cancel")
                     .small()
                     .icon(IconName::X)
-                    .label("取消下载")
+                    .label("Cancel download")
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.cancel_update_download();
                         run_update_action(view, res, cx);
@@ -403,7 +403,7 @@ fn render_panel_footer(
                 Button::new("update-panel-later-ready")
                     .ghost()
                     .small()
-                    .label("稍后")
+                    .label("Later")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.dismiss_update_panel(cx);
                     })),
@@ -413,7 +413,7 @@ fn render_panel_footer(
                     .primary()
                     .small()
                     .icon(IconName::RotateCw)
-                    .label("重启并安装")
+                    .label("Restart and install")
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.install_update_and_restart();
                         run_update_action(view, res, cx);
@@ -425,7 +425,7 @@ fn render_panel_footer(
                 .small()
                 .disabled(true)
                 .icon(IconName::RotateCw)
-                .label("正在安装并重启…"),
+                .label("Installing and restarting…"),
         ),
         UpdatePhase::Error { .. } => div()
             .flex()
@@ -435,7 +435,7 @@ fn render_panel_footer(
                 Button::new("update-panel-manual-dl")
                     .ghost()
                     .small()
-                    .label("前往发布页")
+                    .label("Go to releases page")
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.open_releases_page();
                         run_update_action(view, res, cx);
@@ -445,7 +445,7 @@ fn render_panel_footer(
                 Button::new("update-panel-retry")
                     .small()
                     .icon(IconName::RefreshCw)
-                    .label("重试检查")
+                    .label("Check again")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.update_panel.begin_manual_check_from_panel();
                         let res = view.bridge.check_for_updates();

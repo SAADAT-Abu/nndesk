@@ -1,4 +1,6 @@
-//! 被控端已建链会话可靠控制消息路由：执行 `FullControl` 权限门禁、跨会话槽位归属校验的多槽位虚拟屏挂载/拔除与单连接多屏订阅。
+//! Reliable control message routing for established host sessions: enforces the `FullControl`
+//! permission gate and cross-session slot ownership for multi-slot virtual display attach/detach
+//! and single-connection multi-display subscriptions.
 //!
 //! @author kongweiguang
 
@@ -28,7 +30,8 @@ use crate::{
     ports::media::{InputInjector, VirtualDisplaySpec},
 };
 
-/// 读取最后成功提交的媒体配置及当前候选 revision fence，二者故意独立，避免候选B污染已提交A。
+/// Reads the last successfully committed media config and the current candidate revision fence; the
+/// two are deliberately independent so candidate B cannot pollute committed A.
 fn committed_media_snapshot(entry: &ActiveHostSession) -> CommittedHostMediaProfile {
     CommittedHostMediaProfile {
         profile: entry.record.last_committed_profile.clone(),
@@ -37,10 +40,13 @@ fn committed_media_snapshot(entry: &ActiveHostSession) -> CommittedHostMediaProf
     }
 }
 
-/// 在调用方持有的同一把 state lock 内原子安装候选，并返回该次安装的精确事务。
+/// Atomically installs the candidate under the same state lock the caller holds, returning the
+/// exact transaction of this install.
 ///
-/// 订阅只会因 profile 非法而失败，因此先完成校验和订阅；成功返回的事务绝不会出现
-/// “候选已安装但调用方拿不到 revision”的半状态。单应用会话保持原有不重算主流的行为。
+/// Subscription can only fail on an illegal profile, so validation and subscription complete first;
+/// a successful transaction never ends up
+/// in a half state of "candidate installed but the caller has no revision". Standalone app sessions
+/// keep the original behaviour of not recomputing the main stream.
 fn apply_media_profile_update(
     entry: &mut ActiveHostSession,
     profile: &StreamProfile,
@@ -70,7 +76,9 @@ fn apply_media_profile_update(
         entry.effective_fallback = None;
     }
 
-    // 候选协商在同一把锁内从候选 profile 计算并快照，单应用仅返回事务而不写回原有主流状态。
+    // Candidate negotiation is computed and snapshotted from the candidate profile under the same
+    // lock; standalone apps only return the transaction and never write back the original main
+    // stream state.
     let candidate_negotiation =
         negotiate_session_stream(entry, profile, Some(&previous), host_caps, displays, None);
     if !standalone_app {
@@ -85,7 +93,8 @@ fn apply_media_profile_update(
     })
 }
 
-/// 恢复最后成功提交的配置；调用方必须已经完成自己事务的 revision 围栏。
+/// Restores the last successfully committed config; the caller must already have completed its own
+/// transaction's revision fence.
 fn restore_committed_media_profile(
     entry: &mut ActiveHostSession,
     candidate_profile: &StreamProfile,
@@ -105,14 +114,16 @@ fn restore_committed_media_profile(
     entry.record.current_profile = restore_profile;
     entry.effective_fallback = restore_fallback;
     entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
-    // 回滚本身推进 revision fence，确保失败候选的迟到 commit 无法再次生效。
+    // Rollback itself advances the revision fence, so a late commit of a failed candidate can never
+    // take effect again.
     entry.media_revision = entry.media_revision.wrapping_add(1);
     entry.rollback_snapshot = None;
     recompute_session_negotiation(entry, Some(candidate_profile), host_caps, displays, None);
     true
 }
 
-/// 旧快照 API 的兼容围栏；新调用方应使用事务 API 的精确 candidate_revision，而不使用此处启发式。
+/// Compatibility fence for the old snapshot API; new callers should use the transaction API's exact
+/// candidate_revision rather than this heuristic.
 fn rollback_media_profile_entry(
     entry: &mut ActiveHostSession,
     snapshot: &CommittedHostMediaProfile,
@@ -128,7 +139,8 @@ fn rollback_media_profile_entry(
     restore_committed_media_profile(entry, candidate_profile, host_caps, displays)
 }
 
-/// 事务回滚只接受当前 revision 与 candidate_revision 完全相等，不根据 snapshot revision 推测候选代次。
+/// Transaction rollback only accepts the current revision exactly equal to candidate_revision,
+/// never guessing the candidate generation from the snapshot revision.
 fn rollback_media_profile_transaction_entry(
     entry: &mut ActiveHostSession,
     transaction: &HostMediaProfileTransaction,
@@ -142,7 +154,8 @@ fn rollback_media_profile_transaction_entry(
 }
 
 impl HostSessionOrchestrator {
-    /// 返回最后成功提交的媒体配置及当前候选 revision fence，不会把未提交候选当成已提交配置。
+    /// Returns the last successfully committed media config and the current candidate revision
+    /// fence, never treating an uncommitted candidate as committed.
     pub fn committed_host_media_profile(
         &self,
         session_id: SessionId,
@@ -155,7 +168,8 @@ impl HostSessionOrchestrator {
             .map(committed_media_snapshot)
     }
 
-    /// 按 expected_revision 原子标记当前候选为已提交；过期 revision 返回 `false`，成功不推进 revision。
+    /// Atomically marks the current candidate committed per expected_revision; a stale revision
+    /// returns `false`, and success does not advance the revision.
     pub fn commit_host_media_profile(
         &self,
         session_id: SessionId,
@@ -175,7 +189,8 @@ impl HostSessionOrchestrator {
         true
     }
 
-    /// 仅当 revision 等于快照值或其下一个候选值、且候选仍是最新 profile 时才回滚。
+    /// Only rolls back when the revision equals the snapshot value or its next candidate value, and
+    /// the candidate is still the latest profile.
     pub fn rollback_host_media_profile(
         &self,
         session_id: SessionId,
@@ -191,7 +206,8 @@ impl HostSessionOrchestrator {
         rollback_media_profile_entry(entry, snapshot, candidate_profile, &host_caps, &displays)
     }
 
-    /// 按原子事务回滚候选；仅当当前 revision 精确等于 `tx.candidate_revision` 时才恢复最后提交配置。
+    /// Rolls back a candidate by atomic transaction; the last committed config is restored only
+    /// when the current revision exactly equals `tx.candidate_revision`.
     pub fn rollback_host_media_profile_transaction(
         &self,
         session_id: SessionId,
@@ -206,9 +222,11 @@ impl HostSessionOrchestrator {
         rollback_media_profile_transaction_entry(entry, tx, &host_caps, &displays)
     }
 
-    /// 兼容旧调用方：使用路由器在候选前自动保存的快照，同样恢复 profile 和 runtime fallback。
+    /// Compatibility for older callers: uses the snapshot the router saved automatically before the
+    /// candidate, likewise restoring the profile and runtime fallback.
     ///
-    /// 返回 `false` 表示会话不存在、快照不匹配、恢复配置非法或当前 revision 已经变化。
+    /// Returns `false` when the session does not exist, the snapshot does not match, the restored
+    /// config is illegal or the current revision has changed.
     pub fn rollback_profile_if_unchanged(
         &self,
         session_id: SessionId,
@@ -236,9 +254,11 @@ impl HostSessionOrchestrator {
         rollback_media_profile_entry(entry, &snapshot, failed_profile, &host_caps, &displays)
     }
 
-    /// 在单次 state-lock 获取中原子处理 UpdateProfile，并返回快照、候选 revision 与候选 profile。
+    /// Atomically handles UpdateProfile within a single state-lock acquisition, returning the
+    /// snapshot, candidate revision and candidate profile.
     ///
-    /// 组合根应直接使用返回值进行提交/回滚，不得再调用 `committed_host_media_profile` 或自行加一推算 revision。
+    /// The composition root should commit/roll back using the returned value directly, and must not
+    /// call `committed_host_media_profile` again or derive the revision by adding one.
     pub fn handle_profile_update_control(
         &self,
         session_id: SessionId,
@@ -252,23 +272,29 @@ impl HostSessionOrchestrator {
         let entry = state
             .sessions
             .get_mut(&session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+            .ok_or_else(|| AppError::NotFound(format!("Session {session_id} not found")))?;
         let purpose = entry.record.connection_purpose;
         if !purpose.allows_host_control(&message) {
             return Err(AppError::PermissionDenied(
-                "该连接用途不允许此控制消息".into(),
+                "This connection's purpose does not allow this control message".into(),
             ));
         }
         let standalone_app = purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp;
         if !standalone_app && !entry.record.is_desktop_video_session() {
-            return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
+            return Err(AppError::PermissionDenied(
+                "This operation requires a desktop video session".into(),
+            ));
         }
         apply_media_profile_update(entry, profile, &host_caps, &displays, standalone_app)
     }
 
-    /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 修改指令，支持受归属表保护的多槽位虚拟屏挂载/单独拔除与多屏订阅。
-    /// 批量还原按句柄来源分别回滚，仅本会话已卸载的屏幕可清理尚未出现在拓扑里的临时订阅。
-    /// 单应用按用途白名单分流，免视频工具不占交互槽位，不能借完全控制权限注入输入或改变桌面拓扑。
+    /// Handles reliable control messages for established sessions: strictly blocks `ViewOnly`
+    /// modifying commands and supports ownership-protected multi-slot virtual display attach,
+    /// single detach and multi-display subscription.
+    /// Batch restore rolls back by handle source, and only screens this session has detached may
+    /// clean up temporary subscriptions not yet in the topology.
+    /// Standalone apps are routed by a purpose allowlist; video-free tools take no interactive slot
+    /// and cannot use full-control permission to inject input or change the desktop topology.
     pub fn handle_control_message(
         &self,
         session_id: SessionId,
@@ -289,7 +315,8 @@ impl HostSessionOrchestrator {
             return restore;
         }
 
-        // 涉及虚拟显示器硬件槽位的消息统一先获取 `virtual_display_op_lock`，严格遵守 `virtual_display_op_lock -> state` 单向锁序。
+        // Messages touching virtual display hardware slots always take `virtual_display_op_lock`
+        // first, strictly keeping the one-way lock order `virtual_display_op_lock -> state`.
         let changes_virtual_displays = matches!(
             message,
             ControlMessage::AttachVirtualDisplay { .. }
@@ -323,11 +350,11 @@ impl HostSessionOrchestrator {
         let entry = state
             .sessions
             .get_mut(&session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+            .ok_or_else(|| AppError::NotFound(format!("Session {session_id} not found")))?;
         let purpose = entry.record.connection_purpose;
         if !purpose.allows_host_control(message) {
             return Err(AppError::PermissionDenied(
-                "该连接用途不允许此控制消息".into(),
+                "This connection's purpose does not allow this control message".into(),
             ));
         }
         if purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp {
@@ -359,7 +386,9 @@ impl HostSessionOrchestrator {
                         | ControlMessage::MobileViewportFitRequest { .. }
                 ))
         {
-            return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
+            return Err(AppError::PermissionDenied(
+                "This operation requires a desktop video session".into(),
+            ));
         }
         let physical_display_count = state
             .config
@@ -372,9 +401,13 @@ impl HostSessionOrchestrator {
 
         match message {
             ControlMessage::InputReliable(event) => {
-                require_full_control(entry.record.granted_mode, "注入键鼠输入事件")?;
+                require_full_control(
+                    entry.record.granted_mode,
+                    "Inject keyboard and mouse input events",
+                )?;
                 input_injector.inject_reliable(event)?;
-                // 只有真实前台交互注入成功后才转移剪贴板归属：释放类事件与被拒输入绝不能抢归属。
+                // Clipboard ownership moves only after real foreground interactive injection
+                // succeeds: release events and rejected input must never take ownership.
                 if claims_clipboard_ownership(event) {
                     let peer = entry.record.peer_endpoint.clone();
                     state.clipboard_owners.insert(peer, session_id);
@@ -422,9 +455,11 @@ impl HostSessionOrchestrator {
                 refresh_hz,
                 mode,
             } => {
-                require_full_control(entry.record.granted_mode, "挂载远端虚拟显示器")?;
+                require_full_control(entry.record.granted_mode, "Mount a remote virtual display")?;
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
-                    AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
+                    AppError::InvalidState(
+                        "This host has not enabled the virtual display capability".to_owned(),
+                    )
                 })?;
                 let resolved_slot = state.slot_registry.resolve_slot_for_session(
                     &entry.display_slots,
@@ -464,13 +499,18 @@ impl HostSessionOrchestrator {
                 Ok(())
             }
             ControlMessage::DetachVirtualDisplay { display_id } => {
-                require_full_control(entry.record.granted_mode, "卸载远端虚拟显示器")?;
+                require_full_control(
+                    entry.record.granted_mode,
+                    "Unmount a remote virtual display",
+                )?;
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
-                    AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
+                    AppError::InvalidState(
+                        "This host has not enabled the virtual display capability".to_owned(),
+                    )
                 })?;
                 if detach_owned_by_other_session {
                     return Err(AppError::Conflict(format!(
-                        "虚拟显示器 #{display_id} 正被另一活跃远控会话占用，无法单独关闭"
+                        "Virtual display #{display_id} is used by another active remote control session and cannot be closed separately"
                     )));
                 }
                 match entry
@@ -527,9 +567,14 @@ impl HostSessionOrchestrator {
                 refresh_hz,
                 make_primary,
             } => {
-                require_full_control(entry.record.granted_mode, "变更远端显示器拓扑")?;
+                require_full_control(
+                    entry.record.granted_mode,
+                    "Change the remote display topology",
+                )?;
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
-                    AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
+                    AppError::InvalidState(
+                        "This host has not enabled the virtual display capability".to_owned(),
+                    )
                 })?;
                 let (requested_slot, mode) = if *make_primary {
                     (0, VirtualDisplayMode::SuperScreenExclusive)
@@ -573,7 +618,10 @@ impl HostSessionOrchestrator {
                 Ok(())
             }
             ControlMessage::RestoreDisplays => {
-                require_full_control(entry.record.granted_mode, "还原远端显示器拓扑")?;
+                require_full_control(
+                    entry.record.granted_mode,
+                    "Restore the remote display topology",
+                )?;
                 if let Some(port) = self.virtual_display_port.as_deref() {
                     let owned_handles = state
                         .slot_registry
@@ -594,7 +642,10 @@ impl HostSessionOrchestrator {
                         if is_retained {
                             if handle.token.trim().is_empty() {
                                 first_error.get_or_insert_with(|| {
-                                    AppError::InvalidState("无法确认暂存虚拟显示器身份".to_owned())
+                                    AppError::InvalidState(
+                                        "Cannot confirm the identity of the staged virtual display"
+                                            .to_owned(),
+                                    )
                                 });
                                 state.retained_virtual_displays.push(handle);
                                 continue;
@@ -608,8 +659,10 @@ impl HostSessionOrchestrator {
                             }
                         }
                         match port.restore_physical_topology(&handle) {
-                            // 仅在真正卸载成功或底层已确认设备离线（NotFound）时移除订阅与缓存拓扑；
-                            // 身份无法确认（InvalidState）或其他错误必须保留原状态并明确反馈。
+                            // Subscriptions and cached topology are removed only after a real
+                            // successful detach or when the device is confirmed offline (NotFound);
+                            // when identity cannot be confirmed (InvalidState) or on other errors,
+                            // the original state must be kept with explicit feedback.
                             Ok(()) | Err(AppError::NotFound(_)) => {
                                 if !is_retained {
                                     entry.unsubscribe_if_absent(
@@ -663,52 +716,65 @@ impl HostSessionOrchestrator {
                 Ok(())
             }
             ControlMessage::SelectAudioOutputDevice { device_id } => {
-                require_full_control(entry.record.granted_mode, "切换被控端音频输出采集设备")?;
+                require_full_control(
+                    entry.record.granted_mode,
+                    "Switch the host audio output capture device",
+                )?;
                 entry.record.selected_audio_output_device = device_id.clone();
                 Ok(())
             }
             ControlMessage::SelectAudioInputDevice { device_id } => {
-                require_full_control(entry.record.granted_mode, "切换被控端麦克风注入设备")?;
+                require_full_control(
+                    entry.record.granted_mode,
+                    "Switch the host microphone injection device",
+                )?;
                 entry.record.selected_audio_input_device = device_id.clone();
                 Ok(())
             }
             ControlMessage::PrivacyScreen { .. }
             | ControlMessage::SetPrivacyMode { .. }
             | ControlMessage::TrackedSetPrivacyMode { .. } => {
-                require_full_control(entry.record.granted_mode, "切换隐私黑屏")
+                require_full_control(entry.record.granted_mode, "Toggle the privacy black screen")
             }
             ControlMessage::LockRemoteInput { .. }
-            | ControlMessage::TrackedLockRemoteInput { .. } => {
-                require_full_control(entry.record.granted_mode, "锁定远端键鼠")
-            }
+            | ControlMessage::TrackedLockRemoteInput { .. } => require_full_control(
+                entry.record.granted_mode,
+                "Lock the remote keyboard & mouse",
+            ),
             ControlMessage::SystemControlAckTracked { .. } => Ok(()),
             ControlMessage::MuteHostAudio { .. } | ControlMessage::SetRestoreHostAudio { .. } => {
-                require_full_control(entry.record.granted_mode, "切换被控端物理扬声器静音")
+                require_full_control(
+                    entry.record.granted_mode,
+                    "Toggle the host physical speaker mute",
+                )
             }
             ControlMessage::SetMicPassthrough { .. } => {
-                require_full_control(entry.record.granted_mode, "切换麦克风透传")
+                require_full_control(entry.record.granted_mode, "Toggle microphone passthrough")
             }
             ControlMessage::SetVoiceIntercom { .. } => {
-                require_full_control(entry.record.granted_mode, "切换语音对讲")
+                require_full_control(entry.record.granted_mode, "Toggle voice chat")
             }
-            ControlMessage::SetDisplayMode { .. } => {
-                require_full_control(entry.record.granted_mode, "调整被控端显示器分辨率")
-            }
+            ControlMessage::SetDisplayMode { .. } => require_full_control(
+                entry.record.granted_mode,
+                "Adjust the host display resolution",
+            ),
             ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
-                require_full_control(entry.record.granted_mode, "调整被控端显示器缩放比例")
+                require_full_control(entry.record.granted_mode, "Adjust the host display scaling")
             }
             ControlMessage::LaunchRemoteApp { .. } => {
-                require_full_control(entry.record.granted_mode, "启动被控端快速启动应用")
+                require_full_control(entry.record.granted_mode, "Launch a host quick launch app")
             }
-            ControlMessage::PowerAction(_) => {
-                require_full_control(entry.record.granted_mode, "执行远端电源或安全组合键动作")
-            }
+            ControlMessage::PowerAction(_) => require_full_control(
+                entry.record.granted_mode,
+                "Run a remote power or secure key combination action",
+            ),
             ControlMessage::ClipboardUpdate(_) => {
-                require_full_control(entry.record.granted_mode, "写入被控端剪贴板")
+                require_full_control(entry.record.granted_mode, "Write the host clipboard")
             }
-            ControlMessage::RequestInputElevation => {
-                require_full_control(entry.record.granted_mode, "请求启用被控端高权限系统服务")
-            }
+            ControlMessage::RequestInputElevation => require_full_control(
+                entry.record.granted_mode,
+                "Request enabling the host elevated system service",
+            ),
             ControlMessage::PeerCapabilitiesExt {
                 feature_bits,
                 hw_encode,
@@ -721,12 +787,14 @@ impl HostSessionOrchestrator {
                 });
                 Ok(())
             }
-            ControlMessage::RemoteFilesOffered { .. } => {
-                require_full_control(entry.record.granted_mode, "向被控端投递远端文件供给")
-            }
-            ControlMessage::MobileViewportFitRequest { .. } => {
-                require_full_control(entry.record.granted_mode, "调整被控端活动窗口视口自适应")
-            }
+            ControlMessage::RemoteFilesOffered { .. } => require_full_control(
+                entry.record.granted_mode,
+                "Deliver a remote file offer to the host",
+            ),
+            ControlMessage::MobileViewportFitRequest { .. } => require_full_control(
+                entry.record.granted_mode,
+                "Adjust the host active window viewport adaptation",
+            ),
             ControlMessage::DiagProbeRequest { .. }
             | ControlMessage::DiagProbeResponse { .. }
             | ControlMessage::MobileViewportFitAck { .. }
@@ -739,7 +807,8 @@ impl HostSessionOrchestrator {
 }
 
 impl ActiveHostSession {
-    /// 驱动可能先于拓扑刷新就卸载本会话的临时屏。仅当编号未被在线屏占用时，才能直接退订旧编号。
+    /// The driver may detach this session's temporary display before the topology refreshes. The
+    /// old ID may be unsubscribed directly only if no online display uses it.
     pub(super) fn unsubscribe_if_absent(
         &mut self,
         display_id: u16,
@@ -751,7 +820,8 @@ impl ActiveHostSession {
     }
 }
 
-/// 批量还原与重连回滚共用同一收尾逻辑，部分卸载成功时旧连接也必须切回在线屏并同步主流参数。
+/// Batch restore and reconnect rollback share the same wrap-up logic; on partial detach success the
+/// old connection must also switch back to an online display and resync main stream parameters.
 pub(super) fn reconcile_restored_displays(
     entry: &mut ActiveHostSession,
     detached_ids: &[u16],
@@ -770,7 +840,9 @@ pub(super) fn reconcile_restored_displays(
     Ok(())
 }
 
-/// 重连时独占超级屏可能是唯一订阅，回退只为在线目标补齐缺失的主流订阅，保留已有分窗的画质设置。
+/// On reconnect an exclusive super display may be the only subscription; the fallback only adds
+/// missing main stream subscriptions for online targets, keeping existing split-window quality
+/// settings.
 fn select_fallback_display(
     entry: &mut ActiveHostSession,
     displays: &[DisplayDescriptor],
@@ -803,8 +875,11 @@ fn select_fallback_display(
     Ok(())
 }
 
-/// 按指定 profile 纯计算会话协商，供候选事务快照与正式写回共用同一套钳制和回退规则。
-/// 拓扑尚未回报的显式虚拟屏几何也走同一等比尺寸函数，避免该瞬时路径重新引入独立宽高钳制。
+/// Computes session negotiation purely from the given profile, so candidate transaction snapshots
+/// and the final write-back share one set of clamping and fallback rules.
+/// Explicit virtual display geometry not yet reported by the topology also goes through the same
+/// proportional size function, so this transient path cannot reintroduce independent width/height
+/// clamping.
 fn negotiate_session_stream(
     entry: &ActiveHostSession,
     profile: &StreamProfile,
@@ -858,8 +933,10 @@ fn negotiate_session_stream(
     negotiated
 }
 
-/// 统一重算并写回会话权威 `StreamNegotiation`：保证切屏/挂载虚拟屏后 `negotiated.display_id`
-/// 始终与 `active_display_id` 严格一致（绝不在拓扑尚未刷新时闪回 `0`），并在软编模式下强制钳制为 H.264 8-bit。
+/// Recomputes and writes back the session's authoritative `StreamNegotiation`: guarantees that
+/// after switching displays or attaching a virtual display, `negotiated.display_id`
+/// always matches `active_display_id` strictly (never flashing back to `0` before the topology
+/// refreshes), and forces H.264 8-bit in software mode.
 pub(crate) fn recompute_session_negotiation(
     entry: &mut ActiveHostSession,
     previous_profile: Option<&StreamProfile>,
@@ -878,8 +955,9 @@ pub(crate) fn recompute_session_negotiation(
     entry.record.negotiated = negotiated;
 }
 
-/// 判定一条可靠输入事件是否代表真实前台交互：只有按下/文本/滚轮才能转移剪贴板归属，
-/// 释放类事件（含 `ReleaseAllModifiers`）必须保持现有归属不动。
+/// Decides whether a reliable input event represents real foreground interaction: only
+/// press/text/wheel can move clipboard ownership,
+/// while release events (including `ReleaseAllModifiers`) must leave existing ownership untouched.
 fn claims_clipboard_ownership(event: &ReliableInputEvent) -> bool {
     match event {
         ReliableInputEvent::Key { state, .. } | ReliableInputEvent::MouseButton { state, .. } => {
@@ -890,11 +968,12 @@ fn claims_clipboard_ownership(event: &ReliableInputEvent) -> bool {
     }
 }
 
-/// 强制校验当前会话具有 `FullControl` 权限，拒绝 `ViewOnly` 修改被控端任何状态。
+/// Enforces that the current session has `FullControl` permission, refusing any `ViewOnly` change
+/// to host state.
 fn require_full_control(mode: AccessMode, action: &str) -> Result<(), AppError> {
     if mode == AccessMode::ViewOnly {
         return Err(AppError::PermissionDenied(format!(
-            "观看模式会话禁止{action}"
+            "View-only sessions cannot {action}"
         )));
     }
     Ok(())

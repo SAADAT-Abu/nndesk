@@ -192,11 +192,14 @@ impl Session0Supervisor {
         if let Some(mut worker) = active_worker.take() {
             let stop_budget = deadline.remaining().min(self.config.worker_stop_timeout);
             if let Err(err) = worker.terminate(stop_budget) {
-                warn!(pid = worker.pid(), "停止交互式 Worker 进程失败：{err}");
+                warn!(
+                    pid = worker.pid(),
+                    "Failed to stop the interactive Worker process: {err}"
+                );
             }
         }
-        self.reap_terminal_helper(&mut active_helper, "服务停止");
-        self.restore_host_safety_guards("服务停止");
+        self.reap_terminal_helper(&mut active_helper, "Service stopped");
+        self.restore_host_safety_guards("Service stopped");
         Ok(())
     }
 
@@ -220,7 +223,7 @@ impl Session0Supervisor {
                 session_id = ?snapshot.active_console_session_id,
                 desktop = ?snapshot.desktop,
                 locked = snapshot.session_locked,
-                "检测到 Windows 安全桌面（UAC/锁屏）状态变化（保持持久化 --terminal-helper 常驻不中断）"
+                "Detected a Windows secure desktop (UAC/lock screen) state change (keeping the persistent --terminal-helper running without interruption)"
             );
         }
 
@@ -230,10 +233,10 @@ impl Session0Supervisor {
         *last_snapshot = Some(snapshot.clone());
 
         let Some(target_session_id) = snapshot.active_console_session_id else {
-            self.reap_terminal_helper(active_helper, "控制台会话全部断开");
+            self.reap_terminal_helper(active_helper, "All console sessions disconnected");
             if let Some(mut worker) = active_worker.take() {
                 let _ = worker.terminate(self.config.worker_stop_timeout);
-                self.restore_host_safety_guards("控制台会话断开");
+                self.restore_host_safety_guards("Console session disconnected");
             }
             return self.config.poll_interval;
         };
@@ -250,7 +253,7 @@ impl Session0Supervisor {
             if let Some(mut old) = active_worker.take() {
                 let _ = old.terminate(self.config.worker_stop_timeout);
             }
-            self.restore_host_safety_guards("控制台会话切换");
+            self.restore_host_safety_guards("Console session switched");
             *current_backoff = self.config.initial_restart_backoff;
         } else if prev_session.is_some() && prev_session != Some(target_session_id) {
             self.metrics
@@ -269,11 +272,11 @@ impl Session0Supervisor {
             warn!(
                 pid = worker.pid(),
                 session_id = worker.session_id(),
-                "交互式 Worker 异常退出，触发虚拟屏与默认麦克风兜底还原并重建"
+                "The interactive Worker exited abnormally; triggering the fallback restore of the virtual display and default microphone and rebuilding"
             );
             let _ = active_worker.take();
             self.metrics.crash_restarts.fetch_add(1, Ordering::Relaxed);
-            self.restore_host_safety_guards("Worker 异常退出");
+            self.restore_host_safety_guards("The Worker exited abnormally");
         }
 
         match self
@@ -290,7 +293,7 @@ impl Session0Supervisor {
                 warn!(
                     session_id = target_session_id,
                     backoff_ms = current_backoff.as_millis(),
-                    "派生交互式 Worker 失败，将按指数退避重试：{err}"
+                    "Spawning the interactive Worker failed; retrying with exponential backoff: {err}"
                 );
                 let wait = *current_backoff;
                 let doubled = current_backoff
@@ -318,7 +321,10 @@ impl Session0Supervisor {
         let Some(user_sid) = logged_in_sid else {
             // 当前控制台会话无已登录交互用户（例如开机锁屏或用户刚执行 WTS_SESSION_LOGOFF）：立即回收终端守护并清除管道清单！
             TerminalPipeManifest::remove_for_session(config_root, target_session_id);
-            self.reap_terminal_helper(active_helper, "用户已注销或处于无登录用户锁屏态");
+            self.reap_terminal_helper(
+                active_helper,
+                "The user signed out or the computer is on the lock screen with no signed-in user",
+            );
             return;
         };
 
@@ -330,7 +336,10 @@ impl Session0Supervisor {
                 // UAC 弹窗或锁屏未注销期间直接保留现有 `--terminal-helper` 常驻！
                 return;
             }
-            self.reap_terminal_helper(active_helper, "会话切换或旧终端守护已退出");
+            self.reap_terminal_helper(
+                active_helper,
+                "The session switched or the old terminal daemon exited",
+            );
         }
 
         let Ok(nonce) = generate_pipe_nonce_hex() else {
@@ -345,7 +354,7 @@ impl Session0Supervisor {
             pipe_name: pipe_name.clone(),
         };
         if let Err(err) = manifest.write_atomic(config_root) {
-            warn!("写入持久化终端管道清单失败：{err}");
+            warn!("Failed to write the persistent terminal pipe manifest: {err}");
             return;
         }
 
@@ -357,7 +366,7 @@ impl Session0Supervisor {
                 info!(
                     pid = proc_handle.pid(),
                     session_id = target_session_id,
-                    "已在真实登录用户会话启动持久化 --terminal-helper 守护进程"
+                    "Started the persistent --terminal-helper daemon in the real signed-in user session"
                 );
                 *active_helper = Some(ManagedTerminalHelper {
                     session_id: target_session_id,
@@ -369,7 +378,7 @@ impl Session0Supervisor {
                 TerminalPipeManifest::remove_for_session(config_root, target_session_id);
                 warn!(
                     session_id = target_session_id,
-                    "启动 --terminal-helper 被拒绝或失败：{err}"
+                    "Starting --terminal-helper was rejected or failed: {err}"
                 );
             }
         }
@@ -394,7 +403,7 @@ impl Session0Supervisor {
             pid = helper.process.pid(),
             session_id = helper.session_id,
             reason,
-            "已回收登录用户会话的 --terminal-helper 守护进程"
+            "Reclaimed the --terminal-helper daemon of the signed-in user session"
         );
     }
 
@@ -404,14 +413,20 @@ impl Session0Supervisor {
             .virtual_display_restores
             .fetch_add(1, Ordering::Relaxed);
         if let Err(err) = self.virtual_display.restore_all() {
-            warn!(reason, "执行虚拟显示器物理拓扑还原失败：{err}");
+            warn!(
+                reason,
+                "Restoring the virtual display physical topology failed: {err}"
+            );
         }
         if let Some(ref audio_ep) = self.audio_endpoint {
             self.metrics
                 .audio_endpoint_restores
                 .fetch_add(1, Ordering::Relaxed);
             if let Err(err) = audio_ep.restore_original_default_mic() {
-                warn!(reason, "兜底还原系统原默认麦克风失败：{err}");
+                warn!(
+                    reason,
+                    "The fallback restore of the original system default microphone failed: {err}"
+                );
             }
         }
     }

@@ -185,7 +185,7 @@ impl HostPowerSessionGuard {
             warn!(
                 owner = %self.input_lock_owner,
                 revoked,
-                "会话断线已撤销待决隐私屏/物理输入锁命令凭证"
+                "Session disconnect revoked the pending privacy screen/physical input lock command tokens"
             );
         }
         let owner = &self.input_lock_owner;
@@ -221,7 +221,9 @@ impl HostPowerSessionGuard {
                 {
                     self.input_locked_active.store(true, Ordering::SeqCst);
                 }
-                warn!("会话退出释放物理输入锁失败，保留待重试标记：{err}");
+                warn!(
+                    "Failed to release the physical input lock on session exit; keeping the retry marker: {err}"
+                );
             } else if !self.power.input_lock_recovery_pending_for_owner(owner) {
                 clear_security_resource_ownership(owner, SECURITY_RESOURCE_INPUT_LOCK);
             }
@@ -250,7 +252,9 @@ impl HostPowerSessionGuard {
                 }
                 Err(err) => {
                     self.privacy_screen_active.store(true, Ordering::SeqCst);
-                    warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}");
+                    warn!(
+                        "Failed to restore privacy mode on session exit; keeping the retry marker: {err}"
+                    );
                 }
             }
         }
@@ -267,7 +271,9 @@ impl HostPowerSessionGuard {
                     }
                     Err(err) => {
                         self.host_muted_touched.store(true, Ordering::SeqCst);
-                        warn!("会话退出恢复宿主机音频静音状态失败，保留待重试标记：{err}");
+                        warn!(
+                            "Failed to restore the host audio mute state on session exit; keeping the retry marker: {err}"
+                        );
                     }
                 }
             }
@@ -278,7 +284,9 @@ impl HostPowerSessionGuard {
                 }
                 Err(err) => {
                     self.host_muted_touched.store(true, Ordering::SeqCst);
-                    warn!("会话退出放弃宿主机音频恢复基线失败，保留待重试标记：{err}");
+                    warn!(
+                        "Failed to discard the host audio restore baseline on session exit; keeping the retry marker: {err}"
+                    );
                 }
             }
         }
@@ -315,8 +323,10 @@ pub(crate) async fn restore_power_guard_bounded(
         tokio::task::spawn_blocking(move || guard.restore_for_disconnect(active_client_exit));
     match tokio::time::timeout(CONTROL_CLEANUP_TIMEOUT, task).await {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!("会话退出恢复系统安全控制任务异常：{err}"),
-        Err(_) => warn!("会话退出恢复系统安全控制超时（3s）"),
+        Ok(Err(err)) => {
+            warn!("The task restoring system security controls on session exit failed: {err}")
+        }
+        Err(_) => warn!("Restoring system security controls on session exit timed out (3s)"),
     }
 }
 
@@ -349,21 +359,21 @@ pub(crate) fn enforce_software_codec_clamp(clamped: &mut StreamNegotiation, pref
         clamped.selected_codec = VideoCodecKind::H264;
         push_unique_reason(
             &mut clamped.adjustment_reasons,
-            "当前已关闭硬件编解码，软编模式已自动切换为 H.264",
+            "Hardware encoding is off, so software encoding mode switched to H.264 automatically",
         );
     }
     if clamped.chroma != ChromaSubsampling::Yuv420 {
         clamped.chroma = ChromaSubsampling::Yuv420;
         push_unique_reason(
             &mut clamped.adjustment_reasons,
-            "软编解码模式仅支持 YUV 4:2:0 常规色度，已自动回退",
+            "Software codec mode only supports standard YUV 4:2:0 chroma; fell back automatically",
         );
     }
     if clamped.color_depth != ColorDepth::Bit8 {
         clamped.color_depth = ColorDepth::Bit8;
         push_unique_reason(
             &mut clamped.adjustment_reasons,
-            "软编解码模式仅支持 SDR 8-bit 位深，已自动回退",
+            "Software codec mode only supports SDR 8-bit depth; fell back automatically",
         );
     }
 }
@@ -392,7 +402,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
-                    Some("观看模式会话禁止变更远端显示器拓扑".to_owned()),
+                    Some("View-only sessions cannot change the remote display topology".to_owned()),
                 );
             } else {
                 spawn_virtual_display_op(
@@ -418,7 +428,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
-                    Some("观看模式会话禁止挂载远端虚拟显示器".to_owned()),
+                    Some("View-only sessions cannot mount remote virtual displays".to_owned()),
                 );
             } else {
                 spawn_attach_virtual_display_op(
@@ -439,7 +449,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
-                    Some("观看模式会话禁止卸载远端虚拟显示器".to_owned()),
+                    Some("View-only sessions cannot unmount remote virtual displays".to_owned()),
                 );
             } else {
                 spawn_detach_virtual_display_op(Arc::clone(ctx), *display_id);
@@ -453,7 +463,9 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::RestoreDisplays,
                     false,
-                    Some("观看模式会话禁止还原远端显示器拓扑".to_owned()),
+                    Some(
+                        "View-only sessions cannot restore the remote display topology".to_owned(),
+                    ),
                 );
             } else {
                 spawn_restore_displays_op(Arc::clone(ctx));

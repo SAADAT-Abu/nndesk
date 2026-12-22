@@ -39,7 +39,7 @@ fn element_named<'a, 'input>(node: Node<'a, 'input>, name: &str) -> bool {
 pub(super) fn ensure_xml_within_limit(xml: &str) -> Result<(), InfraError> {
     if xml.len() as u64 > MTT_VDD_MAX_XML_BYTES {
         return Err(invalid_xml(format!(
-            "vdd_settings.xml 超过 1 MiB 上限（{} 字节）",
+            "vdd_settings.xml exceeds the 1 MiB limit ({} bytes)",
             xml.len()
         )));
     }
@@ -53,7 +53,7 @@ fn locate_unique_count_text<'a>(
 ) -> Result<(std::ops::Range<usize>, &'a str), InfraError> {
     let root = doc.root_element();
     if root.tag_name().name() != "vdd_settings" {
-        return Err(invalid_xml("根节点必须是 <vdd_settings>"));
+        return Err(invalid_xml("The root node must be <vdd_settings>"));
     }
     let monitor_nodes: Vec<Node<'a, 'a>> = root
         .children()
@@ -61,7 +61,7 @@ fn locate_unique_count_text<'a>(
         .collect();
     if monitor_nodes.len() != 1 {
         return Err(invalid_xml(format!(
-            "<vdd_settings> 必须且只能包含一个 <monitors>（实际 {} 个）",
+            "<vdd_settings> must contain exactly one <monitors> (actual {})",
             monitor_nodes.len()
         )));
     }
@@ -71,29 +71,31 @@ fn locate_unique_count_text<'a>(
         .collect();
     if counts.len() != 1 {
         return Err(invalid_xml(format!(
-            "<vdd_settings>/<monitors> 必须且只能包含一个 <count>（实际 {} 个）",
+            "<vdd_settings>/<monitors> must contain exactly one <count> (actual {})",
             counts.len()
         )));
     }
     let count = counts[0];
     if count.children().any(|child| child.is_element()) {
-        return Err(invalid_xml("<count> 内不能包含子元素"));
+        return Err(invalid_xml("<count> cannot contain child elements"));
     }
     let texts: Vec<Node<'a, 'a>> = count.children().filter(|n| n.is_text()).collect();
     if texts.len() != 1 {
-        return Err(invalid_xml("<count> 必须包含唯一文本数值"));
+        return Err(invalid_xml("<count> must contain a single text number"));
     }
     let range = texts[0].range();
     let raw = &parse_input[range.clone()];
     let value = raw.trim();
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(invalid_xml("<count> 必须是非负十进制整数"));
+        return Err(invalid_xml(
+            "<count> must be a non-negative decimal integer",
+        ));
     }
     let parsed = value
         .parse::<u32>()
-        .map_err(|_| invalid_xml("<count> 数值溢出"))?;
+        .map_err(|_| invalid_xml("<count> value overflowed"))?;
     if parsed > u32::from(u8::MAX) {
-        return Err(invalid_xml("<count> 数值超出受支持范围"));
+        return Err(invalid_xml("<count> value is out of the supported range"));
     }
     Ok((range, raw))
 }
@@ -107,7 +109,7 @@ pub fn parse_mtt_vdd_settings_count(xml: &str) -> Result<u8, InfraError> {
         .parse::<u16>()
         .ok()
         .and_then(|value| u8::try_from(value).ok())
-        .ok_or_else(|| invalid_xml("<count> 数值超出受支持范围"))
+        .ok_or_else(|| invalid_xml("<count> value is out of the supported range"))
 }
 
 /// 解析单个 `<resolution>` 三元组 `(width, height, refresh_rate)`；字段缺失或非数字返回 `None`。
@@ -198,7 +200,7 @@ fn unique_resolutions_node<'a, 'input>(
         .collect();
     if nodes.len() > 1 {
         return Err(invalid_xml(format!(
-            "<vdd_settings> 最多只能包含一个 <resolutions>（实际 {} 个）",
+            "<vdd_settings> can contain at most one <resolutions> (actual {})",
             nodes.len()
         )));
     }
@@ -211,14 +213,14 @@ fn ensure_default_resolution_head_transform(xml: &str) -> Result<String, InfraEr
     let doc = Document::parse(parse_input).map_err(|err| invalid_xml(err.to_string()))?;
     let root = doc.root_element();
     if root.tag_name().name() != "vdd_settings" {
-        return Err(invalid_xml("根节点必须是 <vdd_settings>"));
+        return Err(invalid_xml("The root node must be <vdd_settings>"));
     }
     let nl = if xml.contains("\r\n") { "\r\n" } else { "\n" };
     let Some(resolutions) = unique_resolutions_node(root)? else {
         let root_range = root.range();
         let close_rel = parse_input[root_range.clone()]
             .rfind("</")
-            .ok_or_else(|| invalid_xml("无法定位 </vdd_settings> 结束标签"))?;
+            .ok_or_else(|| invalid_xml("Cannot locate the </vdd_settings> end tag"))?;
         let close_abs = offset + root_range.start + close_rel;
         let close_line_start = xml[..close_abs].rfind('\n').map_or(0, |idx| idx + 1);
         let close_prefix = &xml[close_line_start..close_abs];
@@ -252,7 +254,7 @@ fn ensure_default_resolution_head_transform(xml: &str) -> Result<String, InfraEr
     let open_rel_end = res_text
         .find('>')
         .map(|idx| idx + 1)
-        .ok_or_else(|| invalid_xml("<resolutions> 开始标签不完整"))?;
+        .ok_or_else(|| invalid_xml("The <resolutions> start tag is incomplete"))?;
     let self_closing = res_text[..open_rel_end].trim_end().ends_with("/>");
     if self_closing {
         let outer_indent =
@@ -307,13 +309,13 @@ fn ensure_default_resolution_head_transform(xml: &str) -> Result<String, InfraEr
     let clean_doc = Document::parse(clean_input).map_err(|err| invalid_xml(err.to_string()))?;
     let clean_root = clean_doc.root_element();
     let clean_resolutions = unique_resolutions_node(clean_root)?
-        .ok_or_else(|| invalid_xml("清理后丢失 <resolutions> 节点"))?;
+        .ok_or_else(|| invalid_xml("The <resolutions> node was lost after cleanup"))?;
     let clean_res_range = clean_resolutions.range();
     let clean_res_text = &clean_input[clean_res_range.clone()];
     let clean_open_end = clean_res_text
         .find('>')
         .map(|idx| idx + 1)
-        .ok_or_else(|| invalid_xml("<resolutions> 开始标签不完整"))?;
+        .ok_or_else(|| invalid_xml("The <resolutions> start tag is incomplete"))?;
     let clean_open_abs_end = clean_offset + clean_res_range.start + clean_open_end;
     let clean_nodes: Vec<Node<'_, '_>> = clean_resolutions
         .children()
@@ -361,10 +363,12 @@ fn merge_requested_resolution_transform(
     let doc = Document::parse(parse_input).map_err(|err| invalid_xml(err.to_string()))?;
     let root = doc.root_element();
     if root.tag_name().name() != "vdd_settings" {
-        return Err(invalid_xml("根节点必须是 <vdd_settings>"));
+        return Err(invalid_xml("The root node must be <vdd_settings>"));
     }
     let Some(resolutions) = unique_resolutions_node(root)? else {
-        return Err(invalid_xml("合并自定义分辨率前缺少 <resolutions> 节点"));
+        return Err(invalid_xml(
+            "The <resolutions> node is missing before merging custom resolutions",
+        ));
     };
     let resolution_nodes: Vec<Node<'_, '_>> = resolutions
         .children()
@@ -394,7 +398,7 @@ fn merge_requested_resolution_transform(
             let res_text = &parse_input[res_range.clone()];
             let close_rel = res_text
                 .rfind("</resolutions>")
-                .ok_or_else(|| invalid_xml("无法定位 </resolutions> 结束标签"))?;
+                .ok_or_else(|| invalid_xml("Cannot locate the </resolutions> end tag"))?;
             let close_abs = offset + res_range.start + close_rel;
             let outer_indent =
                 line_indent_at(xml, offset + res_range.start).unwrap_or_else(|| "  ".to_owned());
@@ -406,7 +410,7 @@ fn merge_requested_resolution_transform(
         let open_rel_end = res_text
             .find('>')
             .map(|idx| idx + 1)
-            .ok_or_else(|| invalid_xml("<resolutions> 开始标签不完整"))?;
+            .ok_or_else(|| invalid_xml("The <resolutions> start tag is incomplete"))?;
         (
             offset + res_range.start + open_rel_end,
             format!("{nl}{block}{nl}"),
@@ -435,7 +439,7 @@ pub fn patch_mtt_vdd_settings_xml_with_mode(
             .map(|v| v > u32::from(u8::MAX))
             .unwrap_or(true)
         {
-            return Err(invalid_xml("<count> 数值超出受支持范围"));
+            return Err(invalid_xml("<count> value is out of the supported range"));
         }
         let leading = raw.len() - raw.trim_start().len();
         let start = offset + range.start + leading;

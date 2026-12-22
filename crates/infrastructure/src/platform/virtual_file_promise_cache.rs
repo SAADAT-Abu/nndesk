@@ -120,7 +120,8 @@ impl PasteboardPromiseStageCache {
             if safe.contains('/') {
                 return Err(VirtualFileError::InvalidFileName {
                     raw: name,
-                    reason: "顶层承诺条目名称不得包含路径分隔符".to_owned(),
+                    reason: "Top-level promise entry names cannot contain path separators"
+                        .to_owned(),
                 });
             }
             clean_tops.push(safe);
@@ -164,13 +165,13 @@ impl PasteboardPromiseStageCache {
             .as_mut()
             .ok_or_else(|| VirtualFileError::Disconnected {
                 file_index: 0,
-                reason: "当前无活跃的远端剪贴板文件承诺".to_owned(),
+                reason: "There is no active remote clipboard file promise".to_owned(),
             })?;
         if state.offer_id != offer_id {
             return Err(VirtualFileError::Disconnected {
                 file_index: 0,
                 reason: format!(
-                    "远端剪贴板供给已更新（请求 {offer_id}，当前 {}）",
+                    "The remote clipboard offer was updated (requested {offer_id}, current {})",
                     state.offer_id
                 ),
             });
@@ -276,7 +277,7 @@ fn join_relative_under(base: &Path, clean_rel: &str) -> Result<PathBuf, VirtualF
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(VirtualFileError::InvalidFileName {
                 raw: clean_rel.to_owned(),
-                reason: "暂存落盘拒绝非法相对段".to_owned(),
+                reason: "Staging refused an illegal relative segment".to_owned(),
             });
         }
         out.push(seg);
@@ -284,7 +285,7 @@ fn join_relative_under(base: &Path, clean_rel: &str) -> Result<PathBuf, VirtualF
     if !out.starts_with(base) {
         return Err(VirtualFileError::InvalidFileName {
             raw: clean_rel.to_owned(),
-            reason: "暂存路径越出根目录".to_owned(),
+            reason: "The staging path escapes the root directory".to_owned(),
         });
     }
     Ok(out)
@@ -301,7 +302,7 @@ fn stream_entry_to_target(
 ) -> Result<(), VirtualFileError> {
     let parent = final_path.parent().ok_or(VirtualFileError::LocalIo {
         context: "mac_promise_target_parent",
-        reason: "缺少父目录".to_owned(),
+        reason: "Missing parent directory".to_owned(),
     })?;
     let leaf = final_path
         .file_name()

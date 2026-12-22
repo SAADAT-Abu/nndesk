@@ -1,5 +1,6 @@
-//! Iroh 1.x 本地传输端点实现：持久/临时 Ed25519 密钥、三态 RelayPolicy 热更新、
-//! 自定义 HTTP 中继双向缺省回填、ALPN 路由与有界关闭。
+//! Iroh 1.x local transport endpoint implementation: persistent/ephemeral Ed25519 keys, three-state
+//! RelayPolicy hot updates,
+//! two-way default backfill for custom HTTP relays, ALPN routing and bounded close.
 //!
 //! @author kongweiguang
 
@@ -58,7 +59,8 @@ pub(crate) struct ActiveEndpointState {
 
 type EndpointSwapHook = std::sync::Arc<dyn Fn(Endpoint) + Send + Sync>;
 
-/// 基于 Iroh 1.5 的生产级 P2P 传输端点，实现 `application::ports::transport::TransportEndpoint`。
+/// Production-grade P2P transport endpoint built on Iroh 1.5, implementing
+/// `application::ports::transport::TransportEndpoint`.
 pub struct IrohTransportEndpoint {
     secret_key: SecretKey,
     pub(crate) local_id: EndpointIdentity,
@@ -71,7 +73,8 @@ pub struct IrohTransportEndpoint {
 }
 
 impl IrohTransportEndpoint {
-    /// 按给定配置绑定本地 Iroh QUIC 端点；支持持久 Ed25519 私钥或临时密钥启动。
+    /// Binds a local Iroh QUIC endpoint with the given config; supports starting with a persistent
+    /// Ed25519 private key or an ephemeral key.
     pub async fn bind(mut config: EndpointConfig) -> Result<Self, AppError> {
         config.custom_relay_hint.resolve_stun_host().await;
         let validated_mode = validate_relay_policy(&config.relay_policy)?;
@@ -120,7 +123,8 @@ impl IrohTransportEndpoint {
         })
     }
 
-    /// 注册端点热替换回调（供 `MdnsLanDiscovery::attach_to_transport` 自动保持 mDNS 与最新端点同步）。
+    /// Registers the endpoint hot replacement callback (for `MdnsLanDiscovery::attach_to_transport`
+    /// to keep mDNS in sync with the latest endpoint automatically).
     pub fn set_endpoint_swap_hook(&self, hook: EndpointSwapHook) {
         *self
             .endpoint_swap_hook
@@ -128,12 +132,13 @@ impl IrohTransportEndpoint {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
-    /// 返回当前端点私钥的 32 字节原始种子，便于基础设施层加密持久化到 Vault。
+    /// Returns the 32-byte raw seed of the current endpoint private key, so the infrastructure
+    /// layer can encrypt and persist it to the Vault.
     pub fn secret_key_bytes(&self) -> [u8; 32] {
         self.secret_key.to_bytes()
     }
 
-    /// 返回当前生效的中继策略快照。
+    /// Returns a snapshot of the current effective relay policy.
     pub fn relay_policy(&self) -> RelayPolicy {
         self.state
             .read()
@@ -142,7 +147,7 @@ impl IrohTransportEndpoint {
             .clone()
     }
 
-    /// 返回当前生效的自定义中继 QAD 端口与证书提示快照。
+    /// Returns a snapshot of the current effective custom relay QAD port and certificate hints.
     pub fn custom_relay_hint(&self) -> CustomRelayHint {
         self.state
             .read()
@@ -151,12 +156,13 @@ impl IrohTransportEndpoint {
             .clone()
     }
 
-    /// 兼容既有诊断调用方，同时反映最近一次周期采样。
+    /// Compatible with existing diagnostics callers, while reflecting the latest periodic sample.
     pub fn cached_nat_topology(&self) -> StunNatTopology {
         self.cached_stun_probe().topology
     }
 
-    /// 提供当前代端点的完整快照，供升级协商复用同一轮拓扑与步长。
+    /// Provides a full snapshot of the current endpoint generation, so upgrade negotiation reuses
+    /// the same round's topology and step.
     pub fn cached_stun_probe(&self) -> StunTopologyProbe {
         self.state
             .read()
@@ -165,7 +171,7 @@ impl IrohTransportEndpoint {
             .snapshot()
     }
 
-    /// 为后续升级探测保留双端口提示，避免复制证书数据。
+    /// Keeps dual port hints for later upgrade probes, avoiding copying certificate data.
     pub fn custom_stun_addrs(&self) -> Vec<std::net::SocketAddr> {
         self.state
             .read()
@@ -175,17 +181,19 @@ impl IrohTransportEndpoint {
             .clone()
     }
 
-    /// 切换单 `Endpoint` 默认出站拨号是否强制走中继（不重建第二 `Endpoint`，严防在 `iroh-relay` 自踢）。
+    /// Switches whether the single `Endpoint`'s default outbound dials are forced through the relay
+    /// (without building a second `Endpoint`, which would kick itself off `iroh-relay`).
     pub fn set_force_relay(&self, enabled: bool) {
         self.force_relay.store(enabled, Ordering::Release);
     }
 
-    /// 返回当前端点默认出站拨号是否开启强制中转。
+    /// Returns whether forced relay is enabled for the current endpoint's default outbound dials.
     pub fn is_force_relay(&self) -> bool {
         self.force_relay.load(Ordering::Acquire)
     }
 
-    /// 热更新中继策略并应用自定义 QAD 端口与服务器证书固定提示，保持本机 `EndpointIdentity` 严格不变。
+    /// Hot-updates the relay policy and applies the custom QAD port and server certificate pinning
+    /// hints, keeping the local `EndpointIdentity` strictly unchanged.
     pub async fn apply_relay_policy_with_hint(
         &self,
         policy: RelayPolicy,
@@ -195,18 +203,20 @@ impl IrohTransportEndpoint {
         let _swap_guard = self.policy_swap_lock.lock().await;
         if self.is_closed() {
             return Err(AppError::InvalidState(
-                "本地传输端点已关闭，无法更新中继策略".to_owned(),
+                "The local transport endpoint is closed, so the relay policy cannot be updated"
+                    .to_owned(),
             ));
         }
 
         let mut effective_hint = if matches!(policy, RelayPolicy::Disabled) {
-            // 纯局域网模式不探测 STUN，但仍保留提示对象的一致性。
+            // LAN-only mode does not probe STUN, but still keeps the hint object consistent.
             CustomRelayHint::default()
         } else {
             hint
         };
         if !matches!(policy, RelayPolicy::Custom(_)) {
-            // QAD 与固定证书只属于自定义中继；STUN 发现站点与中继策略解耦，必须继续生效。
+            // QAD and pinned certificates belong only to custom relays; STUN discovery sites are
+            // decoupled from the relay policy and must stay in effect.
             effective_hint.clear_relay_scoped();
         }
         effective_hint.resolve_stun_host().await;
@@ -241,7 +251,9 @@ impl IrohTransportEndpoint {
             if self.is_closed() {
                 drop(guard);
                 let _ = tokio::time::timeout(POLICY_SWAP_CLOSE_BUDGET, new_endpoint.close()).await;
-                return Err(AppError::Cancelled("切换中继策略期间端点已关闭".to_owned()));
+                return Err(AppError::Cancelled(
+                    "The endpoint closed while switching the relay policy".to_owned(),
+                ));
             }
             guard.relay_policy = policy.clone();
             guard.stun = ExternalAddrMaintainer::new(
@@ -272,15 +284,18 @@ impl IrohTransportEndpoint {
         Ok(())
     }
 
-    /// 返回当前端点是否已关闭。
+    /// Returns whether the current endpoint is closed.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// 克隆底层活跃 `iroh::Endpoint` 句柄，供同层 `MdnsLanDiscovery` 挂载事件源。
+    /// Clones the underlying active `iroh::Endpoint` handle, for the same-layer `MdnsLanDiscovery`
+    /// to attach its event source.
     pub fn current_endpoint(&self) -> Result<Endpoint, AppError> {
         if self.is_closed() {
-            return Err(AppError::InvalidState("本地传输端点已关闭".to_owned()));
+            return Err(AppError::InvalidState(
+                "The local transport endpoint is closed".to_owned(),
+            ));
         }
         Ok(self
             .state
@@ -290,10 +305,13 @@ impl IrohTransportEndpoint {
             .clone())
     }
 
-    /// 采样本机当前完整可达寻址信息（含 `EndpointIdentity`、直连套接字与活跃中继 URL）。
+    /// Samples this machine's full current reachable addressing (including `EndpointIdentity`,
+    /// direct sockets and the active relay URL).
     ///
-    /// 当处于 `RelayPolicy::Custom(urls)` 且底层 `Endpoint` 尚未写入 `relay_url` 时（例如纯 HTTP 自建中继刚初始化），
-    /// 自动回填首个已校验自定义中继 URL，确保 `nnd1:` 分享票据与 `nndesk-server` 在线心跳永不遗漏 `relay_url`。
+    /// When under `RelayPolicy::Custom(urls)` and the underlying `Endpoint` has not yet written
+    /// `relay_url` (e.g. a plain HTTP self-hosted relay just initialized),
+    /// the first validated custom relay URL is backfilled automatically, so `nnd1:` share tickets
+    /// and `nndesk-server` online heartbeats never miss `relay_url`.
     pub fn local_peer_address(&self) -> Result<PeerAddress, AppError> {
         let (endpoint, policy) = self.snapshot_endpoint_and_policy()?;
         let mut peer_addr = build_peer_address_from_endpoint(&endpoint)?;
@@ -310,7 +328,8 @@ impl IrohTransportEndpoint {
         Ok(peer_addr)
     }
 
-    /// 采样本地端点当前 Home Relay 连接健康状态与已探测公网直连地址数量。
+    /// Samples the local endpoint's current Home Relay connection health and the number of probed
+    /// public direct addresses.
     pub fn relay_connection_snapshot(&self) -> RelayConnectionSnapshot {
         match self.current_endpoint() {
             Ok(endpoint) => inspect_relay_connection(&endpoint),
@@ -318,7 +337,8 @@ impl IrohTransportEndpoint {
         }
     }
 
-    /// 在绝对截止时间内向目标节点建立四平面复用连接（继承端点当前 `is_force_relay()` 开关）。
+    /// Establishes a four-plane multiplexed connection to the target node within the absolute
+    /// deadline (inheriting the endpoint's current `is_force_relay()` switch).
     pub async fn connect_peer(
         &self,
         target: PeerAddress,
@@ -332,9 +352,12 @@ impl IrohTransportEndpoint {
         .await
     }
 
-    /// 按显式连接选项（支持 `force_relay`）在既有单 `Endpoint` 上发起建链：
-    /// 开启 `force_relay` 时绝不新建同密钥 `Endpoint`，仅拨号 `TransportAddr::Relay`（缺省回退本机 Home Relay）
-    /// 并通过 `Endpoint::connect_with_opts` 传入禁用多路径与远端打洞通告的连接级 `QuicTransportConfig`。
+    /// Starts a connection on the existing single `Endpoint` with explicit connection options
+    /// (supporting `force_relay`):
+    /// with `force_relay` on, no `Endpoint` with the same key is ever created; it only dials
+    /// `TransportAddr::Relay` (falling back to the local Home Relay by default)
+    /// and passes a connection-level `QuicTransportConfig` with multipath and remote hole punching
+    /// announcements disabled through `Endpoint::connect_with_opts`.
     pub async fn connect_peer_with_options(
         &self,
         target: PeerAddress,
@@ -345,7 +368,8 @@ impl IrohTransportEndpoint {
             .await
     }
 
-    /// 直连和强制中继只提供一个 ALPN，旧主机不支持应用时必须在建流前失败。
+    /// Direct and forced relay each offer only one ALPN; when an old host does not support apps it
+    /// must fail before the stream is built.
     pub async fn connect_peer_with_purpose(
         &self,
         target: PeerAddress,
@@ -359,7 +383,9 @@ impl IrohTransportEndpoint {
         };
         let budget = ShutdownDeadline::at(deadline);
         if budget.is_expired() {
-            return Err(AppError::Timeout("建链开始前已超过截止时间".to_owned()));
+            return Err(AppError::Timeout(
+                "The deadline passed before the connection started".to_owned(),
+            ));
         }
 
         let (endpoint, policy) = self.snapshot_endpoint_and_policy()?;
@@ -424,13 +450,17 @@ impl IrohTransportEndpoint {
 
         if conn.alpn() != alpn {
             conn.close(VarInt::from_u32(1), b"unexpected alpn");
-            return Err(AppError::Transport("协商的 ALPN 与请求用途不一致".into()));
+            return Err(AppError::Transport(
+                "The negotiated ALPN does not match the requested purpose".into(),
+            ));
         }
         match IrohPeerTransport::from_initiator(conn.clone(), self.config.video_queue, budget).await
         {
             Ok(mut transport) => {
                 if options.force_relay {
-                    // 拨号完成后先验一次：一旦底层已经跑在 IP 路径上，立即失败关闭而不是静默直连。
+                    // Checks once right after dialing: if the underlying connection is already
+                    // running on an IP path, it fails and closes immediately instead of silently
+                    // going direct.
                     if classify_force_relay_connection(&conn)
                         == crate::force_relay::ForceRelayPathVerdict::DirectInUse
                     {
@@ -439,7 +469,7 @@ impl IrohTransportEndpoint {
                             b"force relay: direct path in use",
                         );
                         return Err(AppError::Transport(
-                            "强制安全中转未生效：底层连接已使用直连路径，已立即断开".to_owned(),
+                            "Forced secure relay did not take effect: the connection was already using a direct path and was disconnected immediately".to_owned(),
                         ));
                     }
                     transport.attach_force_relay_guard(RelayOnlyGuard::spawn(conn.clone()));
@@ -454,17 +484,21 @@ impl IrohTransportEndpoint {
         }
     }
 
-    /// 仅为已授权且用途已知的入站连接创建复用器。
+    /// Only creates multiplexers for authorized inbound connections with a known purpose.
     pub async fn accept_peer(&self) -> Result<IrohPeerTransport, AppError> {
         loop {
             let endpoint = self.current_endpoint()?;
             let Some(incoming) = endpoint.accept().await else {
                 if self.is_closed() {
-                    return Err(AppError::Cancelled("本地传输端点已关闭".to_owned()));
+                    return Err(AppError::Cancelled(
+                        "The local transport endpoint is closed".to_owned(),
+                    ));
                 }
                 let current = self.current_endpoint()?;
                 if current.is_closed() {
-                    return Err(AppError::Cancelled("本地传输端点已关闭".to_owned()));
+                    return Err(AppError::Cancelled(
+                        "The local transport endpoint is closed".to_owned(),
+                    ));
                 }
                 continue;
             };
@@ -494,7 +528,8 @@ impl IrohTransportEndpoint {
                 IrohPeerTransport::from_acceptor(conn.clone(), self.config.video_queue)?;
             let force_relay = self.is_force_relay();
             if force_relay {
-                // 强制中转在本代端点上全局生效时，入站连接也必须全程中继（fail-closed）。
+                // When forced relay is in effect globally on this endpoint generation, inbound
+                // connections must also stay relayed throughout (fail-closed).
                 if classify_force_relay_connection(&conn)
                     == crate::force_relay::ForceRelayPathVerdict::DirectInUse
                 {
@@ -512,7 +547,8 @@ impl IrohTransportEndpoint {
         }
     }
 
-    /// 将端点策略绑定到这一代会话，后续能力消息不能解除强制中继。
+    /// Binds the endpoint policy to this session generation, so later capability messages cannot
+    /// lift forced relay.
     fn attach_upgrade(&self, peer: &mut IrohPeerTransport, initiator: bool, force_relay: bool) {
         let context = crate::p2p_upgrade_round::RoundContext {
             local: self.local_id.to_string(),
@@ -535,7 +571,9 @@ impl IrohTransportEndpoint {
 
     fn snapshot_endpoint_and_policy(&self) -> Result<(Endpoint, RelayPolicy), AppError> {
         if self.is_closed() {
-            return Err(AppError::InvalidState("本地传输端点已关闭".to_owned()));
+            return Err(AppError::InvalidState(
+                "The local transport endpoint is closed".to_owned(),
+            ));
         }
         let guard = self
             .state

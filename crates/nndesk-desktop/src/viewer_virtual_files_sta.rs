@@ -96,7 +96,7 @@ mod imp {
                         thread_id,
                     }),
                     Err(err) => {
-                        warn!("启动虚拟文件 OLE STA 剪贴板工作线程失败：{err}");
+                        warn!("Failed to start the virtual file OLE STA clipboard worker thread: {err}");
                         None
                     }
                 }
@@ -124,7 +124,9 @@ mod imp {
                                 on_placed(seq);
                                 active_session = Some((owner_token, session));
                             }
-                            Err(err) => warn!("挂载远端虚拟文件至 Windows OLE 剪贴板失败：{err}"),
+                            Err(err) => warn!(
+                                "Failed to mount the remote virtual file to the Windows OLE clipboard: {err}"
+                            ),
                         }
                     }
                     StaClipboardCmd::Clear { owner_token } => {
@@ -311,7 +313,7 @@ impl crate::session_bridge::DesktopSessionBridge {
         if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
             tracing::warn!(
                 bytes = nndesk_application::clipboard_payload_len(&payload),
-                "粘贴前剪贴板载荷超过单帧预算，本轮不同步"
+                "The clipboard payload before paste exceeds the single frame budget; not syncing this round"
             );
             return;
         }
@@ -383,7 +385,7 @@ impl crate::session_bridge::DesktopSessionBridge {
             .unwrap_or_default();
         let (descriptors, valid_offers) = super::build_virtual_descriptors(offered);
         if descriptors.is_empty() {
-            return Err("当前无可供拖出的远端剪贴板文件".to_owned());
+            return Err("No remote clipboard files to drag out".to_owned());
         }
         let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
             super::Plane3VirtualFileChunkSource::for_session(&self.session, valid_offers),
@@ -395,7 +397,7 @@ impl crate::session_bridge::DesktopSessionBridge {
             owner_tid,
             None,
         )
-        .map_err(|err| format!("启动虚拟文件流式拖出失败：{err}"))?;
+        .map_err(|err| format!("Failed to start the virtual file streaming drag out: {err}"))?;
         *self
             .session
             .active_drag_out
@@ -416,11 +418,11 @@ impl crate::session_bridge::DesktopSessionBridge {
             .unwrap_or_default();
         let (descriptors, valid_offers) = super::build_virtual_descriptors(offered);
         if descriptors.is_empty() {
-            return Err("当前远端剪贴板文件已过期或被清空".to_owned());
+            return Err("The remote clipboard files have expired or were cleared".to_owned());
         }
         let dest_dir = dirs::download_dir()
             .or_else(dirs::desktop_dir)
-            .ok_or_else(|| "无法定位本机下载或桌面目录".to_owned())?;
+            .ok_or_else(|| "Cannot locate the local Downloads or Desktop directory".to_owned())?;
         let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
             super::Plane3VirtualFileChunkSource::for_session(&self.session, valid_offers),
         );
@@ -432,16 +434,19 @@ impl crate::session_bridge::DesktopSessionBridge {
                 desc,
                 Arc::clone(&source),
             )
-            .map_err(|err| format!("保存「{}」失败：{err}", desc.name))?;
+            .map_err(|err| format!("Failed to save “{}”: {err}", desc.name))?;
             last_saved = Some(path);
         }
         if descriptors.len() == 1
             && let Some(saved_path) = last_saved
         {
-            Ok(format!("已流式保存至 {}", saved_path.final_path.display()))
+            Ok(format!(
+                "Saved by streaming to {}",
+                saved_path.final_path.display()
+            ))
         } else {
             Ok(format!(
-                "已将 {} 个远端文件保存至 {}",
+                "Saved {} remote files to {}",
                 descriptors.len(),
                 dest_dir.display()
             ))

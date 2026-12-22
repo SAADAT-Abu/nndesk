@@ -196,7 +196,7 @@ impl HostRuntimeService {
     /// 在指定 Tokio 运行时上启动 Iroh 入站监听循环，探测真实音频/虚拟麦能力并自动接管与回收每个通过鉴权的远控会话。
     pub fn start(runtime: &tokio::runtime::Handle, deps: HostRuntimeDeps) -> Arc<Self> {
         if let Err(err) = ensure_physical_input_executor_installed() {
-            tracing::warn!("初始化物理输入锁执行器失败：{err}");
+            tracing::warn!("Failed to initialize the physical input lock executor: {err}");
         }
         if deps.enable_audio_capture || deps.audio_endpoint.is_some() {
             let mut caps = deps.orchestrator.platform_capabilities();
@@ -241,7 +241,7 @@ impl HostRuntimeService {
     /// 构造仅占位、不启动入站监听循环的静默 `HostRuntimeService`（当本机被控职责已委派给 Windows 系统服务时使用，杜绝双监听分裂）。
     pub fn start_inactive(deps: HostRuntimeDeps) -> Arc<Self> {
         if let Err(err) = ensure_physical_input_executor_installed() {
-            tracing::warn!("初始化物理输入锁执行器失败：{err}");
+            tracing::warn!("Failed to initialize the physical input lock executor: {err}");
         }
         Arc::new(Self {
             deps,
@@ -276,7 +276,7 @@ impl HostRuntimeService {
                         if self.cancel.is_cancelled() || self.deps.endpoint.is_closed() {
                             break;
                         }
-                        warn!("被控端接受入站连接失败：{err}");
+                        warn!("The host failed to accept an inbound connection: {err}");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
@@ -317,7 +317,9 @@ impl HostRuntimeService {
         {
             Ok(record) => record,
             Err(err) => {
-                debug!("入站连接未通过握手或鉴权：{err}");
+                debug!(
+                    "The inbound connection did not pass the handshake or authentication: {err}"
+                );
                 return;
             }
         };
@@ -333,7 +335,7 @@ impl HostRuntimeService {
             peer = %record.peer_endpoint.short_label(),
             video_free = !record.owns_interactive_slot(),
             codec = ?record.negotiated.selected_codec,
-            "被控端入站会话握手完成，启动受管管线"
+            "The host inbound session handshake finished; starting the managed pipeline"
         );
 
         let pump_hooks = self.snapshot_pump_hooks();
@@ -429,7 +431,7 @@ impl HostRuntimeService {
                     self.sync_sleep_inhibition(desktop_count);
                 }
                 let readable_reason = format_media_start_failure(&err);
-                warn!(session_id = %record.session_id, "启动被控端会话媒体管线失败：{err}");
+                warn!(session_id = %record.session_id, "Failed to start the host session media pipeline: {err}");
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
                     peer.send_control(&ControlMessage::SessionClosing {
@@ -482,7 +484,7 @@ impl HostRuntimeService {
                     ShutdownDeadline::from_timeout(Duration::from_secs(1)),
                 )
                 .await;
-            debug!(%session_id, "已自动回收退出或被顶替的被控端会话资源");
+            debug!(%session_id, "Reclaimed resources of host sessions that exited or were replaced automatically");
             if !was_video_free {
                 self.notify_sessions_changed();
             }

@@ -52,24 +52,24 @@ fn render_playback_card(
     let audio_reason = audio_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端未就绪系统音频采集".to_owned());
+        .unwrap_or_else(|| "System audio capture is not ready on the remote".to_owned());
     let mute_disabled_reason = audio_reason.clone();
     let mute_tip = SharedString::from(if !audio_cap.enabled {
         audio_reason.clone()
     } else if muted {
-        "解除静音".to_owned()
+        "Unmute".to_owned()
     } else {
-        "一键静音".to_owned()
+        "Mute".to_owned()
     });
 
     let mut card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
-            "本地播放音量",
+            "Local playback volume",
             Some(SharedString::from(if !audio_cap.enabled {
-                "不可用".to_owned()
+                "Unavailable".to_owned()
             } else if muted {
-                "静音".to_owned()
+                "Mute".to_owned()
             } else {
                 format!("{vol_pct}%")
             })),
@@ -140,7 +140,7 @@ fn render_playback_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-audio-remote-play",
-                label: SharedString::from("播放远端声音"),
+                label: SharedString::from("Play remote audio"),
                 subtitle: None,
                 checked: audio_enabled,
                 disabled: !audio_cap.enabled,
@@ -166,7 +166,7 @@ fn render_playback_card(
                 .pt(px(4.0))
                 .border_t_1()
                 .border_color(theme.border)
-                .child(apple_section_header(theme, "本地播放设备", None)),
+                .child(apple_section_header(theme, "Local playback device", None)),
         );
         for (idx, dev) in output_devices.iter().enumerate() {
             let is_default_item = dev.id.is_empty() || dev.id == "default";
@@ -213,33 +213,33 @@ fn render_voice_card(
     let mic_reason = mic_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置".to_owned());
-    let intercom_reason = intercom_cap
-        .disabled_reason
-        .clone()
-        .unwrap_or_else(|| "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned());
+        .unwrap_or_else(|| "The host has no virtual microphone sound card configured. Configure it in “Settings → Drivers” on the host".to_owned());
+    let intercom_reason = intercom_cap.disabled_reason.clone().unwrap_or_else(|| {
+        "The host detected no usable speaker output device, so voice chat is not supported"
+            .to_owned()
+    });
 
     let mic_toast = if voice_busy {
-        "正在等待被控端确认语音通道切换…".to_owned()
+        "Waiting for the host to confirm the voice channel switch…".to_owned()
     } else {
         mic_reason
     };
     let intercom_toast = if voice_busy {
-        "正在等待被控端确认语音通道切换…".to_owned()
+        "Waiting for the host to confirm the voice channel switch…".to_owned()
     } else {
         intercom_reason
     };
 
     let mut card = apple_group_card(theme)
-        .child(apple_section_header(theme, "语音与麦克风", None))
+        .child(apple_section_header(theme, "Voice & microphone", None))
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-audio-mic-pass",
-                label: SharedString::from("虚拟麦克风直通"),
+                label: SharedString::from("Virtual microphone passthrough"),
                 subtitle: Some(SharedString::from(if mic_pending {
-                    "正在等待被控端确认…"
+                    "Waiting for the host to confirm…"
                 } else {
-                    "供远端会议与语音软件直接收音"
+                    "Lets remote meeting and voice apps pick up audio directly"
                 })),
                 checked: control_ack.mic_passthrough_enabled,
                 disabled: !mic_allowed || voice_busy,
@@ -256,11 +256,11 @@ fn render_voice_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-audio-intercom",
-                label: SharedString::from("语音对讲"),
+                label: SharedString::from("Voice chat"),
                 subtitle: Some(SharedString::from(if intercom_pending {
-                    "正在等待被控端确认…"
+                    "Waiting for the host to confirm…"
                 } else {
-                    "通过远端扬声器实时通话"
+                    "Talk in real time through the remote speakers"
                 })),
                 checked: control_ack.voice_intercom_enabled,
                 disabled: !intercom_allowed || voice_busy,
@@ -286,7 +286,7 @@ fn render_voice_card(
                 .pt(px(4.0))
                 .border_t_1()
                 .border_color(theme.border)
-                .child(apple_section_header(theme, "本地麦克风输入", None)),
+                .child(apple_section_header(theme, "Local microphone input", None)),
         );
         for (idx, dev) in input_devices.iter().enumerate() {
             let is_default_item = dev.id.is_empty() || dev.id == "default";

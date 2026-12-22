@@ -1,7 +1,10 @@
-//! 运行时动态加载 `nvEncodeAPI64.dll` 的 NVIDIA NVENC v12.0 原生 C ABI 绑定层。
+//! NVIDIA NVENC v12.0 native C ABI binding layer that loads `nvEncodeAPI64.dll` dynamically at
+//! runtime.
 //!
-//! 不静态链接闭源 SDK（保持 `GPL-3.0-or-later` 友好与零外置 DLL 依赖）；
-//! 全部结构体尺寸、字段偏移与位域掩码均与 MSVC x64 `nvEncodeAPI.h` (v12.0) 逐字节一致。
+//! The closed-source SDK is not linked statically (staying `GPL-3.0-or-later` friendly with zero
+//! external DLL dependencies);
+//! every struct size, field offset and bitfield mask matches MSVC x64 `nvEncodeAPI.h` (v12.0) byte
+//! for byte.
 //!
 //! @author kongweiguang
 
@@ -15,12 +18,12 @@ use std::{
 use nndesk_application::AppError;
 use windows::core::GUID;
 
-/// NVENC API v12.0 版本号（`12 | (0 << 24)`）。
+/// NVENC API v12.0 version number (`12 | (0 << 24)`).
 pub const NVENCAPI_VERSION: u32 = 12;
-/// NVENC 无限 GOP 长度常量（按需通过 `FORCEIDR` 触发关键帧）。
+/// NVENC infinite GOP length constant (keyframes are triggered on demand through `FORCEIDR`).
 pub const NVENC_INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
 
-/// NVENC 结构体版本宏输出常量（全部与 v12.0 头文件完全一致）。
+/// NVENC struct version macro output constants (all exactly matching the v12.0 header).
 pub const NV_ENCODE_API_FUNCTION_LIST_VER: u32 = 0x7002_000C;
 pub const NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER: u32 = 0x7001_000C;
 pub const NV_ENC_CAPS_PARAM_VER: u32 = 0x7001_000C;
@@ -34,10 +37,10 @@ pub const NV_ENC_MAP_INPUT_RESOURCE_VER: u32 = 0x7004_000C;
 pub const NV_ENC_PIC_PARAMS_VER: u32 = 0xF006_000C;
 pub const NV_ENC_LOCK_BITSTREAM_VER: u32 = 0x7002_000C;
 
-/// NVENC 状态码：`NV_ENC_SUCCESS`。
+/// NVENC status code: `NV_ENC_SUCCESS`.
 pub const NV_ENC_SUCCESS: u32 = 0;
 
-/// NVENC 设备/资源/缓冲格式与控制枚举常量。
+/// NVENC device/resource/buffer format and control enum constants.
 pub const NV_ENC_DEVICE_TYPE_DIRECTX: u32 = 0;
 pub const NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX: u32 = 0;
 pub const NV_ENC_INPUT_IMAGE: u32 = 0;
@@ -61,7 +64,7 @@ pub const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
 pub const NV_ENC_PIC_TYPE_IDR: u32 = 3;
 pub const NV_ENC_H264_ENTROPY_CODING_MODE_CABAC: u32 = 1;
 
-/// NVENC 能力查询键值。
+/// NVENC capability query keys.
 pub const NV_ENC_CAPS_SUPPORT_CABAC: u32 = 7;
 pub const NV_ENC_CAPS_WIDTH_MAX: u32 = 16;
 pub const NV_ENC_CAPS_HEIGHT_MAX: u32 = 17;
@@ -69,12 +72,12 @@ pub const NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE: u32 = 26;
 pub const NV_ENC_CAPS_SUPPORT_YUV444_ENCODE: u32 = 33;
 pub const NV_ENC_CAPS_SUPPORT_10BIT_ENCODE: u32 = 39;
 
-/// VUI 色彩空间常量（BT.709 / BT.2020 PQ）。
+/// VUI color space constants (BT.709 / BT.2020 PQ).
 pub const NV_ENC_VUI_COLOR_PRIMARIES_BT709: u32 = 1;
 pub const NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709: u32 = 1;
 pub const NV_ENC_VUI_MATRIX_COEFFS_BT709: u32 = 1;
 
-/// 编解码器、Profile 与低延迟预设 GUID 常量。
+/// Codec, Profile and low-latency preset GUID constants.
 pub const NV_ENC_CODEC_H264_GUID: GUID = GUID::from_values(
     0x6bc8_2762,
     0x4e63,
@@ -142,7 +145,8 @@ pub const NV_ENC_PRESET_P4_GUID: GUID = GUID::from_values(
     [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81],
 );
 
-/// 按 8 字节对齐的零初始化 NVENC C ABI 结构体容器，提供边界受检的精确偏移读写。
+/// Zero-initialized NVENC C ABI struct container aligned to 8 bytes, providing bounds-checked exact
+/// offset reads and writes.
 #[repr(C, align(8))]
 #[derive(Clone)]
 pub struct NvEncBuf<const N: usize> {
@@ -150,77 +154,79 @@ pub struct NvEncBuf<const N: usize> {
 }
 
 impl<const N: usize> NvEncBuf<N> {
-    /// 创建带指定结构体版本号（位于偏移 0）的零初始化 ABI 缓冲。
+    /// Creates a zero-initialized ABI buffer with the given struct version number (at offset 0).
     pub fn with_version(version: u32) -> Self {
         let mut buf = Self { bytes: [0u8; N] };
         buf.write_u32(0, version);
         buf
     }
 
-    /// 返回不可变原始字节指针供 FFI 调用读取。
+    /// Returns the immutable raw byte pointer for FFI calls to read.
     pub fn as_ptr(&self) -> *const c_void {
         self.bytes.as_ptr().cast()
     }
 
-    /// 返回可变原始字节指针供 FFI 调用写入。
+    /// Returns the mutable raw byte pointer for FFI calls to write.
     pub fn as_mut_ptr(&mut self) -> *mut c_void {
         self.bytes.as_mut_ptr().cast()
     }
 
-    /// 返回内部字节切片引用（供嵌套结构体拷贝，如 `presetCfg`）。
+    /// Returns a reference to the internal byte slice (for copying nested structs, such as
+    /// `presetCfg`).
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// 返回内部可变字节切片引用。
+    /// Returns a reference to the internal mutable byte slice.
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
     }
 
-    /// 在字节偏移 `offset` 写入 `u32`（小端）。
+    /// Writes a `u32` (little-endian) at byte offset `offset`.
     pub fn write_u32(&mut self, offset: usize, val: u32) {
         self.bytes[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
     }
 
-    /// 在字节偏移 `offset` 读取 `u32`（小端）。
+    /// Reads a `u32` (little-endian) at byte offset `offset`.
     pub fn read_u32(&self, offset: usize) -> u32 {
         let mut raw = [0u8; 4];
         raw.copy_from_slice(&self.bytes[offset..offset + 4]);
         u32::from_le_bytes(raw)
     }
 
-    /// 在字节偏移 `offset` 写入 `i32`（小端）。
+    /// Writes an `i32` (little-endian) at byte offset `offset`.
     pub fn write_i32(&mut self, offset: usize, val: i32) {
         self.bytes[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
     }
 
-    /// 在字节偏移 `offset` 写入单字节 `u8`。
+    /// Writes a single byte `u8` at byte offset `offset`.
     pub fn write_u8(&mut self, offset: usize, val: u8) {
         self.bytes[offset] = val;
     }
 
-    /// 在字节偏移 `offset` 写入 `u64`（小端）。
+    /// Writes a `u64` (little-endian) at byte offset `offset`.
     pub fn write_u64(&mut self, offset: usize, val: u64) {
         self.bytes[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
     }
 
-    /// 在字节偏移 `offset` 写入指针值（x64 下占 8 字节）。
+    /// Writes a pointer value (8 bytes on x64) at byte offset `offset`.
     pub fn write_ptr(&mut self, offset: usize, val: *const c_void) {
         let addr = val as usize;
         let bytes = addr.to_ne_bytes();
         self.bytes[offset..offset + size_of::<usize>()].copy_from_slice(&bytes);
     }
 
-    /// 在字节偏移 `offset` 读取指针值。
+    /// Reads a pointer value at byte offset `offset`.
     pub fn read_ptr(&self, offset: usize) -> *mut c_void {
         let mut raw = [0u8; size_of::<usize>()];
         raw.copy_from_slice(&self.bytes[offset..offset + size_of::<usize>()]);
         usize::from_ne_bytes(raw) as *mut c_void
     }
 
-    /// 在字节偏移 `offset` 写入 Windows `GUID`（16 字节）。
+    /// Writes a Windows `GUID` (16 bytes) at byte offset `offset`.
     pub fn write_guid(&mut self, offset: usize, guid: GUID) {
-        // SAFETY: `GUID` 为 16 字节纯数据 POD 结构，按字节写入 `bytes[offset..offset+16]` 安全。
+        // SAFETY: `GUID` is a 16-byte plain data POD struct, so writing it byte-wise into
+        // `bytes[offset..offset+16]` is safe.
         unsafe {
             ptr::copy_nonoverlapping(
                 (&guid as *const GUID).cast::<u8>(),
@@ -230,14 +236,15 @@ impl<const N: usize> NvEncBuf<N> {
         }
     }
 
-    /// 按位掩码更新位于 `offset` 的 32 位位域字：先清零 `mask` 位再按位或入 `bits`。
+    /// Updates the 32-bit bitfield word at `offset` by bit mask: clears the `mask` bits first, then
+    /// ORs in `bits`.
     pub fn update_bits_u32(&mut self, offset: usize, mask: u32, bits: u32) {
         let cur = self.read_u32(offset);
         self.write_u32(offset, (cur & !mask) | (bits & mask));
     }
 }
 
-/// NVENC 函数指针签名定义。
+/// NVENC function pointer signature definitions.
 pub type FnCreateInstance = unsafe extern "system" fn(*mut c_void) -> u32;
 pub type FnOpenEncodeSessionEx = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> u32;
 pub type FnGetEncodeGuidCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
@@ -260,7 +267,8 @@ pub type FnUnlockBitstream = unsafe extern "system" fn(*mut c_void, *mut c_void)
 pub type FnDestroyEncoder = unsafe extern "system" fn(*mut c_void) -> u32;
 pub type FnGetLastErrorString = unsafe extern "system" fn(*mut c_void) -> *const c_char;
 
-/// 已动态解析的 `nvEncodeAPI64.dll` 进程级函数表（单例只加载一次，零额外外部依赖）。
+/// Process-wide function table of the dynamically resolved `nvEncodeAPI64.dll` (a singleton loaded
+/// only once, with zero extra external dependencies).
 pub struct NvEncodeApi {
     pub driver_max_version: u32,
     create_instance: FnCreateInstance,
@@ -285,27 +293,33 @@ pub struct NvEncodeApi {
     pub get_last_error_string: Option<FnGetLastErrorString>,
 }
 
-// SAFETY: `NvEncodeApi` 仅保存进程生命周期常驻的 DLL 导出函数指针，跨线程只读安全。
+// SAFETY: `NvEncodeApi` only stores DLL export function pointers resident for the process lifetime,
+// safe to read across threads.
 unsafe impl Send for NvEncodeApi {}
-// SAFETY: 同上，全部函数指针为只读值，可安全在多线程共享。
+// SAFETY: as above, every function pointer is a read-only value that can be shared safely across
+// threads.
 unsafe impl Sync for NvEncodeApi {}
 
 static NVENC_API: OnceLock<Result<NvEncodeApi, String>> = OnceLock::new();
 
 impl NvEncodeApi {
-    /// 重新向 `nvEncodeAPI64.dll` 声明 v12.0 函数表版本。
+    /// Re-declares the v12.0 function table version to `nvEncodeAPI64.dll`.
     ///
-    /// 根因说明：同进程内若曾激活过 Windows Media Foundation 的 NVIDIA MFT（`nvEncMFTEncoder.dll`），
-    /// 该 MFT 会以驱动最高版本（如 v13.1）调用 `NvEncodeAPICreateInstance` 覆写 DLL 全局版本状态，
-    /// 导致后续原生 v12.0 `nvEncOpenEncodeSessionEx` 报 `NV_ENC_ERR_INVALID_VERSION (15)`；
-    /// 在建会话前加锁刷新一次 v12.0 实例即可彻底免疫 MFT 混合调用干扰。
+    /// Root cause: if a Windows Media Foundation NVIDIA MFT (`nvEncMFTEncoder.dll`) was ever
+    /// activated in the same process,
+    /// that MFT calls `NvEncodeAPICreateInstance` with the driver's highest version (such as
+    /// v13.1), overwriting the DLL's global version state,
+    /// so a later native v12.0 `nvEncOpenEncodeSessionEx` reports
+    /// `NV_ENC_ERR_INVALID_VERSION (15)`;
+    /// refreshing the v12.0 instance once under a lock before creating the session makes it fully
+    /// immune to interference from mixed MFT calls.
     pub(crate) fn refresh_v12_instance(&self) {
         let _guard = self
             .instance_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut fn_list = NvEncBuf::<2552>::with_version(NV_ENCODE_API_FUNCTION_LIST_VER);
-        // SAFETY: `fn_list` 尺寸与版本号严格匹配 v12.0 ABI。
+        // SAFETY: the size and version of `fn_list` strictly match the v12.0 ABI.
         let _ = unsafe { (self.create_instance)(fn_list.as_mut_ptr()) };
     }
 }
@@ -316,18 +330,21 @@ unsafe extern "system" {
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
 }
 
-/// 动态加载本机 `nvEncodeAPI64.dll` 并初始化 NVENC v12.0 函数表（进程级缓存）。
+/// Loads the local `nvEncodeAPI64.dll` dynamically and initializes the NVENC v12.0 function table
+/// (cached per process).
 pub fn load_nvenc_api() -> Result<&'static NvEncodeApi, AppError> {
     let cached = NVENC_API.get_or_init(load_nvenc_api_once);
     cached.as_ref().map_err(|msg| AppError::Media(msg.clone()))
 }
 
-/// 仅探测 `nvEncodeAPI64.dll` 是否存在且支持 NVENC v12.0+（不创建硬件会话）。
+/// Only probes whether `nvEncodeAPI64.dll` exists and supports NVENC v12.0+ (without creating a
+/// hardware session).
 pub fn is_native_nvenc_dll_available() -> bool {
     load_nvenc_api().is_ok()
 }
 
-/// 将 NVENC 错误码及可选驱动诊断字符串格式化为清晰 `AppError`（仅 crate 内部 FFI 层调用）。
+/// Formats an NVENC error code and an optional driver diagnostic string into a clear `AppError`
+/// (only called by the crate-internal FFI layer).
 pub(crate) fn nvenc_err(
     api: &NvEncodeApi,
     session: *mut c_void,
@@ -337,12 +354,13 @@ pub(crate) fn nvenc_err(
     let detail = if !session.is_null()
         && let Some(get_err) = api.get_last_error_string
     {
-        // SAFETY: `session` 非空且由 `nvEncOpenEncodeSessionEx` 创建，返回指针指向驱动内部 C 字符串。
+        // SAFETY: `session` is non-null and created by `nvEncOpenEncodeSessionEx`, and the returned
+        // pointer points at a C string inside the driver.
         let ptr = unsafe { get_err(session) };
         if ptr.is_null() {
             String::new()
         } else {
-            // SAFETY: 非空以 NUL 结尾的驱动错误串。
+            // SAFETY: a non-null NUL-terminated driver error string.
             unsafe { CStr::from_ptr(ptr) }
                 .to_string_lossy()
                 .trim_start_matches(':')
@@ -354,13 +372,13 @@ pub(crate) fn nvenc_err(
     };
     let name = nvenc_status_name(status);
     if detail.is_empty() {
-        AppError::Media(format!("NVENC {op} 失败：{name} ({status})"))
+        AppError::Media(format!("NVENC {op} failed: {name} ({status})"))
     } else {
-        AppError::Media(format!("NVENC {op} 失败：{name} ({status}) - {detail}"))
+        AppError::Media(format!("NVENC {op} failed: {name} ({status}) - {detail}"))
     }
 }
 
-/// 将常见 NVENC 状态码翻译为可读符号名称。
+/// Translates common NVENC status codes into readable symbol names.
 pub fn nvenc_status_name(status: u32) -> &'static str {
     match status {
         0 => "NV_ENC_SUCCESS",
@@ -388,60 +406,69 @@ pub fn nvenc_status_name(status: u32) -> &'static str {
     }
 }
 
-/// 执行单次 DLL 加载与 `NvEncodeAPICreateInstance` 函数表提取。
+/// Runs the single DLL load and `NvEncodeAPICreateInstance` function table extraction.
 fn load_nvenc_api_once() -> Result<NvEncodeApi, String> {
     if !cfg!(target_arch = "x86_64") {
-        return Err("原生 NVENC FFI 仅支持 Windows x86_64 架构".to_owned());
+        return Err("Native NVENC FFI only supports the Windows x86_64 architecture".to_owned());
     }
     let dll_name: Vec<u16> = "nvEncodeAPI64.dll\0".encode_utf16().collect();
-    // SAFETY: 加载系统目录下 NVIDIA 驱动随附的 `nvEncodeAPI64.dll`（进程退出前常驻不卸载）。
+    // SAFETY: loads the `nvEncodeAPI64.dll` that ships with the NVIDIA driver in the system
+    // directory (resident until process exit, never unloaded).
     let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
     if module.is_null() {
-        return Err("未检测到 nvEncodeAPI64.dll（非 NVIDIA GPU 或未安装驱动）".to_owned());
+        return Err(
+            "nvEncodeAPI64.dll not detected (not an NVIDIA GPU or no driver installed)".to_owned(),
+        );
     }
 
     type FnGetMaxSupportedVersion = unsafe extern "system" fn(*mut u32) -> u32;
 
     let max_ver_ptr = load_symbol(module, c"NvEncodeAPIGetMaxSupportedVersion")?;
     let create_ptr = load_symbol(module, c"NvEncodeAPICreateInstance")?;
-    // SAFETY: 符号名称严格匹配 NVIDIA NVENC DLL 官方导出函数原型。
+    // SAFETY: symbol names strictly match the official exported function prototypes of the NVIDIA
+    // NVENC DLL.
     let get_max_ver: FnGetMaxSupportedVersion = unsafe { std::mem::transmute(max_ver_ptr) };
     let create_instance: FnCreateInstance = unsafe { std::mem::transmute(create_ptr) };
 
     let mut max_ver = 0u32;
-    // SAFETY: 查询驱动支持的最高 NVENC API 版本（编码为 `(major << 4) | minor`）。
+    // SAFETY: queries the highest NVENC API version the driver supports (encoded as
+    // `(major << 4) | minor`).
     let ver_status = unsafe { get_max_ver(&mut max_ver) };
     if ver_status != NV_ENC_SUCCESS {
         return Err(format!(
-            "NvEncodeAPIGetMaxSupportedVersion 失败：{ver_status}"
+            "NvEncodeAPIGetMaxSupportedVersion failed: {ver_status}"
         ));
     }
     let major = max_ver >> 4;
     if major < 12 {
         return Err(format!(
-            "NVIDIA 驱动 NVENC 最高版本 {major}.{} 低于所需 12.0，将自动回退 MF 硬件编码器",
+            "The NVIDIA driver's highest NVENC version {major}.{} is lower than the required 12.0; falling back to the MF hardware encoder automatically",
             max_ver & 0x0F
         ));
     }
 
-    // `NV_ENCODE_API_FUNCTION_LIST` 精确尺寸 2552 字节（MSVC x64）。
+    // Exact size of `NV_ENCODE_API_FUNCTION_LIST` is 2552 bytes (MSVC x64).
     let mut fn_list = NvEncBuf::<2552>::with_version(NV_ENCODE_API_FUNCTION_LIST_VER);
-    // SAFETY: 传入精确版本与尺寸的 `NV_ENCODE_API_FUNCTION_LIST` 由驱动填充函数指针表。
+    // SAFETY: the `NV_ENCODE_API_FUNCTION_LIST` passed with the exact version and size gets its
+    // function pointer table filled by the driver.
     let status = unsafe { create_instance(fn_list.as_mut_ptr()) };
     if status != NV_ENC_SUCCESS {
-        return Err(format!("NvEncodeAPICreateInstance 失败：{status}"));
+        return Err(format!("NvEncodeAPICreateInstance failed: {status}"));
     }
 
     let load_fn = |off: usize, name: &str| -> Result<*const c_void, String> {
         let p = fn_list.read_ptr(off) as *const c_void;
         if p.is_null() {
-            Err(format!("NVENC 函数表缺少必要入口：{name}"))
+            Err(format!(
+                "The NVENC function table is missing a required entry: {name}"
+            ))
         } else {
             Ok(p)
         }
     };
 
-    // SAFETY: 全部偏移均由 MSVC x64 `nvEncodeAPI.h` v12.0 实测核对，非空指针转对应 `extern "system"` 函数指针。
+    // SAFETY: every offset was verified by measurement against MSVC x64 `nvEncodeAPI.h` v12.0, and
+    // non-null pointers are converted to the matching `extern "system"` function pointers.
     unsafe {
         let get_err_ptr = fn_list.read_ptr(304) as *const c_void;
         Ok(NvEncodeApi {
@@ -523,13 +550,14 @@ fn load_nvenc_api_once() -> Result<NvEncodeApi, String> {
     }
 }
 
-/// 从已加载 DLL 模块中解析指定 ASCII 导出符号地址。
+/// Resolves the address of the given ASCII export symbol from the loaded DLL module.
 fn load_symbol(module: *mut c_void, name: &CStr) -> Result<*const c_void, String> {
-    // SAFETY: `module` 由 `LoadLibraryW` 成功返回，`name` 为 NUL 结尾有效 C 字符串。
+    // SAFETY: `module` was returned successfully by `LoadLibraryW`, and `name` is a valid
+    // NUL-terminated C string.
     let ptr = unsafe { GetProcAddress(module, name.as_ptr()) };
     if ptr.is_null() {
         Err(format!(
-            "nvEncodeAPI64.dll 缺少导出符号 {:?}",
+            "nvEncodeAPI64.dll is missing the exported symbol {:?}",
             name.to_string_lossy()
         ))
     } else {

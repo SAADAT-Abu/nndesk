@@ -14,15 +14,15 @@ use nndesk_domain::{
 pub fn device_path_badge(device: &Device) -> String {
     if device.status != DeviceStatus::Online {
         return match device.last_seen_at {
-            Some(ts) => format!("最后在线 {}", ts.format("%m-%d %H:%M")),
-            None => "当前离线".to_owned(),
+            Some(ts) => format!("Last online {}", ts.format("%m-%d %H:%M")),
+            None => "Currently offline".to_owned(),
         };
     }
     if device.discovery_source == DeviceDiscoverySource::LanMdns || !device.lan_addresses.is_empty()
     {
         "Iroh Direct · LAN".to_owned()
     } else {
-        "Iroh P2P · 直连优先".to_owned()
+        "Iroh P2P · direct first".to_owned()
     }
 }
 
@@ -30,9 +30,9 @@ pub fn device_path_badge(device: &Device) -> String {
 pub fn device_codec_badge(device: &Device) -> String {
     if device.status != DeviceStatus::Online {
         return if device.wol.is_some() {
-            "支持 WoL 唤醒".to_owned()
+            "Supports WoL wake-up".to_owned()
         } else {
-            "未配置 WoL".to_owned()
+            "WoL not configured".to_owned()
         };
     }
     let codec = match device.default_profile.preferred_codec {
@@ -51,9 +51,9 @@ pub fn device_codec_badge(device: &Device) -> String {
 pub fn device_spec_summary(device: &Device) -> String {
     if device.status != DeviceStatus::Online {
         return if let Some(wol) = &device.wol {
-            format!("设备离线 · WoL MAC {}", wol.mac_address)
+            format!("Device offline · WoL MAC {}", wol.mac_address)
         } else {
-            "设备离线 · 请开启目标主机或配置局域网唤醒".to_owned()
+            "Device offline · Turn on the target host or configure Wake on LAN".to_owned()
         };
     }
     let os_label = match device.os {

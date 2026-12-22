@@ -330,9 +330,12 @@ pub fn render(
                 // 2. 按需呈现：端口映射活跃角标 / 只读观看模式徽章
                 .when(active_pf_count > 0 && !view.mini_window_mode, |right| {
                     let pf_tip = SharedString::from(if popovers_allowed {
-                        format!("当前有 {active_pf_count} 条活跃端口映射隧道（点击管理）")
+                        format!(
+                            "{active_pf_count} active port forwarding tunnels (click to manage)"
+                        )
                     } else {
-                        "会话已结束，暂不可打开端口映射管理".to_owned()
+                        "The session has ended, so port forwarding management cannot be opened"
+                            .to_owned()
                     });
                     right.child(
                         div()
@@ -369,7 +372,7 @@ pub fn render(
                     )
                 })
                 .when(view_only && !view.mini_window_mode, |right| {
-                    right.child(soft_tag(theme, "观看模式"))
+                    right.child(soft_tag(theme, "View only"))
                 })
                 // 3. 紧凑小窗一键「还原」按钮
                 .when(layout_policy.show_mini_restore_button, |right| {
@@ -393,7 +396,10 @@ pub fn render(
                             .text_color(theme.accent)
                             .hover(move |style| style.bg(theme.selected))
                             .tooltip(|w, cx| {
-                                Tooltip::new("退出紧凑小窗并还原窗口大小").build(w, cx)
+                                Tooltip::new(
+                                    "Exit the compact mini window and restore the window size",
+                                )
+                                .build(w, cx)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -401,7 +407,7 @@ pub fn render(
                                 cx.stop_propagation();
                             }))
                             .child(Icon::new(IconName::Maximize2).size(px(12.0)))
-                            .child("还原"),
+                            .child("Restore"),
                     )
                 })
                 // 4. [🎙 麦克风] + [🔊 本地静音]
@@ -453,9 +459,9 @@ pub fn render(
                 .child({
                     let show_label = layout_policy.show_control_center_label;
                     let cc_tip = SharedString::from(if popovers_allowed {
-                        format!("控制中心 ({cc_shortcut})")
+                        format!("Control center ({cc_shortcut})")
                     } else {
-                        "会话已结束，重连后可打开控制中心".to_owned()
+                        "The session has ended; reconnect to open the control center".to_owned()
                     });
                     div()
                         .id("session-control-center-trigger")
@@ -500,7 +506,7 @@ pub fn render(
                             cx.stop_propagation();
                         }))
                         .child(Icon::new(IconName::SlidersHorizontal).size(px(14.0)))
-                        .when(show_label, |btn| btn.child("控制中心"))
+                        .when(show_label, |btn| btn.child("Control center"))
                 })
                 // 7. 细竖线 + 原生窗口三键
                 .when(budget.show_right_window_controls, |right| {

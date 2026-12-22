@@ -1,8 +1,11 @@
-//! 公网 N0 中继与 Pkarr 发现的 HTTP/HTTPS 代理自动探测模块：
-//! - 优先读取标准环境变量 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`；
-//! - 在 Windows 平台无环境变量时自动回退读取系统代理注册表
-//!   `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable == 1` 与 `ProxyServer`）；
-//! - 仅接受 HTTP CONNECT 兼容的 `http://` / `https://` 代理，跳过 `socks*` 协议以匹配 `iroh-relay` 客户端能力。
+//! HTTP/HTTPS proxy auto-detection module for public N0 relays and Pkarr discovery:
+//! - the standard environment variables `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`
+//!   are read first;
+//! - on Windows with no environment variable, it falls back to the system proxy registry
+//!   `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` (`ProxyEnable == 1` and
+//!   `ProxyServer`);
+//! - only HTTP CONNECT compatible `http://` / `https://` proxies are accepted, skipping `socks*` to
+//!   match the `iroh-relay` client's capabilities.
 //!
 //! @author kongweiguang
 
@@ -10,9 +13,11 @@ use std::{env, str::FromStr};
 
 use iroh::RelayUrl;
 
-/// 按“环境变量优先 → Windows 系统代理回退”顺序解析可用的 HTTP/HTTPS 代理 `RelayUrl`（可无损转换为 `url::Url`）。
+/// Resolves a usable HTTP/HTTPS proxy `RelayUrl` (losslessly convertible to `url::Url`) in the
+/// order "environment variables first -> Windows system proxy fallback".
 ///
-/// 仅在 `RelayPolicy::DefaultN0` 模式下调用，避免将局域网直连或国内自建中继误导流至海外系统代理。
+/// Only called in `RelayPolicy::DefaultN0` mode, so LAN direct connections or domestic self-hosted
+/// relays are never misrouted to an overseas system proxy.
 pub fn resolve_system_http_proxy() -> Option<RelayUrl> {
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(raw) = env::var(key)
@@ -32,9 +37,11 @@ pub fn resolve_system_http_proxy() -> Option<RelayUrl> {
     None
 }
 
-/// 将单条代理字符串规范化为受 `iroh-relay` 支持的 `http://` 或 `https://` 代理 URL。
+/// Normalizes a single proxy string into an `http://` or `https://` proxy URL supported by
+/// `iroh-relay`.
 ///
-/// 裸 `host:port` 会自动补全 `http://` 前缀；`socks*`、空字符串或缺少主机名的输入返回 `None`。
+/// A bare `host:port` gets the `http://` prefix automatically; `socks*`, empty strings or inputs
+/// without a host return `None`.
 pub fn normalize_http_proxy_url(raw: &str) -> Option<RelayUrl> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -58,9 +65,11 @@ pub fn normalize_http_proxy_url(raw: &str) -> Option<RelayUrl> {
     }
 }
 
-/// 解析 Windows `ProxyServer` 注册表值：支持 `127.0.0.1:7890` 与 `http=...;https=...;socks=...` 分协议格式。
+/// Parses the Windows `ProxyServer` registry value: supports both `127.0.0.1:7890` and the
+/// per-protocol `http=...;https=...;socks=...` format.
 ///
-/// 当存在分协议映射时优先选择 `https=`（匹配 N0 中继与 Pkarr HTTPS），其次 `http=`，自动忽略 `socks=` 与 `ftp=`。
+/// With a per-protocol mapping, `https=` is preferred (matching N0 relays and Pkarr HTTPS), then
+/// `http=`, ignoring `socks=` and `ftp=` automatically.
 pub fn parse_windows_proxy_server(raw: &str) -> Option<RelayUrl> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -123,21 +132,24 @@ mod windows_registry {
         fn RegCloseKey(h_key: isize) -> i32;
     }
 
-    /// RAII 注册表句柄守卫，确保任意退出路径均精确释放句柄。
+    /// RAII registry handle guard, ensuring the handle is released exactly on every exit path.
     struct RegKeyGuard(isize);
 
     impl Drop for RegKeyGuard {
         fn drop(&mut self) {
-            // SAFETY: `self.0` 由 `RegOpenKeyExW` 成功返回且仅在此处关闭一次。
+            // SAFETY: `self.0` was returned successfully by `RegOpenKeyExW` and is closed only
+            // once, here.
             let _ = unsafe { RegCloseKey(self.0) };
         }
     }
 
-    /// 读取 Windows 当前用户 WinINET 系统代理配置；仅当 `ProxyEnable == 1` 时返回 `ProxyServer`。
+    /// Reads the current user's WinINET system proxy config on Windows; returns `ProxyServer` only
+    /// when `ProxyEnable == 1`.
     pub(super) fn read_system_proxy_server() -> Option<String> {
         let sub_key = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
         let mut raw_hkey: isize = 0;
-        // SAFETY: `sub_key` 为 NUL 结尾 UTF-16，`raw_hkey` 成功后由 `RegKeyGuard` 托管。
+        // SAFETY: `sub_key` is NUL-terminated UTF-16, and `raw_hkey` is managed by `RegKeyGuard`
+        // after success.
         let open_rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -158,13 +170,14 @@ mod windows_registry {
         read_string(hkey.0, "ProxyServer")
     }
 
-    /// 读取指定注册表键下的 32 位 `REG_DWORD` 值。
+    /// Reads a 32-bit `REG_DWORD` value under the given registry key.
     fn read_dword(hkey: isize, name: &str) -> Option<u32> {
         let wide_name = to_wide(name);
         let mut value_type: u32 = 0;
         let mut data: u32 = 0;
         let mut byte_len: u32 = std::mem::size_of::<u32>() as u32;
-        // SAFETY: `data` 缓冲区大小与 `byte_len` 严格匹配 4 字节，指针有效且对齐。
+        // SAFETY: the `data` buffer size strictly matches `byte_len` of 4 bytes, and the pointer is
+        // valid and aligned.
         let rc = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -182,12 +195,13 @@ mod windows_registry {
         }
     }
 
-    /// 读取指定注册表键下的 UTF-16 `REG_SZ` / `REG_EXPAND_SZ` 字符串值。
+    /// Reads a UTF-16 `REG_SZ` / `REG_EXPAND_SZ` string value under the given registry key.
     fn read_string(hkey: isize, name: &str) -> Option<String> {
         let wide_name = to_wide(name);
         let mut value_type: u32 = 0;
         let mut byte_len: u32 = 0;
-        // SAFETY: 首次传入空指针查询所需字节长度，只读无越界写入。
+        // SAFETY: the first call passes a null pointer to query the required byte length; read-only
+        // with no out-of-bounds writes.
         let probe_rc = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -209,7 +223,8 @@ mod windows_registry {
         let u16_len = (byte_len as usize).div_ceil(2);
         let mut buf = vec![0u16; u16_len];
         let mut actual_bytes = (buf.len() * 2) as u32;
-        // SAFETY: `buf` 字节容量与 `actual_bytes` 精确一致，`wide_name` 以 NUL 结尾。
+        // SAFETY: the `buf` byte capacity exactly matches `actual_bytes`, and `wide_name` is
+        // NUL-terminated.
         let read_rc = unsafe {
             RegQueryValueExW(
                 hkey,

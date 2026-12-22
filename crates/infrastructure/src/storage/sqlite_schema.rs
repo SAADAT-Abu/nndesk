@@ -49,7 +49,7 @@ pub(super) fn read_schema_version(conn: &Connection) -> Result<u32, InfraError> 
         .map_err(migration_error)?;
     if version > CURRENT_DEVICE_DB_SCHEMA_VERSION {
         return Err(InfraError::UnsupportedSchemaVersion {
-            target: "设备簿 SQLite 数据库",
+            target: "device book SQLite database",
             found: version,
             supported: CURRENT_DEVICE_DB_SCHEMA_VERSION,
         });
@@ -119,8 +119,8 @@ fn validate_schema_tables(conn: &Connection) -> Result<(), InfraError> {
     ] {
         if !conn.table_exists(None, table).map_err(migration_error)? {
             return Err(InfraError::database(
-                "核验数据表结构",
-                format!("缺少核心表 {table}"),
+                "Verifying the table structure",
+                format!("Missing core table {table}"),
             ));
         }
     }
@@ -129,7 +129,10 @@ fn validate_schema_tables(conn: &Connection) -> Result<(), InfraError> {
 
 /// 将备份失败与 SQL 失败统一为可追踪的迁移故障。
 fn migration_error(error: rusqlite::Error) -> InfraError {
-    InfraError::database("设备库版本校验与升级", error.to_string())
+    InfraError::database(
+        "Device database version check and upgrade",
+        error.to_string(),
+    )
 }
 
 /// 写锁下对每次迁移生成独立快照；重试不覆盖既有副本，且不得沿用过期内容。
@@ -141,26 +144,34 @@ fn snapshot(path: &Path) -> Result<(), InfraError> {
         let backup = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(migration_error)?;
         if read_schema_version(&backup)? != 2 {
-            return Err(InfraError::database("校验既有快照", "备份不是 v2 数据库"));
+            return Err(InfraError::database(
+                "Verifying the existing snapshot",
+                "The backup is not a v2 database",
+            ));
         }
         validate_schema_tables(&backup)?;
         let mut unique = path.as_os_str().to_owned();
         unique.push(format!(".v2.{}.bak", uuid::Uuid::new_v4()));
         target = PathBuf::from(unique);
     }
-    let temp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-        .map_err(|err| InfraError::storage_io("创建设备库临时快照", err))?;
+    let temp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new("."))).map_err(|err| {
+        InfraError::storage_io("Creating the temporary device database snapshot", err)
+    })?;
     {
         let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(migration_error)?;
         let mut dest = Connection::open(temp.path()).map_err(migration_error)?;
         let backup = Backup::new(&source, &mut dest).map_err(migration_error)?;
         if !matches!(backup.step(-1).map_err(migration_error)?, StepResult::Done) {
-            return Err(InfraError::database("备份设备库", "快照未完整写入"));
+            return Err(InfraError::database(
+                "Backing up the device database",
+                "The snapshot was not fully written",
+            ));
         }
     }
-    temp.persist_noclobber(target)
-        .map_err(|err| InfraError::storage_io("发布设备库快照", err.error))?;
+    temp.persist_noclobber(target).map_err(|err| {
+        InfraError::storage_io("Publishing the device database snapshot", err.error)
+    })?;
     Ok(())
 }
 

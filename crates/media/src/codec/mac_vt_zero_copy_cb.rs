@@ -1,4 +1,5 @@
-//! macOS VideoToolbox 零拷贝异步输出回调与 `JitEncodeScheduler` 引擎耗时采样状态槽（`mac_vt_zero_copy` 私有子模块）。
+//! macOS VideoToolbox zero-copy async output callback and `JitEncodeScheduler` engine time sampling
+//! state slot (a private submodule of `mac_vt_zero_copy`).
 //!
 //! @author kongweiguang
 
@@ -19,10 +20,11 @@ use crate::codec::{
     mac_vt_policy::{JitEncodeScheduler, VT_INVALID_SESSION_ERR},
 };
 
-/// 零拷贝编码完成回调唤醒钩子（供 `mac_vram_host` 编码线程在 `in_flight` 释放瞬间 0us 唤醒）。
+/// Wakeup hook for the zero-copy encode completion callback (so the `mac_vram_host` encode thread
+/// wakes in 0us the moment `in_flight` frees up).
 pub type ZeroCopyEncoderWakeFn = Arc<dyn Fn() + Send + Sync>;
 
-/// 单帧零拷贝异步编码完成的产物数据包。
+/// Product data packet of a single completed zero-copy async encode.
 pub struct ZeroCopyEncodedOutput {
     pub display_id: u16,
     pub capture_timestamp_us: u64,
@@ -31,7 +33,8 @@ pub struct ZeroCopyEncodedOutput {
     pub payload: Vec<u8>,
 }
 
-/// 在途帧上下文：通过 `session_epoch` 严格隔离旧销毁会话的残余回调。
+/// In-flight frame context: strictly isolates leftover callbacks from old destroyed sessions
+/// through `session_epoch`.
 #[derive(Clone, Copy)]
 pub(super) struct InFlightFrameRecord {
     pub token: usize,
@@ -44,7 +47,8 @@ pub(super) struct InFlightFrameRecord {
     pub requested_key: bool,
 }
 
-/// 编码线程与 VideoToolbox 后台回调线程共享的异步流水与 JIT 估算状态。
+/// Async pipeline and JIT estimation state shared between the encode thread and VideoToolbox
+/// background callback threads.
 pub(super) struct AsyncZeroCopyInner {
     pub session_epoch: u64,
     pub next_token: usize,
@@ -59,7 +63,7 @@ pub(super) struct AsyncZeroCopyInner {
 }
 
 impl AsyncZeroCopyInner {
-    /// 构造初始化异步共享状态。
+    /// Builds the initialized async shared state.
     pub(super) fn new() -> Self {
         Self {
             session_epoch: 0,
@@ -75,7 +79,8 @@ impl AsyncZeroCopyInner {
         }
     }
 
-    /// 消费匹配的在途帧记录并立即更新 `JitEncodeScheduler` 引擎耗时 EWMA。
+    /// Consumes the matching in-flight frame record and immediately updates the
+    /// `JitEncodeScheduler` engine time EWMA.
     pub(super) fn take_matching_record(
         &mut self,
         token: usize,
@@ -102,7 +107,8 @@ impl AsyncZeroCopyInner {
         Some(rec)
     }
 
-    /// 将提取完成的 Annex-B 帧推入完成队列并更新关键帧世代状态。
+    /// Pushes the extracted Annex-B frame into the completion queue and updates the keyframe
+    /// generation state.
     pub(super) fn commit_extracted_sample(
         &mut self,
         rec: InFlightFrameRecord,
@@ -154,7 +160,7 @@ impl AsyncZeroCopyInner {
     }
 }
 
-/// 跨回调线程共享的时钟基准、互斥状态与唤醒器容器。
+/// Container for the clock base, mutex state and waker shared across callback threads.
 pub(super) struct AsyncZeroCopyShared {
     pub clock_origin: Instant,
     pub mutex: Mutex<AsyncZeroCopyInner>,
@@ -162,13 +168,14 @@ pub(super) struct AsyncZeroCopyShared {
 }
 
 impl AsyncZeroCopyShared {
-    /// 返回相对编码器启动基准的单调递增微秒时间戳。
+    /// Returns a monotonically increasing microsecond timestamp relative to the encoder start base.
     pub(super) fn now_mono_us(&self) -> u64 {
         self.clock_origin.elapsed().as_micros() as u64
     }
 }
 
-/// VideoToolbox 零拷贝异步输出回调：第一时间采样引擎完成时刻更新 `JitEncodeScheduler`，提取 Annex-B 并唤醒编码线程。
+/// VideoToolbox zero-copy async output callback: samples the engine completion time first thing to
+/// update `JitEncodeScheduler`, extracts Annex-B and wakes the encode thread.
 pub(super) unsafe extern "C" fn vt_zero_copy_output_callback(
     output_callback_ref_con: *mut c_void,
     source_frame_ref_con: *mut c_void,
@@ -179,7 +186,8 @@ pub(super) unsafe extern "C" fn vt_zero_copy_output_callback(
     if output_callback_ref_con.is_null() {
         return;
     }
-    // SAFETY: `output_callback_ref_con` 指向 `MacVtZeroCopyEncoder::shared` 堆稳定地址。
+    // SAFETY: `output_callback_ref_con` points at the heap-stable address of
+    // `MacVtZeroCopyEncoder::shared`.
     let shared = unsafe { &*output_callback_ref_con.cast::<AsyncZeroCopyShared>() };
     let vt_done_us = shared.now_mono_us();
     let valid_out = status == 0

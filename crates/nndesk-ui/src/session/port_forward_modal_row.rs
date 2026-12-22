@@ -76,7 +76,7 @@ pub(super) fn render_session_rule_row(
                                 .truncate()
                                 .child(display_name),
                         )
-                        .when(is_jump, |l| l.child(soft_tag(theme, "内网跳板")))
+                        .when(is_jump, |l| l.child(soft_tag(theme, "Internal jump host")))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -86,7 +86,7 @@ pub(super) fn render_session_rule_row(
                                 } else {
                                     theme.muted
                                 })
-                                .child(if active { "运行中" } else { "已停止" }),
+                                .child(if active { "Running" } else { "Stopped" }),
                         ),
                 )
                 .child(
@@ -100,11 +100,13 @@ pub(super) fn render_session_rule_row(
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Copy)
-                                .label("复制地址")
+                                .label("Copy address")
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     match view.bridge.copy_to_clipboard(&local_copy) {
                                         Ok(()) => view.show_banner_note(
-                                            format!("已复制本地映射地址 {local_copy}"),
+                                            format!(
+                                                "Copied the local forwarding address {local_copy}"
+                                            ),
                                             cx,
                                         ),
                                         Err(err) => view.show_error_banner(err, cx),

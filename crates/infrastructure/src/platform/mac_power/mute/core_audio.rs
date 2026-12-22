@@ -1,4 +1,5 @@
-//! macOS CoreAudio/CoreFoundation 原生静音适配：UID 身份、真实通道枚举与读写事务。
+//! macOS CoreAudio/CoreFoundation native mute adapter: UID identity, real channel enumeration and
+//! read/write transactions.
 //!
 //! @author kongweiguang
 
@@ -19,7 +20,8 @@ use super::{
 };
 use crate::error::InfraError;
 
-/// 根据真实输出通道数与属性可读写性选择原生静音、音量标量回退或 `Unsupported`。
+/// Chooses native mute, the volume scalar fallback or `Unsupported` from the real output channel
+/// count and property read/write ability.
 fn discover_mute_plan(device_id: u32, channel_count: u32) -> (HostMuteSupportMode, Vec<u32>) {
     let channel_elements: Vec<u32> = (1..=channel_count).collect();
     let per_channel_mute = !channel_elements.is_empty()
@@ -54,7 +56,8 @@ fn discover_mute_plan(device_id: u32, channel_count: u32) -> (HostMuteSupportMod
     (mode, elements)
 }
 
-/// 读取单个元素当前值，读取失败即拒绝修改（绝不默认假设未静音）。
+/// Reads the current value of a single element, refusing the change when the read fails (never
+/// assuming unmuted by default).
 fn read_baseline_value(
     device_id: u32,
     mode: HostMuteSupportMode,
@@ -72,7 +75,7 @@ fn read_baseline_value(
                 .map_err(|rc| InfraError::SystemControl {
                     action: "host_audio_mute",
                     reason: format!(
-                        "读取 CoreAudio 静音基线失败（element={element}, OSStatus={rc}）"
+                        "Failed to read the CoreAudio mute baseline (element={element}, OSStatus={rc})"
                     ),
                 })
         }
@@ -87,18 +90,19 @@ fn read_baseline_value(
                 .map_err(|rc| InfraError::SystemControl {
                     action: "host_audio_mute",
                     reason: format!(
-                        "读取 CoreAudio 音量标量基线失败（element={element}, OSStatus={rc}）"
+                        "Failed to read the CoreAudio volume scalar baseline (element={element}, OSStatus={rc})"
                     ),
                 })
         }
         HostMuteSupportMode::Unsupported => Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "默认输出设备不支持静音控制".to_owned(),
+            reason: "The default output device does not support mute control".to_owned(),
         }),
     }
 }
 
-/// 在已解析的同一设备上完整读取当前通道值；任何读取失败都发生在写入之前。
+/// Reads the full current channel values on the same resolved device; any read failure happens
+/// before writing.
 fn capture_baseline_on_device(
     device_id: u32,
     device_uid: &str,
@@ -118,7 +122,7 @@ fn capture_baseline_on_device(
     })
 }
 
-/// 构造身份无效时的诚实能力探测结果。
+/// Builds the honest capability probe result for an invalid identity.
 fn invalid_probe(detail: impl Into<String>) -> HostMuteProbe {
     HostMuteProbe {
         mode: HostMuteSupportMode::Unsupported,
@@ -127,7 +131,8 @@ fn invalid_probe(detail: impl Into<String>) -> HostMuteProbe {
     }
 }
 
-/// 只读探测当前默认输出设备静音支持模式、设备 UID/名称与真实通道数。
+/// Probes read-only the current default output device's mute support mode, device UID/name and real
+/// channel count.
 pub(super) fn probe_default_output_mute_support() -> HostMuteProbe {
     let device_id = match default_output_device_id() {
         Ok(id) => id,
@@ -145,7 +150,7 @@ pub(super) fn probe_default_output_mute_support() -> HostMuteProbe {
             device_name,
             mode: HostMuteSupportMode::Unsupported,
             detail: Some(
-                "默认输出设备的 CoreAudio UID 为空或无效，无法确认可恢复静音能力".to_owned(),
+                "The default output device's CoreAudio UID is empty or invalid, so a restorable mute capability cannot be confirmed".to_owned(),
             ),
             ..HostMuteProbe::default()
         };
@@ -155,7 +160,7 @@ pub(super) fn probe_default_output_mute_support() -> HostMuteProbe {
             device_uid,
             device_name,
             mode: HostMuteSupportMode::Unsupported,
-            detail: Some("CoreAudio UID 无法解析回当前设备，无法确认可恢复静音能力".to_owned()),
+            detail: Some("The CoreAudio UID does not resolve back to the current device, so a restorable mute capability cannot be confirmed".to_owned()),
             ..HostMuteProbe::default()
         };
     }
@@ -175,7 +180,10 @@ pub(super) fn probe_default_output_mute_support() -> HostMuteProbe {
     let detail = if mode.supports_host_mute() {
         None
     } else {
-        Some("默认输出设备无可读可写的静音属性或音量标量".to_owned())
+        Some(
+            "The default output device has no readable and writable mute property or volume scalar"
+                .to_owned(),
+        )
     };
     HostMuteProbe {
         device_uid,
@@ -186,20 +194,21 @@ pub(super) fn probe_default_output_mute_support() -> HostMuteProbe {
     }
 }
 
-/// 捕获当前默认输出设备的完整基线：先验证稳定 UID，再在修改前读取全部元素值。
+/// Captures the full baseline of the current default output device: verifies the stable UID first,
+/// then reads every element value before changing anything.
 pub(super) fn capture_default_output_baseline() -> Result<MacAudioBaseline, InfraError> {
     let device_id = default_output_device_id()?;
     let device_uid = get_cf_string_property(device_id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)?;
     if !is_valid_core_audio_device_uid(&device_uid) {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "默认输出设备的 CoreAudio UID 为空或无效，无法建立可验证恢复基线".to_owned(),
+            reason: "The default output device's CoreAudio UID is empty or invalid, so a verifiable restore baseline cannot be built".to_owned(),
         });
     }
     if translate_uid_to_device_id(&device_uid)? != device_id {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "CoreAudio UID 未解析回当前默认设备，拒绝建立错误恢复基线".to_owned(),
+            reason: "The CoreAudio UID did not resolve back to the current default device; refusing to build a wrong restore baseline".to_owned(),
         });
     }
     let device_name =
@@ -210,14 +219,15 @@ pub(super) fn capture_default_output_baseline() -> Result<MacAudioBaseline, Infr
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
             reason: format!(
-                "默认输出设备（{device_name} / {device_uid}）未暴露可读可写的静音或音量控制"
+                "The default output device ({device_name} / {device_uid}) exposes no readable and writable mute or volume control"
             ),
         });
     }
     capture_baseline_on_device(device_id, &device_uid, &device_name, mode, &elements)
 }
 
-/// 按基线保存的稳定 UID 解析设备，先读取本次事务前当前值，再执行静音目标切换。
+/// Resolves the device by the stable UID saved in the baseline, reads the current values before
+/// this transaction first, then switches to the mute target.
 pub(super) fn apply_baseline_target(
     baseline: &MacAudioBaseline,
     muted: bool,
@@ -244,7 +254,8 @@ pub(super) fn apply_baseline_target(
     })
 }
 
-/// 按基线保存的稳定 UID 解析设备，先读取当前值，再逐元素恢复原值并支持事务回滚。
+/// Resolves the device by the stable UID saved in the baseline, reads the current values first,
+/// then restores the original values element by element with transaction rollback support.
 pub(super) fn restore_baseline(
     baseline: &MacAudioBaseline,
     status: &mut MacAudioTransactionStatus,

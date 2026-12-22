@@ -16,13 +16,13 @@ pub(crate) fn validate_request(
     };
     if !patch.is_complete_config_snapshot() {
         return Err(format!(
-            "拒绝局部配置占用修订 #{revision}：版本化同步必须携带完整配置快照"
+            "Rejecting a partial config that claims revision #{revision}: Versioned sync must carry a full config snapshot"
         ));
     }
     let current_revision = current(host);
     if revision < current_revision {
         return Err(format!(
-            "拒绝过期配置修订：请求 #{revision}，服务当前 #{current_revision}"
+            "Rejecting an expired config revision: requested #{revision}, service current #{current_revision}"
         ));
     }
     Ok(Some(revision))

@@ -353,7 +353,7 @@ fn retry_pending_inplace(
                 reset_rebuild_retry(entry);
             }
             Err(err) => {
-                tracing::warn!(%err, display_id, "pending 副屏格式补偿失败，保持暂停待下轮重试");
+                tracing::warn!(%err, display_id, "Pending secondary display format compensation failed; staying paused for the next round retry");
             }
         }
     }
@@ -708,15 +708,18 @@ impl SubordinateDisplayMap {
         let guard = self.primary.lock().unwrap_or_else(|p| p.into_inner());
         let runner = guard
             .as_ref()
-            .ok_or_else(|| AppError::InvalidState("主屏运行器尚未就绪，无法确认切屏".to_owned()))?;
-        let previous_display = self
-            .cursor
-            .primary_display_id()
-            .ok_or_else(|| AppError::InvalidState("主屏光标绑定尚未就绪".to_owned()))?;
+            .ok_or_else(|| AppError::InvalidState("The primary display runner is not ready yet, so the display switch cannot be confirmed".to_owned()))?;
+        let previous_display = self.cursor.primary_display_id().ok_or_else(|| {
+            AppError::InvalidState("The primary display cursor binding is not ready yet".to_owned())
+        })?;
         let generation = self
             .cursor
             .runner_generation(previous_display)
-            .ok_or_else(|| AppError::InvalidState("主屏 runner generation 尚未就绪".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::InvalidState(
+                    "The primary display runner generation is not ready yet".to_owned(),
+                )
+            })?;
         let actual = runner.switch_display_confirmed(display_id)?;
         if !self.cursor.prepare_primary_display_switch(
             actual,
@@ -724,7 +727,9 @@ impl SubordinateDisplayMap {
             generation,
             runner_cursor_snapshot(runner),
         ) {
-            return Err(AppError::Conflict("切屏时主屏 runner 已被替换".to_owned()));
+            return Err(AppError::Conflict(
+                "The primary display runner was replaced during the display switch".to_owned(),
+            ));
         }
         if let Some(previous) = self
             .primary_cursor_cancel
@@ -750,7 +755,11 @@ impl SubordinateDisplayMap {
             map.confirm_primary_display_switch_blocking(display_id, &backend_label)
         })
         .await
-        .map_err(|err| AppError::Internal(format!("确认切屏任务失败：{err}")))?
+        .map_err(|err| {
+            AppError::Internal(format!(
+                "The task confirming the display switch failed: {err}"
+            ))
+        })?
     }
 
     /// 四类副屏启动/重建的唯一配置构造点，强制绑定当前屏幕的发送背压 token。
@@ -1059,7 +1068,7 @@ impl SubordinateDisplayMap {
                     display_id,
                     codec = ?failure.codec,
                     kind = failure.kind.as_str(),
-                    "副屏编码器持续失败，按候选链尝试下一编码器恢复该屏"
+                    "The secondary display encoder keeps failing; trying the next encoder in the candidate chain to recover that display"
                 );
                 let request = recovery_selection_request(
                     snapshot.as_ref(),
@@ -1097,7 +1106,7 @@ impl SubordinateDisplayMap {
                             break;
                         }
                         Err(err) => {
-                            tracing::warn!(display_id, %err, "副屏运行期恢复失败，重试候选");
+                            tracing::warn!(display_id, %err, "Secondary display runtime recovery failed; retrying candidates");
                             last_err = Some(err);
                         }
                     }
@@ -1111,7 +1120,7 @@ impl SubordinateDisplayMap {
                         task_id,
                         recovery_retry_attempts,
                     );
-                    tracing::warn!(display_id, err = ?last_err, "副屏恢复候选构造耗尽，按双代次安排后续恢复");
+                    tracing::warn!(display_id, err = ?last_err, "Secondary display recovery candidate construction exhausted; scheduling later recovery by two generations");
                     match action {
                         RecoveryExhaustionAction::Exit => break,
                         RecoveryExhaustionAction::WaitForChange => {
@@ -1207,7 +1216,7 @@ impl SubordinateDisplayMap {
                             display_id,
                             codec = ?new_effective.codec,
                             hw = new_effective.hw_accelerated,
-                            "副屏运行期编码器恢复成功"
+                            "Secondary display runtime encoder recovered"
                         );
                         break;
                     }
@@ -1706,7 +1715,7 @@ impl SubordinateDisplayMap {
                 if entry_cancel.is_cancelled() || session_cancel.is_cancelled() {
                     map.clear_rebuild_owner(display_id, task_id);
                 } else {
-                    tracing::warn!(%err, display_id, "副屏后台重建失败，按退避等待下轮 rebalance");
+                    tracing::warn!(%err, display_id, "Secondary display background rebuild failed; waiting with backoff for the next rebalance");
                 }
             }
         });
@@ -1902,7 +1911,10 @@ impl SubordinateDisplayMap {
                 let _ = runner.shutdown(deadline);
             })
             .await;
-            return Err(AppError::Cancelled("会话已断开，取消副屏订阅".to_owned()));
+            return Err(AppError::Cancelled(
+                "The session disconnected; cancelling the secondary display subscription"
+                    .to_owned(),
+            ));
         }
         let effective_codec = started.effective.codec;
         let effective = started.effective;
@@ -2046,7 +2058,7 @@ impl SubordinateDisplayMap {
                         tracing::trace!(
                             display_id,
                             effective_codec = ?entry.codec,
-                            "副屏预算同步保留当前生效编码"
+                            "The secondary display budget sync keeps the encoding currently in effect"
                         );
                         let mut inplace = next_cfg.clone();
                         let explicit_color_change = entry.requested_chroma != next_cfg.chroma
@@ -2096,7 +2108,7 @@ impl SubordinateDisplayMap {
                                     entry.rebuild_retry_attempts = 1;
                                     entry.next_rebuild_retry_at =
                                         Some(Instant::now() + rebuild_retry_backoff(1));
-                                    tracing::warn!(%err, display_id, "副屏重配失败，完整目标已保存待恢复重试");
+                                    tracing::warn!(%err, display_id, "Secondary display reconfiguration failed; the full target was saved for a recovery retry");
                                 }
                             }
                         }
@@ -2234,7 +2246,7 @@ impl SubordinateDisplayMap {
                         )
                         .with_requires_rebuild(true),
                     );
-                    tracing::warn!(%err, display_id, "副屏重建失败，完整目标已保存并保留原运行中编码器");
+                    tracing::warn!(%err, display_id, "Secondary display rebuild failed; the full target was saved and the original running encoder kept");
                 }
             }
         }

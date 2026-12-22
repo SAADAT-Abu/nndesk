@@ -145,8 +145,11 @@ pub fn current_device_os() -> DeviceOs {
 /// 读取密码学安全 8 字节随机熵，供 `HostSessionOrchestrator::rotate_temporary_pin` 生成 6 位 PIN。
 pub fn generate_pin_entropy() -> Result<[u8; 8], AppError> {
     let mut entropy = [0u8; 8];
-    getrandom::fill(&mut entropy)
-        .map_err(|err| AppError::Internal(format!("读取系统随机数熵源失败：{err}")))?;
+    getrandom::fill(&mut entropy).map_err(|err| {
+        AppError::Internal(format!(
+            "Failed to read the system random entropy source: {err}"
+        ))
+    })?;
     Ok(entropy)
 }
 
@@ -354,10 +357,10 @@ impl SelfLoopbackPeerTransport {
         {
             Ok(peer) => Arc::new(peer),
             Err(err) => {
-                warn!(error = %err, "连接本机自回环会话失败");
+                warn!(error = %err, "Failed to connect the local loopback session");
                 let _ = client_endpoint.shutdown(deadline).await;
                 return Err(AppError::Transport(
-                    "连接本机自回环会话失败，请确认本机远控服务正常监听后重试".to_owned(),
+                    "Failed to connect the local loopback session. Please make sure the local remote control service is listening and retry".to_owned(),
                 ));
             }
         };

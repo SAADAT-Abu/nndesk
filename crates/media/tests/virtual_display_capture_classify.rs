@@ -1,4 +1,5 @@
-//! 屏幕采集层虚拟屏精确分类委托与 `DISPLAY_DEVICE_ACTIVE` 活跃子监视器过滤回归测试。
+//! Regression tests for the screen capture layer's delegation of exact virtual display
+//! classification and `DISPLAY_DEVICE_ACTIVE` active child monitor filtering.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -9,7 +10,9 @@ use nndesk_media::{
     is_virtual_display_device_string, should_include_dxgi_adapter_output,
 };
 
-/// 验证 `is_virtual_display_device_string` 已委托领域层精确分类，绝不把含短子串的物理 PnP 硬件 ID 或面板名误判为虚拟屏。
+/// Verifies `is_virtual_display_device_string` delegates to the domain layer's exact
+/// classification, never misjudging physical PnP hardware IDs or panel names containing short
+/// substrings as virtual displays.
 #[test]
 fn capture_virtual_display_string_delegates_to_domain_without_short_token_false_positive() {
     assert!(is_virtual_display_device_string("NNDesk Virtual Display"));
@@ -24,7 +27,8 @@ fn capture_virtual_display_string_delegates_to_domain_without_short_token_false_
         "SudoVDA Virtual Display Adapter"
     ));
 
-    // 过去曾因含 "idd"/"vdd"/"sdd"/"mtt" 被误判为超级屏的真实物理面板/硬件 ID
+    // Real physical panel/hardware IDs that were once misjudged as super displays because they
+    // contained "idd"/"vdd"/"sdd"/"mtt"
     let physical_samples = [
         "DISPLAY\\BOE0A5F\\4&1a2b3idd&0&UID265988",
         "MONITOR\\LEN41A0\\4&2f9sdd01&0&UID8388688",
@@ -41,9 +45,11 @@ fn capture_virtual_display_string_delegates_to_domain_without_short_token_false_
     }
 }
 
-/// 根因回归：当 `mon_idx = 0` 残留非活跃（`StateFlags == 0`）的已断开虚拟监视器条目、
-/// 而 `mon_idx = 1` 才是携带 `DISPLAY_DEVICE_ACTIVE (0x0000_0001)` 的真实活跃物理内屏（且硬件 ID 含 `idd`/`mtt`）时，
-/// 必须精确判定 `is_virtual == false` 并提取活跃物理屏型号标签。
+/// Root-cause regression: when `mon_idx = 0` holds a leftover inactive (`StateFlags == 0`)
+/// disconnected virtual monitor entry,
+/// and `mon_idx = 1` is the real active physical internal display carrying
+/// `DISPLAY_DEVICE_ACTIVE (0x0000_0001)` (with a hardware ID containing `idd`/`mtt`),
+/// it must judge `is_virtual == false` exactly and extract the active physical display model label.
 #[test]
 fn evaluate_output_virtual_ignores_inactive_ghost_monitor_at_slot_zero() {
     let monitors = vec![
@@ -76,10 +82,12 @@ fn evaluate_output_virtual_ignores_inactive_ghost_monitor_at_slot_zero() {
     );
 }
 
-/// 验证真实激活的 IddCx 虚拟屏（无论来自 GDI 适配器描述/ID 还是活跃子监视器条目）均能被准确识别为 `is_virtual == true`。
+/// Verifies really activated IddCx virtual displays (whether from the GDI adapter description/ID or
+/// an active child monitor entry) are accurately recognized as `is_virtual == true`.
 #[test]
 fn evaluate_output_virtual_detects_active_iddcx_adapter_and_active_virtual_monitor() {
-    // 场景 A：DXGI 显示为 Microsoft Basic Render Driver，但 GDI 适配器层为 MttVDD 虚拟显卡，子监视器为 Generic PnP Monitor
+    // Scenario A: DXGI shows the Microsoft Basic Render Driver, but the GDI adapter layer is the
+    // MttVDD virtual graphics card, and the child monitor is a Generic PnP Monitor
     let generic_active = vec![GdiMonitorRecord {
         device_string: "Generic PnP Monitor".to_owned(),
         device_id: "MONITOR\\MTT1337\\0001".to_owned(),
@@ -93,7 +101,8 @@ fn evaluate_output_virtual_detects_active_iddcx_adapter_and_active_virtual_monit
     assert!(is_virtual_a);
     assert_eq!(label_a.as_deref(), Some("Microsoft Basic Render Driver"));
 
-    // 场景 B：子监视器处于活跃态（StateFlags 含 DISPLAY_DEVICE_ACTIVE）且携带明确虚拟驱动特征
+    // Scenario B: the child monitor is active (StateFlags contains DISPLAY_DEVICE_ACTIVE) and
+    // carries clear virtual driver traits
     let active_virtual_mon = vec![
         GdiMonitorRecord {
             device_string: "Generic PnP Monitor".to_owned(),
@@ -111,7 +120,8 @@ fn evaluate_output_virtual_detects_active_iddcx_adapter_and_active_virtual_monit
     assert!(is_virtual_b);
     assert_eq!(label_b.as_deref(), Some("Parsec Virtual Display Adapter"));
 
-    // 场景 C：验证 Basic Render Driver 与 DXGI 输出纳入规则联动无误
+    // Scenario C: verifies the Basic Render Driver and the DXGI output inclusion rules work
+    // together correctly
     assert!(is_microsoft_basic_render_adapter(
         0x1414,
         0x008C,

@@ -55,7 +55,7 @@ pub(crate) async fn send_file_for_download_request_with_guard(
         .await?;
 
     let accept_offset = match tokio::select! {
-        _ = cancel.cancelled() => return Err(AppError::Cancelled("下载任务因会话结束被取消".to_owned())),
+        _ = cancel.cancelled() => return Err(AppError::Cancelled("The download task was cancelled because the session ended".to_owned())),
         res = stream.recv_frame() => res?,
     } {
         Some(BulkFrame::FileTransfer(FileTransferFrame::Accept {
@@ -64,7 +64,7 @@ pub(crate) async fn send_file_for_download_request_with_guard(
         })) if id == transfer_id => {
             if resume_offset > total_bytes {
                 let reason = format!(
-                    "下载续传偏移超出文件总长度：offset={resume_offset}，total={total_bytes}"
+                    "The download resume offset exceeds the total file length: offset={resume_offset}, total={total_bytes}"
                 );
                 send_file_reject(stream, transfer_id, reason.clone()).await;
                 return Err(AppError::Transport(reason));
@@ -79,7 +79,7 @@ pub(crate) async fn send_file_for_download_request_with_guard(
         }
         other => {
             return Err(AppError::Transport(format!(
-                "等待下载 Accept 失败，收到 {other:?}"
+                "Waiting for the download Accept failed, got {other:?}"
             )));
         }
     };
@@ -97,7 +97,11 @@ pub(crate) async fn send_file_for_download_request_with_guard(
     if start_offset > 0 {
         file.seek(SeekFrom::Start(start_offset))
             .await
-            .map_err(|err| AppError::Storage(format!("定位下载续传偏移失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Storage(format!(
+                    "Failed to seek to the download resume offset: {err}"
+                ))
+            })?;
         let path_for_hash = source_path.clone();
         let cancel_for_hash = cancel.clone();
         resume_full_hash_task = Some(tokio::spawn(async move {
@@ -113,7 +117,7 @@ pub(crate) async fn send_file_for_download_request_with_guard(
                 h.abort();
             }
             return Err(AppError::Cancelled(
-                "下载分块发送因会话结束被取消".to_owned(),
+                "Sending download chunks was cancelled because the session ended".to_owned(),
             ));
         }
         let read_len = match file.read(&mut buf).await {
@@ -122,15 +126,18 @@ pub(crate) async fn send_file_for_download_request_with_guard(
                 if let Some(h) = resume_full_hash_task {
                     h.abort();
                 }
-                return Err(AppError::Storage(format!("流式读取待下载文件失败：{err}")));
+                return Err(AppError::Storage(format!(
+                    "Failed to stream the file to download: {err}"
+                )));
             }
         };
         if read_len == 0 {
             if let Some(h) = resume_full_hash_task {
                 h.abort();
             }
-            let reason =
-                format!("待下载文件在发送期间被截断：期望 {total_bytes}，实际读取 {offset}");
+            let reason = format!(
+                "The file to download was truncated while sending: expected {total_bytes}, read {offset}"
+            );
             send_file_reject(stream, transfer_id, reason.clone()).await;
             return Err(AppError::Storage(reason));
         }
@@ -161,7 +168,8 @@ pub(crate) async fn send_file_for_download_request_with_guard(
                 return Err(err);
             }
             Err(err) => {
-                let reason = format!("计算续传文件完整 BLAKE3 任务异常：{err}");
+                let reason =
+                    format!("The task computing the full BLAKE3 of the resumed file failed: {err}");
                 send_file_reject(stream, transfer_id, reason.clone()).await;
                 return Err(AppError::Internal(reason));
             }
@@ -177,7 +185,7 @@ pub(crate) async fn send_file_for_download_request_with_guard(
         .await?;
 
     tokio::select! {
-        _ = cancel.cancelled() => Err(AppError::Cancelled("等待下载 Ack 因会话结束被取消".to_owned())),
+        _ = cancel.cancelled() => Err(AppError::Cancelled("Waiting for the download Ack was cancelled because the session ended".to_owned())),
         res = stream.recv_frame() => match res? {
             Some(BulkFrame::FileTransfer(FileTransferFrame::Ack {
                 transfer_id: id, ..
@@ -189,7 +197,7 @@ pub(crate) async fn send_file_for_download_request_with_guard(
                 Err(AppError::Cancelled(reason))
             }
             other => Err(AppError::Transport(format!(
-                "等待下载最终 Ack 失败，收到 {other:?}"
+                "Waiting for the final download Ack failed, got {other:?}"
             ))),
         },
     }
@@ -203,7 +211,7 @@ async fn open_validated_download_source(
     let trimmed = remote_path.trim();
     if trimmed.is_empty() {
         return Err(AppError::PermissionDenied(
-            "下载文件路径不能为空".to_owned(),
+            "The download file path cannot be empty".to_owned(),
         ));
     }
     let raw_source = PathBuf::from(trimmed);
@@ -212,7 +220,7 @@ async fn open_validated_download_source(
         .any(|comp| matches!(comp, Component::ParentDir))
     {
         return Err(AppError::PermissionDenied(format!(
-            "下载路径包含非法相对回溯组件：{trimmed}"
+            "The download path contains an illegal relative parent component: {trimmed}"
         )));
     }
     let source_path = match file_guard {
@@ -225,12 +233,12 @@ async fn open_validated_download_source(
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => {
             return Err(AppError::PermissionDenied(format!(
-                "目标路径不是普通文件，无法直接下载：{trimmed}"
+                "The target path is not a regular file and cannot be downloaded directly: {trimmed}"
             )));
         }
         Err(err) => {
             return Err(AppError::NotFound(format!(
-                "无法访问待下载文件 {trimmed}：{err}"
+                "Cannot access the file to download {trimmed}: {err}"
             )));
         }
     };
@@ -238,10 +246,14 @@ async fn open_validated_download_source(
         .file_name()
         .and_then(|s| s.to_str())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| AppError::PermissionDenied(format!("无法提取待下载文件名：{trimmed}")))?;
+        .ok_or_else(|| {
+            AppError::PermissionDenied(format!(
+                "Cannot extract the name of the file to download: {trimmed}"
+            ))
+        })?;
     let file = File::open(&source_path)
         .await
-        .map_err(|err| AppError::Storage(format!("打开待下载文件失败：{err}")))?;
+        .map_err(|err| AppError::Storage(format!("Failed to open the file to download: {err}")))?;
     Ok((source_path, file_name, file, meta.len()))
 }
 
@@ -250,19 +262,20 @@ async fn compute_file_blake3_streaming(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<[u8; 32], AppError> {
-    let mut file = File::open(path)
-        .await
-        .map_err(|err| AppError::Storage(format!("打开文件计算 BLAKE3 失败：{err}")))?;
+    let mut file = File::open(path).await.map_err(|err| {
+        AppError::Storage(format!("Failed to open the file to compute BLAKE3: {err}"))
+    })?;
     let mut hasher = StreamingBlake3Hasher::new();
     let mut buf = vec![0u8; STREAMING_FILE_CHUNK_BYTES];
     loop {
         if cancel.is_cancelled() {
-            return Err(AppError::Cancelled("计算文件 BLAKE3 摘要被取消".to_owned()));
+            return Err(AppError::Cancelled(
+                "Computing the file BLAKE3 digest was cancelled".to_owned(),
+            ));
         }
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|err| AppError::Storage(format!("读取文件计算 BLAKE3 失败：{err}")))?;
+        let n = file.read(&mut buf).await.map_err(|err| {
+            AppError::Storage(format!("Failed to read the file to compute BLAKE3: {err}"))
+        })?;
         if n == 0 {
             break;
         }

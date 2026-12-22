@@ -43,7 +43,7 @@ pub(crate) fn render_quality_tab(
     };
     let bitrate_summary = match choice {
         BitrateChoice::Auto => format!(
-            "自动 · {:.1} Mbps",
+            "Auto · {:.1} Mbps",
             f64::from(live_kbps.max(1_000)) / 1_000.0
         ),
         BitrateChoice::Preset(kbps) => format!("{} Mbps", kbps / 1_000),
@@ -53,7 +53,7 @@ pub(crate) fn render_quality_tab(
     let bitrate_trough = apple_segmented_trough(theme)
         .child(bitrate_pill(
             "cc-q-br-auto",
-            "自动",
+            "Auto",
             BitrateChoice::Auto,
             choice == BitrateChoice::Auto && !view.custom_bitrate_enabled,
             theme,
@@ -61,7 +61,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(bitrate_pill(
             "cc-q-br-smooth",
-            "流畅",
+            "Smooth",
             BitrateChoice::Preset(BitrateChoice::HD_KBPS),
             choice == BitrateChoice::Preset(BitrateChoice::HD_KBPS),
             theme,
@@ -69,7 +69,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(bitrate_pill(
             "cc-q-br-balanced",
-            "均衡",
+            "Balanced",
             BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
             choice == BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
             theme,
@@ -77,7 +77,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(bitrate_pill(
             "cc-q-br-high",
-            "高码率",
+            "High bitrate",
             BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
             choice == BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
             theme,
@@ -85,7 +85,7 @@ pub(crate) fn render_quality_tab(
         ))
         .child(apple_segment_item(
             "cc-q-br-custom",
-            "自定义",
+            "Custom",
             is_custom,
             false,
             theme,
@@ -99,7 +99,7 @@ pub(crate) fn render_quality_tab(
     let bitrate_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
-            "码率策略",
+            "Bitrate policy",
             Some(SharedString::from(bitrate_summary)),
         ))
         .child(bitrate_trough)
@@ -122,7 +122,7 @@ pub(crate) fn render_quality_tab(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(theme.muted)
-                                    .child("目标码率上限"),
+                                    .child("Target bitrate cap"),
                             )
                             .child(
                                 div()
@@ -143,7 +143,7 @@ pub(crate) fn render_quality_tab(
                             .text_size(px(10.0))
                             .text_color(theme.subtle)
                             .child("1 Mbps")
-                            .child("拖动预览 · 松手提交")
+                            .child("Drag to preview · release to apply")
                             .child("500 Mbps"),
                     ),
             )
@@ -152,7 +152,7 @@ pub(crate) fn render_quality_tab(
     let fps_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
-            "目标帧率",
+            "Target frame rate",
             Some(SharedString::from(format!("{} fps", profile.target_fps))),
         ))
         .child(
@@ -207,12 +207,12 @@ pub(crate) fn render_quality_tab(
     let eff_hdr = hw_enabled && profile.color_depth == ColorDepth::Bit10;
 
     let color_codec_card = apple_group_card(theme)
-        .child(apple_section_header(theme, "色彩与编码", None))
+        .child(apple_section_header(theme, "Color & encoding", None))
         .child(
             apple_segmented_trough(theme)
                 .child(apple_segment_item(
                     "cc-q-chroma-420",
-                    "常规 4:2:0",
+                    "Standard 4:2:0",
                     eff_chroma == ChromaSubsampling::Yuv420,
                     false,
                     theme,
@@ -228,7 +228,7 @@ pub(crate) fn render_quality_tab(
                 ))
                 .child(apple_segment_item(
                     "cc-q-chroma-444",
-                    "锐利 4:4:4",
+                    "Sharp 4:4:4",
                     eff_chroma == ChromaSubsampling::Yuv444,
                     !hw_enabled,
                     theme,
@@ -277,7 +277,8 @@ pub(crate) fn render_quality_tab(
             AppleSwitchRowSpec {
                 id: "cc-q-hdr10",
                 label: SharedString::from("10-bit HDR"),
-                subtitle: (!hw_enabled).then(|| SharedString::from("需开启硬件编解码加速")),
+                subtitle: (!hw_enabled)
+                    .then(|| SharedString::from("Hardware encoding acceleration must be enabled")),
                 checked: eff_hdr,
                 disabled: !hw_enabled,
                 disabled_badge: None,
@@ -308,11 +309,11 @@ pub(crate) fn render_quality_tab(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-q-hwcodec",
-                label: SharedString::from("硬件编解码加速"),
+                label: SharedString::from("Hardware encoding acceleration"),
                 subtitle: Some(SharedString::from(if hw_pending {
-                    "正在等待被控端确认编解码切换…"
+                    "Waiting for the host to confirm the codec switch…"
                 } else {
-                    "提升高分辨率与高刷新率流畅度"
+                    "Improves smoothness at high resolutions and refresh rates"
                 })),
                 checked: hw_enabled,
                 disabled: hw_pending,
@@ -325,20 +326,20 @@ pub(crate) fn render_quality_tab(
             Some(Box::new(cx.listener(|view, _, _, cx| {
                 view.show_banner_with_tone(
                     BannerTone::Info,
-                    "正在等待被控端确认硬件编解码切换…",
+                    "Waiting for the host to confirm the hardware encoding switch…",
                     cx,
                 );
             }))),
         ));
 
     let relay_card = apple_group_card(theme)
-        .child(apple_section_header(theme, "链路策略", None))
+        .child(apple_section_header(theme, "Link policy", None))
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-q-force-relay",
-                label: SharedString::from("优先加密中转"),
+                label: SharedString::from("Prefer encrypted relay"),
                 subtitle: Some(SharedString::from(
-                    "直连丢包或抖动时切至加密中转，仅本次会话有效",
+                    "Switches to the encrypted relay when the direct connection has loss or jitter; applies to this session only",
                 )),
                 checked: view.force_relay_enabled,
                 disabled: false,
@@ -401,7 +402,11 @@ fn fps_pill(
         cx.listener(move |view, _, _, cx| {
             let mut next = view.snapshot.profile.clone();
             next.target_fps = fps;
-            view.apply_profile_with_note(next, format!("目标帧率已切换为 {fps} fps"), cx);
+            view.apply_profile_with_note(
+                next,
+                format!("Target frame rate switched to {fps} fps"),
+                cx,
+            );
         }),
     )
 }
@@ -434,14 +439,14 @@ fn codec_pill(
             }
             let mut next = view.snapshot.profile.clone();
             next.preferred_codec = codec;
-            let mut note = "编码器已热切换生效";
+            let mut note = "Encoder hot switch applied";
             if codec == VideoCodecKind::H264 {
                 let downgraded = next.chroma == ChromaSubsampling::Yuv444
                     || next.color_depth == ColorDepth::Bit10;
                 next.chroma = ChromaSubsampling::Yuv420;
                 next.color_depth = ColorDepth::Bit8;
                 if downgraded {
-                    note = "已切换为 H.264，锐利 4:4:4 与 10-bit HDR 已自动关闭";
+                    note = "Switched to H.264; Sharp 4:4:4 and 10-bit HDR were turned off automatically";
                 }
             }
             view.apply_profile_with_note(next, note, cx);

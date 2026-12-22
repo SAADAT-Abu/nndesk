@@ -844,7 +844,7 @@ async fn legacy_versioned_host_rejecting_unchanged_falls_back_without_wiping_vau
                     assert_eq!(patch.unattended_secret_b64, PatchValue::Unchanged);
                     assert_eq!(patch.account_session_json, PatchValue::Unchanged);
                     HostServiceResponse::Error {
-                        message: "版本化同步必须携带完整配置快照".to_owned(),
+                        message: "Versioned sync must carry a full config snapshot".to_owned(),
                     }
                 }
                 (1, HostServiceRequest::UpdateConfig(fallback_patch)) => {
@@ -1091,7 +1091,7 @@ async fn unattended_password_timeout_still_completes_local_checkpoint_restore() 
     .expect("join blocking op")
     .expect_err("forward deadline timeout must return error");
     assert!(
-        err.contains("超时"),
+        err.contains("Timeout"),
         "预期返回超时错误并附带回滚结果，实际：{err}"
     );
     assert!(

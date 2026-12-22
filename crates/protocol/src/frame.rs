@@ -1,4 +1,5 @@
-//! 热路径定长二进制视频帧头与端到端编解码耗时计算（零 serde 开销，零堆分配解析视频头）。
+//! Hot-path fixed-length binary video frame header and end-to-end codec time calculation (zero
+//! serde overhead, zero heap allocation when parsing).
 //!
 //! @author kongweiguang
 
@@ -6,19 +7,26 @@ use nndesk_domain::VideoCodecKind;
 
 use crate::error::ProtocolError;
 
-/// NNDesk QUIC TLS 1.3 ALPN 标识。
+/// NNDesk QUIC TLS 1.3 ALPN identifier.
 pub const PROTOCOL_ALPN: &[u8] = b"nndesk/1";
-/// 独立应用不回退到桌面协议，旧主机在 TLS 层即拒绝。
+/// Standalone apps never fall back to the desktop protocol; older hosts refuse at the TLS layer.
 pub const APP_PROTOCOL_ALPN: &[u8] = b"nndesk-app/1";
-/// 当前协议主版本：v3 引入真 Opus 能力区分、显示器真实型号与系统 DPI、多虚拟屏槽位/多屏分窗订阅、
-/// 28 字节带单帧编码耗时的视频帧头以及最多 5 个命名持久化终端会话契约。
-/// 由于 `postcard` 为位置编码且 v2 裸 PCM16 曾误标 `supports_opus_audio = true`，显式升至 v3 彻底阻断新旧混连白噪声炸麦。
+/// Current protocol major version: v3 adds real Opus capability separation, real monitor models and
+/// system DPI, multiple virtual display slots and multi-display window subscriptions,
+/// the 28-byte video frame header with per-frame encode time, and the contract for up to 5 named
+/// persistent terminal sessions.
+/// Because `postcard` is positional and v2 raw PCM16 was mislabelled `supports_opus_audio = true`,
+/// the version was bumped to v3 explicitly to stop mixed old/new connections from blasting white
+/// noise.
 pub const PROTOCOL_VERSION: u16 = 3;
-/// 视频 Uni-Stream 固定帧头字节数（28 字节大端编码，含 4 字节微秒级编码耗时）。
+/// Fixed header size of the video uni-stream (28 bytes big-endian, including a 4-byte encode time
+/// in microseconds).
 pub const VIDEO_FRAME_HEADER_SIZE: usize = 28;
-/// 单帧视频编码载荷上限（32 MiB），防止恶意长度字段导致接收端无界分配。
+/// Cap on a single encoded video frame payload (32 MiB), so a malicious length field cannot cause
+/// unbounded allocation on the receiver.
 pub const MAX_VIDEO_PAYLOAD_BYTES: u32 = 32 * 1024 * 1024;
-/// 单条 QUIC Datagram 安全载荷上限（1200 字节），兼容常规网络 Path MTU。
+/// Safe payload cap for a single QUIC datagram (1200 bytes), compatible with typical network path
+/// MTUs.
 pub const MAX_DATAGRAM_BYTES: usize = 1200;
 
 const VALID_FRAME_FLAGS_MASK: u8 = FrameFlags::KEY_FRAME
@@ -27,7 +35,8 @@ const VALID_FRAME_FLAGS_MASK: u8 = FrameFlags::KEY_FRAME
     | FrameFlags::END_OF_ACCESS_UNIT
     | FrameFlags::STILL_KEEPALIVE;
 
-/// 视频帧标志位位掩码，支持组合关键帧、HDR10、4:4:4、访问单元结束与静态保活脉冲标记。
+/// Video frame flag bitmask, supporting combined keyframe, HDR10, 4:4:4, end-of-access-unit and
+/// static keepalive pulse markers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct FrameFlags(u8);
 
@@ -37,10 +46,12 @@ impl FrameFlags {
     pub const HDR10: u8 = 1 << 1;
     pub const CHROMA_444: u8 = 1 << 2;
     pub const END_OF_ACCESS_UNIT: u8 = 1 << 3;
-    /// 画面静止期 1~2fps 低体积保活重复 P 帧标记，指示 ABR 保持 `IdleHold` 不盲目推高码率。
+    /// Marker for low-size keepalive repeated P-frames at 1-2fps while the picture is static,
+    /// telling ABR to hold `IdleHold` instead of blindly raising the bitrate.
     pub const STILL_KEEPALIVE: u8 = 1 << 4;
 
-    /// 从原始字节构造标志位集合，严格拒绝包含未定义保留位的坏包。
+    /// Builds a flag set from a raw byte, strictly rejecting bad packets with undefined reserved
+    /// bits.
     pub fn from_bits(bits: u8) -> Result<Self, ProtocolError> {
         if bits & !VALID_FRAME_FLAGS_MASK != 0 {
             return Err(ProtocolError::InvalidFlags { bits });
@@ -48,48 +59,49 @@ impl FrameFlags {
         Ok(Self(bits))
     }
 
-    /// 返回空标志集合。
+    /// Returns the empty flag set.
     pub const fn empty() -> Self {
         Self(Self::NONE)
     }
 
-    /// 返回原始字节位图。
+    /// Returns the raw byte bitmap.
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    /// 合并单个或多个已定义标志位。
+    /// Combines one or more defined flag bits.
     pub const fn with(self, flag: u8) -> Self {
         Self(self.0 | (flag & VALID_FRAME_FLAGS_MASK))
     }
 
-    /// 判断当前帧是否为 IDR 关键帧。
+    /// Returns whether the current frame is an IDR keyframe.
     pub const fn is_key_frame(self) -> bool {
         (self.0 & Self::KEY_FRAME) != 0
     }
 
-    /// 判断当前帧是否携带 10-bit HDR10 色彩。
+    /// Returns whether the current frame carries 10-bit HDR10 color.
     pub const fn is_hdr10(self) -> bool {
         (self.0 & Self::HDR10) != 0
     }
 
-    /// 判断当前帧是否采用 YUV 4:4:4 真彩编码。
+    /// Returns whether the current frame uses YUV 4:4:4 true color encoding.
     pub const fn is_chroma_444(self) -> bool {
         (self.0 & Self::CHROMA_444) != 0
     }
 
-    /// 判断当前包是否为完整访问单元结尾。
+    /// Returns whether the current packet ends a complete access unit.
     pub const fn is_end_of_access_unit(self) -> bool {
         (self.0 & Self::END_OF_ACCESS_UNIT) != 0
     }
 
-    /// 判断当前帧是否为画面静止期的低体积保活重复帧。
+    /// Returns whether the current frame is a low-size keepalive repeat during a static picture.
     pub const fn is_still_keepalive(self) -> bool {
         (self.0 & Self::STILL_KEEPALIVE) != 0
     }
 }
 
-/// 线缆视频编解码器单字节标识，隔离外部线缆编号与领域枚举定义顺序。
+/// Single-byte wire codec identifier, decoupling external wire numbering from the domain enum's
+/// declaration order.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum WireVideoCodec {
@@ -99,7 +111,7 @@ pub enum WireVideoCodec {
 }
 
 impl WireVideoCodec {
-    /// 将单字节线缆编码解析为强类型编解码器，拒绝未知值。
+    /// Parses a single-byte wire code into a strongly typed codec, rejecting unknown values.
     pub fn from_byte(byte: u8) -> Result<Self, ProtocolError> {
         match byte {
             1 => Ok(Self::H264),
@@ -112,7 +124,7 @@ impl WireVideoCodec {
         }
     }
 
-    /// 转换为领域层 `VideoCodecKind`。
+    /// Converts to the domain layer `VideoCodecKind`.
     pub const fn into_domain(self) -> VideoCodecKind {
         match self {
             Self::H264 => VideoCodecKind::H264,
@@ -121,7 +133,7 @@ impl WireVideoCodec {
         }
     }
 
-    /// 从领域层 `VideoCodecKind` 映射为稳定线缆字节。
+    /// Maps the domain layer `VideoCodecKind` to its stable wire byte.
     pub const fn from_domain(kind: VideoCodecKind) -> Self {
         match kind {
             VideoCodecKind::H264 => Self::H264,
@@ -131,7 +143,8 @@ impl WireVideoCodec {
     }
 }
 
-/// 视频 Uni-Stream 固定 28 字节大端首部，热路径零堆分配编解码，随帧携带远端编码耗时以计算真实 `ms frm.`。
+/// Fixed 28-byte big-endian header of the video uni-stream, encoded with zero heap allocation on
+/// the hot path, carrying the remote encode time per frame to compute the real `ms frm.`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VideoFrameHeader {
     pub frame_seq: u64,
@@ -140,12 +153,14 @@ pub struct VideoFrameHeader {
     pub codec: u8,
     pub flags: u8,
     pub payload_len: u32,
-    /// 被控端单帧编码耗时（微秒），与本地解码耗时相加即得不受跨机时钟偏差污染的真实 `frame_delay_ms`。
+    /// Host per-frame encode time (microseconds); added to the local decode time it gives the real
+    /// `frame_delay_ms`, unaffected by clock skew between machines.
     pub encode_time_us: u32,
 }
 
 impl VideoFrameHeader {
-    /// 基于强类型字段构造视频帧头（默认 `encode_time_us = 0`，可通过 `with_encode_time_us` 链式注入）。
+    /// Builds a video frame header from strongly typed fields (default `encode_time_us = 0`,
+    /// injectable via the chained `with_encode_time_us`).
     pub const fn new(
         frame_seq: u64,
         capture_timestamp_us: u64,
@@ -165,13 +180,15 @@ impl VideoFrameHeader {
         }
     }
 
-    /// 链式写入被控端单帧编码微秒耗时，供主控端 HUD 计算端到端 `ms frm.`。
+    /// Chains in the host's per-frame encode time in microseconds, for the viewer HUD to compute
+    /// end-to-end `ms frm.`.
     pub const fn with_encode_time_us(mut self, encode_time_us: u32) -> Self {
         self.encode_time_us = encode_time_us;
         self
     }
 
-    /// 校验帧头内部编码类型、标志位与载荷长度上限，发送与接收两侧共享同一不变量。
+    /// Validates the header's codec type, flag bits and payload length cap; the sender and receiver
+    /// share the same invariant.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         WireVideoCodec::from_byte(self.codec)?;
         FrameFlags::from_bits(self.flags)?;
@@ -184,17 +201,18 @@ impl VideoFrameHeader {
         Ok(())
     }
 
-    /// 返回强类型视频编解码器。
+    /// Returns the strongly typed video codec.
     pub fn codec_kind(&self) -> Result<VideoCodecKind, ProtocolError> {
         Ok(WireVideoCodec::from_byte(self.codec)?.into_domain())
     }
 
-    /// 返回强类型帧标志位。
+    /// Returns the strongly typed frame flags.
     pub fn frame_flags(&self) -> Result<FrameFlags, ProtocolError> {
         FrameFlags::from_bits(self.flags)
     }
 
-    /// 将 28 字节帧头以大端序写入调用方提供的定长数组，避免任何堆分配。
+    /// Writes the 28-byte header big-endian into a caller-provided fixed-length array, with no heap
+    /// allocation.
     pub fn encode_into(
         &self,
         dst: &mut [u8; VIDEO_FRAME_HEADER_SIZE],
@@ -210,14 +228,15 @@ impl VideoFrameHeader {
         Ok(())
     }
 
-    /// 编码为栈上 28 字节数组，便于直接提交 QUIC `write_all`。
+    /// Encodes into a 28-byte array on the stack, ready to submit to QUIC `write_all`.
     pub fn to_bytes(&self) -> Result<[u8; VIDEO_FRAME_HEADER_SIZE], ProtocolError> {
         let mut buf = [0u8; VIDEO_FRAME_HEADER_SIZE];
         self.encode_into(&mut buf)?;
         Ok(buf)
     }
 
-    /// 从任意字节切片前 28 字节零分配解析视频帧头并校验所有约束。
+    /// Parses a video frame header from the first 28 bytes of any byte slice without allocation and
+    /// validates every constraint.
     pub fn decode(src: &[u8]) -> Result<Self, ProtocolError> {
         if src.len() < VIDEO_FRAME_HEADER_SIZE {
             return Err(ProtocolError::BufferTooShort {
@@ -239,7 +258,8 @@ impl VideoFrameHeader {
     }
 }
 
-/// 根据远端单帧编码耗时（微秒）与本地解码耗时（微秒）计算真实帧处理耗时 `frame_delay_ms` (`ms frm.`)。
+/// Computes the real frame processing time `frame_delay_ms` (`ms frm.`) from the remote per-frame
+/// encode time and the local decode time (both in microseconds).
 pub fn compute_frame_delay_ms(encode_time_us: u32, decode_time_us: u32) -> f32 {
     (u64::from(encode_time_us).saturating_add(u64::from(decode_time_us)) as f32) / 1_000.0
 }

@@ -650,7 +650,7 @@ impl TopmostRecoveryCoordinator {
                             handle = instance.handle,
                             pid = instance.pid,
                             ?step,
-                            "后台主动恢复已清理或淘汰置顶残留"
+                            "Background proactive recovery cleaned up or evicted the topmost leftover"
                         );
                         entries.remove(&instance.handle);
                     }
@@ -663,7 +663,7 @@ impl TopmostRecoveryCoordinator {
                                 handle = instance.handle,
                                 pid = instance.pid,
                                 attempts = existing.attempts,
-                                "置顶残留后台有界重试达到上限，保留登记待确认清理"
+                                "The bounded background retries for the topmost leftover reached the limit; keeping it registered for confirmed cleanup"
                             );
                         }
                     }
@@ -714,7 +714,7 @@ impl<B: ZOrderBackend> Drop for TopmostRollback<'_, B> {
             tracing::error!(
                 handle = self.instance.handle,
                 pid = self.instance.pid,
-                "窗口 Z 序回滚失败，目标仍残留置顶状态"
+                "Rolling back the window Z order failed; the target still has a topmost leftover state"
             );
         }
     }
@@ -765,7 +765,7 @@ fn z_order_round_trip<B: ZOrderBackend>(
                 tracing::error!(
                     handle = instance.handle,
                     pid = instance.pid,
-                    "窗口提升失败后回滚置顶状态失败"
+                    "Rolling back the topmost state after the window raise failed also failed"
                 );
             }
         }

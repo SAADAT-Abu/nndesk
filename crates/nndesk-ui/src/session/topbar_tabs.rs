@@ -81,7 +81,7 @@ pub fn render_display_tabs_cluster(
             display.scale_percent
         };
         let tip = SharedString::from(format!(
-            "{}（{}×{} @ {}Hz · 缩放 {}%）",
+            "{} ({}×{} @ {}Hz · scaling {}%)",
             label, display.width, display.height, display.refresh_hz, scale_pct
         ));
         let stable_id = SharedString::from(format!("session-display-tab-{display_id}"));
@@ -167,9 +167,9 @@ pub fn render_display_tabs_cluster(
                         .child(div().min_w_0().truncate().child(label))
                         .when(multi_display && show_inline_actions, |tab| {
                             let split_tip = if is_detached {
-                                "合并回主窗口"
+                                "Merge back into main window"
                             } else {
-                                "拆分为独立副屏窗口"
+                                "Split into a separate secondary display window"
                             };
                             tab.child(
                                 div()
@@ -228,9 +228,9 @@ pub fn render_display_tabs_cluster(
                                     .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(if is_super_screen {
-                                            "退出独占虚拟屏"
+                                            "Exit dedicated virtual display"
                                         } else {
-                                            "销毁此虚拟屏"
+                                            "Remove this virtual display"
                                         })
                                         .build(window, cx)
                                     })
@@ -315,7 +315,7 @@ pub fn render_display_tabs_cluster(
                     cx.stop_propagation();
                 }))
                 .child(Icon::new(IconName::Columns2).size(px(12.0)))
-                .child("合并回主窗口"),
+                .child("Merge back into main window"),
         );
     } else if view
         .feature_capability(SessionFeature::VirtualDisplay)
@@ -345,7 +345,7 @@ pub fn render_display_tabs_cluster(
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                         .when(!picker_open, |btn| {
                             btn.tooltip(|window, cx| {
-                                Tooltip::new("一键新建扩展虚拟屏（右键选择规格）").build(window, cx)
+                                Tooltip::new("Create an extended virtual display in one click (right click to choose the spec)").build(window, cx)
                             })
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -382,7 +382,7 @@ pub fn render_display_tabs_cluster(
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                         .when(!picker_open, |btn| {
                             btn.tooltip(|window, cx| {
-                                Tooltip::new("展开独占虚拟屏与多显示器菜单").build(window, cx)
+                                Tooltip::new("Expand the dedicated virtual display and multi-display menu").build(window, cx)
                             })
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

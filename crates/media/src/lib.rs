@@ -1,6 +1,9 @@
-//! NNDesk 生产级超低延迟音视频采集、SIMD 色彩转换、硬件/软件编解码、音频与键鼠输入引擎。
-//! 在 `--no-default-features`（非 `desktop`）模式下，100% 纯 Rust 零 C/C++ 编译导出
-//! `codec::annex_b`（`ParameterSetCache` 等）与 `audio::{opus_codec, jitter_buffer, ring_buffer, resampler}` 及基础 PCM 转换。
+//! NNDesk production-grade ultra-low-latency audio/video capture, SIMD color conversion,
+//! hardware/software codec, audio and keyboard/mouse input engine.
+//! In `--no-default-features` (non-`desktop`) mode it compiles as 100% pure Rust with zero C/C++,
+//! exporting
+//! `codec::annex_b` (`ParameterSetCache` and so on),
+//! `audio::{opus_codec, jitter_buffer, ring_buffer, resampler}` and basic PCM conversion.
 //!
 //! @author kongweiguang
 
@@ -201,7 +204,8 @@ pub use pipeline::{
     ViewerMediaRunner, ViewerMediaStats, cursor_observation_from_info,
 };
 
-/// 返回媒体层默认的推荐串流配置（均衡 60fps HEVC/H.264 模式），便于组合根初始化探针。
+/// Returns the media layer's default recommended streaming config (balanced 60fps HEVC/H.264 mode),
+/// convenient for the composition root to initialize probes.
 pub fn default_stream_profile() -> nndesk_domain::StreamProfile {
     nndesk_domain::StreamProfile::balanced()
 }

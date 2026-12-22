@@ -1,7 +1,9 @@
-//! macOS 已安装 `.app` 枚举（V1 描述符与 V2 目录条目）。
+//! macOS installed `.app` enumeration (V1 descriptors and V2 directory entries).
 //!
-//! 设计取舍：目录扫描与 V2 条目组装均接收显式根目录/快照，生产入口只负责注入真实 `/Applications`、
-//! `~/Applications` 与运行快照，使全部逻辑可在任意平台用 tempdir 与假快照测试。
+//! Design trade-off: directory scanning and V2 entry assembly both take explicit root
+//! directories/snapshots, and the production entry only injects the real `/Applications`,
+//! `~/Applications` and running snapshot, so all logic can be tested on any platform with tempdirs
+//! and fake snapshots.
 //!
 //! @author kongweiguang
 
@@ -24,7 +26,8 @@ use crate::{
     },
 };
 
-/// 返回默认扫描根目录：`/Applications` 与当前用户 `~/Applications`。
+/// Returns the default scan root directories: `/Applications` and the current user's
+/// `~/Applications`.
 pub fn default_mac_app_roots() -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from("/Applications")];
     if let Some(home) = dirs::home_dir() {
@@ -33,7 +36,8 @@ pub fn default_mac_app_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// 扫描给定根目录下一层的 `.app` 包：按小写名称去重、稳定排序并截断至 `MAX_DISCOVERED_APPS`。
+/// Scans `.app` bundles one level under the given root directories: deduplicated by lowercase name,
+/// sorted stably and truncated to `MAX_DISCOVERED_APPS`.
 pub fn scan_mac_app_dirs(roots: &[PathBuf]) -> Vec<InstalledAppDescriptor> {
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
@@ -70,12 +74,13 @@ pub fn scan_mac_app_dirs(roots: &[PathBuf]) -> Vec<InstalledAppDescriptor> {
     apps
 }
 
-/// 枚举默认根目录下已安装的 `.app` 应用列表。
+/// Enumerates the installed `.app` list under the default root directories.
 pub fn list_mac_installed_apps() -> Vec<InstalledAppDescriptor> {
     scan_mac_app_dirs(&default_mac_app_roots())
 }
 
-/// 将 V1 描述符与英文名解析器、运行快照组装为 V2 条目（纯组装，不触碰系统）。
+/// Assembles V1 descriptors with the English name resolver and running snapshot into V2 entries
+/// (pure assembly, not touching the system).
 pub fn build_mac_v2_entries(
     apps: Vec<InstalledAppDescriptor>,
     english_name: &dyn Fn(&Path) -> Option<String>,
@@ -97,7 +102,8 @@ pub fn build_mac_v2_entries(
         .collect()
 }
 
-/// 枚举 macOS 已安装应用 V2 目录（含英文名、运行状态与窗口标题）。
+/// Enumerates the macOS installed app V2 directory (with English names, running state and window
+/// titles).
 pub fn list_mac_installed_apps_v2() -> Result<Vec<AppCatalogEntryV2Info>, InfraError> {
     let apps = list_mac_installed_apps();
     let snapshot = collect_running_snapshot();

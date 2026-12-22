@@ -158,7 +158,7 @@ pub(super) async fn apply_runner_and_broadcast_topology(
             .confirm_primary_display_switch(display_id, ctx.capture_backend)
             .await
         {
-            tracing::debug!(%error, "确认拓扑切屏失败，保留旧绑定");
+            tracing::debug!(%error, "Failed to confirm the topology display switch; keeping the old binding");
             return TopologyApply::committed();
         }
     }
@@ -171,7 +171,9 @@ pub(super) async fn apply_runner_and_broadcast_topology(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if !current() {
-                return Err(AppError::Cancelled("等待切屏时拓扑已变化".into()));
+                return Err(AppError::Cancelled(
+                    "The topology changed while waiting for the display switch".into(),
+                ));
             }
             if let Some(runner) = guard.as_ref() {
                 runner.request_idr();
@@ -183,7 +185,7 @@ pub(super) async fn apply_runner_and_broadcast_topology(
     )
     .await;
     if let Err(error) = &result {
-        tracing::debug!(%error, "显示器切换或拓扑发送未完成");
+        tracing::debug!(%error, "The display switch or topology send did not finish");
     }
     TopologyApply {
         committed: true,
@@ -207,7 +209,7 @@ pub(super) async fn switch_runner_and_broadcast_topology(
             &ctx.webrtc_slot,
             ack_kind,
             applied,
-            (!applied).then(|| "显示器状态已变化，请刷新后重试".to_owned()),
+            (!applied).then(|| "The display state changed. Please refresh and retry".to_owned()),
         )
         .await;
     }

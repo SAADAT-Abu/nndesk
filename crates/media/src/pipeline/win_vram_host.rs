@@ -1,7 +1,10 @@
-//! Windows 纯显存（VRAM）零拷贝与跨 GPU LUID 自适应被控端媒体管线运行器：
-//! 串联 `DxgiScreenCapturer::capture_gpu_frame` → GPU 色彩转换 → `MfHardwareEncoder` / `NvencNativeEncoder`，
-//! 支持动转静 30fps QP 收敛、1~2fps `STILL_KEEPALIVE` 保活、首帧 `WAIT_TIMEOUT` 初始快照 0ms IDR 保底，
-//! 以及下游发送通道拥塞时的可选编码背压抑制钩子（保持 0ms 光标增量与最新静帧缓存不落后）。
+//! Windows pure VRAM zero-copy host media pipeline runner adaptive across GPU LUIDs:
+//! chains `DxgiScreenCapturer::capture_gpu_frame` -> GPU color conversion -> `MfHardwareEncoder` /
+//! `NvencNativeEncoder`,
+//! supporting 30fps QP convergence on motion-to-still, 1~2fps `STILL_KEEPALIVE` keepalive, a 0ms
+//! IDR fallback from the initial snapshot on first-frame `WAIT_TIMEOUT`,
+//! and an optional encode backpressure suppression hook when the downstream send channel is
+//! congested (keeping 0ms cursor deltas and the latest still frame cache current).
 //!
 //! @author kongweiguang
 
@@ -50,7 +53,8 @@ use crate::{
 use state::{StillFrameCache, VramLoopState};
 
 impl HostMediaRunner {
-    /// 启动基于 Media Foundation 硬件 MFT 的 Windows 纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
+    /// Starts the Windows pure VRAM zero-copy capture + hardware encode pipeline runner based on
+    /// the Media Foundation hardware MFT.
     pub fn spawn_vram_zero_copy(
         encoder: MfHardwareEncoder,
         config: HostMediaConfig,
@@ -63,7 +67,8 @@ impl HostMediaRunner {
         )
     }
 
-    /// 启动基于原生 NVIDIA NVENC DirectX 11 的纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
+    /// Starts the pure VRAM zero-copy capture + hardware encode pipeline runner based on native
+    /// NVIDIA NVENC DirectX 11.
     pub fn spawn_native_nvenc_zero_copy(
         encoder: NvencNativeEncoder,
         config: HostMediaConfig,
@@ -77,8 +82,10 @@ impl HostMediaRunner {
     }
 }
 
-/// 统一启动 MF 或原生 NVENC 显存零拷贝被控端采集与编码工作线程并等待 DXGI 初始化就绪。
-/// 实际显示器 ID 与 runner 共享，只有真实 GPU 采集帧才能确认并发布新 ID。
+/// Uniformly starts the MF or native NVENC VRAM zero-copy host capture and encode worker thread and
+/// waits for DXGI initialization to be ready.
+/// The actual display ID is shared with the runner, and only real GPU capture frames can confirm
+/// and publish a new ID.
 fn spawn_vram_runner(
     encoder: VramEncoderBackend,
     config: HostMediaConfig,
@@ -162,11 +169,20 @@ fn spawn_vram_runner(
                 encoder_recovery: encoder_recovery_for_thread,
             });
         })
-        .map_err(|err| AppError::Media(format!("启动 VRAM 零拷贝被控端线程失败：{err}")))?;
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to start the VRAM zero-copy host thread: {err}"
+            ))
+        })?;
 
     let init = ready_rx
         .recv()
-        .map_err(|_| AppError::Media("VRAM 零拷贝采集线程在初始化前意外退出".to_owned()))
+        .map_err(|_| {
+            AppError::Media(
+                "The VRAM zero-copy capture thread exited unexpectedly before initialization"
+                    .to_owned(),
+            )
+        })
         .and_then(|r| r);
     if let Err(err) = init {
         let _ = join_handle.join();
@@ -215,8 +231,10 @@ struct VramHostLoopContext {
     encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
 }
 
-/// VRAM 采集遇到可降级 DXGI/D3D11 失败时透明重建为 CPU GDI 采集，不终止会话；
-/// 仅当错误不可降级或 GDI 不可用时才写入面向用户的致命退出原因，原始错误只进入 tracing。
+/// When VRAM capture hits a degradable DXGI/D3D11 failure it transparently rebuilds as CPU GDI
+/// capture without ending the session;
+/// only when the error cannot degrade or GDI is unavailable is a user-facing fatal exit reason
+/// written, with the raw error going only to tracing.
 fn try_degrade_vram_capture_failure<T>(
     err: &AppError,
     display_id: u16,
@@ -227,7 +245,7 @@ fn try_degrade_vram_capture_failure<T>(
     if !is_degradable_dxgi_capture_failure(err) {
         error!(display_id, error = %err, "VRAM 零拷贝采集发生不可降级错误，终止媒体线程");
         let _ = fatal_exit.send(Some(
-            "被控端显存采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动状态"
+            "The host video memory capture hit an unrecoverable error and cannot keep sharing the screen. Please reconnect; if the problem persists, check the graphics driver state"
                 .to_owned(),
         ));
         return None;
@@ -252,7 +270,7 @@ fn try_degrade_vram_capture_failure<T>(
                 "VRAM 零拷贝采集降级 GDI 失败，终止媒体线程"
             );
             let _ = fatal_exit.send(Some(
-                "被控端显存采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动状态"
+                "The host video memory capture hit an unrecoverable error and cannot keep sharing the screen. Please reconnect; if the problem persists, check the graphics driver state"
                     .to_owned(),
             ));
             None
@@ -260,13 +278,16 @@ fn try_degrade_vram_capture_failure<T>(
     }
 }
 
-/// 将真实 GPU 采集帧的显示器 ID 发布给 runner；切屏候选和 capturer 查询都不具备确认语义。
+/// Publishes the display ID of real GPU capture frames to the runner; display switch candidates and
+/// capturer queries carry no confirmation semantics.
 fn publish_captured_display_id(display_id: u16, active: &AtomicU16) {
     active.store(display_id, Ordering::Release);
 }
 
-/// Windows VRAM 零拷贝被控端主循环：串接 4 槽环形纹理采集、背压抑制、静帧保活与硬编输出。
-/// 每轮命令只改变局部采集意图，共享实际 ID 仅在真实 `GpuCaptureOutcome::Frame` 分支更新。
+/// Windows VRAM zero-copy host main loop: chains 4-slot ring texture capture, backpressure
+/// suppression, still frame keepalive and hardware encode output.
+/// Each round's commands only change the local capture intent, and the shared actual ID is only
+/// updated in the real `GpuCaptureOutcome::Frame` branch.
 fn run_vram_host_loop(ctx: VramHostLoopContext) {
     let mut state = VramLoopState {
         capturer: ctx.capturer,
@@ -300,7 +321,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         output_starved_since: None,
         accepted_without_output: 0,
     };
-    // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
+    // The first frame of a new session must be an IDR, so a picture appears immediately even if the
+    // first external RequestIdr is lost or the first frame is still.
     state.arm_idr_reencode();
     let mut was_budget_paused = false;
 
@@ -363,7 +385,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 if !state.complete_confirmed_display_switch(frame.display_id) {
                     continue;
                 }
-                // 命令在同一线程先于捕获处理，当前真实 GPU 帧自然携带最新 epoch。
+                // Commands are handled on the same thread before capture, so the current real GPU
+                // frame naturally carries the latest epoch.
                 state.awaiting_cursor_epoch_frame = false;
                 let frame_epoch = state.cursor_capture_epoch;
                 publish_captured_display_id(frame.display_id, ctx.active_display_id.as_ref());
@@ -387,8 +410,11 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     frame.height,
                 );
 
-                // 下游发送背压激活且已有首帧（非急需 IDR 恢复）时：仅刷新 4 槽环中的最新静帧缓存并抑制冗余 P 帧编码，
-                // 一旦背压解除即便桌面立即静止也能由 `RefinementPFrame` 立刻补编最新画面。
+                // While downstream send backpressure is active and a first frame exists (not an
+                // urgent IDR recovery): only the latest still frame cache in the 4-slot ring is
+                // refreshed and redundant P frame encoding suppressed,
+                // so once backpressure lifts, even if the desktop is immediately still,
+                // `RefinementPFrame` can re-encode the latest picture right away.
                 if backpressured && !state.pending_idr_reencode && state.still_cache.is_some() {
                     state.still_cache = Some(StillFrameCache {
                         texture: frame.texture,

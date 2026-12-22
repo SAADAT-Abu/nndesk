@@ -1,15 +1,24 @@
-//! 本机网络环境精准嗅探、抗 Clash/Mihomo/Surge TUN Fake-IP 清洗、Android 沙箱安全网卡探测
-//! 与 Cloudflare 无 UDP 7842 QAD 中继自动识别模块。
+//! Precise local network environment sniffing, Clash/Mihomo/Surge TUN Fake-IP cleaning, Android
+//! sandbox-safe NIC probing
+//! and automatic detection of Cloudflare relays without UDP 7842 QAD.
 //!
-//! 设计原因与平台约束：
-//! - **全链路剔除 TUN 虚拟地址**：Clash / Mihomo / Surge / Sing-box TUN 常注入 `198.18.0.0/15`（RFC 2544 Fake-IP）
-//!   与 `fdfe:dcba:9876::/48`（TUN IPv6），若不剔除会导致票据通告虚假直连候选、HUD 误判为公网 `DirectWan`；
-//! - **macOS 系统 `utun0..3` 零误报**：macOS iCloud / IDS / Continuity 默认创建仅携带 `fe80::/10` 链路本地 IPv6
-//!   的 `utun0..3` 接口；只有当虚拟隧道接口分配了有效 IPv4 或 `fdfe:dcba:9876::/48` 时才判定为活跃代理/VPN TUN；
-//! - **Android 11+ SELinux 沙箱隔离**：Android 禁止普通应用调用 `NETLINK_ROUTE` `getifaddrs`，因此 `if-addrs`
-//!   仅在 `#[cfg(not(target_os = "android"))]` 下编译调用，Android 侧自动回退零特权 UDP 路由表探测；
-//! - **桌面端物理网卡优先**：双栈/多网卡枚举时将物理以太网/Wi-Fi 排在 `wintun`/`utun`/`clash`/`mihomo`/
-//!   `docker`/`veth`/`wsl` 虚拟网卡之前，防止虚拟网桥抢占直连绑定与候选优先级。
+//! Design and platform constraints:
+//! - **TUN virtual addresses removed end to end**: Clash / Mihomo / Surge / Sing-box TUN often
+//!   inject `198.18.0.0/15` (RFC 2544 Fake-IP)
+//!   and `fdfe:dcba:9876::/48` (TUN IPv6); without removing them, tickets announce fake direct
+//!   candidates and the HUD wrongly reports public `DirectWan`;
+//! - **Zero false positives for macOS system `utun0..3`**: macOS iCloud / IDS / Continuity create
+//!   `utun0..3` interfaces carrying only `fe80::/10` link-local IPv6
+//!   by default; a virtual tunnel interface counts as an active proxy/VPN TUN only when it has a
+//!   valid IPv4 or `fdfe:dcba:9876::/48` address;
+//! - **Android 11+ SELinux sandbox isolation**: Android forbids ordinary apps from calling
+//!   `NETLINK_ROUTE` `getifaddrs`, so `if-addrs`
+//!   is only compiled and called under `#[cfg(not(target_os = "android"))]`, and Android falls back
+//!   to unprivileged UDP route table probing;
+//! - **Physical NICs first on desktop**: dual-stack/multi-NIC enumeration puts physical
+//!   Ethernet/Wi-Fi before `wintun`/`utun`/`clash`/`mihomo`/
+//!   `docker`/`veth`/`wsl` virtual adapters, so virtual bridges cannot take over direct binding and
+//!   candidate priority.
 //!
 //! @author kongweiguang
 
@@ -28,7 +37,7 @@ pub use crate::net_env_probe::{
     probe_proxy_ports_with_timeout, probe_relay_disables_qad, shares_ipv4_lan_subnet,
 };
 
-/// 本地常见代理软件监听端口与名称映射（用于 8ms 快速嗅探）。
+/// Common local proxy software listen ports and their names (for the 8ms fast sniff).
 pub const COMMON_LOCAL_PROXY_PORTS: &[(u16, &str)] = &[
     (7897, "Clash Verge / Mihomo"),
     (7890, "Clash / Mihomo"),
@@ -39,10 +48,12 @@ pub const COMMON_LOCAL_PROXY_PORTS: &[(u16, &str)] = &[
     (1087, "V2Ray / Shadowsocks"),
 ];
 
-/// 本地代理端口 TCP 探测默认微超时（8ms：本机环回在有监听时 <1ms 建连，无监听时立即 RST）。
+/// Default micro-timeout of the local proxy port TCP probe (8ms: local loopback connects in <1ms
+/// when listening, and RSTs immediately when not).
 pub const LOCAL_PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(8);
 
-/// 网卡地址采样点（与操作系统解耦，供跨平台单元测试确定性注入 Windows/macOS/Linux 网卡拓扑）。
+/// NIC address sample (decoupled from the OS, so cross-platform unit tests can deterministically
+/// inject Windows/macOS/Linux NIC topologies).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterfaceAddrSample {
     pub name: String,
@@ -50,29 +61,36 @@ pub struct InterfaceAddrSample {
     pub is_loopback: bool,
 }
 
-/// 本机网络环境嗅探快照（供无感链路诊断、WebRTC 宿主建桥与设置页排障共享）。
+/// Local network environment sniff snapshot (shared by transparent link diagnostics, WebRTC host
+/// bridging and settings page troubleshooting).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LocalNetEnvProbe {
-    /// 宿主是否拥有原生公网 IPv6（含承载宿主地址的网桥，排除 TUN）。
+    /// Whether the host has native public IPv6 (including bridges carrying host addresses,
+    /// excluding TUN).
     pub has_global_ipv6: bool,
-    /// 是否检测到处于活跃接管状态的 TUN / VPN 虚拟网卡（豁免 macOS 仅含 `fe80::` 的系统 `utun0..3`）。
+    /// Whether an actively hijacking TUN / VPN virtual adapter was detected (exempting macOS system
+    /// `utun0..3` that only carry `fe80::`).
     pub tun_detected: bool,
-    /// 命中的活跃 TUN 网卡描述（格式如 `Mihomo (198.18.0.1)` 或 `utun4 (198.18.0.1)`）。
+    /// Description of the matched active TUN adapter (formatted like `Mihomo (198.18.0.1)` or
+    /// `utun4 (198.18.0.1)`).
     pub tun_interface: Option<String>,
-    /// 是否检测到环境变量、系统代理或本地常见代理端口处于活跃监听状态。
+    /// Whether environment variables, a system proxy or a common local proxy port actively
+    /// listening were detected.
     pub proxy_detected: bool,
-    /// 命中的代理详情（如 `Clash Verge / Mihomo (127.0.0.1:7897)`）。
+    /// Details of the matched proxy (e.g. `Clash Verge / Mihomo (127.0.0.1:7897)`).
     pub proxy_detail: Option<String>,
 }
 
-/// 判断 IPv4 地址是否属于 Clash / Mihomo / Surge / Sing-box TUN Fake-IP 网段（`198.18.0.0/15`）。
+/// Returns whether an IPv4 address belongs to the Clash / Mihomo / Surge / Sing-box TUN Fake-IP
+/// range (`198.18.0.0/15`).
 pub const fn is_tun_fake_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 198 && (o[1] == 18 || o[1] == 19)
 }
 
-/// 判断 IPv6 地址是否属于 Clash / Mihomo / Sing-box TUN 虚拟 IPv6 网段（`fdfe:dcba:9876::/48`）
-/// 或 IPv4-mapped 的 `198.18.0.0/15` Fake-IP。
+/// Returns whether an IPv6 address belongs to the Clash / Mihomo / Sing-box TUN virtual IPv6 range
+/// (`fdfe:dcba:9876::/48`)
+/// or is an IPv4-mapped `198.18.0.0/15` Fake-IP.
 pub const fn is_tun_virtual_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_tun_fake_ipv4(v4);
@@ -81,7 +99,8 @@ pub const fn is_tun_virtual_ipv6(ip: Ipv6Addr) -> bool {
     seg[0] == 0xfdfe && seg[1] == 0xdcba && seg[2] == 0x9876
 }
 
-/// 判断任意 IP 地址是否为代理软件注入的 TUN Fake-IP / 虚拟隧道地址。
+/// Returns whether any IP address is a TUN Fake-IP / virtual tunnel address injected by proxy
+/// software.
 pub const fn is_tun_virtual_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_tun_fake_ipv4(v4),
@@ -89,12 +108,17 @@ pub const fn is_tun_virtual_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// 判断给定 IP 地址是否为不可用于 P2P 直连候选的无效/链路本地/多播/保留/TUN 虚拟地址。
+/// Returns whether an IP address is an invalid/link-local/multicast/reserved/TUN virtual address
+/// unusable as a P2P direct candidate.
 ///
-/// 注意：
-/// - 保留环回地址（`127.0.0.1` / `::1`）不被判为不可用，以兼容纯本机环回集成测试（生产票据在存在非环回地址时自动剥离环回）；
-/// - 保留 RFC 5737/3849 文档示例地址（如 `203.0.113.5`），避免误伤各层单测夹具，同时严格拦截真实运行期出现的
-///   `198.18.0.0/15`（Fake-IP）、`fdfe:dcba:9876::/48`（TUN IPv6）、`169.254.0.0/16`、`fe80::/10`、未指定与多播地址。
+/// Notes:
+/// - loopback addresses (`127.0.0.1` / `::1`) are not considered unusable, for compatibility with
+///   local loopback integration tests (production tickets strip loopback automatically when
+///   non-loopback addresses exist);
+/// - RFC 5737/3849 documentation example addresses (e.g. `203.0.113.5`) are kept so test fixtures
+///   across layers are not broken, while real runtime
+///   `198.18.0.0/15` (Fake-IP), `fdfe:dcba:9876::/48` (TUN IPv6), `169.254.0.0/16`, `fe80::/10`,
+///   unspecified and multicast addresses are strictly blocked.
 pub fn is_unusable_direct_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -121,7 +145,9 @@ pub fn is_unusable_direct_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// 判断 IPv6 地址是否为运营商分配的原生全球单播公网 IPv6（`2000::/3`，排除 6to4 `2002::/16`、Teredo `2001:0000::/32` 与文档段 `2001:db8::/32`）。
+/// Returns whether an IPv6 address is native carrier-assigned global unicast public IPv6
+/// (`2000::/3`, excluding 6to4 `2002::/16`, Teredo `2001:0000::/32` and the documentation range
+/// `2001:db8::/32`).
 pub fn is_native_global_ipv6(v6: Ipv6Addr) -> bool {
     if v6.to_ipv4_mapped().is_some() || is_unusable_direct_ip(IpAddr::V6(v6)) || v6.is_loopback() {
         return false;
@@ -133,9 +159,12 @@ pub fn is_native_global_ipv6(v6: Ipv6Addr) -> bool {
         && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
 }
 
-/// 对直连候选 IP 按跨网/局域网连通质量排定优先级（数值越小优先级越高）：
-/// `0` = 原生公网 IPv6（三大运营商跨 CGNAT 最快直连路径），`1` = 公网 IPv4，
-/// `2` = RFC1918 物理内网 IPv4，`3` = CGNAT / ULA / 过渡隧道，`4` = 环回或不可用地址。
+/// Ranks direct candidate IPs by cross-network/LAN connectivity quality (lower value means higher
+/// priority):
+/// `0` = native public IPv6 (the fastest direct path across CGNAT on major carriers), `1` = public
+/// IPv4,
+/// `2` = RFC1918 physical private IPv4, `3` = CGNAT / ULA / transition tunnels, `4` = loopback or
+/// unusable addresses.
 pub fn direct_addr_priority(ip: IpAddr) -> u8 {
     if is_unusable_direct_ip(ip) {
         return 4;
@@ -168,8 +197,10 @@ pub fn direct_addr_priority(ip: IpAddr) -> u8 {
     }
 }
 
-/// 清洗并排序直连 `SocketAddr` 列表：剔除 TUN Fake-IP / 链路本地 / 保留段，
-/// 在存在非环回地址时自动剥离 `127.0.0.1` / `::1`，并按 `direct_addr_priority` 稳定排序去重。
+/// Cleans and sorts a list of direct `SocketAddr`s: removes TUN Fake-IP / link-local / reserved
+/// ranges,
+/// strips `127.0.0.1` / `::1` automatically when non-loopback addresses exist, and stably sorts and
+/// dedupes by `direct_addr_priority`.
 pub fn sanitize_direct_socket_addrs(
     addrs: impl IntoIterator<Item = SocketAddr>,
 ) -> Vec<SocketAddr> {
@@ -190,7 +221,8 @@ pub fn sanitize_direct_socket_addrs(
     deduped
 }
 
-/// 按接口归属剔除企业隧道，即使地址看似普通公网地址也不能用作物理候选。
+/// Removes enterprise tunnels by interface ownership; even addresses that look like ordinary public
+/// addresses cannot be used as physical candidates.
 pub fn collect_tun_adapter_ips(samples: &[InterfaceAddrSample]) -> HashSet<IpAddr> {
     samples
         .iter()
@@ -199,12 +231,13 @@ pub fn collect_tun_adapter_ips(samples: &[InterfaceAddrSample]) -> HashSet<IpAdd
         .collect()
 }
 
-/// 每轮重新枚举以跟随 VPN 上下线。
+/// Re-enumerates every round to follow VPNs going up and down.
 pub fn detect_local_tun_ips() -> HashSet<IpAddr> {
     collect_tun_adapter_ips(&collect_os_interface_samples())
 }
 
-/// 先去除隧道再排序，避免隧道候选挤掉可用物理地址。
+/// Tunnels are removed before sorting, so tunnel candidates cannot push out usable physical
+/// addresses.
 pub fn sanitize_direct_socket_addrs_excluding(
     addrs: impl IntoIterator<Item = SocketAddr>,
     excluded_ips: &HashSet<IpAddr>,
@@ -216,7 +249,8 @@ pub fn sanitize_direct_socket_addrs_excluding(
     )
 }
 
-/// 按接口名识别 VPN。宿主网桥的自定义标签可包含 VPN 品牌，WARP 也只匹配完整名称。
+/// Recognizes VPNs by interface name. Custom labels on host bridges may contain VPN brands, and
+/// WARP only matches the full name.
 pub fn is_tun_adapter_name(raw_name: &str) -> bool {
     let name = raw_name.trim().to_ascii_lowercase();
     if (name.starts_with("vethernet (") && name.ends_with(')')) || name.starts_with("br-") {
@@ -253,7 +287,8 @@ pub fn is_tun_adapter_name(raw_name: &str) -> bool {
         .any(|marker| name.contains(marker))
 }
 
-/// 网桥（含 Linux 的 br0 等数字编号接口）应排在物理网卡之后，但仍可承载宿主地址。
+/// Bridges (including numbered interfaces like Linux br0) should sort after physical NICs but may
+/// still carry host addresses.
 pub fn is_virtual_adapter_name(raw_name: &str) -> bool {
     if is_tun_adapter_name(raw_name) {
         return true;
@@ -277,10 +312,13 @@ pub fn is_virtual_adapter_name(raw_name: &str) -> bool {
         || name.contains("docker")
 }
 
-/// 宿主地址可位于物理网卡或外部网桥上，只有隧道与环回地址不能作为公网 IPv6 的证据。
+/// Host addresses may sit on a physical NIC or an external bridge; only tunnel and loopback
+/// addresses cannot serve as evidence of public IPv6.
 ///
-/// 关键约束：macOS 系统级 `utun0..3` 仅挂载 `fe80::` 链路本地 IPv6，本函数严格跳过 `fe80::` 绝不误报；
-/// 隧道上的非链路本地 IPv6 单播地址也可证明隧道已启用，即使没有配置 IPv4。
+/// Key constraint: macOS system-level `utun0..3` only carry `fe80::` link-local IPv6, and this
+/// function strictly skips `fe80::` so it never reports false positives;
+/// a non-link-local IPv6 unicast address on a tunnel also proves the tunnel is up, even with no
+/// IPv4 configured.
 pub fn inspect_interface_samples(samples: &[InterfaceAddrSample]) -> LocalNetEnvProbe {
     let mut probe = LocalNetEnvProbe::default();
     let excluded = excluded_ipv6_sources(samples);
@@ -335,7 +373,8 @@ pub fn inspect_interface_samples(samples: &[InterfaceAddrSample]) -> LocalNetEnv
     probe
 }
 
-/// 同一地址可能在多处出现；按地址排除隧道和环回接口可防止默认路由或别名绕过检查。
+/// The same address may appear in several places; excluding tunnel and loopback interfaces by
+/// address prevents the default route or aliases from bypassing the check.
 fn excluded_ipv6_sources(samples: &[InterfaceAddrSample]) -> HashSet<IpAddr> {
     let mut excluded = collect_tun_adapter_ips(samples);
     excluded.extend(
@@ -347,12 +386,14 @@ fn excluded_ipv6_sources(samples: &[InterfaceAddrSample]) -> HashSet<IpAddr> {
     excluded
 }
 
-/// 地址前缀不能证明网卡归属，枚举和路由探测必须同时检查这两个条件。
+/// An address prefix cannot prove NIC ownership, so enumeration and route probing must both check
+/// the two conditions.
 fn eligible_global_ipv6(ip: Ipv6Addr, excluded: &HashSet<IpAddr>) -> bool {
     is_native_global_ipv6(ip) && !excluded.contains(&IpAddr::V6(ip))
 }
 
-/// 物理网卡优先，同层优先使用内核选中的源地址；未枚举到的路由地址只作兜底。
+/// Physical NICs first, and within the same tier the source address the kernel selected is
+/// preferred; route addresses not found by enumeration are only a fallback.
 pub fn rank_global_ipv6_from_samples(
     route_probed: Option<Ipv6Addr>,
     samples: &[InterfaceAddrSample],
@@ -382,7 +423,8 @@ pub fn rank_global_ipv6_from_samples(
     ordered
 }
 
-/// 快缓存和完整诊断共享此判定；仅在枚举缺少公网 IPv6 时向内核查询一次源地址。
+/// The fast cache and the full diagnostics share this decision; the kernel is queried for the
+/// source address only once when enumeration lacks public IPv6.
 pub fn inspect_interface_samples_with_route(
     samples: &[InterfaceAddrSample],
     probe_route: impl FnOnce() -> Option<Ipv6Addr>,
@@ -405,7 +447,8 @@ pub fn inspect_interface_samples_with_route(
     probe
 }
 
-/// 综合默认路由探测与网卡枚举结果，输出按「活跃物理网卡 -> 其余物理网卡 -> 虚拟网卡」排序的本机私网 IPv4 列表。
+/// Combines the default route probe and NIC enumeration into a local private IPv4 list sorted as
+/// "active physical NIC -> other physical NICs -> virtual adapters".
 pub fn rank_private_ipv4_from_samples(
     route_probed: &[Ipv4Addr],
     samples: &[InterfaceAddrSample],

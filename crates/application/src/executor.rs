@@ -1,4 +1,5 @@
-//! 共享异步任务执行器与有界关闭截止时间（`ShutdownDeadline`），彻底隔离 UI 与具体运行时，并防止僵尸任务残留。
+//! Shared async task executor and bounded shutdown deadline (`ShutdownDeadline`), fully isolating
+//! the UI from the concrete runtime and preventing zombie tasks.
 //!
 //! @author kongweiguang
 
@@ -16,41 +17,45 @@ use tokio::task::JoinHandle;
 
 use crate::error::AppError;
 
-/// 全局共享的绝对关闭截止时间，所有子系统（采集、编码、解码、Iroh 连接、虚拟屏还原）共享同一预算。
+/// Globally shared absolute shutdown deadline; every subsystem (capture, encode, decode, Iroh
+/// connections, virtual display restore) shares one budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShutdownDeadline {
     deadline: Instant,
 }
 
 impl ShutdownDeadline {
-    /// 从当前时刻加上给定预算构造绝对截止时间。
+    /// Builds an absolute deadline from now plus the given budget.
     pub fn from_timeout(timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
         }
     }
 
-    /// 从已有绝对时刻构造截止时间，适用于跨子系统透传同一预算。
+    /// Builds a deadline from an existing absolute instant, for passing one budget across
+    /// subsystems.
     pub fn at(deadline: Instant) -> Self {
         Self { deadline }
     }
 
-    /// 返回底层绝对 `Instant`，供端口方法签名的 `deadline` 参数直接传入。
+    /// Returns the underlying absolute `Instant`, to pass directly as the `deadline` argument of
+    /// port methods.
     pub fn as_instant(&self) -> Instant {
         self.deadline
     }
 
-    /// 返回距离截止时刻的剩余时间，已过期时饱和归零。
+    /// Returns the time remaining until the deadline, saturating to zero once expired.
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    /// 判断当前是否已到达或超过截止时刻。
+    /// Returns whether the deadline has been reached or passed.
     pub fn is_expired(&self) -> bool {
         Instant::now() >= self.deadline
     }
 
-    /// 返回当前截止时间与另一截止时间中更早的一个，避免下游擅自拉长关闭上限。
+    /// Returns the earlier of this deadline and another, so downstream code cannot extend the
+    /// shutdown limit on its own.
     pub fn earlier(self, other: Self) -> Self {
         Self {
             deadline: self.deadline.min(other.deadline),
@@ -58,10 +63,11 @@ impl ShutdownDeadline {
     }
 }
 
-/// 装箱后的异步任务 Future 类型，供 `ApplicationTaskExecutor` 保持对象安全。
+/// Boxed async task future type, keeping `ApplicationTaskExecutor` object-safe.
 pub type BoxedTaskFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// 已派发后台任务的轻量控制句柄，支持即时取消与状态查询。
+/// Lightweight control handle for a dispatched background task, supporting immediate cancellation
+/// and status queries.
 #[derive(Clone)]
 pub struct TaskHandle {
     id: u64,
@@ -71,44 +77,49 @@ pub struct TaskHandle {
 }
 
 impl TaskHandle {
-    /// 返回任务唯一编号。
+    /// Returns the task's unique ID.
     pub fn id(&self) -> u64 {
         self.id
     }
 
-    /// 返回任务诊断名称，用于超时关闭时精准定位滞留任务。
+    /// Returns the task's diagnostic name, for pinpointing stuck tasks when shutdown times out.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// 主动取消该任务。
+    /// Cancels the task.
     pub fn abort(&self) {
         (self.abort_fn)();
     }
 
-    /// 判断该任务是否已结束。
+    /// Returns whether the task has finished.
     pub fn is_finished(&self) -> bool {
         (self.is_finished_fn)()
     }
 }
 
-/// 应用层共享任务执行器抽象：UI 层仅依赖此 Trait 派发后台用例，严禁直接依赖 `tokio`。
+/// Shared application-layer task executor abstraction: the UI layer only depends on this trait to
+/// dispatch background use cases and must never depend on `tokio` directly.
 #[async_trait::async_trait]
 pub trait ApplicationTaskExecutor: Send + Sync {
-    /// 在共享后台运行时派发具名异步任务并返回可取消句柄。
+    /// Dispatches a named async task on the shared background runtime and returns a cancellable
+    /// handle.
     fn spawn_boxed(&self, name: &'static str, future: BoxedTaskFuture) -> TaskHandle;
 
-    /// 在阻塞线程池运行 CPU 密集或同步平台操作，避免饿死异步 I/O 线程。
+    /// Runs CPU-heavy or synchronous platform operations on the blocking thread pool, so async I/O
+    /// threads are not starved.
     fn spawn_blocking_boxed(
         &self,
         name: &'static str,
         work: Box<dyn FnOnce() + Send + 'static>,
     ) -> TaskHandle;
 
-    /// 返回当前尚未结束的受管任务数量，用于诊断与测试断言无任务泄漏。
+    /// Returns the number of managed tasks not yet finished, for diagnostics and asserting no task
+    /// leaks in tests.
     fn active_task_count(&self) -> usize;
 
-    /// 按统一绝对截止时间优雅等待并强制取消超时滞留任务，保证退出零僵尸线程。
+    /// Waits gracefully up to the shared absolute deadline and forcibly cancels stuck tasks,
+    /// guaranteeing zero zombie threads on exit.
     async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError>;
 }
 
@@ -118,7 +129,8 @@ struct TrackedTask {
     handle: JoinHandle<()>,
 }
 
-/// 基于 `tokio::runtime::Handle` 的生产级共享执行器，追踪全部受管任务并强制有界关闭。
+/// Production shared executor based on `tokio::runtime::Handle`, tracking every managed task and
+/// enforcing a bounded shutdown.
 pub struct TokioTaskExecutor {
     runtime: tokio::runtime::Handle,
     next_id: AtomicU64,
@@ -126,7 +138,8 @@ pub struct TokioTaskExecutor {
 }
 
 impl TokioTaskExecutor {
-    /// 绑定调用方传入的 Tokio 运行时句柄（由 `nndesk-desktop` / `nndesk-host` 组合根统一拥有）。
+    /// Binds the Tokio runtime handle passed in by the caller (owned by the `nndesk-desktop` /
+    /// `nndesk-host` composition roots).
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
         Self {
             runtime,
@@ -135,12 +148,13 @@ impl TokioTaskExecutor {
         }
     }
 
-    /// 清理已完成的历史任务句柄，防止长跑进程中追踪列表随时间线性增长。
+    /// Cleans up handles of finished tasks, so the tracking list does not grow linearly over the
+    /// life of a long-running process.
     fn prune_finished(tasks: &mut Vec<TrackedTask>) {
         tasks.retain(|entry| !entry.handle.is_finished());
     }
 
-    /// 将 `JoinHandle` 注册到受管表并构造可取消 `TaskHandle`。
+    /// Registers a `JoinHandle` in the managed table and builds a cancellable `TaskHandle`.
     fn register(&self, name: &'static str, handle: JoinHandle<()>) -> TaskHandle {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let abort_handle = handle.abort_handle();
@@ -192,7 +206,8 @@ impl ApplicationTaskExecutor for TokioTaskExecutor {
             return Ok(());
         }
 
-        // 先为所有在途任务发出协作取消信号，再在共享截止时间内等待全部退出。
+        // First signals cooperative cancellation to every in-flight task, then waits for all of
+        // them to exit within the shared deadline.
         for task in &pending {
             task.handle.abort();
         }
@@ -216,7 +231,7 @@ impl ApplicationTaskExecutor for TokioTaskExecutor {
             Ok(())
         } else {
             Err(AppError::Timeout(format!(
-                "以下受管任务未在关闭截止时间内退出：{}",
+                "The following managed tasks did not exit before the shutdown deadline: {}",
                 timed_out.join(", ")
             )))
         }

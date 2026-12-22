@@ -1,8 +1,12 @@
-//! macOS VideoToolbox `IOSurface` 零拷贝异步流水硬件视频编码器（`MacVtZeroCopyEncoder`）：
-//! 直接接收 ScreenCaptureKit 或 Metal 面积平均缩小器产出的 `CVPixelBufferRef`（`420v` / `444v` / `P010` / `BGRA`），
-//! 全程零 CPU 像素读写；支持 `in_flight <= 2` 异步流水与 `JitEncodeScheduler` EWMA 实时引擎耗时采样、
-//! `"HEVC_Main444_AutoLevel"` 4:4:4 编码与回退、`"ThroughputMode" = 5`、`PrioritizeEncodingSpeedOverQuality`
-//! 以及 `AllowOpenGOP = false`。
+//! macOS VideoToolbox `IOSurface` zero-copy async pipeline hardware video encoder
+//! (`MacVtZeroCopyEncoder`):
+//! takes the `CVPixelBufferRef` (`420v` / `444v` / `P010` / `BGRA`) produced by ScreenCaptureKit or
+//! the Metal area-average downscaler directly,
+//! with zero CPU pixel reads or writes throughout; supports the `in_flight <= 2` async pipeline
+//! with `JitEncodeScheduler` EWMA real-time engine time sampling,
+//! `"HEVC_Main444_AutoLevel"` 4:4:4 encoding and fallback, `"ThroughputMode" = 5`,
+//! `PrioritizeEncodingSpeedOverQuality`
+//! and `AllowOpenGOP = false`.
 //!
 //! @author kongweiguang
 
@@ -37,7 +41,8 @@ use crate::codec::{
     mac_vt_policy::{JitSubmitDecision, VT_INVALID_SESSION_ERR},
 };
 
-/// macOS `CVPixelBufferRef` `IOSurface` 零拷贝硬件编码器（`session` 必在 `shared` 前析构）。
+/// macOS `CVPixelBufferRef` `IOSurface` zero-copy hardware encoder (`session` must be dropped
+/// before `shared`).
 pub struct MacVtZeroCopyEncoder {
     session: Option<VtCompressionSessionGuard>,
     shared: Box<AsyncZeroCopyShared>,
@@ -53,11 +58,13 @@ pub struct MacVtZeroCopyEncoder {
     param_cache: ParameterSetCache,
 }
 
-// SAFETY: `MacVtZeroCopyEncoder` 由单一专用编码线程独占操作，跨线程回调状态完全受 `Mutex` 保护。
+// SAFETY: `MacVtZeroCopyEncoder` is operated exclusively by a single dedicated encode thread, and
+// cross-thread callback state is fully protected by `Mutex`.
 unsafe impl Send for MacVtZeroCopyEncoder {}
 
 impl MacVtZeroCopyEncoder {
-    /// 创建零拷贝 VideoToolbox 硬件编码器并绑定可选异步完成唤醒回调。
+    /// Creates the zero-copy VideoToolbox hardware encoder and binds an optional async completion
+    /// wakeup callback.
     pub fn new(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -87,27 +94,30 @@ impl MacVtZeroCopyEncoder {
         Ok(enc)
     }
 
-    /// 返回当前编码的视频标准类型。
+    /// Returns the video codec currently being encoded.
     pub const fn kind(&self) -> VideoCodecKind {
         self.codec
     }
 
-    /// 返回当前配置的目标宽高 `(width, height)`。
+    /// Returns the currently configured target size `(width, height)`.
     pub const fn dimensions(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
     }
 
-    /// 返回当前硬件会话是否真实运行在 `HEVC_Main444_AutoLevel` 4:4:4 模式。
+    /// Returns whether the current hardware session really runs in `HEVC_Main444_AutoLevel` 4:4:4
+    /// mode.
     pub const fn is_chroma_444_active(&self) -> bool {
         self.actual_chroma_444
     }
 
-    /// 返回 VideoToolbox 会话实际是否使用硬件编码器（宽松 EnableHW 可能落入软件实现）。
+    /// Returns whether the VideoToolbox session actually uses a hardware encoder (lenient EnableHW
+    /// may land in a software implementation).
     pub const fn is_hardware(&self) -> bool {
         self.using_hardware
     }
 
-    /// 返回会话实际协商落地的色度与色深，供组合根写入权威生效格式而非沿用请求值。
+    /// Returns the chroma and bit depth the session actually negotiated, for the composition root
+    /// to write the authoritative effective format instead of reusing the requested values.
     pub fn negotiated_config(&self) -> EncoderConfig {
         let mut cfg = self.config.clone();
         cfg.chroma = if self.actual_chroma_444 {
@@ -123,7 +133,7 @@ impl MacVtZeroCopyEncoder {
         cfg
     }
 
-    /// 返回当前在途帧数与 JIT 第二帧投递时机裁决结果。
+    /// Returns the current in-flight frame count and the JIT second-frame submit timing verdict.
     pub fn poll_jit_submission(&self) -> JitSubmitDecision {
         let now_us = self.shared.now_mono_us();
         self.shared
@@ -134,7 +144,7 @@ impl MacVtZeroCopyEncoder {
             .poll_submission(now_us)
     }
 
-    /// 返回当前 VideoToolbox 内部在途帧数量。
+    /// Returns the number of frames currently in flight inside VideoToolbox.
     pub fn in_flight_count(&self) -> u8 {
         self.shared
             .mutex
@@ -144,20 +154,24 @@ impl MacVtZeroCopyEncoder {
             .in_flight()
     }
 
-    /// 标记下一帧强制编码带完整参数集的 IDR 关键帧（世代计数器保证丢帧时自动重试）。
+    /// Marks the next frame to be force-encoded as an IDR keyframe with full parameter sets (a
+    /// generation counter guarantees automatic retry when the frame is dropped).
     pub fn request_keyframe(&self) {
         let mut guard = self.shared.mutex.lock().unwrap_or_else(|p| p.into_inner());
         guard.force_key_gen = guard.force_key_gen.wrapping_add(1).max(1);
     }
 
-    /// 返回当前是否存在尚未提交硬件编码的待满足强制 IDR 关键帧请求（用于背压期间豁免 IDR 绝不死锁）。
+    /// Returns whether a pending forced IDR keyframe request not yet submitted for hardware
+    /// encoding exists (used to exempt IDRs during backpressure so they never deadlock).
     pub fn has_pending_keyframe_request(&self) -> bool {
         let guard = self.shared.mutex.lock().unwrap_or_else(|p| p.into_inner());
         guard.force_key_gen != guard.satisfied_key_gen
             && guard.force_key_gen != guard.in_flight_key_gen
     }
 
-    /// 动态热重配码率、帧率或分辨率：仅码率/帧率变化时零中断原地更新，形状变化时先拆旧再建新。
+    /// Hot reconfigures bitrate, frame rate or resolution dynamically: bitrate/frame rate-only
+    /// changes update in place without interruption, while shape changes tear down the old before
+    /// building the new.
     pub fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         validate_vt_encoder_config(self.codec, cfg)?;
         let shape_changed = cfg.width != self.config.width
@@ -182,7 +196,8 @@ impl MacVtZeroCopyEncoder {
         Ok(())
     }
 
-    /// 先销毁旧 `VTCompressionSession` 排空回调，再创建全新硬件编码会话。
+    /// Destroys the old `VTCompressionSession` first to drain callbacks, then creates a brand-new
+    /// hardware encode session.
     pub fn rebuild_session(&mut self) -> Result<(), AppError> {
         self.session = None;
         self.param_cache.clear();
@@ -227,10 +242,12 @@ impl MacVtZeroCopyEncoder {
         Ok(())
     }
 
-    /// 直接将 `IOSurface` 支撑的 `CVPixelBufferRef` 零拷贝异步提交至 `VTCompressionSessionEncodeFrame`。
+    /// Submits an `IOSurface`-backed `CVPixelBufferRef` directly, zero-copy and async, to
+    /// `VTCompressionSessionEncodeFrame`.
     ///
     /// # Safety
-    /// 调用方须保证非空的 `pixel_buffer` 指向有效的 CoreVideo `CVPixelBuffer` 对象并在本调用返回前保持存活。
+    /// The caller must guarantee the non-null `pixel_buffer` points at a valid CoreVideo
+    /// `CVPixelBuffer` object kept alive until this call returns.
     pub unsafe fn submit_pixel_buffer(
         &mut self,
         pixel_buffer: CvPixelBufferRef,
@@ -240,10 +257,10 @@ impl MacVtZeroCopyEncoder {
     ) -> Result<(), AppError> {
         if pixel_buffer.is_null() {
             return Err(AppError::Media(
-                "零拷贝送编 CVPixelBufferRef 为空".to_owned(),
+                "The zero-copy encode CVPixelBufferRef is null".to_owned(),
             ));
         }
-        // SAFETY: `pixel_buffer` 由调用方持有有效引用。
+        // SAFETY: the caller holds a valid reference to `pixel_buffer`.
         let (pb_w, pb_h) = unsafe {
             (
                 cv_pixel_buffer_get_width(pixel_buffer) as u32,
@@ -251,7 +268,9 @@ impl MacVtZeroCopyEncoder {
             )
         };
         if pb_w == 0 || pb_h == 0 {
-            return Err(AppError::Media("零拷贝 CVPixelBuffer 宽高为 0".to_owned()));
+            return Err(AppError::Media(
+                "The zero-copy CVPixelBuffer width or height is 0".to_owned(),
+            ));
         }
         if pb_w != self.config.width || pb_h != self.config.height {
             let mut resized = self.config.clone();
@@ -305,16 +324,19 @@ impl MacVtZeroCopyEncoder {
             candidate_pts
         };
         self.last_pts_us = pts_us;
-        // SAFETY: 以微秒刻度构造严格单调递增 `CMTime`。
+        // SAFETY: builds a strictly monotonically increasing `CMTime` at microsecond scale.
         let pts = unsafe { cm_time_make(pts_us, 1_000_000) };
 
         let raw_session = self
             .session
             .as_ref()
-            .ok_or_else(|| AppError::Media("零拷贝 VideoToolbox 会话未初始化".to_owned()))?
+            .ok_or_else(|| {
+                AppError::Media("The zero-copy VideoToolbox session is not initialized".to_owned())
+            })?
             .raw;
 
-        // SAFETY: VideoToolbox 在内部对 `pixel_buffer` 自动 `CFRetain` 直至硬件编码完成。
+        // SAFETY: VideoToolbox internally `CFRetain`s `pixel_buffer` automatically until hardware
+        // encoding finishes.
         let st = unsafe {
             let code = vt_compression_session_encode_frame(
                 raw_session,
@@ -337,13 +359,14 @@ impl MacVtZeroCopyEncoder {
         if st != 0 {
             self.rollback_failed_submit(token, st);
             return Err(AppError::Media(format!(
-                "零拷贝 VTCompressionSessionEncodeFrame 失败：OSStatus={st}"
+                "Zero-copy VTCompressionSessionEncodeFrame failed: OSStatus={st}"
             )));
         }
         Ok(())
     }
 
-    /// 在 `VTCompressionSessionEncodeFrame` 同步提交失败时回滚在途状态并按需标记失效会话。
+    /// Rolls back the in-flight state when the synchronous `VTCompressionSessionEncodeFrame` submit
+    /// fails, marking the session invalid as needed.
     fn rollback_failed_submit(&mut self, token: usize, st: OsStatus) {
         let mut guard = self.shared.mutex.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pos) = guard
@@ -369,7 +392,7 @@ impl MacVtZeroCopyEncoder {
         }
     }
 
-    /// 拉取所有已完成的异步编码帧并补齐 IDR 内联参数集。
+    /// Pulls every completed async encoded frame and fills in IDR inline parameter sets.
     pub fn drain_completed_outputs(&mut self) -> Vec<Result<ZeroCopyEncodedOutput, AppError>> {
         let raw_items: Vec<Result<ZeroCopyEncodedOutput, OsStatus>> = self
             .shared
@@ -405,7 +428,7 @@ impl MacVtZeroCopyEncoder {
                         self.session = None;
                     }
                     results.push(Err(AppError::Media(format!(
-                        "VideoToolbox 零拷贝异步回调错误：OSStatus={status}"
+                        "VideoToolbox zero-copy async callback error: OSStatus={status}"
                     ))));
                 }
             }

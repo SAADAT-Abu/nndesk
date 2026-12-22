@@ -1,4 +1,5 @@
-//! 会话代次防串扰与 `TokioTaskExecutor` 有界关闭协调器回归测试。
+//! Regression tests for session generation cross-talk prevention and the bounded shutdown
+//! coordinator of `TokioTaskExecutor`.
 //!
 //! @author kongweiguang
 
@@ -22,7 +23,8 @@ use nndesk_domain::{
 };
 use support::MemoryEndpoint;
 
-/// 用同一份快照模拟新旧格式，保证缺少诊断时只清空该字段，保留已观测的路径。
+/// Simulates old and new formats with the same snapshot, so a missing diagnostic only clears that
+/// field while keeping the observed path.
 #[test]
 fn telemetry_preserves_diagnostics_and_accepts_legacy_snapshots() {
     let mut snapshot = TelemetrySnapshot {

@@ -74,7 +74,7 @@ impl LiveViewerSession {
                     .send_control(&ControlMessage::SetHardwareCodec { enabled })
                     .await
                 {
-                    tracing::warn!("同步活跃会话硬解偏好至被控端失败：{err}");
+                    tracing::warn!("Failed to sync the active session hardware decoding preference to the host: {err}");
                 }
             });
         }
@@ -253,7 +253,7 @@ impl LiveViewerSession {
         if snap.phase == SessionPhase::Closed {
             if self.service_takeover_reconnecting.load(Ordering::Acquire) {
                 snap.phase = SessionPhase::Reconnecting { attempt: 1 };
-                snap.last_error = Some("被控端正在切换高权限系统服务，正在自动重连…".to_owned());
+                snap.last_error = Some("The host is switching to the elevated system service; reconnecting automatically…".to_owned());
             } else if let Some((failed_gen, reason)) = self
                 .remote_failure
                 .lock()

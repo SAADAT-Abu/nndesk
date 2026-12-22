@@ -368,7 +368,8 @@ impl RemoteSessionView {
             }
         });
 
-        let pf_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 MySQL"));
+        let pf_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional, such as MySQL"));
         let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
         let pf_remote_host_input = cx.new(|cx| {
             InputState::new(window, cx)

@@ -1,4 +1,5 @@
-//! 应用层全部出站端口（Outbound Ports）汇总模块，冻结基础设施适配边界。
+//! Module collecting every outbound port of the application layer, freezing the infrastructure
+//! adapter boundary.
 //!
 //! @author kongweiguang
 

@@ -152,19 +152,19 @@ impl MasterKeyProvider for LocalSealedKeyFileProvider {
             return Ok(None);
         };
         let dto: LocalKeyFileDto = toml::from_str(&raw).map_err(|_| InfraError::VaultCorrupt {
-            reason: "本地主密钥文件 TOML 结构无效".to_owned(),
+            reason: "Invalid TOML structure in the local master key file".to_owned(),
         })?;
         if dto.schema_version != VAULT_KEY_SCHEMA_VERSION || dto.algorithm != VAULT_ALGORITHM {
             return Err(InfraError::VaultCorrupt {
                 reason: format!(
-                    "本地主密钥文件版本或算法不受支持（v{}, {}）",
+                    "Unsupported local master key file version or algorithm (v{}, {})",
                     dto.schema_version, dto.algorithm
                 ),
             });
         }
         let decoded = Zeroizing::new(BASE64.decode(&dto.master_key_b64).map_err(|_| {
             InfraError::VaultCorrupt {
-                reason: "本地主密钥 Base64 编码损坏".to_owned(),
+                reason: "The local master key Base64 encoding is corrupted".to_owned(),
             }
         })?);
         Ok(Some(bytes_to_master_key(&decoded)?))
@@ -181,7 +181,7 @@ impl MasterKeyProvider for LocalSealedKeyFileProvider {
         let encoded =
             Zeroizing::new(
                 toml::to_string_pretty(&dto).map_err(|err| InfraError::Crypto {
-                    reason: format!("序列化本地主密钥文件失败：{err}"),
+                    reason: format!("Failed to serialize the local master key file: {err}"),
                 })?,
             );
         atomic_write_secret_file(&self.key_path, encoded.as_bytes())
@@ -192,7 +192,10 @@ impl MasterKeyProvider for LocalSealedKeyFileProvider {
         match fs::remove_file(&self.key_path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(InfraError::storage_io("删除本地主密钥文件", err)),
+            Err(err) => Err(InfraError::storage_io(
+                "Deleting the local master key file",
+                err,
+            )),
         }
     }
 
@@ -296,7 +299,7 @@ impl MasterKeyProvider for MemoryMasterKeyProvider {
     /// 从内存锁读取预置或已写入的 32 字节主密钥副本。
     fn load_master_key(&self) -> Result<Option<Zeroizing<[u8; MASTER_KEY_BYTES]>>, InfraError> {
         let guard = self.key.lock().map_err(|_| InfraError::Crypto {
-            reason: "内存主密钥锁已中毒".to_owned(),
+            reason: "The in-memory master key lock is poisoned".to_owned(),
         })?;
         Ok(guard.as_ref().map(|item| Zeroizing::new(**item)))
     }
@@ -304,7 +307,7 @@ impl MasterKeyProvider for MemoryMasterKeyProvider {
     /// 将 32 字节主密钥写入内存受保护槽位。
     fn store_master_key(&self, key: &[u8; MASTER_KEY_BYTES]) -> Result<(), InfraError> {
         let mut guard = self.key.lock().map_err(|_| InfraError::Crypto {
-            reason: "内存主密钥锁已中毒".to_owned(),
+            reason: "The in-memory master key lock is poisoned".to_owned(),
         })?;
         *guard = Some(Zeroizing::new(*key));
         Ok(())
@@ -313,7 +316,7 @@ impl MasterKeyProvider for MemoryMasterKeyProvider {
     /// 清除内存中的主密钥并触发自动零化。
     fn delete_master_key(&self) -> Result<(), InfraError> {
         let mut guard = self.key.lock().map_err(|_| InfraError::Crypto {
-            reason: "内存主密钥锁已中毒".to_owned(),
+            reason: "The in-memory master key lock is poisoned".to_owned(),
         })?;
         *guard = None;
         Ok(())
@@ -334,19 +337,24 @@ pub(crate) fn read_bounded_key_file(
         Ok(meta) if meta.len() > MAX_KEY_FILE_BYTES => {
             return Err(InfraError::VaultCorrupt {
                 reason: format!(
-                    "主密钥文件大小（{} 字节）超过安全上限（{MAX_KEY_FILE_BYTES} 字节）",
+                    "The master key file size ({} bytes) exceeds the safety limit ({MAX_KEY_FILE_BYTES} bytes)",
                     meta.len()
                 ),
             });
         }
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("检查主密钥文件大小", err)),
+        Err(err) => {
+            return Err(InfraError::storage_io(
+                "Checking the master key file size",
+                err,
+            ));
+        }
     }
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(Zeroizing::new(text))),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(InfraError::storage_io("读取主密钥文件", err)),
+        Err(err) => Err(InfraError::storage_io("Reading the master key file", err)),
     }
 }
 
@@ -356,7 +364,7 @@ pub(crate) fn bytes_to_master_key(
 ) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>, InfraError> {
     let array: [u8; MASTER_KEY_BYTES] = raw.try_into().map_err(|_| InfraError::VaultCorrupt {
         reason: format!(
-            "主密钥长度非法：期望 {MASTER_KEY_BYTES} 字节，实际 {} 字节",
+            "Invalid master key length: expected {MASTER_KEY_BYTES} bytes, actual {} bytes",
             raw.len()
         ),
     })?;

@@ -271,11 +271,11 @@ impl MainConsoleView {
             ConsoleModal::RenameLocalDevice,
             ConsoleModal::ConfirmDeleteDevice {
                 device_id,
-                device_name: "测试设备".to_owned(),
+                device_name: "Test device".to_owned(),
             },
             ConsoleModal::ConfirmPowerAction {
                 device_id,
-                device_name: "测试设备".to_owned(),
+                device_name: "Test device".to_owned(),
                 action: RemotePowerAction::Restart,
             },
             ConsoleModal::QuickAppPicker { device_id },
@@ -284,7 +284,7 @@ impl MainConsoleView {
                 device_id: Some(device_id),
             },
             ConsoleModal::ConnectLanPeer {
-                peer_name: "测试设备".to_owned(),
+                peer_name: "Test device".to_owned(),
                 peer_address_label: "192.168.1.20".to_owned(),
                 peer_os: DeviceOs::Windows,
                 target_ticket: "nnd1:test-peer".to_owned(),
@@ -336,7 +336,7 @@ impl MainConsoleView {
     pub(crate) fn submit_rename_device(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         let next_name = self.rename_device_input.read(cx).value().trim().to_owned();
         if next_name.is_empty() {
-            self.rename_error = Some("设备名称不能为空".to_owned());
+            self.rename_error = Some("The device name cannot be empty".to_owned());
             cx.notify();
             return;
         }
@@ -346,7 +346,7 @@ impl MainConsoleView {
                 self.refresh_snapshots(cx);
                 self.show_notice(
                     NoticeKind::Success,
-                    format!("已重命名为「{}」", updated.name),
+                    format!("Renamed to “{}”", updated.name),
                     cx,
                 );
             }
@@ -452,7 +452,7 @@ fn render_confirm_modal(
                 .child(
                     Button::new(cancel_id)
                         .small()
-                        .label("取消")
+                        .label("Cancel")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_modal(cx);
                         })),
@@ -488,7 +488,7 @@ pub fn render_console_modal(
                     theme,
                     IconName::Pencil,
                     theme.accent,
-                    "重命名设备",
+                    "Rename device",
                     "modal-rename-close",
                     cx,
                 ))
@@ -496,7 +496,7 @@ pub fn render_console_modal(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("按回车保存修改，按 Esc 或点击右上角关闭按钮取消。"),
+                        .child("Press Enter to save, press Esc or click the close button at the top right to cancel."),
                 )
                 .child(Input::new(&view.rename_device_input))
                 .when_some(error_note, |box_el, err| {
@@ -517,7 +517,7 @@ pub fn render_console_modal(
                         .child(
                             Button::new("modal-rename-cancel")
                                 .small()
-                                .label("取消")
+                                .label("Cancel")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.close_modal(cx);
                                 })),
@@ -526,7 +526,7 @@ pub fn render_console_modal(
                             Button::new("modal-rename-save")
                                 .primary()
                                 .small()
-                                .label("保存")
+                                .label("Save")
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.submit_rename_device(target_id, cx);
                                 })),
@@ -543,7 +543,7 @@ pub fn render_console_modal(
                     theme,
                     IconName::Pencil,
                     theme.accent,
-                    "修改本机名称",
+                    "Change computer name",
                     "modal-rename-local-close",
                     cx,
                 ))
@@ -551,7 +551,7 @@ pub fn render_console_modal(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("修改后将同步更新本机协助名片、局域网广播与云端设备列表。"),
+                        .child("This also updates this computer's assist card, LAN broadcast and cloud device list."),
                 )
                 .child(Input::new(&view.rename_device_input))
                 .when_some(error_note, |box_el, err| {
@@ -572,14 +572,14 @@ pub fn render_console_modal(
                         .child(
                             Button::new("modal-rename-local-cancel")
                                 .small()
-                                .label("取消")
+                                .label("Cancel")
                                 .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                         )
                         .child(
                             Button::new("modal-rename-local-save")
                                 .primary()
                                 .small()
-                                .label("保存")
+                                .label("Save")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.submit_rename_local_device(cx);
                                 })),
@@ -597,21 +597,21 @@ pub fn render_console_modal(
                 theme,
                 px(384.0),
                 theme.danger,
-                "删除设备",
+                "Remove device",
                 format!(
-                    "确定从设备簿删除「{display_name}」？删除后如需再次远控，需通过协助票据或局域网重新发现连接。"
+                    "Remove “{display_name}” from the device list? To control it again after removal you will need an assist ticket or LAN rediscovery."
                 ),
                 "modal-del-close",
                 "modal-del-cancel",
                 "modal-del-confirm",
-                "确认删除",
+                "Confirm removal",
                 false,
                 cx.listener(move |view, _, _, cx| {
                     view.close_modal(cx);
                     if view.bridge.active_session_count(&target_id) > 0 {
                         view.show_notice(
                             NoticeKind::Info,
-                            "该设备正在远控中，请先断开远控后再删除",
+                            "This device is under remote control. Disconnect first, then remove it",
                             cx,
                         );
                         return;
@@ -621,7 +621,7 @@ pub fn render_console_modal(
                             view.refresh_snapshots(cx);
                             view.show_notice(
                                 NoticeKind::Info,
-                                format!("已删除设备「{display_name}」"),
+                                format!("Removed device “{display_name}”"),
                                 cx,
                             );
                         }
@@ -640,40 +640,42 @@ pub fn render_console_modal(
             let power_action = *action;
             let (title, body, confirm_label, done_msg) = match power_action {
                 RemotePowerAction::Restart => (
-                    "确认重启远端设备",
+                    "Confirm restarting the remote device",
                     format!(
-                        "即将向「{device_name}」下发系统重启指令，远端未保存的工作可能会丢失并中断当前远控连接。"
+                        "A system restart command will be sent to “{device_name}”. Unsaved work on the remote may be lost and the current remote control connection will be interrupted."
                     ),
-                    "确认重启",
-                    "已向远端下发重启指令",
+                    "Confirm restart",
+                    "Restart command sent to the remote",
                 ),
                 RemotePowerAction::Shutdown => (
-                    "确认关闭远端设备",
+                    "Confirm shutting down the remote device",
                     format!(
-                        "即将向「{device_name}」下发关机指令，关机后需物理开机或通过局域网唤醒 (WoL) 才能重新连接。"
+                        "A shutdown command will be sent to “{device_name}”. After shutdown it must be powered on physically or through Wake on LAN (WoL) before you can reconnect."
                     ),
-                    "确认关机",
-                    "已向远端下发关机指令",
+                    "Confirm shutdown",
+                    "Shutdown command sent to the remote",
                 ),
                 RemotePowerAction::LockScreen => (
-                    "确认锁定远端屏幕",
-                    format!("即将锁定「{device_name}」的操作系统桌面。"),
-                    "确认锁屏",
-                    "已向远端下发锁屏指令",
+                    "Confirm locking the remote screen",
+                    format!("The operating system desktop of “{device_name}” will be locked."),
+                    "Confirm lock",
+                    "Lock command sent to the remote",
                 ),
                 RemotePowerAction::SignOut => (
-                    "确认注销远端会话",
+                    "Confirm signing out the remote session",
                     format!(
-                        "即将注销「{device_name}」当前操作系统登录会话，未保存的应用数据可能丢失。"
+                        "The current operating system login session of “{device_name}” will be signed out. Unsaved app data may be lost."
                     ),
-                    "确认注销",
-                    "已向远端下发注销指令",
+                    "Confirm sign out",
+                    "Sign out command sent to the remote",
                 ),
                 RemotePowerAction::SendCtrlAltDel => (
-                    "确认发送 Ctrl+Alt+Del",
-                    format!("即将向「{device_name}」发送安全组合键 Ctrl+Alt+Del。"),
-                    "确认发送",
-                    "已发送 Ctrl+Alt+Del",
+                    "Confirm sending Ctrl+Alt+Del",
+                    format!(
+                        "The secure key combination Ctrl+Alt+Del will be sent to “{device_name}”."
+                    ),
+                    "Confirm send",
+                    "Ctrl+Alt+Del sent",
                 ),
             };
             render_confirm_modal(
@@ -723,20 +725,20 @@ pub fn render_console_modal(
         }
         ConsoleModal::ConfirmDisableHostService => {
             let body = if view.host_service_status.delegated_active {
-                "停用并卸载 Windows 后台系统服务后，本机将切回普通模式运行。锁屏远程解锁、息屏唤醒与 UAC 管理员窗口控制将不可用，关闭应用后也无法无人值守连接。需要管理员权限确认，完成后应用会自动重启。"
+                "After disabling and uninstalling the Windows background system service, this computer switches back to normal mode. Remote unlock from the lock screen, wake from screen-off and control of UAC administrator windows will be unavailable, and unattended connections will not work after the app is closed. Administrator confirmation is required, and the app restarts automatically when done."
             } else {
-                "停用并卸载 Windows 后台系统服务后，本机将切回普通模式运行。锁屏远程解锁、息屏唤醒与 UAC 管理员窗口控制将不可用，关闭应用后也无法无人值守连接。需要管理员权限确认。"
+                "After disabling and uninstalling the Windows background system service, this computer switches back to normal mode. Remote unlock from the lock screen, wake from screen-off and control of UAC administrator windows will be unavailable, and unattended connections will not work after the app is closed. Administrator confirmation is required."
             };
             render_confirm_modal(
                 theme,
                 px(384.0),
                 theme.warning,
-                "停用后台系统服务？",
+                "Disable the background system service?",
                 body,
                 "modal-disable-service-close",
                 "modal-disable-service-cancel",
                 "modal-disable-service-confirm",
-                "停用服务",
+                "Disable service",
                 view.host_service_busy.is_some(),
                 cx.listener(|view, _, window, cx| {
                     view.close_modal(cx);
@@ -750,20 +752,20 @@ pub fn render_console_modal(
         } => {
             let fallback = *fallback_to_pin_only;
             let body = if fallback {
-                "当前外部验证方式为「仅无人值守密码」。清除密码后，将自动切换为「仅临时验证码」以防外部设备无法验证连接。"
+                "The current external verification method is “Unattended password only”. After clearing the password it switches to “Temporary PIN only” automatically so external devices can still verify connections."
             } else {
-                "清除后，外部设备将无法使用固定无人值守密码连接本机。"
+                "After clearing, external devices can no longer connect to this computer with the fixed unattended password."
             };
             render_confirm_modal(
                 theme,
                 px(384.0),
                 theme.warning,
-                "清除无人值守密码？",
+                "Clear the unattended password?",
                 body,
                 "modal-clear-unattended-close",
                 "modal-clear-unattended-cancel",
                 "modal-clear-unattended-confirm",
-                "清除密码",
+                "Clear password",
                 view.unattended_password_pending.is_some(),
                 cx.listener(move |view, _, window, cx| {
                     view.close_modal(cx);

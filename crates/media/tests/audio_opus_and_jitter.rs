@@ -1,5 +1,7 @@
-//! 真 Opus 编解码（系统 `Application::Audio` / 语音 `Application::Voip`，DTX 关闭，真带内 FEC + 原生 PLC）
-//! 与截止时间驱动 `AdaptiveJitterBuffer`（自适应 40ms 起播 / 5ms 线性交叉淡化防爆音）回归测试。
+//! Regression tests for real Opus coding (system `Application::Audio` / voice `Application::Voip`,
+//! DTX off, real in-band FEC + native PLC)
+//! and the deadline-driven `AdaptiveJitterBuffer` (adaptive 40ms playout start / 5ms linear
+//! crossfade against pops).
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -14,7 +16,7 @@ use nndesk_media::audio::{
 };
 use opus1::Application;
 
-/// 计算浮点样本切片的均方根幅度（RMS）。
+/// Computes the root mean square amplitude (RMS) of a float sample slice.
 fn compute_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -23,8 +25,10 @@ fn compute_rms(samples: &[f32]) -> f32 {
     (sum_sq / (samples.len() as f64)).sqrt() as f32
 }
 
-/// 验证真 Opus 立体声（112kbps, `Application::Audio`）与单声道麦克风（56kbps, `Application::Voip`）
-/// 在 10ms 帧长下关闭 DTX（防止系统音频/语音尾音被门控切碎）、In-band FEC 配置与正弦波高保真往返解码。
+/// Verifies real Opus stereo (112kbps, `Application::Audio`) and mono microphone (56kbps,
+/// `Application::Voip`)
+/// with 10ms frames, DTX off (preventing system audio/speech tails from being gated into pieces),
+/// the in-band FEC config and high fidelity sine wave round trip decoding.
 #[test]
 fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     let mut stereo_enc =
@@ -55,7 +59,8 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     let mut total_stereo_bytes = 0usize;
     let mut last_decoded_rms = 0.0_f32;
 
-    // 连续编码 20 帧（200ms）440Hz / 880Hz 双声道正弦波，验证压缩包远小于旧版 1920B 裸 PCM16。
+    // Encodes 20 consecutive frames (200ms) of 440Hz / 880Hz stereo sine waves, verifying the
+    // compressed packets are far smaller than the old 1920B raw PCM16.
     for frame_idx in 0..20usize {
         let mut pcm_stereo = Vec::with_capacity(OPUS_FRAME_SAMPLES_PER_CHANNEL * 2);
         let mut pcm_mono = Vec::with_capacity(OPUS_FRAME_SAMPLES_PER_CHANNEL);
@@ -112,8 +117,10 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     );
 }
 
-/// 验证 Opus 丢包隐藏（PLC）与带内前向纠错（In-band FEC）在丢帧时可生成连续过渡音频而非爆音归零，
-/// 且仅当后续包真实携带 LBRR 冗余时才报告 FEC 成功（CELT-only 回退绝不误报）。
+/// Verifies Opus packet loss concealment (PLC) and in-band forward error correction (in-band FEC)
+/// generate continuous transitional audio on frame loss instead of popping to zero,
+/// and that FEC success is only reported when the following packet really carries LBRR redundancy
+/// (a CELT-only fallback never misreports).
 #[test]
 fn opus_plc_and_inband_fec_conceal_packet_loss_smoothly() {
     let mut enc = OpusAudioEncoder::new_with_application(1, 64_000, Application::Voip, 25)
@@ -139,7 +146,7 @@ fn opus_plc_and_inband_fec_conceal_packet_loss_smoothly() {
     }
     let last_good_sample = *out.last().expect("存在样本");
 
-    // 模拟第 6 帧丢失，直接调用原生 PLC 合成 480 样本。
+    // Simulates the 6th frame being lost, calling native PLC directly to synthesize 480 samples.
     let plc_len = dec
         .decode_plc(OPUS_FRAME_SAMPLES_PER_CHANNEL, &mut out)
         .expect("原生 PLC 合成成功");
@@ -155,7 +162,8 @@ fn opus_plc_and_inband_fec_conceal_packet_loss_smoothly() {
         "Opus 原生 PLC 首样本衔接应平滑无突变，实际跳变={boundary_jump}"
     );
 
-    // 模拟第 8 帧丢失，利用紧邻到达的第 9 帧调用 `decode_fec` 恢复第 8 帧，再正常解码第 9 帧。
+    // Simulates the 8th frame being lost, using the 9th frame arriving right after it to call
+    // `decode_fec` to recover the 8th, then decoding the 9th normally.
     dec.decode(&packets[7], &mut out).expect("解码第 7 帧");
     assert!(
         OpusAudioDecoder::packet_has_inband_fec(&packets[9]),
@@ -169,7 +177,8 @@ fn opus_plc_and_inband_fec_conceal_packet_loss_smoothly() {
     dec.decode(&packets[9], &mut out)
         .expect("随后正常解码第 9 帧成功");
 
-    // 不含 LBRR 的 CELT-only 包调用 decode_fec 必须诚实返回 0（绝不静默退化为 PLC 冒充 FEC）。
+    // Calling decode_fec on a CELT-only packet without LBRR must honestly return 0 (never silently
+    // degrading to PLC posing as FEC).
     let mut celt_enc = OpusAudioEncoder::new_system_stereo().expect("初始化系统立体声编码器");
     let pcm = vec![0.2_f32; OPUS_FRAME_SAMPLES_PER_CHANNEL * 2];
     let mut celt_packet = Vec::new();
@@ -187,7 +196,8 @@ fn opus_plc_and_inband_fec_conceal_packet_loss_smoothly() {
     }
 }
 
-/// 确定性测试用直通浮点载荷解码器（将 `f32` 小端字节无损还原，用于精确检验 JitterBuffer 重排与 5ms Declick 波形斜率）。
+/// Deterministic test passthrough float payload decoder (restoring `f32` little-endian bytes
+/// losslessly, for precisely checking JitterBuffer reordering and the 5ms declick waveform slope).
 struct ExactFloatTestDecoder {
     channels: usize,
     last_sample: f32,
@@ -232,13 +242,17 @@ fn pack_f32_payload(samples: &[f32]) -> Vec<u8> {
     bytes
 }
 
-/// 验证截止时间驱动 `AdaptiveJitterBuffer`：
-/// 1. 40ms 自适应起播预缓冲与 `seq` 乱序包重排；
-/// 2. 截止时间前不提前 PLC、不推进期望序号；真实丢包时先有界 PLC，持续断流后 5ms 平滑淡出归零且全程无阶跃；
-/// 3. 超过自适应上限 `max(target+60ms,120ms)` 触发平滑交叉淡化裁剪且极性反转无爆音。
+/// Verifies the deadline-driven `AdaptiveJitterBuffer`:
+/// 1. the 40ms adaptive playout prebuffer and reordering of out-of-order `seq` packets;
+/// 2. no early PLC and no advancing the expected sequence before the deadline; on real loss a
+///    bounded PLC first, then after a persistent outage a smooth 5ms fade out to zero, with no
+///    steps throughout;
+/// 3. exceeding the adaptive cap `max(target+60ms,120ms)` triggers a smooth crossfade trim with no
+///    pop even on polarity reversal.
 #[test]
 fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_overrun() {
-    // 使用固定 40ms 上限水位以隔离自适应扩张，确定性验证截止时间/PLC/淡出时序。
+    // Uses a fixed 40ms cap watermark to isolate adaptive expansion, deterministically verifying
+    // the deadline/PLC/fade-out timing.
     let mut jb = AdaptiveJitterBuffer::with_watermarks(48_000, 1, 20, 40, 35);
     assert_eq!(
         jb.declick_fade_frames(),
@@ -252,10 +266,12 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         last_sample: 0.0,
     };
 
-    // 构造恒定高电平 `0.80` 测试帧（最容易暴露起播、欠载归零或硬裁剪瞬间的垂直阶跃！）。
+    // Builds constant high level `0.80` test frames (the easiest way to expose vertical steps at
+    // playout start, underrun to zero or hard trimming!).
     let dc_high = pack_f32_payload(&vec![0.80_f32; 480]);
 
-    // 1. 仅推入 1 帧（10ms < 40ms 目标预缓冲水位），此时 pop 应保持静音，不提前抢播。
+    // 1. Only 1 frame is pushed (10ms < the 40ms target prebuffer watermark), so pop should stay
+    //    silent and not start playing early.
     jb.push_packet_at(101, 10, &dc_high, 0, &mut dec)
         .expect("推入乱序包 101");
     let mut out_10ms = vec![0.0_f32; 480];
@@ -265,7 +281,8 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
     assert_eq!(produced, 0);
     assert!(out_10ms.iter().all(|&x| x == 0.0));
 
-    // 补齐乱序早包 100 及后续 102、103：在 t=30ms 攒满 40ms 预缓冲，但尚未到 anchor_playout=40ms。
+    // The out-of-order early packet 100 and the following 102 and 103 are filled in: the 40ms
+    // prebuffer is full at t=30ms, but anchor_playout=40ms has not arrived yet.
     jb.push_packet_at(100, 10, &dc_high, 10_000, &mut dec)
         .expect("补齐包 100");
     jb.push_packet_at(102, 10, &dc_high, 20_000, &mut dec)
@@ -279,7 +296,8 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         .expect("截止时间前读取");
     assert_eq!(before_deadline, 0, "到达播放窗口前必须保持等待而非提前消费");
 
-    // 2. 从 t=40ms 起按 10ms 节拍读取：4 帧有效音频（40ms）后断流，再读 3 帧有界 PLC + 持续欠载淡出静音。
+    // 2. Reading on a 10ms beat from t=40ms: after 4 frames of valid audio (40ms) the stream
+    //    breaks, then 3 frames of bounded PLC + a persistent underrun fade-out to silence are read.
     let mut stream_out = Vec::new();
     let mut next_produced = Vec::new();
     for step in 0..9u64 {
@@ -298,7 +316,8 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
     }
     let _ = next_produced;
 
-    // 校验起播首帧绝非瞬间跳到 0.80，而是在 240 样本（5ms）内按 0.80/240 步长线性上升。
+    // Checks that the first playout frame never jumps instantly to 0.80, but rises linearly in
+    // steps of 0.80/240 over 240 samples (5ms).
     assert!(
         stream_out[0] > 0.0 && stream_out[0] < 0.01,
         "起播第 0 样本必须从 0 线性斜坡起步，实际 {}",
@@ -319,7 +338,8 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         "欠载 5ms 衰减结束后应收敛为精确 0.0"
     );
 
-    // 核心防爆音不变量断言：起播 0.0 -> 0.80 -> PLC 保持 -> 5ms 欠载淡出 0.0 全程任意相邻样本阶跃 < 0.01。
+    // Core anti-pop invariant assertion: across playout start 0.0 -> 0.80 -> PLC hold -> 5ms
+    // underrun fade-out 0.0, every adjacent sample step is < 0.01.
     let max_underrun_step = stream_out
         .windows(2)
         .map(|w| (w[1] - w[0]).abs())
@@ -329,8 +349,9 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         "起播与欠载边界最大相邻样本阶跃必须 < 0.01（实测 {max_underrun_step}），彻底杜绝爆音"
     );
 
-    // 3. 验证超过自适应上限（120ms）裁剪的 5ms 线性交叉淡化：先推 4 帧 +0.75（40ms），
-    // 再连续推 9 帧 -0.75（累计 130ms > 120ms 触发裁剪）。
+    // 3. Verifies the 5ms linear crossfade of trimming past the adaptive cap (120ms): first push 4
+    //    frames of +0.75 (40ms),
+    // then push 9 consecutive frames of -0.75 (130ms cumulative > 120ms triggers trimming).
     let mut jb_trim = AdaptiveJitterBuffer::with_watermarks(48_000, 1, 20, 40, 35);
     let mut dec_trim = ExactFloatTestDecoder {
         channels: 1,

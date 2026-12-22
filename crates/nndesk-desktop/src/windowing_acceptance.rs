@@ -69,7 +69,7 @@ impl AcceptanceLoopbackHost {
             .flatten();
             let use_synthetic_fallback = dxgi_probe_err.is_some();
             if let Some(err) = &dxgi_probe_err {
-                warn!("验收回环模式 DXGI 桌面采集受限，切换至 1280×720 拟真桌面动态帧源：{err}");
+                warn!("DXGI desktop capture is restricted in acceptance loopback mode; switching to a 1280×720 simulated dynamic desktop frame source: {err}");
             }
             let effective_displays = if use_synthetic_fallback {
                 vec![AcceptanceDesktopCapturer::display_info(1280, 720)]
@@ -205,7 +205,7 @@ impl DesktopRuntime {
             Ok(_) => (displays, false),
             Err(err) => {
                 warn!(
-                    "隔离验收模式 DXGI 桌面采集受限，主被控服务切换至 1920×1080 拟真桌面动态帧源：{err}"
+                    "DXGI desktop capture is restricted in isolated acceptance mode; the controller/host services switch to a 1920×1080 simulated dynamic desktop frame source: {err}"
                 );
                 (
                     vec![AcceptanceDesktopCapturer::display_info(1920, 1080)],
@@ -240,7 +240,7 @@ pub(super) fn prepare_acceptance_fixture(
     if mode == "e2e-host" {
         info!(
             acceptance_mode = mode,
-            "隔离 E2E 真实被控主机模式已就绪（跳过演示设备预置）"
+            "Isolated E2E real host mode ready (skipping demo device preset)"
         );
         return;
     }
@@ -298,5 +298,8 @@ pub(super) fn prepare_acceptance_fixture(
             desktop_runtime.set_cached_devices(seeded);
         }
     }
-    info!(acceptance_mode = mode, "隔离验收模式数据预置完成");
+    info!(
+        acceptance_mode = mode,
+        "Isolated acceptance mode data preset finished"
+    );
 }

@@ -67,7 +67,7 @@ impl ControlCapabilityDecision {
 
     /// 构造默认 `"不支持"` 短标签的禁用状态决策及面向用户的清晰中文原因。
     pub fn disabled(reason: impl Into<String>) -> Self {
-        Self::disabled_with_badge("不支持", reason)
+        Self::disabled_with_badge("Not supported", reason)
     }
 
     /// 构造带自定义短标签（如 `"需虚拟屏驱动"`）的禁用状态决策与详细引导原因。
@@ -81,7 +81,7 @@ impl ControlCapabilityDecision {
 
     /// 返回置灰菜单行右侧展示的精炼原因标签（默认回退为 `"不支持"`）。
     pub fn badge_or_default(&self) -> &'static str {
-        self.disabled_badge.unwrap_or("不支持")
+        self.disabled_badge.unwrap_or("Not supported")
     }
 }
 
@@ -91,7 +91,7 @@ pub const fn remote_os_display_name(os: Option<DeviceOs>) -> &'static str {
         Some(DeviceOs::Windows) => "Windows",
         Some(DeviceOs::MacOs) => "macOS",
         Some(DeviceOs::Linux) => "Linux",
-        Some(DeviceOs::Unknown) | None => "当前远端设备",
+        Some(DeviceOs::Unknown) | None => "Current remote device",
     }
 }
 
@@ -125,81 +125,83 @@ pub fn evaluate_feature_capability(
     match feature {
         SessionFeature::PrivacyScreen if !caps.supports_privacy_screen => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂不支持隐私防窥黑屏{missing_hint}"
+                "{os_name} hosts do not support the privacy black screen yet{missing_hint}"
             ))
         }
         SessionFeature::LockRemoteInput if !caps.supports_lock_input => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂不支持锁定本地键鼠{missing_hint}"
+                "{os_name} hosts do not support locking the local keyboard & mouse yet{missing_hint}"
             ))
         }
         SessionFeature::HostMute if !caps.supports_host_mute => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂不支持远程静音外放{missing_hint}"
+                "{os_name} hosts do not support remote speaker mute yet{missing_hint}"
             ))
         }
         SessionFeature::VirtualDisplay if !caps.supports_virtual_display => {
             if remote_os == Some(DeviceOs::Windows) {
                 ControlCapabilityDecision::disabled_with_badge(
-                    "需虚拟屏驱动",
-                    "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动，请在被控端「设置 → 驱动」一键安装后启用独占虚拟屏与扩展虚拟屏",
+                    "Virtual display driver needed",
+                    "The Windows host has no signed IddCx virtual display driver installed. Install it with one click in “Settings → Drivers” on the host to enable dedicated and extended virtual displays",
                 )
             } else {
                 ControlCapabilityDecision::disabled(format!(
-                    "{os_name} 被控端暂不支持虚拟显示器与独占虚拟屏{missing_hint}"
+                    "{os_name} hosts do not support virtual displays and dedicated virtual displays yet{missing_hint}"
                 ))
             }
         }
         SessionFeature::CtrlAltDel if !caps.supports_ctrl_alt_del => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端不支持 Ctrl+Alt+Del 安全组合键"
+                "{os_name} hosts do not support the Ctrl+Alt+Del secure key combination"
             ))
         }
         SessionFeature::SystemAudio if !caps.supports_system_audio => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端未就绪系统音频采集{missing_hint}"
+                "System audio capture is not ready on the {os_name} host{missing_hint}"
             ))
         }
         SessionFeature::Clipboard if !caps.supports_clipboard => {
-            ControlCapabilityDecision::disabled(format!("{os_name} 被控端未启用双向剪贴板同步"))
+            ControlCapabilityDecision::disabled(format!(
+                "The {os_name} host has not enabled two-way clipboard sync"
+            ))
         }
         SessionFeature::MicPassthrough if !caps.supports_mic_passthrough => {
             if remote_os == Some(DeviceOs::Windows) {
                 ControlCapabilityDecision::disabled_with_badge(
-                    "需虚拟声卡",
+                    "Virtual sound card needed",
                     format!(
-                        "{os_name} 被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置后启用{missing_hint}"
+                        "The {os_name} host has no virtual microphone sound card configured. Configure it in “Settings → Drivers” on the host to enable it{missing_hint}"
                     ),
                 )
             } else {
                 ControlCapabilityDecision::disabled(format!(
-                    "{os_name} 被控端暂不支持虚拟麦克风透传{missing_hint}"
+                    "{os_name} hosts do not support virtual microphone passthrough yet{missing_hint}"
                 ))
             }
         }
         SessionFeature::VoiceIntercom if !caps.supports_voice_intercom => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端未检测到可用扬声器输出设备，暂不支持语音对讲{missing_hint}"
+                "The {os_name} host detected no usable speaker output device, so voice chat is not supported{missing_hint}"
             ))
         }
         SessionFeature::DisplayModeSwitch if !caps.supports_display_mode_switch => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂不支持动态切换显示器分辨率{missing_hint}"
+                "{os_name} hosts do not support changing the display resolution dynamically yet{missing_hint}"
             ))
         }
         SessionFeature::DisplayScaleSwitch if !caps.supports_display_scale_switch => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂不支持动态调整系统缩放比例{missing_hint}"
+                "{os_name} hosts do not support adjusting the system scaling dynamically yet{missing_hint}"
             ))
         }
         SessionFeature::QuickLaunch if !caps.supports_quick_launch => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂不支持远程快速启动应用{missing_hint}"
+                "{os_name} hosts do not support remote quick launch apps yet{missing_hint}"
             ))
         }
         SessionFeature::RemoteTerminal if !caps.supports_remote_terminal => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂未启用远程持久化终端{missing_hint}"
+                "The {os_name} host has not enabled the persistent remote terminal yet{missing_hint}"
             ))
         }
         _ => ControlCapabilityDecision::allowed(),

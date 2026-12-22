@@ -86,10 +86,10 @@ pub fn format_bandwidth_label(bitrate_kbps: u32) -> String {
 /// 格式化加密传输通道可读标签，诚实区分局域网直连、公网直连与加密中继。
 pub const fn format_encrypted_channel_label(path_kind: TransportPathKind) -> &'static str {
     match path_kind {
-        TransportPathKind::DirectLan => "UDP P2P (局域网)",
+        TransportPathKind::DirectLan => "UDP P2P (LAN)",
         TransportPathKind::DirectWan => "UDP P2P",
-        TransportPathKind::Relay => "加密中继 (Relay)",
-        TransportPathKind::Connecting => "正在连接…",
+        TransportPathKind::Relay => "Encrypted relay (Relay)",
+        TransportPathKind::Connecting => "Connecting…",
     }
 }
 
@@ -128,9 +128,12 @@ pub fn format_codec_accel_label(
             .codec
             .or_else(|| negotiated.map(|n| n.selected_codec));
         let negotiated_sw_fallback = negotiated.is_some_and(|n| {
-            n.adjustment_reasons
-                .iter()
-                .any(|r| r.contains("软编") || r.contains("软件编码") || r.contains("OpenH264"))
+            n.adjustment_reasons.iter().any(|r| {
+                r.contains("软编")
+                    || r.contains("软件编码")
+                    || r.contains("OpenH264")
+                    || r.to_ascii_lowercase().contains("software encod")
+            })
         });
         match codec {
             Some(VideoCodecKind::Hevc | VideoCodecKind::Av1) => true,
@@ -140,10 +143,10 @@ pub fn format_codec_accel_label(
     };
     let decoder_hw = telemetry.hw_accelerated;
     match (encoder_hw, decoder_hw) {
-        (true, true) => "硬编 / 硬解",
-        (true, false) => "硬编 / 软解",
-        (false, true) => "软编 / 硬解",
-        (false, false) => "软编 / 软解",
+        (true, true) => "HW encode / HW decode",
+        (true, false) => "HW encode / SW decode",
+        (false, true) => "SW encode / HW decode",
+        (false, false) => "SW encode / SW decode",
     }
 }
 
@@ -159,7 +162,7 @@ pub fn format_codec_mode_label(
         Some(VideoCodecKind::Hevc) => "H.265 (HEVC)",
         Some(VideoCodecKind::H264) => "H.264",
         Some(VideoCodecKind::Av1) => "AV1",
-        None => "自动协商",
+        None => "Auto negotiate",
     };
     let actual_codec = telemetry
         .codec
@@ -248,10 +251,10 @@ pub const fn format_remote_os_label(remote_os: Option<DeviceOs>) -> &'static str
 pub fn build_signal_trigger_tooltip(telemetry: &TelemetrySnapshot) -> String {
     let channel = format_encrypted_channel_label(telemetry.path_kind);
     if telemetry.path_kind == TransportPathKind::Connecting {
-        format!("{channel} · 点击查看网络与画面详情")
+        format!("{channel} · click to view network and video details")
     } else {
         format!(
-            "{channel} · 延时 {} ms · 丢包 {:.1}%（点击查看详情）",
+            "{channel} · latency {} ms · loss {:.1}% (click for details)",
             telemetry.rtt_ms,
             telemetry.packet_loss_pct.max(0.0)
         )
@@ -271,23 +274,32 @@ pub struct P2pUpgradeActionModel {
 /// 将遥测末尾的脱敏诊断压缩为稳定短语；无法归类时保持空，不伪造失败原因。
 fn concise_p2p_diagnostic(raw: &str) -> &'static str {
     let tail = raw.rsplit(" · ").next().unwrap_or(raw).trim();
-    if tail.is_empty() || tail == "原生路径" || tail == "P2P 升级路径" {
+    let lower = tail.to_ascii_lowercase();
+    if tail.is_empty()
+        || tail == "原生路径"
+        || tail == "P2P 升级路径"
+        || lower == "native path"
+        || lower == "p2p upgrade path"
+    {
         return "";
     }
-    if tail.contains("撤销") || tail.contains("强制中继") {
-        "策略已撤销"
-    } else if tail.contains("超时") {
-        "本轮探测超时"
-    } else if tail.contains("信令") || tail.contains("无效") {
-        "候选或信令无效"
-    } else if tail.contains("维护") || tail.contains("继续") {
-        "后台维护复查"
-    } else if tail.contains("传输") {
-        "传输验证失败"
-    } else if tail.contains("取消") {
-        "本轮已取消"
-    } else if tail.contains("探测") || tail.contains("握手") {
-        "正在探测对端"
+    let has = |zh: &[&str], en: &[&str]| {
+        zh.iter().any(|k| tail.contains(k)) || en.iter().any(|k| lower.contains(k))
+    };
+    if has(&["撤销", "强制中继"], &["revoked", "forced relay"]) {
+        "Policy revoked"
+    } else if has(&["超时"], &["timed out", "timeout"]) {
+        "This probe round timed out"
+    } else if has(&["信令", "无效"], &["signaling", "invalid"]) {
+        "Invalid candidates or signaling"
+    } else if has(&["维护", "继续"], &["maintenance", "continu"]) {
+        "Background maintenance recheck"
+    } else if has(&["传输"], &["transport"]) {
+        "Transport verification failed"
+    } else if has(&["取消"], &["cancel"]) {
+        "This round was cancelled"
+    } else if has(&["探测", "握手"], &["probe", "probing", "handshake"]) {
+        "Probing the peer"
     } else {
         ""
     }
@@ -305,12 +317,18 @@ impl P2pUpgradeActionModel {
         }
         let (status_text, button_label, button_disabled) = match telemetry.p2p_upgrade_phase {
             P2pUpgradePhase::Unavailable => return None,
-            _ if optimistic_probing => ("后台穿透中…", "穿透中…", true),
-            P2pUpgradePhase::Probing => ("后台穿透中…", "穿透中…", true),
-            P2pUpgradePhase::Cooldown => ("后台维护重试中", "尝试切换 P2P", false),
-            P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => {
-                ("直连未建立", "尝试切换 P2P", false)
-            }
+            _ if optimistic_probing => ("Traversing in background…", "Traversing…", true),
+            P2pUpgradePhase::Probing => ("Traversing in background…", "Traversing…", true),
+            P2pUpgradePhase::Cooldown => (
+                "Retrying background maintenance",
+                "Try switching to P2P",
+                false,
+            ),
+            P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => (
+                "Direct connection not established",
+                "Try switching to P2P",
+                false,
+            ),
         };
         Some(Self {
             status_text,
@@ -455,17 +473,19 @@ impl NetworkPopoverModel {
                 optimistic_probing,
             ),
             channel_phase_suffix: match (telemetry.path_kind, telemetry.p2p_upgrade_phase) {
-                (TransportPathKind::Relay, P2pUpgradePhase::Probing) if !force_relay => " · 穿透中",
+                (TransportPathKind::Relay, P2pUpgradePhase::Probing) if !force_relay => {
+                    " · traversing"
+                }
                 (
                     TransportPathKind::DirectLan | TransportPathKind::DirectWan,
                     P2pUpgradePhase::UpgradedDirect,
-                ) => " · 已升级直连",
+                ) => " · upgraded to direct",
                 _ => "",
             },
             remote_addr_row_label: if channel_is_relay {
-                "中继节点："
+                "Relay node: "
             } else {
-                "被控端 IP："
+                "Host IP: "
             },
             remote_ip_label: clean_ip(&telemetry.remote_addr),
             local_ip_label: clean_ip(&telemetry.local_addr),
@@ -486,7 +506,7 @@ impl NetworkPopoverModel {
     /// 生成便于粘贴反馈或排查网络问题的结构化单段纯文本摘要（一键复制功能单一真值）。
     pub fn format_copy_summary(&self) -> String {
         let mut summary = format!(
-            "网络延时：{} | 帧延时：{} | 帧率：{} | 带宽占用：{} | 丢包率：{}\n加密通道：{}{} | {}{} | 控制端 IP：{}\n客户端版本：{} | 控制端系统：{} | 被控端系统：{}\n画面分辨率：{} | 编解码器：{} | 编码模式：{} | 采集方式：{}",
+            "Network latency: {} | Frame latency: {} | Frame rate: {} | Bandwidth: {} | Packet loss: {}\nEncrypted channel: {}{} | {}{} | Controller IP: {}\nClient version: {} | Controller OS: {} | Host OS: {}\nVideo resolution: {} | Codec: {} | Encoding mode: {} | Capture method: {}",
             self.rtt_label,
             self.frame_delay_label,
             self.fps_label,
@@ -512,7 +532,7 @@ impl NetworkPopoverModel {
             .map(|action| action.diagnostic)
             .filter(|diagnostic| !diagnostic.is_empty())
         {
-            summary.push_str("\nP2P 探测诊断：");
+            summary.push_str("\nP2P probe diagnostics: ");
             summary.push_str(diagnostic);
         }
         summary

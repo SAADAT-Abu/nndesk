@@ -1,4 +1,5 @@
-//! `UpdateStatusSnapshot` 顶栏指示、动态悬停提示与版本标签规范化契约外置单元测试。
+//! External unit tests for the `UpdateStatusSnapshot` top bar indicator, dynamic hover hint and
+//! version tag normalization contract.
 //!
 //! @author kongweiguang
 
@@ -49,7 +50,7 @@ fn titlebar_indicator_and_tooltips_reflect_active_update_phases() {
     assert!(!snap.is_error());
     assert_eq!(
         snap.titlebar_tooltip().as_deref(),
-        Some("发现新版本 v0.1.9")
+        Some("New version available: v0.1.9")
     );
 
     snap.phase = UpdatePhase::Downloading {
@@ -61,7 +62,7 @@ fn titlebar_indicator_and_tooltips_reflect_active_update_phases() {
     assert!(!snap.has_actionable_update());
     assert_eq!(
         snap.titlebar_tooltip().as_deref(),
-        Some("正在下载更新 v0.1.9 (45%)")
+        Some("Downloading update v0.1.9 (45%)")
     );
 
     snap.phase = UpdatePhase::ReadyToInstall {
@@ -73,7 +74,7 @@ fn titlebar_indicator_and_tooltips_reflect_active_update_phases() {
     assert!(snap.has_actionable_update());
     assert_eq!(
         snap.titlebar_tooltip().as_deref(),
-        Some("更新 v0.1.9 已就绪，点击重启并安装")
+        Some("Update v0.1.9 is ready; click to restart and install")
     );
 
     snap.phase = UpdatePhase::Installing {
@@ -82,7 +83,7 @@ fn titlebar_indicator_and_tooltips_reflect_active_update_phases() {
     assert!(snap.has_titlebar_indicator());
     assert_eq!(
         snap.titlebar_tooltip().as_deref(),
-        Some("正在安装更新 v0.1.9 并准备重启…")
+        Some("Installing update v0.1.9 and preparing to restart…")
     );
 
     snap.phase = UpdatePhase::Error {
@@ -92,6 +93,6 @@ fn titlebar_indicator_and_tooltips_reflect_active_update_phases() {
     assert!(snap.is_error());
     assert_eq!(
         snap.titlebar_tooltip().as_deref(),
-        Some("应用更新异常，点击查看或重试")
+        Some("The app update failed; click to view or retry")
     );
 }

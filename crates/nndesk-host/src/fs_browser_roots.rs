@@ -66,12 +66,12 @@ pub(super) fn known_user_quick_dirs(
     user_dirs: &nndesk_infrastructure::ActiveConsoleUserDirs,
 ) -> Vec<(&'static str, &Path)> {
     [
-        ("桌面", user_dirs.desktop.as_deref()),
-        ("我的文档", user_dirs.documents.as_deref()),
-        ("下载", user_dirs.downloads.as_deref()),
-        ("图片", user_dirs.pictures.as_deref()),
-        ("视频", user_dirs.videos.as_deref()),
-        ("音乐", user_dirs.music.as_deref()),
+        ("Desktop", user_dirs.desktop.as_deref()),
+        ("Documents", user_dirs.documents.as_deref()),
+        ("Downloads", user_dirs.downloads.as_deref()),
+        ("Pictures", user_dirs.pictures.as_deref()),
+        ("Videos", user_dirs.videos.as_deref()),
+        ("Music", user_dirs.music.as_deref()),
     ]
     .into_iter()
     .filter_map(|(label, path)| path.map(|path| (label, path)))
@@ -81,12 +81,12 @@ pub(super) fn known_user_quick_dirs(
 /// 生成非服务态的常用快捷目录候选，是否存在及是否授权统一由浏览器入口校验。
 pub(super) fn quick_dir_candidates(home: &Path) -> Vec<(&'static str, PathBuf)> {
     const QUICK_DIRS: &[(&str, &str)] = &[
-        ("桌面", "Desktop"),
-        ("我的文档", "Documents"),
-        ("下载", "Downloads"),
-        ("图片", "Pictures"),
-        ("视频", "Videos"),
-        ("音乐", "Music"),
+        ("Desktop", "Desktop"),
+        ("Documents", "Documents"),
+        ("Downloads", "Downloads"),
+        ("Pictures", "Pictures"),
+        ("Videos", "Videos"),
+        ("Music", "Music"),
     ];
     QUICK_DIRS
         .iter()
@@ -160,7 +160,7 @@ pub(super) fn collect_root_entries(
                 guard,
                 false,
                 &home,
-                "主目录",
+                "Home",
                 RemoteFsEntryKind::Directory,
                 &mut entries,
                 &mut seen,

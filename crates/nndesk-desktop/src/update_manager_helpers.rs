@@ -14,10 +14,8 @@ use nndesk_infrastructure::updater::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) const MISSING_KEY_UNAVAILABLE_REASON: &str =
-    "当前开发构建未注入更新签名公钥，请前往 GitHub Releases 获取正式版本";
-pub(super) const UNSUPPORTED_PLATFORM_REASON: &str =
-    "当前操作系统或处理器架构不在应用内更新支持矩阵内，请前往 GitHub Releases 手动下载";
+pub(super) const MISSING_KEY_UNAVAILABLE_REASON: &str = "This development build has no update signing public key. Please get an official release from GitHub Releases";
+pub(super) const UNSUPPORTED_PLATFORM_REASON: &str = "This operating system or processor architecture is not in the in-app update support matrix. Please download manually from GitHub Releases";
 
 /// 单次下载任务的取消令牌与电平触发取消信号，同时兼作活跃下载世代标识以防旧任务退出覆盖新任务状态。
 ///
@@ -81,7 +79,9 @@ pub(super) fn build_initial_state(
         return (
             UpdateStatusSnapshot::unavailable(
                 current_version,
-                format!("更新签名公钥配置无效（{err}），请前往 GitHub Releases 获取正式版本"),
+                format!(
+                    "The update signing public key config is invalid ({err}). Please get an official release from GitHub Releases"
+                ),
             ),
             None,
         );

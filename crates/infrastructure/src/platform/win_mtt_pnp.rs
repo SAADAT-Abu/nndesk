@@ -153,10 +153,10 @@ mod windows_pnp {
     /// 从权威 Win32 错误码分类提权需求或 PnP 失败；绝不读取可能已被覆盖的 `GetLastError`。
     fn pnp_error(context: &str, err: windows::core::Error) -> MttVddOpError {
         let code = err.code().0 as u32 & 0xFFFF;
-        let detail = format!("{context}失败（Win32 错误码 {code}）：{err}");
+        let detail = format!("{context} failed (Win32 error code {code}): {err}");
         if is_mtt_pnp_elevation_code(code) {
             MttVddOpError::ElevationRequired(format!(
-                "{detail}；请以管理员身份运行或启动 NNDesk Windows 系统服务"
+                "{detail}; run as administrator or start the NNDesk Windows system service"
             ))
         } else {
             MttVddOpError::PnpFailed(detail)
@@ -165,10 +165,10 @@ mod windows_pnp {
 
     /// 将 cfgmgr32 `CONFIGRET` 失败转换为结构化错误。
     fn configret_error(context: &str, rc: CONFIGRET) -> MttVddOpError {
-        let detail = format!("{context}失败（CONFIGRET {}）", rc.0);
+        let detail = format!("{context} failed (CONFIGRET {})", rc.0);
         if rc == CR_ACCESS_DENIED {
             MttVddOpError::ElevationRequired(format!(
-                "{detail}；请以管理员身份运行或启动 NNDesk Windows 系统服务"
+                "{detail}; run as administrator or start the NNDesk Windows system service"
             ))
         } else {
             MttVddOpError::PnpFailed(detail)
@@ -196,7 +196,7 @@ mod windows_pnp {
         if let Err(err) = first {
             let code = err.code().0 as u32 & 0xFFFF;
             if code != ERROR_INSUFFICIENT_BUFFER.0 {
-                return Err(pnp_error("读取 MttVDD 硬件 ID 属性", err));
+                return Err(pnp_error("Reading the MttVDD hardware ID property", err));
             }
         }
         if required < 2 {
@@ -214,7 +214,7 @@ mod windows_pnp {
                 Some(&mut required),
             )
         }
-        .map_err(|err| pnp_error("读取 MttVDD 硬件 ID 属性", err))?;
+        .map_err(|err| pnp_error("Reading the MttVDD hardware ID property", err))?;
         let units: Vec<u16> = buf
             .as_chunks::<2>()
             .0
@@ -238,12 +238,12 @@ mod windows_pnp {
         if let Err(err) = first {
             let code = err.code().0 as u32 & 0xFFFF;
             if code != ERROR_INSUFFICIENT_BUFFER.0 {
-                return Err(pnp_error("读取 MttVDD 设备实例 ID", err));
+                return Err(pnp_error("Reading the MttVDD device instance ID", err));
             }
         }
         if required < 2 {
             return Err(MttVddOpError::PnpFailed(
-                "读取 MttVDD 设备实例 ID 返回空缓冲区".to_owned(),
+                "Reading the MttVDD device instance ID returned an empty buffer".to_owned(),
             ));
         }
         let mut instance = vec![0u16; required as usize];
@@ -255,7 +255,7 @@ mod windows_pnp {
                 Some(&mut required),
             )
         }
-        .map_err(|err| pnp_error("读取 MttVDD 设备实例 ID", err))?;
+        .map_err(|err| pnp_error("Reading the MttVDD device instance ID", err))?;
         if let Some(last) = instance.last_mut()
             && *last != 0
         {
@@ -271,14 +271,20 @@ mod windows_pnp {
             )
         };
         if locate_rc != CR_SUCCESS {
-            return Err(configret_error("定位 MttVDD 设备节点", locate_rc));
+            return Err(configret_error(
+                "Locating the MttVDD device node",
+                locate_rc,
+            ));
         }
         let mut status = CM_DEVNODE_STATUS_FLAGS(0);
         let mut problem = CM_PROB(0);
         // SAFETY: `devinst` 来自成功定位的设备节点，状态/问题码输出指针有效。
         let status_rc = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) };
         if status_rc != CR_SUCCESS {
-            return Err(configret_error("查询 MttVDD 设备节点状态", status_rc));
+            return Err(configret_error(
+                "Querying the MttVDD device node status",
+                status_rc,
+            ));
         }
         let state = classify_mtt_devnode_status(status.0, problem.0);
         Ok(match state {
@@ -302,7 +308,7 @@ mod windows_pnp {
                 DIGCF_PRESENT,
             )
         }
-        .map_err(|err| pnp_error("枚举 Display 设备信息集", err))?;
+        .map_err(|err| pnp_error("Enumerating the Display device info set", err))?;
         let set = OwnedDevInfoSet(dev_info);
         let mut matches = Vec::new();
         let mut index = 0u32;
@@ -315,7 +321,7 @@ mod windows_pnp {
             if let Err(err) = unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut dev_data) } {
                 let code = err.code().0 as u32 & 0xFFFF;
                 if code != ERROR_NO_MORE_ITEMS.0 {
-                    return Err(pnp_error("遍历 Display 设备节点", err));
+                    return Err(pnp_error("Iterating the Display device nodes", err));
                 }
                 break;
             }
@@ -372,7 +378,7 @@ mod windows_pnp {
             let (set, matches) = matching_devices(hardware_id)?;
             if matches.is_empty() {
                 return Err(MttVddOpError::PipeUnavailable(format!(
-                    "未找到硬件 ID 为 {hardware_id} 的 MttVDD 显示设备节点"
+                    "No MttVDD display device node with hardware ID {hardware_id} was found"
                 )));
             }
             for (dev_data, state) in matches {
@@ -401,12 +407,14 @@ mod windows_pnp {
                         size_of::<SP_PROPCHANGE_PARAMS>() as u32,
                     )
                 }
-                .map_err(|err| pnp_error("设置 MttVDD PnP 属性变更参数", err))?;
+                .map_err(|err| {
+                    pnp_error("Setting the MttVDD PnP property change parameters", err)
+                })?;
                 // SAFETY: 在已设置属性变更参数后调用类安装器执行 DICS_ENABLE / DICS_DISABLE。
                 unsafe { SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set.0, Some(&dev_data)) }
                     .map_err(|err| {
-                        let action = if enabled { "启用" } else { "停用" };
-                        pnp_error(&format!("{action} MttVDD 显示设备节点"), err)
+                        let action = if enabled { "Enabling" } else { "Disabling" };
+                        pnp_error(&format!("{action} the MttVDD display device node"), err)
                     })?;
             }
             Ok(())
@@ -426,19 +434,19 @@ pub struct WindowsMttVddPnpPort;
 impl MttVddPnpPort for WindowsMttVddPnpPort {
     fn enumerate_devices(&self) -> Result<Vec<MttVddPnpDevice>, MttVddOpError> {
         Err(MttVddOpError::PnpFailed(
-            "当前非 Windows 平台不支持 MttVDD PnP 设备控制".to_owned(),
+            "MttVDD PnP device control is not supported on non-Windows platforms".to_owned(),
         ))
     }
 
     fn query_state(&self, _hardware_id: &str) -> Result<MttVddPnpState, MttVddOpError> {
         Err(MttVddOpError::PnpFailed(
-            "当前非 Windows 平台不支持 MttVDD PnP 设备控制".to_owned(),
+            "MttVDD PnP device control is not supported on non-Windows platforms".to_owned(),
         ))
     }
 
     fn set_enabled(&self, _hardware_id: &str, _enabled: bool) -> Result<(), MttVddOpError> {
         Err(MttVddOpError::PnpFailed(
-            "当前非 Windows 平台不支持 MttVDD PnP 设备控制".to_owned(),
+            "MttVDD PnP device control is not supported on non-Windows platforms".to_owned(),
         ))
     }
 }

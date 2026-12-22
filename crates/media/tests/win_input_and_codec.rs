@@ -1,7 +1,10 @@
-//! Wave 1A 媒体层核心根因回归测试：
-//! 覆盖 Windows SendInput 滚轮 120×120 契约、USB HID 0x07 优先映射（含 Pause→VK_PAUSE 防混淆）、
-//! `release_all_modifiers` 抑制开始菜单掩码、`InputInjector::update_displays` 热更新、
-//! OpenH264 防 ABR 250ms 抖动重建、NVENC/MF H.264 Baseline 策略与协商分辨率上限缩放。
+//! Wave 1A media layer core root-cause regression tests:
+//! covers the Windows SendInput 120x120 scroll contract, USB HID 0x07 preferred mapping (including
+//! Pause->VK_PAUSE against confusion),
+//! the Start menu suppression mask of `release_all_modifiers`, `InputInjector::update_displays` hot
+//! updates,
+//! OpenH264 protection against 250ms ABR jitter rebuilds, the NVENC/MF H.264 Baseline policy and
+//! scaling to the negotiated resolution cap.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -21,7 +24,7 @@ use nndesk_media::codec::sw_openh264::{
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// 构造标准测试用 `EncoderConfig`。
+/// Builds a standard test `EncoderConfig`.
 fn sample_encoder_config(width: u32, height: u32, fps: u16, bitrate_kbps: u32) -> EncoderConfig {
     EncoderConfig {
         width,
@@ -34,7 +37,7 @@ fn sample_encoder_config(width: u32, height: u32, fps: u16, bitrate_kbps: u32) -
     }
 }
 
-/// 构造单帧纯色 BGRA8 合成测试帧。
+/// Builds a single-frame solid color BGRA8 synthetic test frame.
 fn synthetic_bgra_frame(width: u32, height: u32, shade: u8) -> CapturedFrame {
     let stride = width * 4;
     let mut data = vec![0u8; (stride * height) as usize];
@@ -57,12 +60,15 @@ fn synthetic_bgra_frame(width: u32, height: u32, shade: u8) -> CapturedFrame {
     }
 }
 
-/// 验证 OpenH264 纯策略判定：形状变化立即重建；冷却满后任意降码率必须收敛，升码率仅在增幅 ≥25% 时重建。
+/// Verifies the pure OpenH264 policy decision: shape changes rebuild immediately; after the
+/// cooldown any bitrate decrease must converge, and increases only rebuild when the increase is
+/// >=25%.
 #[test]
 fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
     let cur = sample_encoder_config(1280, 720, 60, 8_000);
 
-    // 1. 距上次重建不足 2 秒，即便码率暴跌 50% 也不得触发重建。
+    // 1. Less than 2 seconds since the last rebuild, even a 50% bitrate crash must not trigger a
+    //    rebuild.
     let half_bps = sample_encoder_config(1280, 720, 60, 4_000);
     assert!(!should_rebuild_openh264(
         &cur,
@@ -75,7 +81,8 @@ fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
         OPENH264_REBUILD_MIN_INTERVAL - Duration::from_millis(1)
     ));
 
-    // 2. 满 2 秒后，24% 降码率必须收敛；同等幅度的升码率仍受 25% 防抖约束，不得重建。
+    // 2. After the full 2 seconds, a 24% decrease must converge, while an increase of the same size
+    //    is still bound by the 25% debounce and must not rebuild.
     let minor_drop = sample_encoder_config(1280, 720, 60, 6_080); // 1920/8000 = 24%
     assert!(should_rebuild_openh264(
         &cur,
@@ -89,7 +96,8 @@ fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
         Duration::from_secs(5)
     ));
 
-    // 3. 满 2 秒且相对变化恰好达到或超过 25%（2000/8000 = 25%）触发重建。
+    // 3. After the full 2 seconds with a relative change of exactly or over 25% (2000/8000 = 25%),
+    //    a rebuild triggers.
     let exact_25_drop = sample_encoder_config(1280, 720, 60, 6_000);
     assert!(should_rebuild_openh264(
         &cur,
@@ -103,7 +111,8 @@ fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
         OPENH264_REBUILD_MIN_INTERVAL
     ));
 
-    // 4. 分辨率或帧率发生变化时立即重建，不受 2 秒冷却限制。
+    // 4. A resolution or frame rate change rebuilds immediately, not bound by the 2 second
+    //    cooldown.
     let new_res = sample_encoder_config(1920, 1080, 60, 8_000);
     assert!(should_rebuild_openh264(
         &cur,
@@ -118,14 +127,17 @@ fn openh264_rebuild_policy_blocks_250ms_abr_thrashing() {
     ));
 }
 
-/// 验证真实 `OpenH264Encoder` 实例在高频 ABR 重配下不频繁重建、累计偏移满 2s 且 ≥25% 才重建并持续输出合法 H.264 码流。
+/// Verifies a real `OpenH264Encoder` instance does not rebuild frequently under high frequency ABR
+/// reconfiguration, only rebuilding once the cumulative offset reaches 2s and >=25%, while
+/// continuously outputting a legal H.264 bitstream.
 #[test]
 fn openh264_encoder_defers_rebuild_without_sleep_and_keeps_encoding() -> TestResult {
     let base_cfg = sample_encoder_config(320, 240, 30, 4_000);
     let mut enc = OpenH264Encoder::new(base_cfg.clone())?;
     assert_eq!(enc.rebuild_count(), 1);
 
-    // 连续模拟 8 次 250ms ABR 抖动重配（总计 1.75s），均不应重建。
+    // Simulates 8 consecutive 250ms ABR jitter reconfigurations (1.75s total), none of which should
+    // rebuild.
     let t0 = Instant::now();
     for step in 1..=7u64 {
         let mut jitter = base_cfg.clone();
@@ -134,10 +146,12 @@ fn openh264_encoder_defers_rebuild_without_sleep_and_keeps_encoding() -> TestRes
         assert!(!rebuilt, "step {step} 不应在冷却窗口内重建");
     }
     assert_eq!(enc.rebuild_count(), 1);
-    // 未重建时保留原始已生效码率（4000），以便累计偏移正确收敛。
+    // Without a rebuild the original effective bitrate (4000) is kept, so the cumulative offset
+    // converges correctly.
     assert_eq!(enc.active_config().bitrate_kbps, 4_000);
 
-    // 满 2.1s 后码率较 4000 下降 30%（2800），应精确触发一次重建。
+    // After the full 2.1s the bitrate drops 30% from 4000 (2800), which should trigger exactly one
+    // rebuild.
     let mut lowered = base_cfg.clone();
     lowered.bitrate_kbps = 2_800;
     let rebuilt = enc.reconfigure_at(&lowered, t0 + Duration::from_millis(2_100))?;
@@ -145,7 +159,7 @@ fn openh264_encoder_defers_rebuild_without_sleep_and_keeps_encoding() -> TestRes
     assert_eq!(enc.rebuild_count(), 2);
     assert_eq!(enc.active_config().bitrate_kbps, 2_800);
 
-    // 档次提示可记录且编码持续成功产出关键帧。
+    // The profile hint can be recorded and encoding keeps successfully producing keyframes.
     enc.set_h264_profile_hint(H264ProfileHint::ConstrainedBaseline);
     assert_eq!(
         enc.h264_profile_hint(),
@@ -193,7 +207,8 @@ mod windows_tests {
 
     use super::{TestResult, synthetic_bgra_frame};
 
-    /// 验证滚轮 120×120 契约：离散模式乘 `WHEEL_DELTA(120)`，高精度微步模式直接透传不重复相乘。
+    /// Verifies the 120x120 scroll contract: discrete mode multiplies by `WHEEL_DELTA(120)`, and
+    /// high precision microstep mode passes through directly without multiplying again.
     #[test]
     fn win_sendinput_wheel_contract_avoids_120x120_multiplication() {
         assert_eq!(compute_wheel_mouse_data(1, false), 120);
@@ -206,10 +221,12 @@ mod windows_tests {
         assert_eq!(compute_wheel_mouse_data(-15, true), -15);
     }
 
-    /// 验证物理键优先经 `nndesk_protocol::hid::hid_to_win_scancode` 映射、`Pause/Break` 走 `VK_PAUSE` 且保留 `scancode` 兜底。
+    /// Verifies physical keys are mapped first through `nndesk_protocol::hid::hid_to_win_scancode`,
+    /// `Pause/Break` uses `VK_PAUSE`, and the `scancode` fallback is kept.
     #[test]
     fn win_sendinput_hid_priority_pause_vk_and_scancode_fallback() {
-        // 1. HID 优先于可能错误的 scancode（如 macOS/Linux 客户端未填 Windows scancode 或填了错误值）。
+        // 1. HID takes priority over a possibly wrong scancode (such as a macOS/Linux client not
+        //    filling in the Windows scancode or filling in a wrong value).
         assert_eq!(
             resolve_win_key(0x99, Some(usage::A)),
             Some(ResolvedWinKey::Scancode {
@@ -239,7 +256,7 @@ mod windows_tests {
             })
         );
 
-        // 2. Pause/Break 必须走 VK_PAUSE (0x13)，绝不与 NumLock (E0 45) 混淆。
+        // 2. Pause/Break must use VK_PAUSE (0x13), never confused with NumLock (E0 45).
         assert_eq!(
             resolve_win_key(0, Some(usage::PAUSE)),
             Some(ResolvedWinKey::VirtualKey {
@@ -262,7 +279,8 @@ mod windows_tests {
             })
         );
 
-        // 3. `hid_usage == None` 时保留 `scancode` 兜底（含 E0 扩展前缀）。
+        // 3. When `hid_usage == None` the `scancode` fallback is kept (including the E0 extended
+        //    prefix).
         assert_eq!(
             resolve_win_key(0xE04D, None),
             Some(ResolvedWinKey::Scancode {
@@ -280,8 +298,9 @@ mod windows_tests {
         assert_eq!(resolve_win_key(0, None), None);
     }
 
-    /// 验证 `release_all_modifiers` 在检测到 `LWin/RWin` 按下时先注入 `VK=0xFF`（Down+Up），
-    /// 并严格按“先普通键、后 8 个修饰键”顺序释放。
+    /// Verifies that `release_all_modifiers` injects `VK=0xFF` (Down+Up) first when `LWin/RWin` is
+    /// detected as pressed,
+    /// and releases strictly in the order "ordinary keys first, then the 8 modifier keys".
     #[test]
     fn win_sendinput_release_all_modifiers_suppresses_start_menu_for_win_key() {
         let key_a = ResolvedWinKey::Scancode {
@@ -297,7 +316,7 @@ mod windows_tests {
             vk: VK_START_MENU_SUPPRESS_MASK,
             extended: false,
         };
-        // 前两条必须是无害 VK=0xFF Down + Up，位于任何 Win 键释放之前。
+        // The first two must be the harmless VK=0xFF Down + Up, placed before any Win key release.
         assert_eq!(
             plan_with_win[0],
             WinKeyAction {
@@ -312,7 +331,7 @@ mod windows_tests {
                 pressed: false
             }
         );
-        // 第 3 条释放普通键 A，随后 8 条依次释放全部 8 个修饰键。
+        // The 3rd releases the ordinary key A, followed by 8 releasing all 8 modifier keys in turn.
         assert_eq!(
             plan_with_win[2],
             WinKeyAction {
@@ -332,7 +351,8 @@ mod windows_tests {
             .expect("must release LWin");
         assert!(lwin_up_pos > 2);
 
-        // 未按 Win 键时不注入 `VK=0xFF` 掩码，仅先释放普通键再释放 8 个修饰键。
+        // Without the Win key pressed no `VK=0xFF` mask is injected, only releasing ordinary keys
+        // first and then the 8 modifier keys.
         let plan_without_win = plan_release_all_modifiers(&[key_a]);
         assert!(!plan_without_win.iter().any(|a| a.key == mask_key));
         assert_eq!(plan_without_win.len(), 1 + 8);
@@ -345,7 +365,8 @@ mod windows_tests {
         );
     }
 
-    /// 验证通过 `InputInjector` trait 对象调用 `update_displays` 可实时热更新显示器拓扑与主屏映射。
+    /// Verifies that calling `update_displays` through an `InputInjector` trait object hot updates
+    /// the display topology and primary display mapping live.
     #[test]
     fn win_sendinput_trait_update_displays_hot_swaps_topology() {
         let initial = vec![DisplayInfo {
@@ -374,7 +395,8 @@ mod windows_tests {
             })
         );
 
-        // 通过 trait 对象调用 `InputInjector::update_displays`，验证未落入空默认实现。
+        // Calls `InputInjector::update_displays` through a trait object, verifying it does not fall
+        // into the empty default implementation.
         let updated = vec![
             DisplayInfo {
                 id: 0,
@@ -437,7 +459,8 @@ mod windows_tests {
         );
     }
 
-    /// 验证 NVENC 与 MF H.264 在 `ConstrainedBaseline` 提示下均切换 Baseline + 无 CABAC/无 4:4:4 兼容档次。
+    /// Verifies both NVENC and MF H.264 switch to Baseline + no CABAC/no 4:4:4 compatible profile
+    /// under the `ConstrainedBaseline` hint.
     #[test]
     fn nvenc_and_mf_h264_profile_hint_policies_enforce_baseline_compatibility() {
         let nv_base =
@@ -471,7 +494,8 @@ mod windows_tests {
         assert!(mf_high.allow_yuv444);
     }
 
-    /// 验证协商分辨率上限钳制与 CPU 回退缩放路径严格把 4K/超宽/竖屏采集压在 1080P 上限以内且保持偶数对齐。
+    /// Verifies negotiated resolution cap clamping and the CPU fallback scaling path strictly keep
+    /// 4K/ultrawide/portrait capture within the 1080P cap with even alignment.
     #[test]
     fn mf_resolution_cap_clamps_4k_to_1080p_and_downscales_cpu_frames() -> TestResult {
         assert_eq!(
@@ -486,7 +510,8 @@ mod windows_tests {
         assert_eq!(clamp_encode_dimensions(3440, 1440, 1920, 1080), (1920, 804));
         assert_eq!(clamp_encode_dimensions(1080, 1920, 1920, 1080), (608, 1080));
 
-        // 验证 CPU 回退缩放器正确输出目标偶数分辨率 BGRA8 帧。
+        // Verifies the CPU fallback scaler correctly outputs BGRA8 frames at the even target
+        // resolution.
         let src = synthetic_bgra_frame(640, 360, 180);
         let mut scratch = Vec::new();
         let scaled = downscale_captured_frame_into(&src, 320, 180, &mut scratch)?;

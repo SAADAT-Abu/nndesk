@@ -82,11 +82,11 @@ pub(in crate::viewer_pumps) fn spawn_service_takeover_auto_reconnect(
 
             let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(6));
             match session
-                .reconnect_and_restart("被控端切换至高权限系统服务托管自动重连", deadline)
+                .reconnect_and_restart("The host switched to elevated system service hosting; reconnecting automatically", deadline)
                 .await
             {
                 Ok(_) => {
-                    info!("被控端切入高权限系统服务托管后主控端自动重连成功");
+                    info!("After the host switched to elevated system service hosting, the controller reconnected automatically");
                     session
                         .service_takeover_reconnecting
                         .store(false, Ordering::Release);
@@ -94,9 +94,9 @@ pub(in crate::viewer_pumps) fn spawn_service_takeover_auto_reconnect(
                     return;
                 }
                 Err(AppError::AuthFailed(err)) => {
-                    warn!("被控端切入系统服务后自动重连需重新鉴权：{err}");
+                    warn!("After the host switched to the system service, the automatic reconnect needs authentication again: {err}");
                     last_err = Some(format!(
-                        "被控端已切入高权限系统服务，请重新验证后重连：{err}"
+                        "The host switched to the elevated system service. Please verify again and reconnect: {err}"
                     ));
                     break;
                 }
@@ -126,7 +126,7 @@ pub(in crate::viewer_pumps) fn spawn_service_takeover_auto_reconnect(
                 .generation
                 .max(failed_generation);
             let reason = last_err.unwrap_or_else(|| {
-                "被控端切换高权限系统服务后自动重连超时，请点击重连重试".to_owned()
+                "Automatic reconnect timed out after the host switched to the elevated system service. Click reconnect to retry".to_owned()
             });
             *session
                 .remote_failure
@@ -200,7 +200,7 @@ pub(super) async fn handle_hot_stream_renegotiation(
         from = ?active_codec,
         to = ?next_neg.selected_codec,
         is_hw = args.hw_decoder.load(Ordering::Relaxed),
-        "主控端已随热协商平滑重建解码器"
+        "The controller rebuilt the decoder smoothly with the hot negotiation"
     );
 }
 
@@ -238,7 +238,7 @@ pub(crate) async fn rebuild_secondary_decoders(args: &ViewerControlRxArgs, prefe
                 warn!(
                     display_id,
                     ?codec,
-                    "副屏解码器按新硬解偏好重建失败，保留旧运行器：{err}"
+                    "Rebuilding the secondary display decoder with the new hardware decoding preference failed; keeping the old runner: {err}"
                 );
                 continue;
             }
@@ -299,7 +299,7 @@ pub(super) async fn rebuild_viewer_decoder(
                 Ok::<_, AppError>((backend.is_hardware(), runner))
             }
             Err(err) => {
-                warn!(?codec, "主控端热重建解码器失败，切换为按首包懒启动：{err}");
+                warn!(?codec, "Controller hot decoder rebuild failed; switching to lazy start on the first packet: {err}");
                 let runner = ViewerMediaRunner::spawn_lazy(
                     prefer_hw,
                     VIEWER_DECODE_QUEUE_DEPTH,
@@ -344,7 +344,10 @@ pub(super) async fn rebuild_viewer_decoder(
                     .request(Some(did), IdrReason::DecoderReset);
             }
         }
-        Ok(Err(err)) => warn!(?codec, "主控端热重建解码器失败：{err}"),
-        Err(err) => warn!(?codec, "主控端热重建解码器任务异常：{err}"),
+        Ok(Err(err)) => warn!(?codec, "Controller hot decoder rebuild failed: {err}"),
+        Err(err) => warn!(
+            ?codec,
+            "The controller hot decoder rebuild task failed: {err}"
+        ),
     }
 }

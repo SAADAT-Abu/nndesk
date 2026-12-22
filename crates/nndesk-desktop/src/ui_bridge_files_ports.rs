@@ -214,7 +214,7 @@ impl DesktopUiBridge {
         remote_dir: String,
     ) -> Result<Vec<TransferProgressItem>, String> {
         if local_paths.is_empty() {
-            return Err("请先选择待上传的本地文件或文件夹".to_owned());
+            return Err("Please select local files or folders to upload first".to_owned());
         }
         let initial_ep = self.device_endpoint_str(device_id);
         let initial_path_kind = self
@@ -260,7 +260,7 @@ impl DesktopUiBridge {
         local_dir: String,
     ) -> Result<Vec<TransferProgressItem>, String> {
         if remote_paths.is_empty() {
-            return Err("请先选择待下载的远端文件或文件夹".to_owned());
+            return Err("Please select remote files or folders to download first".to_owned());
         }
         let initial_ep = self.device_endpoint_str(device_id);
         let initial_path_kind = self
@@ -313,7 +313,7 @@ impl DesktopUiBridge {
             })
             .and_then(|s| s.active_transport());
         if active_opt.is_none() && target.device_id.is_none() {
-            return Err("原目标设备当前未连接，请先重连会话后再重试传输".to_owned());
+            return Err("The original target device is not connected. Reconnect the session first, then retry the transfer".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         let dev_id_opt = target.device_id;
@@ -322,7 +322,7 @@ impl DesktopUiBridge {
             if let Some(t) = active_opt {
                 return Ok((t, ep_fallback));
             }
-            let dev_id = dev_id_opt.ok_or_else(|| "缺少设备信息".to_owned())?;
+            let dev_id = dev_id_opt.ok_or_else(|| "Missing device info".to_owned())?;
             let (ep, raw_t, from_cache) = rt.get_or_connect_file_transport(dev_id).await?;
             let wrapped = if from_cache {
                 EvictingFileTransport::wrap(raw_t, Arc::clone(&rt), dev_id, ep.clone())
@@ -387,6 +387,6 @@ impl DesktopUiBridge {
             .list_progress_items()
             .into_iter()
             .last()
-            .ok_or_else(|| "已重新提交文件传输任务".to_owned())
+            .ok_or_else(|| "File transfer task resubmitted".to_owned())
     }
 }

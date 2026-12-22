@@ -96,7 +96,7 @@ pub fn apply_prepared_update_and_relaunch(
                     CurrentInstallKind::WindowsInnoLegacyUser { .. } => None,
                     _ => {
                         return Err(InfraError::Update {
-                            reason: "当前运行形态不支持执行 Windows 安装程序，请前往发布页手动升级"
+                            reason: "This runtime form cannot run the Windows installer. Go to the releases page to upgrade manually"
                                 .to_owned(),
                         });
                     }
@@ -113,7 +113,7 @@ pub fn apply_prepared_update_and_relaunch(
             {
                 let _ = (installer_path, staging_dir, current_exe, updates_root);
                 Err(InfraError::Update {
-                    reason: "非 Windows 平台无法执行 Windows 安装程序".to_owned(),
+                    reason: "The Windows installer cannot run on non-Windows platforms".to_owned(),
                 })
             }
         }
@@ -126,7 +126,7 @@ pub fn apply_prepared_update_and_relaunch(
             {
                 let CurrentInstallKind::MacosAppBundle { bundle_path } = install_kind else {
                     return Err(InfraError::Update {
-                        reason: "当前运行形态不是标准 nnDesk.app 应用包，请前往发布页下载 DMG 更新"
+                        reason: "This is not a standard nnDesk.app bundle. Go to the releases page to download the DMG update"
                             .to_owned(),
                     });
                 };
@@ -140,7 +140,8 @@ pub fn apply_prepared_update_and_relaunch(
             {
                 let _ = (app_bundle_path, staging_dir);
                 Err(InfraError::Update {
-                    reason: "非 macOS 平台无法应用 .app 更新包".to_owned(),
+                    reason: ".app update packages cannot be applied on non-macOS platforms"
+                        .to_owned(),
                 })
             }
         }
@@ -156,7 +157,7 @@ pub fn apply_prepared_update_and_relaunch(
                 } = install_kind
                 else {
                     return Err(InfraError::Update {
-                        reason: "当前不是 AppImage 运行形态，请前往发布页手动下载对应安装包升级"
+                        reason: "This is not running as an AppImage. Go to the releases page to download the matching package and upgrade manually"
                             .to_owned(),
                     });
                 };
@@ -170,7 +171,8 @@ pub fn apply_prepared_update_and_relaunch(
             {
                 let _ = (appimage_path, staging_dir);
                 Err(InfraError::Update {
-                    reason: "非 Linux 平台无法应用 AppImage 更新包".to_owned(),
+                    reason: "AppImage update packages cannot be applied on non-Linux platforms"
+                        .to_owned(),
                 })
             }
         }
@@ -179,7 +181,7 @@ pub fn apply_prepared_update_and_relaunch(
             {
                 let _ = extracted;
                 Err(InfraError::Update {
-                    reason: "Windows 平台已统一为管理员安装版，不支持便携压缩包原地替换，请运行官方安装程序"
+                    reason: "Windows now uses the administrator installer only; in-place replacement with the portable archive is not supported. Run the official installer"
                         .to_owned(),
                 })
             }
@@ -202,7 +204,7 @@ pub fn apply_extracted_update_and_relaunch(
         let _ = (payload, current_exe, updates_root);
         Err(InfraError::Update {
             reason:
-                "Windows 平台已统一为管理员安装版，不支持便携压缩包原地替换，请运行官方安装程序"
+                "Windows now uses the administrator installer only; in-place replacement with the portable archive is not supported. Run the official installer"
                     .to_owned(),
         })
     }
@@ -213,12 +215,12 @@ pub fn apply_extracted_update_and_relaunch(
             .map_err(|error| InfraError::storage_io("stat_current_exe", error))?;
         if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
             return Err(InfraError::Update {
-                reason: "当前程序路径不是可替换的常规文件，请前往发布页手动更新".to_owned(),
+                reason: "The current program path is not a replaceable regular file. Go to the releases page to update manually".to_owned(),
             });
         }
         if !is_install_dir_writable(current_exe) {
             return Err(InfraError::Update {
-                reason: "当前程序安装目录无写入权限，请以合适权限运行或前往发布页手动替换"
+                reason: "There is no write permission on the program install directory. Run with suitable permissions or go to the releases page to replace it manually"
                     .to_owned(),
             });
         }
@@ -233,7 +235,8 @@ pub fn apply_extracted_update_and_relaunch(
 pub fn open_url_in_browser(url: &str) -> Result<(), InfraError> {
     if !url.starts_with("https://") || url.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(InfraError::Update {
-            reason: "拒绝打开非 HTTPS 或包含控制字符的链接".to_owned(),
+            reason: "Refused to open a link that is not HTTPS or contains control characters"
+                .to_owned(),
         });
     }
 
@@ -260,7 +263,9 @@ pub fn open_url_in_browser(url: &str) -> Result<(), InfraError> {
         let code = hinst.0 as usize;
         if code <= 32 {
             return Err(InfraError::Update {
-                reason: format!("启动系统浏览器失败（ShellExecuteW 返回码 {code}）"),
+                reason: format!(
+                    "Failed to launch the system browser (ShellExecuteW returned {code})"
+                ),
             });
         }
         Ok(())
@@ -274,11 +279,14 @@ pub fn open_url_in_browser(url: &str) -> Result<(), InfraError> {
         let status = Command::new("xdg-open").arg(url).status();
 
         let status = status.map_err(|error| InfraError::Update {
-            reason: format!("启动系统浏览器失败：{error}"),
+            reason: format!("Failed to launch the system browser: {error}"),
         })?;
         if !status.success() {
             return Err(InfraError::Update {
-                reason: format!("系统浏览器返回非零退出码：{:?}", status.code()),
+                reason: format!(
+                    "The system browser returned a non-zero exit code: {:?}",
+                    status.code()
+                ),
             });
         }
         Ok(())

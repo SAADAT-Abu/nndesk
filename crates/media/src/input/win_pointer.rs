@@ -1,11 +1,12 @@
-//! Windows 绝对定位与按键的共用派发前核验。
+//! Shared pre-dispatch verification of Windows absolute positioning and buttons.
 //!
 //! @author kongweiguang
 
 use super::*;
 use crate::input::cached_topology_matches_virtual_desktop;
 
-/// 抬起携带本注入器的按下账本，避免对被拦截的按下补发孤立抬起。
+/// Release carries this injector's press ledger, so no orphan release is sent for an intercepted
+/// press.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PointerIntent {
     Move,
@@ -13,7 +14,8 @@ pub enum PointerIntent {
     Release { held: bool },
 }
 
-/// 明确区分允许定位、仅原位释放与整条丢弃，便于无系统输入地验证热插拔竞态。
+/// Clearly distinguishes allowing positioning, release in place only and dropping the whole event,
+/// so hot-plug races can be verified without system input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PointerPlan {
     Target(DesktopRect),
@@ -28,7 +30,8 @@ pub(super) struct PointerProbe {
 }
 
 impl WinSendInputInjector {
-    /// 按钮在系统派发前再核对实际监视器，防止 DXGI 返回刚拔掉的同尺寸旧屏，仍允许原地释放。
+    /// Buttons recheck the actual monitor before system dispatch, so DXGI cannot return a
+    /// just-unplugged old screen of the same size, while release in place is still allowed.
     pub(super) fn checked_pointer(
         &mut self,
         display_id: u16,
@@ -38,7 +41,9 @@ impl WinSendInputInjector {
         let plan = self.plan_pointer(display_id, bounds, Instant::now(), intent, || {
             let displays = crate::capture::win_dxgi_enum::enumerate_dxgi_displays()?;
             if query_virtual_desktop_bounds() != bounds {
-                return Err(AppError::Media("核验输入期间虚拟桌面边界已改变".into()));
+                return Err(AppError::Media(
+                    "The virtual desktop bounds changed while verifying input".into(),
+                ));
             }
             Ok(displays)
         });
@@ -61,7 +66,8 @@ impl WinSendInputInjector {
         (plan, bounds)
     }
 
-    /// 移动复用快照前仍须逐次核验目标位置上的实际设备，按钮始终走完整枚举。
+    /// Before reusing the snapshot, moves must still verify the actual device at the target
+    /// position each time, while buttons always run the full enumeration.
     pub fn plan_pointer(
         &mut self,
         display_id: u16,
@@ -80,7 +86,8 @@ impl WinSendInputInjector {
         )
     }
 
-    /// 将轻量的单屏检查与全量枚举分别注入，便于无系统输入地重放同边界替换设备的时序。
+    /// The lightweight single-display check and full enumeration are injected separately, so the
+    /// timing of a replacement device at the same bounds can be replayed without system input.
     pub fn plan_pointer_with_probe(
         &mut self,
         display_id: u16,
@@ -169,7 +176,8 @@ impl WinSendInputInjector {
     }
 }
 
-/// 复用同一坐标换算，将点击的定位和按钮交给同一次 SendInput，缩小两者之间的竞态窗口。
+/// Reuses the same coordinate conversion, handing a click's positioning and button to the same
+/// SendInput, narrowing the race window between them.
 pub(super) fn absolute_move(
     rect: DesktopRect,
     bounds: VirtualDesktopBounds,
@@ -185,7 +193,8 @@ pub(super) fn absolute_move(
     )
 }
 
-/// 无坐标的按下依赖系统光标位置，无法确认其属于目标屏时禁止点击。
+/// A press without coordinates relies on the system cursor position, so clicking is forbidden when
+/// it cannot be confirmed to belong to the target display.
 pub(super) fn cursor_inside(rect: DesktopRect) -> bool {
     use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
     let mut point = POINT::default();

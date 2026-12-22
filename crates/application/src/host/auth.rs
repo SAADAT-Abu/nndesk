@@ -1,4 +1,5 @@
-//! 被控端鉴权核验器、高刷帧率协商与「真彩 4:4:4 / 10-bit HDR」硬件互斥显式仲裁算法。
+//! Host authentication verifier, high-refresh frame rate negotiation and explicit arbitration of
+//! the "true color 4:4:4 / 10-bit HDR" hardware exclusion.
 //!
 //! @author kongweiguang
 
@@ -14,9 +15,10 @@ use uuid::Uuid;
 
 use crate::{ports::media::H264ProfileHint, viewer::handshake::compute_auth_proof_digest};
 
-/// 被控端鉴权核验器抽象，允许按需注入 Argon2 无人值守密码核验或系统密钥库核验。
+/// Host authentication verifier abstraction, allowing Argon2 unattended password or system keyring
+/// verification to be injected as needed.
 pub trait HostAuthVerifier: Send + Sync {
-    /// 核验客户端提交的挑战响应证明，返回是否通过。
+    /// Verifies the challenge-response proof submitted by the client and returns whether it passes.
     fn verify_proof(
         &self,
         peer: &EndpointIdentity,
@@ -28,7 +30,8 @@ pub trait HostAuthVerifier: Send + Sync {
     ) -> bool;
 }
 
-/// 默认挑战响应核验器：支持临时 PIN、无人值守共享密钥与受信任节点公钥直通。
+/// Default challenge-response verifier: supports temporary PINs, the unattended shared secret and
+/// trusted node public-key passthrough.
 #[derive(Clone, Debug, Default)]
 pub struct DefaultHostAuthVerifier;
 
@@ -70,7 +73,8 @@ impl HostAuthVerifier for DefaultHostAuthVerifier {
     }
 }
 
-/// 色度抽样与色深（HDR10）能力及硬件互斥显式仲裁结果。
+/// Result of explicitly arbitrating chroma subsampling and bit depth (HDR10) capabilities and their
+/// hardware exclusion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ColorFormatArbitration {
     pub chroma: ChromaSubsampling,
@@ -78,8 +82,10 @@ pub struct ColorFormatArbitration {
     pub reasons: Vec<String>,
 }
 
-/// 显式处理 H.264 格式上限、双端能力交集以及「真彩 4:4:4」与「10-bit HDR」硬件互斥仲裁，
-/// 生成可供 UI 直接弹出 Toast 提示的中文原因列表，彻底消灭静默篡改导致的 240ms UI 开关闪回。
+/// Explicitly handles the H.264 format ceiling, the intersection of both ends' capabilities and the
+/// "true color 4:4:4" vs "10-bit HDR" hardware exclusion,
+/// producing a reason list the UI can show directly as a toast, eliminating the 240ms UI toggle
+/// flicker caused by silent changes.
 pub fn resolve_color_and_hdr_exclusivity(
     requested: &StreamProfile,
     previous: Option<&StreamProfile>,
@@ -94,7 +100,7 @@ pub fn resolve_color_and_hdr_exclusivity(
             || requested.color_depth == ColorDepth::Bit10
         {
             reasons.push(
-                "当前使用 H.264 编码，不支持真彩 4:4:4 或 10-bit HDR，已自动回退常规 8-bit 色彩"
+                "H.264 encoding is in use and does not support true color 4:4:4 or 10-bit HDR; fell back to standard 8-bit color automatically"
                     .to_owned(),
             );
         }
@@ -110,11 +116,11 @@ pub fn resolve_color_and_hdr_exclusivity(
 
     if want_444 && (!client_caps.supports_yuv444 || !host_caps.supports_yuv444) {
         want_444 = false;
-        reasons.push("主控端或被控端硬件不支持真彩 4:4:4，已自动回退为常规色彩 4:2:0".to_owned());
+        reasons.push("The controller or host hardware does not support true color 4:4:4; fell back to standard color 4:2:0 automatically".to_owned());
     }
     if want_hdr && (!client_caps.supports_hdr10 || !host_caps.supports_hdr10) {
         want_hdr = false;
-        reasons.push("主控端或被控端硬件不支持 10-bit HDR，已自动关闭 HDR".to_owned());
+        reasons.push("The controller or host hardware does not support 10-bit HDR; HDR was turned off automatically".to_owned());
     }
 
     let mutually_exclusive =
@@ -127,13 +133,13 @@ pub fn resolve_color_and_hdr_exclusivity(
         if prefer_hdr {
             want_444 = false;
             reasons.push(
-                "当前 GPU 硬件编解码器不支持同时开启 10-bit HDR 与真彩 4:4:4，已自动切换为常规色彩以启用 HDR"
+                "The current GPU hardware codec does not support 10-bit HDR and true color 4:4:4 at the same time; switched to standard color automatically to enable HDR"
                     .to_owned(),
             );
         } else {
             want_hdr = false;
             reasons.push(
-                "当前 GPU 硬件编解码器不支持同时开启真彩 4:4:4 与 10-bit HDR，已自动关闭 HDR 以优先保障真彩文字清晰度"
+                "The current GPU hardware codec does not support true color 4:4:4 and 10-bit HDR at the same time; HDR was turned off automatically to keep true color text sharp"
                     .to_owned(),
             );
         }
@@ -154,16 +160,20 @@ pub fn resolve_color_and_hdr_exclusivity(
     }
 }
 
-/// 将超出编解码能力的尺寸等比缩入上限，并向下对齐为正偶数。
+/// Scales dimensions beyond codec capability proportionally into the limit and rounds down to a
+/// positive even number.
 ///
-/// 未超限、零尺寸或零能力上限时原样返回，避免无谓缩放；缩放使用 `u64` 整数交叉比较选择限制轴，防止浮点误差改变竖屏比例。
+/// Within limits, zero size or zero capability caps are returned unchanged to avoid pointless
+/// scaling; scaling uses `u64` integer cross-comparison to pick the limiting axis, so float error
+/// cannot change a portrait aspect ratio.
 pub fn fit_dimensions_within_caps(
     width: u32,
     height: u32,
     max_width: u32,
     max_height: u32,
 ) -> (u32, u32) {
-    /// 向下对齐到不超过 cap 的正偶数；cap 小于 2 时只能保留 cap 本身。
+    /// Rounds down to a positive even number not above cap; when cap is below 2 only cap itself can
+    /// be kept.
     fn positive_even_within_cap(value: u64, cap: u32) -> u32 {
         if cap < 2 {
             return cap;
@@ -200,7 +210,8 @@ pub fn fit_dimensions_within_caps(
     )
 }
 
-/// 双方编解码能力求交集（默认针对主屏进行初始握手协商）。
+/// Intersects both sides' codec capabilities (by default negotiated against the primary display at
+/// the initial handshake).
 pub fn negotiate_stream_parameters(
     requested: &StreamProfile,
     client_caps: &CodecCapabilities,
@@ -210,11 +221,14 @@ pub fn negotiate_stream_parameters(
     negotiate_stream_for_display(requested, None, client_caps, host_caps, displays, None)
 }
 
-/// 针对指定目标显示器（或主显示器）执行流参数协商：
-/// - 修复旧版 `.min(disp_hz.max(60))` 导致的 60Hz 死锁钳制：当目标屏为虚拟屏、或主机支持虚拟显示器/超级屏高刷切换、
-///   或显示器枚举未固定刷新率时，按双端编解码器真实 `max_fps` 放行 90 / 120 / 144fps；
-/// - 超出双端尺寸能力时等比缩放并偶数对齐，避免竖屏宽高被独立钳制成错误比例；
-/// - 显式返回色彩互斥与帧率钳制的 `adjustment_reasons`。
+/// Negotiates stream parameters for a given target display (or the primary display):
+/// - fixes the 60Hz deadlock clamp from the old `.min(disp_hz.max(60))`: when the target is a
+///   virtual display, the host supports virtual/super display high-refresh switching,
+///   or display enumeration did not fix the refresh rate, 90 / 120 / 144fps is allowed per both
+///   codecs' real `max_fps`;
+/// - beyond both sides' size capability it scales proportionally with even alignment, so portrait
+///   width and height are never clamped independently into a wrong ratio;
+/// - explicitly returns `adjustment_reasons` for color exclusion and frame rate clamping.
 pub fn negotiate_stream_for_display(
     requested: &StreamProfile,
     previous: Option<&StreamProfile>,
@@ -267,7 +281,7 @@ pub fn negotiate_stream_for_display(
         let clamped = requested.target_fps.min(physical_ceiling).max(1);
         if clamped < requested.target_fps {
             arbitration.reasons.push(format!(
-                "当前物理显示器最高刷新率为 {}Hz 且未启用虚拟屏，帧率已适配为 {}fps",
+                "The current physical display's highest refresh rate is {}Hz and no virtual display is enabled; the frame rate was adapted to {}fps",
                 disp_hz.max(60),
                 clamped
             ));
@@ -299,8 +313,10 @@ pub fn negotiate_stream_for_display(
     }
 }
 
-/// 当会话显式关闭「使用硬件编解码」（强制软编模式）时，将流协商结果统一钳制为软件编解码器唯一稳定支持的
-/// `H.264 + Yuv420 + Bit8`，并在降级发生时追加明确中文说明供 UI 同步提示。
+/// When the session explicitly turns off "use hardware codec" (forced software mode), the
+/// negotiation is clamped to the only combination software codecs support reliably,
+/// `H.264 + Yuv420 + Bit8`, appending a clear explanation when this downgrade happens so the UI can
+/// notify the user.
 pub fn apply_software_codec_clamp(negotiated: &mut StreamNegotiation, requested: &StreamProfile) {
     let downgraded = negotiated.selected_codec != VideoCodecKind::H264
         || negotiated.chroma != ChromaSubsampling::Yuv420
@@ -313,7 +329,7 @@ pub fn apply_software_codec_clamp(negotiated: &mut StreamNegotiation, requested:
     negotiated.color_depth = ColorDepth::Bit8;
     if downgraded {
         let msg =
-            "软编解码模式仅支持 H.264 常规 8-bit 色彩，请开启「使用硬件编解码」以启用 HEVC/真彩/HDR"
+            "Software codec mode only supports H.264 standard 8-bit color. Turn on “Use hardware encoding” to enable HEVC/true color/HDR"
                 .to_owned();
         if !negotiated.adjustment_reasons.contains(&msg) {
             negotiated.adjustment_reasons.push(msg);
@@ -321,7 +337,7 @@ pub fn apply_software_codec_clamp(negotiated: &mut StreamNegotiation, requested:
     }
 }
 
-/// 根据对端解码能力推导 H.264 编码档次提示。
+/// Derives the H.264 encoding profile hint from the peer's decoding capabilities.
 pub const fn resolve_h264_profile_hint(peer_caps: &CodecCapabilities) -> H264ProfileHint {
     if peer_caps.prefers_constrained_baseline {
         H264ProfileHint::ConstrainedBaseline
@@ -330,7 +346,7 @@ pub const fn resolve_h264_profile_hint(peer_caps: &CodecCapabilities) -> H264Pro
     }
 }
 
-/// 生成 32 字节一次性挑战 `nonce`，防止跨连接重放攻击。
+/// Generates a 32-byte one-time challenge `nonce`, preventing replay attacks across connections.
 pub fn generate_challenge_nonce() -> [u8; 32] {
     let mut nonce = [0u8; 32];
     nonce[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -338,7 +354,8 @@ pub fn generate_challenge_nonce() -> [u8; 32] {
     nonce
 }
 
-/// 按首选编解码器优先、其次 HEVC → H.264 → AV1 的稳定顺序选择共同支持的视频编码格式。
+/// Picks a commonly supported video codec in a stable order: the preferred codec first, then HEVC
+/// -> H.264 -> AV1.
 fn select_common_codec(
     preferred: VideoCodecKind,
     client: &[VideoCodecKind],
@@ -358,7 +375,7 @@ fn select_common_codec(
     VideoCodecKind::H264
 }
 
-/// 恒定时间字节比较，避免认证校验暴露时序侧信道。
+/// Constant-time byte comparison, so authentication checks expose no timing side channel.
 fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     if lhs.len() != rhs.len() {
         return false;

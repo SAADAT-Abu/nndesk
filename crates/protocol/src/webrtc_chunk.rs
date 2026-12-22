@@ -1,10 +1,15 @@
-//! WebRTC DataChannel 安全分片与重组纯函数：9 字节分片头 + 每片总长 ≤15 KiB。
+//! Pure functions for safe WebRTC DataChannel chunking and reassembly: a 9-byte chunk header and at
+//! most 15 KiB total per chunk.
 //!
-//! 设计原因：浏览器 SCTP 单条消息超过约 16 KiB 时跨实现兼容性差（Chromium/Firefox/str0m 上限不一），
-//! 统一切成 15 KiB 内的分片；视频走 `ordered:false, maxRetransmits:0` 通道时分片可能乱序或丢失，
-//! 重组器按 `(kind, message_id)` 独立拼装，新消息完成后淘汰同类更旧的残缺消息，丢片计数供上层请求 IDR 自愈。
+//! Design: browser SCTP has poor cross-implementation compatibility for single messages above about
+//! 16 KiB (Chromium/Firefox/str0m limits differ),
+//! so everything is cut into chunks within 15 KiB; on the `ordered:false, maxRetransmits:0` video
+//! channel chunks may arrive out of order or be lost,
+//! so the reassembler assembles each `(kind, message_id)` independently, evicts older incomplete
+//! messages of the same kind once a newer one completes, and counts lost chunks so upper layers can
+//! request an IDR to recover.
 //!
-//! 分片头（大端）：`kind:u8 | message_id:u32 | index:u16 | total:u16`。
+//! Chunk header (big-endian): `kind:u8 | message_id:u32 | index:u16 | total:u16`.
 //!
 //! @author kongweiguang
 
@@ -16,48 +21,56 @@ use crate::{
     frame::{MAX_VIDEO_PAYLOAD_BYTES, VIDEO_FRAME_HEADER_SIZE},
 };
 
-/// WebRTC 可靠有序控制 DataChannel 固定标签（承载 `encode_control_frame`）。
+/// Fixed label of the WebRTC reliable ordered control DataChannel (carries `encode_control_frame`).
 pub const WEBRTC_DC_CTRL: &str = "nndesk-ctrl";
-/// WebRTC 可靠有序批量流 DataChannel 固定标签（承载 5B 子流前缀 + `encode_bulk_frame`）。
+/// Fixed label of the WebRTC reliable ordered bulk stream DataChannel (carries the 5B substream
+/// prefix + `encode_bulk_frame`).
 pub const WEBRTC_DC_BULK: &str = "nndesk-bulk";
-/// WebRTC 低延迟部分可靠媒体 DataChannel 固定标签（`ordered:false, maxRetransmits:0`）。
+/// Fixed label of the WebRTC low-latency partially reliable media DataChannel (`ordered:false,
+/// maxRetransmits:0`).
 pub const WEBRTC_DC_MEDIA: &str = "nndesk-media";
-/// `nndesk-bulk` 多路子流复用前缀固定字节数（`1B BulkChannelKind + 4B BE stream_id`）。
+/// Fixed byte size of the `nndesk-bulk` substream multiplexing prefix (`1B BulkChannelKind + 4B BE
+/// stream_id`).
 pub const WEBRTC_BULK_MUX_PREFIX_SIZE: usize = 5;
 
-/// 分片头固定长度（9 字节）。
+/// Fixed chunk header length (9 bytes).
 pub const WEBRTC_CHUNK_HEADER_SIZE: usize = 9;
-/// 单个 DataChannel 消息（含分片头）最大字节数（15 KiB）。
+/// Maximum bytes of a single DataChannel message, header included (15 KiB).
 pub const WEBRTC_MAX_CHUNK_BYTES: usize = 15 * 1024;
-/// 单个分片可承载的最大载荷字节数。
+/// Maximum payload bytes a single chunk can carry.
 pub const WEBRTC_MAX_CHUNK_PAYLOAD: usize = WEBRTC_MAX_CHUNK_BYTES - WEBRTC_CHUNK_HEADER_SIZE;
-/// 单条逻辑消息最大字节数（覆盖 32 MiB 视频帧 + 28 字节帧头）。
+/// Maximum bytes of a single logical message (covers a 32 MiB video frame + the 28-byte frame
+/// header).
 pub const WEBRTC_MAX_MESSAGE_BYTES: usize =
     MAX_VIDEO_PAYLOAD_BYTES as usize + VIDEO_FRAME_HEADER_SIZE;
-/// 单条逻辑消息允许切分的最大分片总数（`ceil(WEBRTC_MAX_MESSAGE_BYTES / WEBRTC_MAX_CHUNK_PAYLOAD) = 2186`），
-/// 防止伪造 `total = 65535` 触发每条消息 65535 个空槽预分配放大攻击。
+/// Maximum number of chunks one logical message may be split into (`ceil(WEBRTC_MAX_MESSAGE_BYTES /
+/// WEBRTC_MAX_CHUNK_PAYLOAD) = 2186`),
+/// preventing a forged `total = 65535` from triggering an amplification attack that preallocates
+/// 65535 empty slots per message.
 pub const WEBRTC_MAX_CHUNKS_PER_MESSAGE: u16 =
     WEBRTC_MAX_MESSAGE_BYTES.div_ceil(WEBRTC_MAX_CHUNK_PAYLOAD) as u16;
-/// 重组器默认同时挂起的残缺消息上限。
+/// Default cap on incomplete messages pending at once in the reassembler.
 pub const WEBRTC_DEFAULT_MAX_PENDING_MESSAGES: usize = 64;
-/// 重组器默认挂起字节总上限（64 MiB），防恶意对端只发首片耗尽内存。
+/// Default cap on total pending bytes in the reassembler (64 MiB), so a malicious peer cannot
+/// exhaust memory by only sending first chunks.
 pub const WEBRTC_DEFAULT_MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
-/// DataChannel 承载的逻辑消息类型（分片头首字节）。
+/// Logical message type carried on the DataChannel (first byte of the chunk header).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum WebRtcChannelKind {
-    /// `nndesk-ctrl`：`encode_control_frame` 原样字节。
+    /// `nndesk-ctrl`: raw bytes from `encode_control_frame`.
     Control = 0x00,
-    /// `nndesk-media`：28 字节 `VideoFrameHeader` + 视频载荷。
+    /// `nndesk-media`: 28-byte `VideoFrameHeader` + video payload.
     Video = 0x01,
-    /// `nndesk-media`：`DatagramPacket` 原样字节（音频等）。
+    /// `nndesk-media`: raw `DatagramPacket` bytes (audio and so on).
     AudioDatagram = 0x02,
-    /// `nndesk-bulk`：批量流帧。
+    /// `nndesk-bulk`: bulk stream frame.
     Bulk = 0x03,
 }
 
 impl WebRtcChannelKind {
-    /// 从分片头首字节解析消息类型，未知值返回 `InvalidTag`。
+    /// Parses the message type from the first byte of the chunk header; unknown values return
+    /// `InvalidTag`.
     pub fn from_u8(tag: u8) -> Result<Self, ProtocolError> {
         match tag {
             0x00 => Ok(Self::Control),
@@ -72,7 +85,7 @@ impl WebRtcChannelKind {
     }
 }
 
-/// 解析后的 9 字节分片头。
+/// The parsed 9-byte chunk header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct WebRtcChunkHeader {
     pub kind: WebRtcChannelKind,
@@ -82,7 +95,7 @@ pub struct WebRtcChunkHeader {
 }
 
 impl WebRtcChunkHeader {
-    /// 编码为 9 字节大端分片头。
+    /// Encodes as a 9-byte big-endian chunk header.
     pub fn encode(&self) -> [u8; WEBRTC_CHUNK_HEADER_SIZE] {
         let mut out = [0_u8; WEBRTC_CHUNK_HEADER_SIZE];
         out[0] = self.kind as u8;
@@ -92,7 +105,7 @@ impl WebRtcChunkHeader {
         out
     }
 
-    /// 从分片字节解析分片头并校验 `total >= 1` 与 `index < total`。
+    /// Parses the chunk header from chunk bytes and validates `total >= 1` and `index < total`.
     pub fn decode(chunk: &[u8]) -> Result<Self, ProtocolError> {
         if chunk.len() < WEBRTC_CHUNK_HEADER_SIZE {
             return Err(ProtocolError::BufferTooShort {
@@ -112,7 +125,7 @@ impl WebRtcChunkHeader {
         {
             return Err(ProtocolError::InvalidPayload {
                 reason: format!(
-                    "WebRTC 分片序号或总数非法：index={} total={}（上限 {}）",
+                    "Invalid WebRTC fragment index or total: index={} total={} (limit {})",
                     header.index, header.total, WEBRTC_MAX_CHUNKS_PER_MESSAGE
                 ),
             });
@@ -121,9 +134,11 @@ impl WebRtcChunkHeader {
     }
 }
 
-/// 将一条逻辑消息切成若干 ≤15 KiB 的 DataChannel 分片（空消息也产出 1 个仅含头的分片）。
+/// Cuts a logical message into DataChannel chunks of at most 15 KiB (an empty message still yields
+/// 1 header-only chunk).
 ///
-/// 约束：消息超过 `WEBRTC_MAX_MESSAGE_BYTES` 直接拒绝，绝不产出无法重组的分片序列。
+/// Constraint: a message above `WEBRTC_MAX_MESSAGE_BYTES` is rejected outright, never producing a
+/// chunk sequence that cannot be reassembled.
 pub fn split_webrtc_message(
     kind: WebRtcChannelKind,
     message_id: u32,
@@ -158,7 +173,7 @@ pub fn split_webrtc_message(
     Ok(chunks)
 }
 
-/// 单条残缺消息的拼装状态。
+/// Assembly state of a single incomplete message.
 struct PartialMessage {
     parts: Vec<Option<Vec<u8>>>,
     received: u16,
@@ -166,7 +181,7 @@ struct PartialMessage {
     arrival_seq: u64,
 }
 
-/// 有界 DataChannel 分片重组器（每条 DataChannel 或每个会话持有一个实例）。
+/// Bounded DataChannel chunk reassembler (one instance per DataChannel or per session).
 pub struct WebRtcReassembler {
     pending: BTreeMap<(WebRtcChannelKind, u32), PartialMessage>,
     pending_bytes: usize,
@@ -187,7 +202,7 @@ impl Default for WebRtcReassembler {
 }
 
 impl WebRtcReassembler {
-    /// 以自定义挂起消息数与字节上限创建重组器（上限至少为 1）。
+    /// Creates a reassembler with custom pending message count and byte caps (each at least 1).
     pub fn new(max_pending_messages: usize, max_pending_bytes: usize) -> Self {
         Self {
             pending: BTreeMap::new(),
@@ -200,36 +215,45 @@ impl WebRtcReassembler {
         }
     }
 
-    /// 累计因丢片、超限或被更新消息淘汰而丢弃的残缺消息总数。
+    /// Total incomplete messages dropped so far because of lost chunks, exceeded limits, or
+    /// eviction by a newer message.
     pub fn dropped_messages(&self) -> u64 {
         self.dropped_messages
     }
 
-    /// 查询指定通道类型（如 `WebRtcChannelKind::Video`）累计丢弃的残缺消息数。
+    /// Queries how many incomplete messages were dropped so far for a given channel kind (e.g.
+    /// `WebRtcChannelKind::Video`).
     pub fn dropped_for(&self, kind: WebRtcChannelKind) -> u64 {
         self.dropped_by_kind[kind as usize]
     }
 
-    /// 原子读取并清零指定通道类型的丢弃消息增量（视频通道据此检测缺片以锁死 P 帧并发送 `RequestIdr`）。
+    /// Atomically reads and resets the dropped message delta for a channel kind (the video channel
+    /// uses it to detect missing chunks, lock P-frames and send `RequestIdr`).
     pub fn take_dropped_for(&mut self, kind: WebRtcChannelKind) -> u64 {
         std::mem::take(&mut self.dropped_by_kind[kind as usize])
     }
 
-    /// 当前挂起的残缺消息数。
+    /// Number of incomplete messages currently pending.
     pub fn pending_messages(&self) -> usize {
         self.pending.len()
     }
 
-    /// 当前挂起残缺消息占用的载荷总字节数（恒满足 `<= max_pending_bytes`）。
+    /// Total payload bytes used by currently pending incomplete messages (always `<=
+    /// max_pending_bytes`).
     pub fn pending_bytes(&self) -> usize {
         self.pending_bytes
     }
 
-    /// 喂入一个 DataChannel 分片；拼齐时返回 `Some((kind, 完整消息))`，否则 `None`。
+    /// Feeds one DataChannel chunk; returns `Some((kind, complete message))` once assembled,
+    /// otherwise `None`.
     ///
-    /// 约束：重复分片幂等忽略；同一消息 `total` 前后不一致、单片超长或累计超过消息/挂起总字节上限时返回错误并丢弃该消息；
-    /// 每次写入新分片（含已有 `key` 的后续分片）前均淘汰其他最旧残缺消息以严守 `max_pending_bytes`；
-    /// 某消息完成后淘汰同类 `message_id` 更旧（按 u32 回绕比较）的残缺消息，防止乱序通道无限挂起。
+    /// Constraint: duplicate chunks are ignored idempotently; an inconsistent `total` for the same
+    /// message, an oversized chunk, or exceeding the message/pending byte caps returns an error and
+    /// drops that message;
+    /// before every new chunk is written (including later chunks of an existing `key`), other
+    /// oldest incomplete messages are evicted to strictly respect `max_pending_bytes`;
+    /// once a message completes, incomplete messages of the same kind with an older `message_id`
+    /// (compared with u32 wraparound) are evicted, so an unordered channel never pends forever.
     pub fn push(
         &mut self,
         chunk: &[u8],
@@ -272,7 +296,8 @@ impl WebRtcReassembler {
                 if entry.parts.len() != usize::from(header.total) {
                     self.discard(key);
                     return Err(ProtocolError::InvalidPayload {
-                        reason: "WebRTC 同一消息的分片总数前后不一致".to_owned(),
+                        reason: "The fragment total for the same WebRTC message is inconsistent"
+                            .to_owned(),
                     });
                 }
                 if entry.parts[usize::from(header.index)].is_some() {
@@ -313,7 +338,8 @@ impl WebRtcReassembler {
         Ok(Some((header.kind, message)))
     }
 
-    /// 清空全部挂起消息（ICE 断开回退中继时调用），并计入丢弃数。
+    /// Clears all pending messages (called when ICE disconnects and falls back to the relay),
+    /// counting them as dropped.
     pub fn reset(&mut self) {
         for (kind, _) in self.pending.keys() {
             self.dropped_messages += 1;
@@ -323,7 +349,8 @@ impl WebRtcReassembler {
         self.pending_bytes = 0;
     }
 
-    /// 为即将写入的分片腾出空间：超出消息数或字节上限时按到达顺序淘汰最旧的其他残缺消息。
+    /// Makes room for an incoming chunk: when over the message count or byte cap, evicts the oldest
+    /// other incomplete messages in arrival order.
     fn make_room(
         &mut self,
         incoming: usize,
@@ -346,7 +373,8 @@ impl WebRtcReassembler {
         }
     }
 
-    /// 淘汰同类且 `message_id` 比 `completed_id` 更旧的残缺消息（u32 回绕安全比较）。
+    /// Evicts incomplete messages of the same kind whose `message_id` is older than `completed_id`
+    /// (u32 wraparound-safe comparison).
     fn evict_older_than(&mut self, kind: WebRtcChannelKind, completed_id: u32) {
         let stale: Vec<(WebRtcChannelKind, u32)> = self
             .pending
@@ -361,7 +389,7 @@ impl WebRtcReassembler {
         }
     }
 
-    /// 丢弃单条残缺消息并维护字节计数与按类型丢弃统计。
+    /// Drops a single incomplete message, maintaining the byte count and per-kind drop statistics.
     fn discard(&mut self, key: (WebRtcChannelKind, u32)) {
         if let Some(partial) = self.pending.remove(&key) {
             self.pending_bytes = self.pending_bytes.saturating_sub(partial.bytes);
@@ -371,10 +399,13 @@ impl WebRtcReassembler {
     }
 }
 
-/// 编码 `nndesk-bulk` 多子流复用帧：`[1B BulkChannelKind][4B BE stream_id]` + `encode_bulk_frame`。
+/// Encodes an `nndesk-bulk` multi-substream frame: `[1B BulkChannelKind][4B BE stream_id]` +
+/// `encode_bulk_frame`.
 ///
-/// 设计原因：WebRTC DataChannel 不具备 QUIC 任意开 Bi-Stream 的原生子流语义，统一以 5 字节头复用多条文件/终端流；
-/// 约定：浏览器（offerer）分配奇数 `stream_id`，被控端（answerer）分配偶数 `stream_id`，避免双端开流编号碰撞。
+/// Design: a WebRTC DataChannel lacks QUIC's native ability to open arbitrary bi-streams, so a
+/// 5-byte header multiplexes multiple file/terminal streams;
+/// Convention: the browser (offerer) allocates odd `stream_id`s and the host (answerer) even ones,
+/// so stream numbers opened by both ends never collide.
 pub fn encode_webrtc_bulk_mux(
     kind: BulkChannelKind,
     stream_id: u32,
@@ -388,7 +419,8 @@ pub fn encode_webrtc_bulk_mux(
     Ok(out)
 }
 
-/// 解码 `nndesk-bulk` 多子流复用帧，返回 `(BulkChannelKind, stream_id, BulkFrame)`。
+/// Decodes an `nndesk-bulk` multi-substream frame, returning `(BulkChannelKind, stream_id,
+/// BulkFrame)`.
 pub fn decode_webrtc_bulk_mux(
     bytes: &[u8],
 ) -> Result<(BulkChannelKind, u32, BulkFrame), ProtocolError> {

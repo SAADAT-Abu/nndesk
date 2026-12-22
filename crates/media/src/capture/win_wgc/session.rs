@@ -1,4 +1,5 @@
-//! 单 HWND 自由线程帧池，只用有界通道传递就绪通知。
+//! Free-threaded frame pool for a single HWND, passing ready notifications only through a bounded
+//! channel.
 //! @author kongweiguang
 
 use super::{Device, WgcGpuFrame, hwnd};
@@ -33,7 +34,8 @@ const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 struct Apartment(PhantomData<Rc<()>>);
 
 impl Drop for Apartment {
-    /// 禁止跨线程移动，保证最后一个 WinRT 引用释放后在初始化线程配对退出。
+    /// Moving across threads is forbidden, ensuring a paired exit on the initializing thread after
+    /// the last WinRT reference is released.
     fn drop(&mut self) {
         unsafe {
             RoUninitialize();
@@ -55,7 +57,8 @@ pub(super) struct Session {
 }
 
 impl Session {
-    /// 紧邻绑定点再次验证实例；禁用系统自动附带的次窗，弹窗只由白名单合成。
+    /// Verifies the instance again right next to the binding point; secondary windows the system
+    /// attaches automatically are disabled, and popups are composited only from the allowlist.
     pub fn open(
         discovery: &dyn WindowDiscoveryPort,
         token: &WindowInstanceToken,
@@ -119,12 +122,13 @@ impl Session {
         Ok(active)
     }
 
-    /// 关闭是终态，不能让已入队的帧通知覆盖它。
+    /// Closing is terminal, and frame notifications already queued must not override it.
     pub fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// 只在帧归还后原地重配池；尺寸切换的首帧可能已被旧表面截断，必须丢弃。
+    /// The pool is only reconfigured in place after the frame is returned; the first frame after a
+    /// size switch may have been truncated by the old surface and must be discarded.
     pub fn next(
         &mut self,
         discovery: &dyn WindowDiscoveryPort,
@@ -171,7 +175,8 @@ impl Session {
 }
 
 impl Drop for Session {
-    /// 先取消回调再关闭帧生产者，任何单项失败都不能跳过余下的清理。
+    /// Cancels the callback before closing the frame producer, and no single failure may skip the
+    /// remaining cleanup.
     fn drop(&mut self) {
         for result in [
             self.pool.RemoveFrameArrived(self.frame_cookie),

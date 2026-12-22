@@ -89,7 +89,7 @@ impl PhysicalInputOs for SystemBlockInputOs {
             let _ = locked;
             Err(InfraError::Unsupported {
                 feature: "lock_remote_input",
-                reason: "当前非 Windows 平台不支持 Win32 BlockInput 物理键鼠锁定".to_owned(),
+                reason: "Win32 BlockInput physical keyboard and mouse locking is not supported on non-Windows platforms".to_owned(),
             })
         }
     }
@@ -251,11 +251,11 @@ impl PhysicalInputLockService {
             .send(build(reply))
             .map_err(|_| InfraError::SystemControl {
                 action: "lock_remote_input",
-                reason: "物理输入锁专用线程已退出".to_owned(),
+                reason: "The physical input lock dedicated thread has exited".to_owned(),
             })?;
         rx.recv().map_err(|_| InfraError::SystemControl {
             action: "lock_remote_input",
-            reason: "物理输入锁专用线程未返回结果".to_owned(),
+            reason: "The physical input lock dedicated thread returned no result".to_owned(),
         })?
     }
 }
@@ -562,7 +562,7 @@ fn handle_retry_release(
     }
     if has_active {
         return Err(InfraError::Conflict {
-            reason: "仍有有效物理输入锁持有者，已延后回收已撤销 owner 的恢复重试".to_owned(),
+            reason: "A valid physical input lock holder still exists; restore retries for the revoked owner were deferred".to_owned(),
         });
     }
     match perform_block(context, false, ticket) {
@@ -603,12 +603,12 @@ pub fn install_global_physical_input_executor(
             return Ok(());
         }
         return Err(InfraError::Conflict {
-            reason: "已安装不同的物理输入锁执行器，拒绝覆盖既有线程契约".to_owned(),
+            reason: "A different physical input lock executor is already installed; refusing to overwrite the existing thread contract".to_owned(),
         });
     }
     if GLOBAL_INPUT_LOCK.get().is_some() {
         return Err(InfraError::Conflict {
-            reason: "物理输入锁全局服务已初始化，无法再替换线程执行器".to_owned(),
+            reason: "The physical input lock global service is already initialized; the thread executor cannot be replaced".to_owned(),
         });
     }
     *guard = Some(executor);

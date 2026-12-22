@@ -1,7 +1,10 @@
-//! Windows WASAPI 默认音频设备变更监听器（参考 `obs-studio/plugins/win-wasapi/wasapi-notify.cpp`）：
-//! 在独立受管 MTA 线程中完成 `CoInitializeEx(COINIT_MULTITHREADED)`、`IMMDeviceEnumerator` 创建、
-//! `RegisterEndpointNotificationCallback` 及退出时配对反注册与 `CoUninitialize`，
-//! 既绝不污染调用方 STA 线程，又保证跨线程 `Send + Sync` 移动与析构 100% 符合 COM 套间规则、零泄漏。
+//! Windows WASAPI default audio device change listener (modelled on
+//! `obs-studio/plugins/win-wasapi/wasapi-notify.cpp`):
+//! performs `CoInitializeEx(COINIT_MULTITHREADED)`, `IMMDeviceEnumerator` creation,
+//! `RegisterEndpointNotificationCallback`, and the matching unregistration and `CoUninitialize` on
+//! exit, all on a separate managed MTA thread,
+//! so it never pollutes the caller's STA thread while keeping cross-thread `Send + Sync` moves and
+//! drop 100% within COM apartment rules with zero leaks.
 //!
 //! @author kongweiguang
 
@@ -33,10 +36,11 @@ use windows::{
     core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR},
 };
 
-/// 监听线程初始化与有界退出等待上限。
+/// Cap on the listener thread's initialization and bounded exit wait.
 const WATCHER_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 标准 Win32 COM 对象布局（首字段为静态 `IMMNotificationClient_Vtbl` 指针，参考 `obs-studio` `NotificationClient`）。
+/// Standard Win32 COM object layout (the first field is a static `IMMNotificationClient_Vtbl`
+/// pointer, modelled on `obs-studio` `NotificationClient`).
 #[repr(C)]
 struct ComNotificationClient {
     vtbl: *const IMMNotificationClient_Vtbl,
@@ -58,7 +62,8 @@ static NOTIFICATION_CLIENT_VTBL: IMMNotificationClient_Vtbl = IMMNotificationCli
     OnPropertyValueChanged: com_on_property_value_changed,
 };
 
-/// 实现 `IUnknown::QueryInterface`，支持 `IUnknown` 与 `IMMNotificationClient` 接口查询。
+/// Implements `IUnknown::QueryInterface`, supporting `IUnknown` and `IMMNotificationClient`
+/// interface queries.
 unsafe extern "system" fn com_query_interface(
     this: *mut c_void,
     iid: *const GUID,
@@ -67,32 +72,35 @@ unsafe extern "system" fn com_query_interface(
     if interface.is_null() || iid.is_null() || this.is_null() {
         return E_POINTER;
     }
-    // SAFETY: `iid` 与 `interface` 已校验非空。
+    // SAFETY: `iid` and `interface` have been checked non-null.
     let requested = unsafe { *iid };
     if requested == IUnknown::IID || requested == IMMNotificationClient::IID {
-        // SAFETY: 返回同对象指针并配对递增 COM 引用计数。
+        // SAFETY: returns the same object pointer and increments the COM reference count in a
+        // matching pair.
         unsafe {
             *interface = this;
             let _ = com_add_ref(this);
         }
         S_OK
     } else {
-        // SAFETY: 查无接口时按 COM 契约写空输出指针。
+        // SAFETY: when the interface is not found, writes a null output pointer per the COM
+        // contract.
         unsafe { *interface = std::ptr::null_mut() };
         E_NOINTERFACE
     }
 }
 
-/// 实现 `IUnknown::AddRef`，原子递增引用计数。
+/// Implements `IUnknown::AddRef`, atomically incrementing the reference count.
 unsafe extern "system" fn com_add_ref(this: *mut c_void) -> u32 {
-    // SAFETY: `this` 为 `Box::into_raw` 创建的有效 `ComNotificationClient` 指针。
+    // SAFETY: `this` is a valid `ComNotificationClient` pointer created by `Box::into_raw`.
     let obj = unsafe { &*this.cast::<ComNotificationClient>() };
     obj.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// 实现 `IUnknown::Release`，引用计数归零时用 `Acquire` 栅栏同步并回收堆对象。
+/// Implements `IUnknown::Release`, synchronizing with an `Acquire` fence and reclaiming the heap
+/// object when the reference count reaches zero.
 unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
-    // SAFETY: `this` 有效；当计数由 1 降至 0 时独占回收 `Box`。
+    // SAFETY: `this` is valid; when the count drops from 1 to 0 it exclusively reclaims the `Box`.
     let prev = unsafe {
         (*this.cast::<ComNotificationClient>())
             .refs
@@ -101,13 +109,15 @@ unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
     let remaining = prev.saturating_sub(1);
     if remaining == 0 {
         std::sync::atomic::fence(Ordering::Acquire);
-        // SAFETY: 引用计数归零且已完成同步，安全回收最初由 `Box::into_raw` 分配的内存。
+        // SAFETY: the reference count reached zero and synchronization is complete, so the memory
+        // originally allocated by `Box::into_raw` is reclaimed safely.
         unsafe { drop(Box::from_raw(this.cast::<ComNotificationClient>())) };
     }
     remaining
 }
 
-/// `IMMNotificationClient::OnDeviceStateChanged` 回调（忽略非默认设备状态抖动）。
+/// `IMMNotificationClient::OnDeviceStateChanged` callback (ignoring state jitter of non-default
+/// devices).
 unsafe extern "system" fn com_on_device_state_changed(
     _this: *mut c_void,
     _device_id: PCWSTR,
@@ -116,22 +126,24 @@ unsafe extern "system" fn com_on_device_state_changed(
     S_OK
 }
 
-/// `IMMNotificationClient::OnDeviceAdded` 回调。
+/// `IMMNotificationClient::OnDeviceAdded` callback.
 unsafe extern "system" fn com_on_device_added(_this: *mut c_void, _device_id: PCWSTR) -> HRESULT {
     S_OK
 }
 
-/// `IMMNotificationClient::OnDeviceRemoved` 回调：设备拔出时递增代数触发安全检查。
+/// `IMMNotificationClient::OnDeviceRemoved` callback: increments the generation when a device is
+/// unplugged to trigger a safety check.
 unsafe extern "system" fn com_on_device_removed(this: *mut c_void, _device_id: PCWSTR) -> HRESULT {
     if !this.is_null() {
-        // SAFETY: `this` 指向存活的 `ComNotificationClient`。
+        // SAFETY: `this` points to a live `ComNotificationClient`.
         let obj = unsafe { &*this.cast::<ComNotificationClient>() };
         obj.change_epoch.fetch_add(1, Ordering::Release);
     }
     S_OK
 }
 
-/// `IMMNotificationClient::OnDefaultDeviceChanged` 回调：匹配目标流向与角色时原子递增变更代数。
+/// `IMMNotificationClient::OnDefaultDeviceChanged` callback: atomically increments the change
+/// generation when the target flow and role match.
 unsafe extern "system" fn com_on_default_device_changed(
     this: *mut c_void,
     flow: EDataFlow,
@@ -139,7 +151,7 @@ unsafe extern "system" fn com_on_default_device_changed(
     _default_device_id: PCWSTR,
 ) -> HRESULT {
     if !this.is_null() {
-        // SAFETY: `this` 指向存活的 `ComNotificationClient`。
+        // SAFETY: `this` points to a live `ComNotificationClient`.
         let obj = unsafe { &*this.cast::<ComNotificationClient>() };
         if flow == obj.target_flow && (role == eConsole || role == eMultimedia) {
             obj.change_epoch.fetch_add(1, Ordering::Release);
@@ -148,7 +160,7 @@ unsafe extern "system" fn com_on_default_device_changed(
     S_OK
 }
 
-/// `IMMNotificationClient::OnPropertyValueChanged` 回调。
+/// `IMMNotificationClient::OnPropertyValueChanged` callback.
 unsafe extern "system" fn com_on_property_value_changed(
     _this: *mut c_void,
     _device_id: PCWSTR,
@@ -157,7 +169,7 @@ unsafe extern "system" fn com_on_property_value_changed(
     S_OK
 }
 
-/// 构造一个带初始引用计数 1 的 `IMMNotificationClient` COM 句柄。
+/// Builds an `IMMNotificationClient` COM handle with an initial reference count of 1.
 fn create_notification_client(
     target_flow: EDataFlow,
     change_epoch: Arc<AtomicU64>,
@@ -168,12 +180,15 @@ fn create_notification_client(
         target_flow,
         change_epoch,
     }));
-    // SAFETY: `ComNotificationClient` 遵循标准 COM ABI 且首字段指向静态 `IMMNotificationClient_Vtbl`，
-    // 初始引用计数为 1，移交所有权给 `IMMNotificationClient` RAII 句柄。
+    // SAFETY: `ComNotificationClient` follows the standard COM ABI and its first field points to
+    // the static `IMMNotificationClient_Vtbl`;
+    // the initial reference count is 1, and ownership is handed over to the `IMMNotificationClient`
+    // RAII handle.
     unsafe { IMMNotificationClient::from_raw(raw.cast()) }
 }
 
-/// 监听专用线程的 COM MTA 配对守卫：保证所有 COM 对象先释放，最后在同线程执行 `CoUninitialize`。
+/// COM MTA pairing guard of the dedicated listener thread: ensures every COM object is released
+/// first, and `CoUninitialize` runs last on the same thread.
 struct DedicatedMtaComGuard {
     owned: bool,
 }
@@ -181,15 +196,18 @@ struct DedicatedMtaComGuard {
 impl Drop for DedicatedMtaComGuard {
     fn drop(&mut self) {
         if self.owned {
-            // SAFETY: 与本专用线程起始处的 `CoInitializeEx(COINIT_MULTITHREADED)` 严格同线程配对。
+            // SAFETY: paired strictly on the same thread with the
+            // `CoInitializeEx(COINIT_MULTITHREADED)` at the start of this dedicated thread.
             unsafe { CoUninitialize() };
         }
     }
 }
 
-/// Windows WASAPI 默认音频端点热切换监听器：
-/// 内部由独立受管 MTA 线程独占持有 `IMMDeviceEnumerator` 与回调生命周期，天然满足 `Send + Sync`
-/// 且不污染调用线程 STA 套间，析构时通知线程在原 MTA 套间安全反注册并有界退出。
+/// Windows WASAPI default audio endpoint hot switch listener:
+/// internally a separate managed MTA thread exclusively holds the `IMMDeviceEnumerator` and the
+/// callback lifetime, naturally satisfying `Send + Sync`
+/// without polluting the calling thread's STA apartment; on drop it tells the thread to unregister
+/// safely in the original MTA apartment and exit within a bound.
 pub struct WasapiDefaultDeviceWatcher {
     change_epoch: Arc<AtomicU64>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -197,17 +215,20 @@ pub struct WasapiDefaultDeviceWatcher {
 }
 
 impl WasapiDefaultDeviceWatcher {
-    /// 启动针对 Windows 默认渲染设备（`eRender`，同时覆盖 Loopback 采集与主控端播放）的变更监听。
+    /// Starts change listening for the Windows default render device (`eRender`, covering both
+    /// loopback capture and viewer playback).
     pub fn new_render_watcher() -> Result<Self, AppError> {
         Self::new_for_flow(eRender, "nndesk-wasapi-watch")
     }
 
-    /// 启动针对 Windows 默认采集设备（`eCapture`，用于控制端本地麦克风热插拔感知）的变更监听。
+    /// Starts change listening for the Windows default capture device (`eCapture`, for sensing hot
+    /// plugs of the controller's local microphone).
     pub fn new_capture_watcher() -> Result<Self, AppError> {
         Self::new_for_flow(eCapture, "nndesk-wasapi-mic")
     }
 
-    /// 在独立 MTA 线程中按指定音频流向注册默认设备热切换监听，保证跨线程安全且不污染调用方套间。
+    /// Registers default device hot switch listening for the given audio flow on a separate MTA
+    /// thread, keeping it thread-safe without polluting the caller's apartment.
     fn new_for_flow(target_flow: EDataFlow, thread_name: &str) -> Result<Self, AppError> {
         let change_epoch = Arc::new(AtomicU64::new(0));
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -221,7 +242,9 @@ impl WasapiDefaultDeviceWatcher {
             .spawn(move || {
                 run_dedicated_mta_watcher(target_flow, epoch_for_thread, stop_for_thread, init_tx);
             })
-            .map_err(|err| AppError::Media(format!("启动 WASAPI 监听线程失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!("Failed to start the WASAPI listener thread: {err}"))
+            })?;
 
         match init_rx.recv_timeout(WATCHER_LIFECYCLE_TIMEOUT) {
             Ok(Ok(())) => {
@@ -240,18 +263,19 @@ impl WasapiDefaultDeviceWatcher {
                 signal_watcher_stop(&stop_signal);
                 bounded_join_watcher(worker, WATCHER_LIFECYCLE_TIMEOUT);
                 Err(AppError::Timeout(
-                    "初始化 WASAPI 默认设备监听线程超时".to_owned(),
+                    "Initializing the WASAPI default device listener thread timed out".to_owned(),
                 ))
             }
         }
     }
 
-    /// 返回当前累计的默认音频设备变更代数。
+    /// Returns the current cumulative default audio device change generation.
     pub fn epoch(&self) -> u64 {
         self.change_epoch.load(Ordering::Acquire)
     }
 
-    /// 返回共享代数原子引用（供采集/播放热重绑状态机或测试观察）。
+    /// Returns the shared generation atomic reference (for the capture/playback hot rebind state
+    /// machines or tests to observe).
     pub fn epoch_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.change_epoch)
     }
@@ -266,40 +290,43 @@ impl Drop for WasapiDefaultDeviceWatcher {
     }
 }
 
-/// 独立受管 MTA 监听线程主函数：在单一 MTA 套间内严格配对注册与反注册 `IMMNotificationClient`。
+/// Main function of the separate managed MTA listener thread: registers and unregisters
+/// `IMMNotificationClient` in strict pairs within a single MTA apartment.
 fn run_dedicated_mta_watcher(
     target_flow: EDataFlow,
     change_epoch: Arc<AtomicU64>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     init_tx: crossbeam_channel::Sender<Result<(), AppError>>,
 ) {
-    // SAFETY: 全新 OS 线程首次初始化 COM 多线程套间，由 `_com_guard` 在本函数退出最末配对 `CoUninitialize`。
+    // SAFETY: a brand-new OS thread initializes the COM multithreaded apartment for the first time,
+    // and `_com_guard` pairs it with `CoUninitialize` at the very end of this function.
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let owned = com_hr == S_OK || com_hr == S_FALSE;
     if !owned {
         let _ = init_tx.send(Err(AppError::Media(format!(
-            "WASAPI 监听线程 CoInitializeEx(MTA) 失败：{com_hr:?}"
+            "WASAPI listener thread CoInitializeEx(MTA) failed: {com_hr:?}"
         ))));
         return;
     }
     let _com_guard = DedicatedMtaComGuard { owned };
 
     let client = create_notification_client(target_flow, change_epoch);
-    // SAFETY: 在当前 MTA 线程内创建 `MMDeviceEnumerator` 并注册回调，随后在同线程反注册与释放。
+    // SAFETY: creates the `MMDeviceEnumerator` and registers the callback on the current MTA
+    // thread, then unregisters and releases them on the same thread.
     let enumerator = match unsafe {
         CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
     } {
         Ok(inst) => inst,
         Err(err) => {
             let _ = init_tx.send(Err(AppError::Media(format!(
-                "CoCreateInstance(MMDeviceEnumerator) 失败：{err}"
+                "CoCreateInstance(MMDeviceEnumerator) failed: {err}"
             ))));
             return;
         }
     };
     if let Err(err) = unsafe { enumerator.RegisterEndpointNotificationCallback(&client) } {
         let _ = init_tx.send(Err(AppError::Media(format!(
-            "RegisterEndpointNotificationCallback 失败：{err}"
+            "RegisterEndpointNotificationCallback failed: {err}"
         ))));
         return;
     }
@@ -319,7 +346,8 @@ fn run_dedicated_mta_watcher(
     }
     drop(stopped);
 
-    // SAFETY: 在创建与注册的同一 MTA 线程内反注册回调，随后先释放 COM 对象再退出触发 `CoUninitialize`。
+    // SAFETY: unregisters the callback on the same MTA thread that created and registered it, then
+    // releases COM objects before exiting to trigger `CoUninitialize`.
     if let Err(err) = unsafe { enumerator.UnregisterEndpointNotificationCallback(&client) } {
         warn!("UnregisterEndpointNotificationCallback 返回异常：{err}");
     }
@@ -327,7 +355,7 @@ fn run_dedicated_mta_watcher(
     drop(client);
 }
 
-/// 向受管 WASAPI 监听线程发送停止信号并唤醒 `Condvar`。
+/// Sends the stop signal to the managed WASAPI listener thread and wakes the `Condvar`.
 fn signal_watcher_stop(stop_signal: &(Mutex<bool>, Condvar)) {
     let (lock, cvar) = stop_signal;
     let mut stopped = match lock.lock() {
@@ -339,7 +367,8 @@ fn signal_watcher_stop(stop_signal: &(Mutex<bool>, Condvar)) {
     cvar.notify_all();
 }
 
-/// 在给定预算内有界等待监听线程退出，避免极端驱动异常导致析构永久阻塞。
+/// Waits within a bound for the listener thread to exit, so extreme driver faults cannot block drop
+/// forever.
 fn bounded_join_watcher(worker: JoinHandle<()>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !worker.is_finished() && Instant::now() < deadline {
@@ -352,7 +381,8 @@ fn bounded_join_watcher(worker: JoinHandle<()>, timeout: Duration) {
     }
 }
 
-/// 判断给定音频流错误文本或 HRESULT 是否命中 WASAPI 设备失效（`AUDCLNT_E_DEVICE_INVALIDATED` / `0x88890004`）。
+/// Returns whether a given audio stream error text or HRESULT matches a WASAPI device failure
+/// (`AUDCLNT_E_DEVICE_INVALIDATED` / `0x88890004`).
 pub fn is_wasapi_device_invalidated_error(err_text: &str) -> bool {
     super::contains_ascii_case_insensitive(err_text, "88890004")
         || super::contains_ascii_case_insensitive(err_text, "audclnt_e_device_invalidated")

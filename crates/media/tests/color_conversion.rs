@@ -1,4 +1,5 @@
-//! SIMD 色彩空间双向转换精度与非紧凑步长校验测试（BGRA ↔ NV12 / I420 / YUV444，BT.709 有限/全范围）。
+//! Tests for SIMD bidirectional color space conversion precision and non-compact stride checks
+//! (BGRA <-> NV12 / I420 / YUV444, BT.709 limited/full range).
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -10,7 +11,8 @@ use nndesk_media::{
     yuv444_to_bgra_into,
 };
 
-/// 构造包含红/绿/蓝/白/黑/中灰六色块的 BGRA8 测试图（支持自定义大于宽度的行步长验证 stride 处理）。
+/// Builds a BGRA8 test image with six color blocks of red/green/blue/white/black/mid gray
+/// (supporting a custom row stride larger than the width to verify stride handling).
 fn make_color_bars_bgra(width: u32, height: u32, stride: u32) -> Vec<u8> {
     let palette: [[u8; 4]; 6] = [
         [20, 20, 235, 255],   // 亮红 (B, G, R, A)
@@ -32,7 +34,8 @@ fn make_color_bars_bgra(width: u32, height: u32, stride: u32) -> Vec<u8> {
     buf
 }
 
-/// 统计两幅 BGRA 图像在有效像素区域内的通道最大绝对误差与平均绝对误差（忽略边缘 2px 色度抽样过渡）。
+/// Measures the per-channel maximum and mean absolute error between two BGRA images over the valid
+/// pixel area (ignoring the 2px chroma subsampling transition at the edges).
 fn measure_bgra_error(
     src: &[u8],
     src_stride: u32,
@@ -73,7 +76,8 @@ fn measure_bgra_error(
     (max_err, mean)
 }
 
-/// 验证 BGRA ↔ NV12 在 BT.709 Limited 与 Full 两种范围及带行尾填充 stride 下的色彩还原精度。
+/// Verifies the color restoration precision of BGRA <-> NV12 in both the BT.709 Limited and Full
+/// ranges and with a padded row stride.
 #[test]
 fn bgra_nv12_roundtrip_preserves_bt709_colors_and_strides() {
     let width = 192u32;
@@ -103,7 +107,8 @@ fn bgra_nv12_roundtrip_preserves_bt709_colors_and_strides() {
     }
 }
 
-/// 验证 BGRA ↔ I420 及 NV12 ↔ I420 无损重排的双向转换精度。
+/// Verifies the bidirectional conversion precision of BGRA <-> I420 and the lossless NV12 <-> I420
+/// reordering.
 #[test]
 fn bgra_i420_and_nv12_interop_roundtrip_accuracy() {
     let width = 160u32;
@@ -151,14 +156,16 @@ fn bgra_i420_and_nv12_interop_roundtrip_accuracy() {
     );
 }
 
-/// 验证 BGRA ↔ YUV444 全色度转换在像素级锐利红蓝边缘（无 2px 跳过）依然保持极低误差。
+/// Verifies full chroma BGRA <-> YUV444 conversion keeps very low error even on pixel-sharp
+/// red/blue edges (with no 2px skip).
 #[test]
 fn bgra_yuv444_roundtrip_preserves_sharp_text_edges() {
     let width = 128u32;
     let height = 64u32;
     let stride = width * 4;
     let mut src = vec![0u8; (stride as usize) * (height as usize)];
-    // 构造 1px 交替红蓝细条纹模拟高对比度代码文本，4:4:4 必须保持锐利不发糊。
+    // Builds 1px alternating red/blue thin stripes simulating high contrast code text, which 4:4:4
+    // must keep sharp without blurring.
     for y in 0..height as usize {
         for x in 0..width as usize {
             let off = y * (stride as usize) + x * 4;
@@ -193,7 +200,8 @@ fn bgra_yuv444_roundtrip_preserves_sharp_text_edges() {
     );
 }
 
-/// 验证非法奇数 4:2:0 尺寸与过小步长均被显式拒绝，避免底层 SIMD 越界或静默花屏。
+/// Verifies illegal odd 4:2:0 sizes and too-small strides are rejected explicitly, avoiding
+/// low-level SIMD out-of-bounds access or silent corruption.
 #[test]
 fn color_layouts_reject_invalid_dimensions_and_strides() {
     assert!(Nv12Layout::packed(127, 64).is_err());
@@ -206,7 +214,8 @@ fn color_layouts_reject_invalid_dimensions_and_strides() {
     assert!(AyuvLayout::with_stride(128, 64, 256).is_err());
 }
 
-/// 验证 10-bit `P010 → BGRA8`（SIMD）在 BT.709 Limited/Full 及自定义字节步长下的精确还原与短缓冲拒绝。
+/// Verifies exact restoration of 10-bit `P010 -> BGRA8` (SIMD) in BT.709 Limited/Full with custom
+/// byte strides, and rejection of short buffers.
 #[test]
 fn p010_to_bgra_preserves_bt709_colors_and_rejects_short_buffer() {
     let width = 192u32;
@@ -220,7 +229,8 @@ fn p010_to_bgra_preserves_bt709_colors_and_rejects_short_buffer() {
         bgra_to_nv12_into(&src, src_stride, nv12_layout, color_space, &mut nv12)
             .expect("BGRA -> NV12 must succeed");
 
-        // 将紧凑 8-bit NV12 提升为带 16 字节行尾填充的 P010（高位对齐 u16 小端：sample << 8）
+        // Promotes compact 8-bit NV12 into P010 with 16 bytes of row end padding (high-bit aligned
+        // u16 little-endian: sample << 8)
         let p010_stride = width * 2 + 16;
         let p010_layout = P010Layout::with_byte_strides(width, height, p010_stride, p010_stride)
             .expect("valid padded P010 layout");
@@ -265,7 +275,7 @@ fn p010_to_bgra_preserves_bt709_colors_and_rejects_short_buffer() {
             "{color_space:?} P010 -> BGRA 误差过大：max={max_err}, mean={mean_err:.2}"
         );
 
-        // 短缓冲必须显式报错
+        // Short buffers must fail explicitly
         assert!(
             p010_to_bgra_into(
                 &p010[..p010_layout.total_len - 4],
@@ -280,7 +290,8 @@ fn p010_to_bgra_preserves_bt709_colors_and_rejects_short_buffer() {
     }
 }
 
-/// 验证 4:4:4 `AYUV → BGRA8` 在 BT.709 / BT.601 全部四种色彩空间下的 1px 锐利还原与短缓冲拒绝。
+/// Verifies 1px sharp restoration of 4:4:4 `AYUV -> BGRA8` in all four BT.709 / BT.601 color
+/// spaces, and rejection of short buffers.
 #[test]
 fn ayuv_to_bgra_preserves_1px_sharp_bt709_colors_and_rejects_short_buffer() {
     let width = 128u32;

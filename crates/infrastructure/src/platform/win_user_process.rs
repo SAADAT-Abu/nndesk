@@ -95,7 +95,7 @@ impl UserLaunchError {
 impl std::fmt::Display for UserLaunchError {
     /// 输出「分类标签 + 原因」统一诊断文本。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}：{}", self.kind.as_str(), self.detail)
+        write!(f, "{}: {}", self.kind.as_str(), self.detail)
     }
 }
 
@@ -154,11 +154,11 @@ pub fn ensure_session_unlocked_for_launch(state: SessionLockState) -> Result<(),
         SessionLockState::Unlocked => Ok(()),
         SessionLockState::Locked => Err(UserLaunchError::new(
             UserLaunchErrorKind::DesktopLocked,
-            "目标交互会话当前处于锁屏或安全桌面状态",
+            "The target interactive session is currently locked or on the secure desktop",
         )),
         SessionLockState::Unknown => Err(UserLaunchError::new(
             UserLaunchErrorKind::SessionLockUnknown,
-            "无法确认目标交互会话锁屏状态（WTS 查询失败或返回异常）",
+            "Cannot confirm the lock state of the target interactive session (the WTS query failed or returned an abnormal result)",
         )),
     }
 }
@@ -231,7 +231,7 @@ pub fn choose_interactive_user_token(
     if !is_interactive_user_sid(token_sid) {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::UserTokenUnavailable,
-            format!("令牌 SID（{token_sid}）不是真实非 SYSTEM 交互式登录用户"),
+            format!("Token SID ({token_sid}) is not a real non-SYSTEM interactive logon user"),
         ));
     }
     if let Some(expected) = expected_sid
@@ -239,7 +239,7 @@ pub fn choose_interactive_user_token(
     {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::IdentityMismatch,
-            format!("令牌 SID（{token_sid}）与预期用户 SID（{expected}）不一致"),
+            format!("Token SID ({token_sid}) does not match the expected user SID ({expected})"),
         ));
     }
     match elevation {
@@ -247,20 +247,22 @@ pub fn choose_interactive_user_token(
             let Some(linked) = linked_sid else {
                 return Err(UserLaunchError::new(
                     UserLaunchErrorKind::ElevationRequired,
-                    "提升的拆分管理员令牌缺少受限关联令牌，拒绝以高完整性身份启动用户应用",
+                    "The elevated split administrator token has no restricted linked token; refusing to launch the user app with a high-integrity identity",
                 ));
             };
             if !linked.eq_ignore_ascii_case(token_sid) {
                 return Err(UserLaunchError::new(
                     UserLaunchErrorKind::IdentityMismatch,
-                    format!("关联令牌 SID（{linked}）与登录用户（{token_sid}）不一致"),
+                    format!(
+                        "Linked token SID ({linked}) does not match the logon user ({token_sid})"
+                    ),
                 ));
             }
             if linked_session_id != Some(expected_session_id) {
                 return Err(UserLaunchError::new(
                     UserLaunchErrorKind::IdentityMismatch,
                     format!(
-                        "关联令牌会话（{linked_session_id:?}）与目标会话（{expected_session_id}）不一致"
+                        "Linked token session ({linked_session_id:?}) does not match the target session ({expected_session_id})"
                     ),
                 ));
             }
@@ -268,7 +270,7 @@ pub fn choose_interactive_user_token(
         }
         UserElevationType::Unknown => Err(UserLaunchError::new(
             UserLaunchErrorKind::ElevationUnknown,
-            "无法读取令牌提升类型，无法排除高完整性身份，拒绝启动用户应用",
+            "Cannot read the token elevation type, so a high-integrity identity cannot be ruled out; refusing to launch the user app",
         )),
         UserElevationType::Limited | UserElevationType::Default => {
             Ok(InteractiveTokenChoice::UseDirect)
@@ -395,13 +397,13 @@ pub fn validate_user_environment(
         .ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserEnvironmentUnavailable,
-                "用户环境块缺少有效 USERPROFILE",
+                "The user environment block has no valid USERPROFILE",
             )
         })?;
     if is_system_or_profile_dir(Path::new(profile)) {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::UserEnvironmentUnavailable,
-            format!("USERPROFILE（{profile}）仍指向系统服务账户目录"),
+            format!("USERPROFILE ({profile}) still points to the system service account directory"),
         ));
     }
     for key in ["APPDATA", "LOCALAPPDATA", "TEMP", "TMP"] {
@@ -411,7 +413,9 @@ pub fn validate_user_environment(
         {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::UserEnvironmentUnavailable,
-                format!("用户环境变量 {key}（{value}）仍指向系统服务账户目录"),
+                format!(
+                    "User environment variable {key} ({value}) still points to the system service account directory"
+                ),
             ));
         }
     }
@@ -423,7 +427,7 @@ pub fn validate_user_environment(
         {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::UserEnvironmentUnavailable,
-                format!("用户环境块缺少有效 {key}"),
+                format!("The user environment block has no valid {key}"),
             ));
         }
     }
@@ -462,13 +466,15 @@ pub fn resolve_user_working_directory(
         .ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserEnvironmentUnavailable,
-                "无法解析用户 Profile 作为兜底工作目录",
+                "Cannot resolve the user profile as the fallback working directory",
             )
         })?;
     if is_system_or_profile_dir(Path::new(profile)) {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::UserEnvironmentUnavailable,
-            format!("兜底用户工作目录（{profile}）仍指向 systemprofile"),
+            format!(
+                "The fallback user working directory ({profile}) still points to systemprofile"
+            ),
         ));
     }
     Ok(PathBuf::from(profile))
@@ -612,7 +618,9 @@ fn validate_cmd_token(kind: &str, value: &str) -> Result<(), UserLaunchError> {
     {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::InvalidLaunchTarget,
-            format!("{kind} 含有无法安全交给 cmd.exe 的字符（引号/百分号/控制符）：{value}"),
+            format!(
+                "{kind} contains characters that cannot safely be passed to cmd.exe (quotes/percent signs/control characters): {value}"
+            ),
         ));
     }
     Ok(())
@@ -650,7 +658,7 @@ pub fn build_shell_activation_command_line(
     if comspec.is_empty() || !is_windows_absolute_path(comspec) {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::InvalidLaunchTarget,
-            format!("ComSpec 必须为绝对路径：{comspec}"),
+            format!("ComSpec must be an absolute path: {comspec}"),
         ));
     }
     validate_cmd_token("ComSpec", comspec)?;
@@ -659,16 +667,16 @@ pub fn build_shell_activation_command_line(
     if target.is_empty() {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::InvalidLaunchTarget,
-            "壳层激活目标不能为空",
+            "The shell activation target cannot be empty",
         ));
     }
-    validate_cmd_token("壳层激活目标", target)?;
+    validate_cmd_token("shell activation target", target)?;
 
     // `start` 的第一个参数是窗口标题，必须显式给空标题，否则带引号的目标会被当成标题吞掉。
     let mut tail = String::from("start \"\"");
     if let Some(dir) = working_directory.filter(|p| !p.as_os_str().is_empty()) {
         let dir = dir.to_string_lossy();
-        validate_cmd_token("工作目录", &dir)?;
+        validate_cmd_token("working directory", &dir)?;
         tail.push_str(" /D \"");
         tail.push_str(&dir);
         tail.push('"');
@@ -677,7 +685,7 @@ pub fn build_shell_activation_command_line(
     tail.push_str(target);
     tail.push('"');
     for arg in args {
-        validate_cmd_token("壳层激活参数", arg)?;
+        validate_cmd_token("shell activation arguments", arg)?;
         tail.push(' ');
         if cmd_arg_needs_quotes(arg) {
             tail.push('"');
@@ -693,7 +701,7 @@ pub fn build_shell_activation_command_line(
         .map_err(|err| {
         UserLaunchError::new(
             UserLaunchErrorKind::InvalidLaunchTarget,
-            format!("构造 cmd.exe 命令行失败：{err}"),
+            format!("Failed to build the cmd.exe command line: {err}"),
         )
     })?;
     command_line.push_str(" /d /s /c \"");
@@ -771,7 +779,7 @@ impl InteractiveUserContext {
             let _ = (session_id, expected_user_sid);
             Err(UserLaunchError::new(
                 UserLaunchErrorKind::NoInteractiveUser,
-                "当前平台非 Windows，不支持交互式 Windows 用户上下文解析",
+                "This is not Windows, so resolving the interactive Windows user context is not supported",
             ))
         }
     }
@@ -822,7 +830,7 @@ impl InteractiveUserContext {
             );
             Err(UserLaunchError::new(
                 UserLaunchErrorKind::ProcessCreationFailed,
-                "当前平台非 Windows，不支持 CreateProcessAsUserW",
+                "This is not Windows, so CreateProcessAsUserW is not supported",
             ))
         }
     }
@@ -842,7 +850,7 @@ impl InteractiveUserContext {
         if trimmed.is_empty() || trimmed.contains('\0') {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::InvalidLaunchTarget,
-                "壳层激活目标不能为空或包含 NUL 字符",
+                "The shell activation target cannot be empty or contain NUL characters",
             ));
         }
         let resolved_dir =
@@ -869,7 +877,7 @@ impl InteractiveUserContext {
             let _ = (&command_line, resolved_dir);
             Err(UserLaunchError::new(
                 UserLaunchErrorKind::ProcessCreationFailed,
-                "当前平台非 Windows，不支持 cmd.exe 壳层激活",
+                "This is not Windows, so cmd.exe shell activation is not supported",
             ))
         }
     }
@@ -904,7 +912,7 @@ pub fn spawn_process_with_primary_token(
     if primary_token_raw.is_null() {
         return Err(UserLaunchError::new(
             UserLaunchErrorKind::UserTokenUnavailable,
-            "传入的主令牌句柄为空",
+            "The supplied primary token handle is null",
         ));
     }
     let token = windows::Win32::Foundation::HANDLE(primary_token_raw);
@@ -930,7 +938,7 @@ pub fn spawn_process_with_primary_token(
 ) -> Result<LaunchedUserProcess, UserLaunchError> {
     Err(UserLaunchError::new(
         UserLaunchErrorKind::ProcessCreationFailed,
-        "当前平台非 Windows，不支持 Windows 主令牌进程派生",
+        "This is not Windows, so spawning processes with a Windows primary token is not supported",
     ))
 }
 
@@ -1053,7 +1061,7 @@ mod win_impl {
         .map_err(|err| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                format!("清除交互用户令牌 TokenUIAccess 失败：{err}"),
+                format!("Failed to clear TokenUIAccess on the interactive user token: {err}"),
             )
         })?;
         let mut current = u32::MAX;
@@ -1071,13 +1079,13 @@ mod win_impl {
         .map_err(|err| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                format!("回读交互用户令牌 TokenUIAccess 失败：{err}"),
+                format!("Failed to read back TokenUIAccess on the interactive user token: {err}"),
             )
         })?;
         if current != 0 {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                "交互用户令牌仍携带 TokenUIAccess，拒绝以可跨 UIPI 注入的身份启动应用",
+                "The interactive user token still carries TokenUIAccess; refusing to launch the app with an identity that can inject across UIPI",
             ));
         }
         Ok(())
@@ -1207,7 +1215,7 @@ mod win_impl {
         .map_err(|err| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                format!("打开当前进程令牌失败：{err}"),
+                format!("Failed to open the current process token: {err}"),
             )
         })?;
         Ok(OwnedRawHandle(raw))
@@ -1226,7 +1234,7 @@ mod win_impl {
         if id == u32::MAX {
             Err(UserLaunchError::new(
                 UserLaunchErrorKind::NoInteractiveUser,
-                "当前没有活动 Windows 控制台会话",
+                "There is no active Windows console session",
             ))
         } else {
             Ok(id)
@@ -1239,13 +1247,13 @@ mod win_impl {
         unsafe { WTSQueryUserToken(session_id, &mut raw) }.map_err(|err| {
             UserLaunchError::new(
                 UserLaunchErrorKind::NoInteractiveUser,
-                format!("会话 {session_id} 无已登录交互用户令牌：{err}"),
+                format!("Session {session_id} has no logged-in interactive user token: {err}"),
             )
         })?;
         if raw.is_invalid() {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                format!("会话 {session_id} 返回空用户令牌"),
+                format!("Session {session_id} returned an empty user token"),
             ));
         }
         Ok(OwnedRawHandle(raw))
@@ -1276,7 +1284,7 @@ mod win_impl {
         .map_err(|err| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                format!("复制交互用户主令牌失败：{err}"),
+                format!("Failed to duplicate the interactive user primary token: {err}"),
             )
         })?;
         let guard = OwnedRawHandle(raw);
@@ -1293,13 +1301,13 @@ mod win_impl {
         unsafe { CreateEnvironmentBlock(&mut raw, Some(token), false) }.map_err(|err| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserEnvironmentUnavailable,
-                format!("创建登录用户环境块失败：{err}"),
+                format!("Failed to create the logon user environment block: {err}"),
             )
         })?;
         if raw.is_null() {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::UserEnvironmentUnavailable,
-                "CreateEnvironmentBlock 返回空环境块",
+                "CreateEnvironmentBlock returned an empty environment block",
             ));
         }
         let block = OwnedEnvironmentBlock(raw);
@@ -1319,7 +1327,7 @@ mod win_impl {
             if units.len() >= MAX_UNITS {
                 return Err(UserLaunchError::new(
                     UserLaunchErrorKind::UserEnvironmentUnavailable,
-                    "用户环境块长度异常（超过安全上限）",
+                    "Abnormal user environment block length (exceeds the safety limit)",
                 ));
             }
             // SAFETY: 环境块由 `CreateEnvironmentBlock` 返回，调用方保证指针有效直到本函数返回。
@@ -1342,19 +1350,19 @@ mod win_impl {
         let exe = executable.to_str().ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::InvalidLaunchTarget,
-                "可执行文件路径包含非 UTF-8 字符",
+                "The executable path contains non-UTF-8 characters",
             )
         })?;
         if exe.trim().is_empty() {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::InvalidLaunchTarget,
-                "可执行文件路径不能为空",
+                "The executable path cannot be empty",
             ));
         }
         if !executable.is_absolute() {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::InvalidLaunchTarget,
-                format!("可执行文件必须为绝对路径：{exe}"),
+                format!("The executable must be an absolute path: {exe}"),
             ));
         }
         let rendered = match source {
@@ -1374,7 +1382,7 @@ mod win_impl {
         rendered.map_err(|err| {
             UserLaunchError::new(
                 UserLaunchErrorKind::InvalidLaunchTarget,
-                format!("构造命令行失败：{err}"),
+                format!("Failed to build the command line: {err}"),
             )
         })
     }
@@ -1400,7 +1408,7 @@ mod win_impl {
         let own_sid = token_sid_string(own_token.raw()).ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                "无法读取当前进程令牌用户 SID",
+                "Cannot read the current process token user SID",
             )
         })?;
         let own_session = token_session_id(own_token.raw())
@@ -1408,7 +1416,7 @@ mod win_impl {
             .ok_or_else(|| {
                 UserLaunchError::new(
                     UserLaunchErrorKind::UserTokenUnavailable,
-                    "无法读取当前进程令牌会话 ID，身份一致性不可验证",
+                    "Cannot read the current process token session ID, so identity consistency cannot be verified",
                 )
             })?;
 
@@ -1445,7 +1453,9 @@ mod win_impl {
         {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::SessionChanged,
-                format!("目标会话 {desired} 与当前活动控制台会话 {active} 不一致"),
+                format!(
+                    "Target session {desired} does not match the current active console session {active}"
+                ),
             ));
         }
         ensure_session_unlocked_for_launch(query_session_lock_state(target_session))?;
@@ -1454,20 +1464,22 @@ mod win_impl {
         let token_sid = token_sid_string(user_token.raw()).ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                format!("会话 {target_session} 的用户令牌缺少有效 SID"),
+                format!("The user token of session {target_session} has no valid SID"),
             )
         })?;
         // 令牌会话 ID 必须可读：默认成目标会话会把“无法验证”伪装成“身份一致”。
         let token_session = token_session_id(user_token.raw()).ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                format!("无法读取会话 {target_session} 用户令牌的会话 ID，身份一致性不可验证"),
+                format!("Cannot read the session ID of the user token of session {target_session}, so identity consistency cannot be verified"),
             )
         })?;
         if token_session != target_session {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::IdentityMismatch,
-                format!("用户令牌会话 {token_session} 与目标会话 {target_session} 不一致"),
+                format!(
+                    "User token session {token_session} does not match target session {target_session}"
+                ),
             ));
         }
         let elevation = token_elevation_type(user_token.raw());
@@ -1486,7 +1498,7 @@ mod win_impl {
         {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::SessionChanged,
-                format!("活动控制台会话已从 {target_session} 切换为 {active}"),
+                format!("The active console session switched from {target_session} to {active}"),
             ));
         }
         let (environment_block, environment) = build_environment_block(primary_token.raw())?;
@@ -1527,7 +1539,7 @@ mod win_impl {
                 let linked = linked.ok_or_else(|| {
                     UserLaunchError::new(
                         UserLaunchErrorKind::ElevationRequired,
-                        "提升令牌缺少同用户同会话的受限关联令牌",
+                        "The elevated token has no restricted linked token for the same user and session",
                     )
                 })?;
                 duplicate_primary_token(linked.raw())
@@ -1548,7 +1560,7 @@ mod win_impl {
         let token_session = token_session_id(primary_token).ok_or_else(|| {
             UserLaunchError::new(
                 UserLaunchErrorKind::UserTokenUnavailable,
-                "无法读取目标用户主令牌的会话 ID，拒绝创建进程",
+                "Cannot read the session ID of the target user's primary token; refusing to create the process",
             )
         })?;
         ensure_session_unlocked_for_launch(query_session_lock_state(token_session))?;
@@ -1591,7 +1603,7 @@ mod win_impl {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::ProcessCreationFailed,
                 format!(
-                    "CreateProcessAsUserW 启动 {} 失败（Win32 错误 {code}）",
+                    "CreateProcessAsUserW failed to start {} (Win32 error {code})",
                     executable.display()
                 ),
             ));
@@ -1745,7 +1757,7 @@ mod win_impl {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::ProcessCreationFailed,
                 format!(
-                    "CreateProcessW 启动 {} 失败（Win32 错误 {code}）",
+                    "CreateProcessW failed to start {} (Win32 error {code})",
                     executable.display()
                 ),
             ));
@@ -1793,7 +1805,7 @@ mod win_impl {
             return Err(UserLaunchError::new(
                 UserLaunchErrorKind::ProcessCreationFailed,
                 format!(
-                    "CreateProcessWithTokenW 启动 {} 失败（Win32 错误 {code}）",
+                    "CreateProcessWithTokenW failed to start {} (Win32 error {code})",
                     executable.display()
                 ),
             ));

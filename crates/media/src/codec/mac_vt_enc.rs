@@ -1,6 +1,9 @@
-//! macOS 原生 VideoToolbox 硬件低延迟视频编码器（H.264 / HEVC，支持 4:2:0、4:4:4 与 10-bit）：
-//! CPU `CapturedFrame` 兼容入口（实现 `VideoEncoder` 端口），共享 `mac_vt_session` 的 Apple Silicon 2.4x 提速配置，
-//! 并导出直接接收 `CVPixelBufferRef` `IOSurface` 的零拷贝硬件编码模块 `mac_vt_zero_copy`。
+//! macOS native VideoToolbox hardware low-latency video encoder (H.264 / HEVC, supporting 4:2:0,
+//! 4:4:4 and 10-bit):
+//! the CPU `CapturedFrame` compatibility entry (implementing the `VideoEncoder` port), sharing the
+//! Apple Silicon 2.4x speedup config of `mac_vt_session`,
+//! and exporting `mac_vt_zero_copy`, the zero-copy hardware encode module that takes
+//! `CVPixelBufferRef` `IOSurface` directly.
 //!
 //! @author kongweiguang
 
@@ -43,10 +46,12 @@ use crate::codec::{
     mac_vt_policy::VtEncodeSeqGate,
 };
 
-/// 单帧编码回调同步等待上限，防止驱动异常导致编码线程永久死等。
+/// Synchronous wait cap for the single-frame encode callback, so a driver fault cannot make the
+/// encode thread wait forever.
 const VT_ENCODE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// 编码输出回调与 `encode()` 调用线程之间的同步状态载体。
+/// Synchronization state carrier between the encode output callback and the thread calling
+/// `encode()`.
 struct EncodeCallbackInner {
     seq_gate: VtEncodeSeqGate,
     ready: bool,
@@ -64,7 +69,7 @@ struct EncodeCallbackState {
 }
 
 impl EncodeCallbackState {
-    /// 创建单帧在途回调同步状态。
+    /// Creates the in-flight callback synchronization state for a single frame.
     fn new() -> Self {
         Self {
             mutex: Mutex::new(EncodeCallbackInner {
@@ -82,8 +87,9 @@ impl EncodeCallbackState {
     }
 }
 
-/// macOS VideoToolbox 硬件视频编码器（实现 `VideoEncoder` 通用端口）。
-/// 字段顺序保证 `session` 在 `callback_state` 之前析构（先 `Invalidate` 停回调再释放状态）。
+/// macOS VideoToolbox hardware video encoder (implementing the generic `VideoEncoder` port).
+/// Field order ensures `session` is dropped before `callback_state` (`Invalidate` stops callbacks
+/// first, then the state is released).
 pub struct MacVtEncoder {
     session: Option<VtCompressionSessionGuard>,
     callback_state: Box<EncodeCallbackState>,
@@ -101,16 +107,19 @@ pub struct MacVtEncoder {
     param_cache: ParameterSetCache,
 }
 
-// SAFETY: `MacVtEncoder` 仅由单一编码线程独占操作，回调共享状态完全由 `Mutex + Condvar` 保护。
+// SAFETY: `MacVtEncoder` is operated exclusively by a single encode thread, and the callback shared
+// state is fully protected by `Mutex + Condvar`.
 unsafe impl Send for MacVtEncoder {}
 
 impl MacVtEncoder {
-    /// 创建并初始化 macOS VideoToolbox 硬件编码器（支持 H.264 / HEVC 及 HEVC 4:4:4）。
+    /// Creates and initializes the macOS VideoToolbox hardware encoder (supporting H.264 / HEVC and
+    /// HEVC 4:4:4).
     pub fn new(codec: VideoCodecKind, config: EncoderConfig) -> Result<Self, AppError> {
         Self::new_with_profile_hint(codec, config, H264ProfileHint::High)
     }
 
-    /// 在会话创建前确定 H.264 档次，避免初始化后再重建硬件会话并让档次失败不可见。
+    /// The H.264 profile is decided before the session is created, avoiding rebuilding the hardware
+    /// session after initialization and making profile failures invisible.
     pub fn new_with_profile_hint(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -139,7 +148,8 @@ impl MacVtEncoder {
         Ok(encoder)
     }
 
-    /// 切换 H.264 Profile 兼容提示（对端仅 OpenH264 软解时改用 Baseline）。
+    /// Switches the H.264 Profile compatibility hint (Baseline when the peer only has OpenH264
+    /// software decoding).
     pub fn set_constrained_baseline(&mut self, constrained_baseline: bool) -> Result<(), AppError> {
         if self.codec != VideoCodecKind::H264 || self.constrained_baseline == constrained_baseline {
             return Ok(());
@@ -148,7 +158,7 @@ impl MacVtEncoder {
         self.rebuild_session()
     }
 
-    /// 返回人类可读的硬件后端展示名称。
+    /// Returns the human-readable display name of the hardware backend.
     pub fn friendly_name(&self) -> &'static str {
         match self.codec {
             VideoCodecKind::H264 => "Apple VideoToolbox H.264 Hardware Encoder",
@@ -160,17 +170,19 @@ impl MacVtEncoder {
         }
     }
 
-    /// 返回当前会话是否运行在 `EnableLowLatencyRateControl` 模式。
+    /// Returns whether the current session runs in `EnableLowLatencyRateControl` mode.
     pub fn is_low_latency_active(&self) -> bool {
         self.low_latency_active
     }
 
-    /// 返回当前会话是否已成功激活 `HEVC_Main444_AutoLevel` 全色度编码。
+    /// Returns whether the current session successfully activated `HEVC_Main444_AutoLevel` full
+    /// chroma encoding.
     pub fn is_chroma_444_active(&self) -> bool {
         self.actual_chroma_444
     }
 
-    /// 先销毁旧会话再按当前配置创建全新 `VTCompressionSession`。
+    /// Destroys the old session first, then creates a brand-new `VTCompressionSession` from the
+    /// current config.
     fn rebuild_session(&mut self) -> Result<(), AppError> {
         self.session = None;
         self.param_cache.clear();
@@ -248,7 +260,7 @@ impl VideoEncoder for MacVtEncoder {
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         if cfg.width == 0 || cfg.height == 0 {
             return Err(AppError::Media(format!(
-                "非法编码分辨率：{}x{}",
+                "Invalid encoding resolution: {}x{}",
                 cfg.width, cfg.height
             )));
         }
@@ -340,14 +352,19 @@ impl VideoEncoder for MacVtEncoder {
         let raw_session = self
             .session
             .as_ref()
-            .ok_or_else(|| AppError::Media("VideoToolbox 编码会话尚未初始化".to_owned()))?
+            .ok_or_else(|| {
+                AppError::Media(
+                    "The VideoToolbox encoding session is not initialized yet".to_owned(),
+                )
+            })?
             .raw;
         let fps = i32::from(self.config.target_fps.max(1));
-        // SAFETY: `cm_time_make` 为纯值构造，`encode_seq` 仅作不透明序号令牌。
+        // SAFETY: `cm_time_make` is a pure value constructor, and `encode_seq` is only an opaque
+        // sequence token.
         let pts = unsafe { cm_time_make(self.frame_index as i64, fps) };
         self.frame_index = self.frame_index.wrapping_add(1);
 
-        // SAFETY: `raw_session` 与 `pixel_buffer` 在调用期间有效。
+        // SAFETY: `raw_session` and `pixel_buffer` are valid during the call.
         let encode_status = unsafe {
             let st = vt_compression_session_encode_frame(
                 raw_session,
@@ -380,7 +397,7 @@ impl VideoEncoder for MacVtEncoder {
             }
             self.session = None;
             return Err(AppError::Media(format!(
-                "VTCompressionSessionEncodeFrame 失败：OSStatus={encode_status}"
+                "VTCompressionSessionEncodeFrame failed: OSStatus={encode_status}"
             )));
         }
 
@@ -406,7 +423,7 @@ impl VideoEncoder for MacVtEncoder {
                 "VideoToolbox 编码输出回调超时（>1s），已销毁失效会话"
             );
             return Err(AppError::Media(
-                "VideoToolbox 编码输出回调超时（>1s）".to_owned(),
+                "The VideoToolbox encoding output callback timed out (>1s)".to_owned(),
             ));
         }
 
@@ -414,7 +431,7 @@ impl VideoEncoder for MacVtEncoder {
             let detail = guard
                 .error_detail
                 .clone()
-                .unwrap_or_else(|| "未知 VideoToolbox 编码回调错误".to_owned());
+                .unwrap_or_else(|| "Unknown VideoToolbox encoding callback error".to_owned());
             let should_recreate = detail.contains("-12903");
             if should_recreate {
                 guard.seq_gate.on_timeout();
@@ -452,7 +469,8 @@ impl VideoEncoder for MacVtEncoder {
     }
 }
 
-/// VideoToolbox C 编码输出回调：校验单调 `encode_seq` 过滤迟到旧帧并转为 Annex-B。
+/// VideoToolbox C encode output callback: checks the monotonic `encode_seq` to filter late old
+/// frames and converts to Annex-B.
 unsafe extern "C" fn vt_encode_output_callback(
     output_callback_ref_con: *mut c_void,
     source_frame_ref_con: *mut c_void,
@@ -464,7 +482,8 @@ unsafe extern "C" fn vt_encode_output_callback(
         return;
     }
     let callback_seq = source_frame_ref_con as usize;
-    // SAFETY: `output_callback_ref_con` 指向 `MacVtEncoder::callback_state` 堆稳定地址。
+    // SAFETY: `output_callback_ref_con` points at the heap-stable address of
+    // `MacVtEncoder::callback_state`.
     let state = unsafe { &*output_callback_ref_con.cast::<EncodeCallbackState>() };
     let mut guard = state.mutex.lock().unwrap_or_else(|p| p.into_inner());
     if !guard.seq_gate.accept_callback(callback_seq) {

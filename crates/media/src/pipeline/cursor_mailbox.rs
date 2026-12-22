@@ -1,4 +1,5 @@
-//! 光标最新状态邮箱：位置更新可合并，形状与可见性脏标记在消费者确认前不得丢失。
+//! Latest cursor state mailbox: position updates can be merged, while shape and visibility dirty
+//! flags must not be lost before the consumer confirms.
 //!
 //! @author kongweiguang
 
@@ -22,7 +23,8 @@ pub use crate::pipeline::cursor_boundary_feed::{
     CursorBoundaryFeed, CursorBoundaryFeedSender, CursorCaptureBoundary,
 };
 
-/// 将领域枚举编码进确认原子，未知值统一按最保守的 `Excluded` 处理。
+/// Encodes the domain enum into the confirmation atomic, treating unknown values uniformly as the
+/// most conservative `Excluded`.
 const fn cursor_capture_mode_from_u8(value: u8) -> CursorCaptureMode {
     match value {
         0 => CursorCaptureMode::Embedded,
@@ -31,7 +33,8 @@ const fn cursor_capture_mode_from_u8(value: u8) -> CursorCaptureMode {
     }
 }
 
-/// 将领域枚举转换为稳定的原子存储值，禁止依赖 Rust 枚举默认判别式。
+/// Converts the domain enum into a stable atomic storage value, forbidding reliance on the Rust
+/// enum's default discriminants.
 const fn cursor_capture_mode_to_u8(mode: CursorCaptureMode) -> u8 {
     match mode {
         CursorCaptureMode::Embedded => 0,
@@ -46,7 +49,8 @@ struct PendingCursorBoundary {
     capture_mode: CursorCaptureMode,
 }
 
-/// 将采集代次与最终编码投递连接起来，避免用编码前的预估帧序号冒充迁移边界。
+/// Connects the capture generation with the final encode delivery, so a pre-encode estimated frame
+/// sequence cannot pose as the migration boundary.
 pub(crate) struct CursorBoundaryPublisher {
     sender: watch::Sender<CursorCaptureBoundary>,
     feed_sender: CursorBoundaryFeedSender,
@@ -54,7 +58,8 @@ pub(crate) struct CursorBoundaryPublisher {
 }
 
 impl CursorBoundaryPublisher {
-    /// 初始边界固定为 revision 0、首个 runner 帧序号 1；后续边界只由真实编码产物推进。
+    /// The initial boundary is fixed at revision 0 with first runner frame sequence 1; later
+    /// boundaries are advanced only by real encode products.
     fn new(initial: CursorCaptureMode) -> Self {
         let initial_boundary = CursorCaptureBoundary {
             revision: 0,
@@ -70,7 +75,8 @@ impl CursorBoundaryPublisher {
         }
     }
 
-    /// 启动握手只确认后端真实形态，不制造运行期迁移边界。
+    /// The startup handshake only confirms the backend's real mode, without creating a runtime
+    /// migration boundary.
     fn initialize(&self, mode: CursorCaptureMode) {
         *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let initial = CursorCaptureBoundary {
@@ -82,7 +88,8 @@ impl CursorBoundaryPublisher {
         self.sender.send_replace(initial);
     }
 
-    /// 记录最新迁移；快速连续迁移只保留最新 epoch，旧 epoch 产物永远无法发布旧边界。
+    /// Records the latest migration; rapid consecutive migrations keep only the latest epoch, and
+    /// old epoch products can never publish old boundaries.
     fn expect_transition(&self, revision: u64, capture_mode: CursorCaptureMode) {
         *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingCursorBoundary {
             revision,
@@ -90,7 +97,8 @@ impl CursorBoundaryPublisher {
         });
     }
 
-    /// 在编码帧实际进入输出队列前发布其真实帧序号；队列满时由调用方跳过本次发布。
+    /// Publishes the real frame sequence before the encoded frame actually enters the output queue;
+    /// when the queue is full the caller skips this publish.
     pub(crate) fn publish_encoded(&self, cursor_capture_epoch: u64, frame_seq: u64) {
         let boundary = {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
@@ -107,7 +115,8 @@ impl CursorBoundaryPublisher {
                 first_runner_frame_seq: frame_seq.max(1),
             }
         };
-        // FIFO 写入与 watch 兼容发布都发生在 encoded_tx.try_send 之前，视频接收后可同步排空。
+        // Both the FIFO write and the watch-compatible publish happen before encoded_tx.try_send,
+        // so the video side can drain synchronously after receiving.
         self.feed_sender.send_boundary(boundary);
         self.sender.send_replace(boundary);
     }
@@ -121,10 +130,12 @@ impl CursorBoundaryPublisher {
     }
 }
 
-/// 采集线程与控制面共享的真实模式及单调 `cursor_capture_epoch`。
+/// The real mode and monotonic `cursor_capture_epoch` shared by the capture thread and the control
+/// plane.
 pub(crate) struct CursorModeControl {
     effective_mode: AtomicU8,
-    /// 旧宿主迁移用的预编码暂存序号；新边界必须改用 FIFO feed 中的真实投递序号。
+    /// Pre-encode staging sequence for old host migrations; new boundaries must use the real
+    /// delivery sequence in the FIFO feed instead.
     effective_frame_seq: AtomicU64,
     revision: AtomicU64,
     commit_lock: Mutex<()>,
@@ -132,7 +143,8 @@ pub(crate) struct CursorModeControl {
 }
 
 impl CursorModeControl {
-    /// 以请求值初始化共享状态；采集器真实值在启动握手完成前再确认一次。
+    /// Initializes the shared state with the requested value; the capturer's real value is
+    /// confirmed once more before the startup handshake completes.
     pub(crate) fn new(initial: CursorCaptureMode) -> Self {
         Self {
             effective_mode: AtomicU8::new(cursor_capture_mode_to_u8(initial)),
@@ -143,17 +155,19 @@ impl CursorModeControl {
         }
     }
 
-    /// 无锁读取最近确认的真实采集形态。
+    /// Lock-free read of the most recently confirmed real capture mode.
     pub(crate) fn mode(&self) -> CursorCaptureMode {
         cursor_capture_mode_from_u8(self.effective_mode.load(Ordering::Acquire))
     }
 
-    /// 当前 epoch 同时作为公开边界 revision，失败命令和无变化命令均不推进它。
+    /// The current epoch also serves as the public boundary revision; failed and no-change commands
+    /// do not advance it.
     pub(crate) fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }
 
-    /// 完成启动握手，将兼容 watch 与 FIFO latest 纠正为后端真实形态而保持 revision 0。
+    /// Completes the startup handshake, correcting the compatible watch and the FIFO latest to the
+    /// backend's real mode while keeping revision 0.
     pub(crate) fn initialize(&self, mode: CursorCaptureMode, effective_frame_seq: u64) {
         let _guard = self.commit_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.effective_mode
@@ -164,8 +178,10 @@ impl CursorModeControl {
         self.boundary.initialize(mode);
     }
 
-    /// 提交控制命令的真实回落值；实际形态变化或请求被后端回落都递增 epoch。
-    /// 后一种情况即使新旧枚举同为 `Excluded`，也代表采集表示已经历一次后端迁移。
+    /// Commits the real fallback value of a control command; an actual mode change or the backend
+    /// falling back from the request both increment the epoch.
+    /// In the latter case, even if the old and new enums are both `Excluded`, it means the capture
+    /// representation went through a backend migration.
     pub(crate) fn commit_command(
         &self,
         requested: CursorCaptureMode,
@@ -192,7 +208,8 @@ impl CursorModeControl {
         (previous, revision)
     }
 
-    /// 后端回落或 SCK 恢复即使目标枚举相同也必须递增 epoch，因为采集表示已经重新确认。
+    /// A backend fallback or SCK recovery must increment the epoch even when the target enum is the
+    /// same, because the capture representation was reconfirmed.
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn commit_forced_transition(
         &self,
@@ -212,8 +229,10 @@ impl CursorModeControl {
         revision
     }
 
-    /// 锁定最终编码投递临界区，并确认样本仍属于当前 epoch。
-    /// 与模式提交共用同一把短锁，避免 macOS 异步回调在检查后、发送前被新迁移追平。
+    /// Locks the final encode delivery critical section and confirms the sample still belongs to
+    /// the current epoch.
+    /// Shares the same short lock with mode commits, so a macOS async callback cannot be overtaken
+    /// by a new migration between the check and the send.
     pub(crate) fn lock_epoch(&self, cursor_capture_epoch: u64) -> Option<MutexGuard<'_, ()>> {
         let guard = self.commit_lock.lock().unwrap_or_else(|p| p.into_inner());
         if self.revision() == cursor_capture_epoch {
@@ -235,20 +254,24 @@ impl CursorModeControl {
         self.boundary.feed()
     }
 
-    /// 在提交短锁内读取平台已应用的 `(revision, mode)`，避免快速反转读到撕裂状态。
+    /// Reads the platform-applied `(revision, mode)` inside the commit short lock, avoiding torn
+    /// state from rapid reversals.
     pub(crate) fn applied_state(&self) -> (u64, CursorCaptureMode) {
         let _guard = self.commit_lock.lock().unwrap_or_else(|p| p.into_inner());
         (self.revision(), self.mode())
     }
 
-    /// 兼容旧宿主的预编码暂存序号；呈现迁移不得用它替代 `CursorCaptureBoundary`。
+    /// Pre-encode staging sequence compatible with old hosts; presentation migrations must not use
+    /// it in place of `CursorCaptureBoundary`.
     pub(crate) fn effective_frame_seq(&self) -> u64 {
         self.effective_frame_seq.load(Ordering::Acquire)
     }
 }
 
-/// 在采集线程内应用模式；失败直接返回结构化错误，不污染其他命令的确认状态。
-/// 返回 `(旧真实模式, 新真实模式, 新 epoch)`，调用方据此清缓存并等待新 epoch 真实帧。
+/// Applies the mode on the capture thread; failure returns a structured error directly, without
+/// polluting the confirmation state of other commands.
+/// Returns `(old real mode, new real mode, new epoch)`, from which the caller clears caches and
+/// waits for real frames of the new epoch.
 pub(crate) fn apply_cursor_capture_mode(
     capturer: &mut dyn ScreenCapturer,
     tracker: &mut CursorStateTracker,
@@ -266,7 +289,8 @@ pub(crate) fn apply_cursor_capture_mode(
     Ok((previous, actual, revision))
 }
 
-/// 邮箱内互斥保护的最新状态；位图只在尚未交付时附着到增量，避免位置更新重复传输像素。
+/// Latest state protected by the mailbox mutex; the bitmap is only attached to a delta while not
+/// yet delivered, so position updates do not retransmit pixels.
 #[derive(Debug, Default)]
 struct CursorMailboxState {
     latest: Option<CursorObservation>,
@@ -279,9 +303,10 @@ struct CursorMailboxState {
     delivered_seq: u64,
 }
 
-/// 跨采集线程与异步宿主泵共享的锁安全光标最新状态邮箱。
+/// Lock-safe latest cursor state mailbox shared across the capture thread and the async host pump.
 ///
-/// 位置更新只保留最新槽；形状和可见性分别保留脏标记，旧版有界通道即使满也不会影响此邮箱。
+/// Position updates keep only the latest slot; shape and visibility each keep their dirty flag, so
+/// even a full old bounded channel does not affect this mailbox.
 #[derive(Debug)]
 pub struct CursorMailbox {
     state: Mutex<CursorMailboxState>,
@@ -289,14 +314,15 @@ pub struct CursorMailbox {
 }
 
 impl Default for CursorMailbox {
-    /// 创建带异步唤醒器的空邮箱。
+    /// Creates an empty mailbox with an async waker.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl CursorMailbox {
-    /// 创建空邮箱；`Notify` 使用单个许可保存唤醒，避免消费者尚未 await 时丢失通知。
+    /// Creates an empty mailbox; `Notify` stores wakeups with a single permit, so notifications are
+    /// not lost before the consumer awaits.
     pub fn new() -> Self {
         Self {
             state: Mutex::new(CursorMailboxState::default()),
@@ -304,12 +330,14 @@ impl CursorMailbox {
         }
     }
 
-    /// 恢复互斥锁中毒状态，媒体热路径不因调用方 panic 而永久拒绝服务。
+    /// Recovers from mutex poisoning, so the media hot path does not refuse service forever because
+    /// a caller panicked.
     fn lock_state(&self) -> MutexGuard<'_, CursorMailboxState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// 发布最新观察并返回单调发布序号；形状与可见性脏标记在 `take_pending` 前持续保留。
+    /// Publishes the latest observation and returns a monotonic publish sequence; shape and
+    /// visibility dirty flags persist until `take_pending`.
     pub fn publish(&self, observation: CursorObservation) -> u64 {
         let seq = {
             let mut state = self.lock_state();
@@ -327,7 +355,8 @@ impl CursorMailbox {
                     state.cached_shape = Some((shape_id, Arc::clone(shape)));
                 }
             } else if merged.shape_id == 0 {
-                // 旧 `CursorInfo` 的纯位置更新没有 shape_id，0 在此处仅表示“沿用当前身份”。
+                // A pure position update of the old `CursorInfo` has no shape_id, so 0 here only
+                // means "keep the current identity".
                 merged.shape_id = previous_shape_id;
             }
 
@@ -338,7 +367,8 @@ impl CursorMailbox {
                 state.pending_visibility_change = true;
             }
 
-            // 不在最新槽提前附着缓存位图；只有待交付形状或 handshake snapshot 才展开像素。
+            // The cached bitmap is not attached to the latest slot early; only a pending shape or
+            // the handshake snapshot expands pixels.
             if !has_explicit_shape {
                 merged.shape = None;
             }
@@ -349,7 +379,8 @@ impl CursorMailbox {
         seq
     }
 
-    /// 将旧版 `CursorInfo` 归一化后发布，供三条宿主管线统一入口使用。
+    /// Normalizes and publishes an old `CursorInfo`, as the unified entry for the three host
+    /// pipelines.
     pub fn publish_cursor_info(
         &self,
         info: CursorInfo,
@@ -365,10 +396,12 @@ impl CursorMailbox {
         ))
     }
 
-    /// 取出并确认最新脏状态；未交付的最新形状会附带完整位图，位置帧则不重复附带已交付形状。
+    /// Takes and confirms the latest dirty state; an undelivered latest shape comes with the full
+    /// bitmap, while position frames do not repeat an already delivered shape.
     pub fn take_pending(&self) -> Option<CursorObservation> {
         let mut state = self.lock_state();
-        // 位图尚未就绪只影响形状附着，不得让同一 publish_seq 被重复消耗。
+        // A bitmap not yet ready only affects shape attachment, and must not let the same
+        // publish_seq be consumed twice.
         if state.publish_seq <= state.delivered_seq {
             return None;
         }
@@ -383,7 +416,8 @@ impl CursorMailbox {
                 observation.shape = Some(Arc::clone(shape));
             }
             if observation.shape.is_some() {
-                // 没有位图时只交付身份变化，脏标记继续保留，避免把未交付形状误记为已确认。
+                // Without a bitmap only the identity change is delivered and the dirty flag stays,
+                // so an undelivered shape is not wrongly recorded as confirmed.
                 state.delivered_shape_id = Some(observation.shape_id);
                 state.pending_shape_change = false;
             }
@@ -399,7 +433,8 @@ impl CursorMailbox {
         Some(observation)
     }
 
-    /// 返回包含缓存位图的完整当前状态，供首次握手、重连或运行器替换使用，不改变确认游标。
+    /// Returns the full current state including the cached bitmap, for the first handshake,
+    /// reconnects or runner replacement, without changing the confirmation cursor.
     pub fn snapshot(&self) -> Option<CursorObservation> {
         let state = self.lock_state();
         let mut observation = state.latest.clone()?;
@@ -411,7 +446,8 @@ impl CursorMailbox {
         Some(observation)
     }
 
-    /// 清空旧显示器或旧后端状态；序号保持单调并推进一次，唤醒等待者重新建立快照。
+    /// Clears old display or old backend state; the sequence stays monotonic and advances once,
+    /// waking waiters to rebuild the snapshot.
     pub fn reset(&self) {
         {
             let mut state = self.lock_state();
@@ -427,37 +463,40 @@ impl CursorMailbox {
         self.notify.notify_one();
     }
 
-    /// 返回最新发布序号，供异步消费者作为等待游标。
+    /// Returns the latest publish sequence, for async consumers to use as the wait cursor.
     pub fn publish_seq(&self) -> u64 {
         self.lock_state().publish_seq
     }
 
-    /// 返回最近一次成功消耗的发布序号；未就绪位图不阻塞后续新发布。
+    /// Returns the most recently consumed publish sequence; a bitmap not yet ready does not block
+    /// later new publishes.
     pub fn delivered_seq(&self) -> u64 {
         self.lock_state().delivered_seq
     }
 
-    /// 兼容旧调用方的确认序号别名，语义与 `delivered_seq` 完全一致。
+    /// Confirmation sequence alias for old callers, with exactly the same semantics as
+    /// `delivered_seq`.
     pub fn acked_seq(&self) -> u64 {
         self.delivered_seq()
     }
 
-    /// 查询是否存在尚未交付的形状变化。
+    /// Queries whether an undelivered shape change exists.
     pub fn has_pending_shape_change(&self) -> bool {
         self.lock_state().pending_shape_change
     }
 
-    /// 查询是否存在尚未交付的可见性变化。
+    /// Queries whether an undelivered visibility change exists.
     pub fn has_pending_visibility_change(&self) -> bool {
         self.lock_state().pending_visibility_change
     }
 
-    /// 克隆异步唤醒器，供需要自定义 select 的宿主泵使用。
+    /// Clones the async waker, for host pumps that need a custom select.
     pub fn notifier(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }
 
-    /// 等待发布序号离开 `observed_seq`；每次唤醒后重新读锁内序号，合并唤醒不会造成状态丢失。
+    /// Waits for the publish sequence to leave `observed_seq`; after each wakeup it rereads the
+    /// sequence under the lock, so coalesced wakeups cause no lost state.
     pub async fn wait_for_update(&self, observed_seq: u64) {
         loop {
             let notified = self.notify.notified();
@@ -469,7 +508,8 @@ impl CursorMailbox {
     }
 }
 
-/// 将旧版像素坐标与可选形状转换为协议层归一化观察；空尺寸隐藏更新保留 shape_id 但不构造位图。
+/// Converts old pixel coordinates and an optional shape into a protocol layer normalized
+/// observation; empty-size hide updates keep the shape_id but build no bitmap.
 pub fn cursor_observation_from_info(
     info: CursorInfo,
     frame_width: u32,
@@ -501,7 +541,9 @@ pub fn cursor_observation_from_info(
     }
 }
 
-/// 先写入无损最新状态邮箱、再尝试旧版有界通道，确保背压只影响兼容通道而不丢失形状或可见性脏标记。
+/// Writes the lossless latest state mailbox first, then tries the old bounded channel, so
+/// backpressure only affects the compatibility channel without losing shape or visibility dirty
+/// flags.
 pub(crate) fn dispatch_cursor_observation(
     mailbox: &CursorMailbox,
     tracker: &mut CursorStateTracker,

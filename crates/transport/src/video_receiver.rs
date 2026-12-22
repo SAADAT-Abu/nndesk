@@ -1,6 +1,9 @@
-//! Plane 2 视频 GoP 保序 Uni-Stream 接收引擎：监管入站子流读取任务，把完整帧按单调 `stream_id` 送入
-//! 按屏分槽的 `IncomingVideoQueue`，在首帧半截 Reset 时抢救已到达字节中的 `display_id` 归因，
-//! 并自动过滤已被新一代 GoP 关键帧接替的 `draining_gop` 陈旧流重置信号。
+//! Plane 2 video GoP order-preserving Uni-Stream receive engine: supervises inbound substream read
+//! tasks, feeding complete frames by monotonic `stream_id` into
+//! the per-display slotted `IncomingVideoQueue`, rescuing the `display_id` attribution from bytes
+//! already received when a first frame is Reset halfway,
+//! and automatically filtering reset signals from stale `draining_gop` streams already taken over
+//! by a newer GoP keyframe.
 //!
 //! @author kongweiguang
 
@@ -26,24 +29,29 @@ use crate::{
 
 const MAX_CONCURRENT_VIDEO_RECEIVERS: usize = 16;
 
-/// 单条入站视频 GoP Uni-Stream 读取结束的显式分类结果。
+/// Explicit classification of how a single inbound video GoP Uni-Stream read ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoGopStreamOutcome {
-    /// 对端在完整帧边界正常结束流（EOF）。
+    /// The peer ended the stream normally at a complete frame boundary (EOF).
     Completed,
-    /// 对端发送 `RESET_STREAM` 或在帧头/帧载荷读取中途半截断开，主控端需按需发送 `RequestIdr`。
+    /// The peer sent `RESET_STREAM` or cut off halfway through reading the frame header/payload;
+    /// the viewer should send `RequestIdr` as needed.
     StreamReset {
         display_id: Option<u16>,
         partial_frame_seq: Option<u64>,
     },
-    /// 收到非法帧头，本地主动拦截丢弃该子流。
+    /// An illegal frame header was received, and the substream is blocked and dropped locally.
     InvalidHeader,
 }
 
-/// 从首帧半截被 `RESET_STREAM` 截断的帧头前缀字节中抢救 `display_id` 与 `frame_seq` 归因：
-/// - `VideoFrameHeader` 大端布局中 `[0..8]` 为 `frame_seq`、`[16..18]` 为 `display_id`、`[18]` 为 `codec`、`[19]` 为 `flags`；
-/// - 已读满 `>= 20` 字节且 `codec`/`flags` 合法，或已读满 `>= 18` 字节且 `display_id < MAX_TRACKED_DISPLAYS` 时，
-///   可精确还原所属屏幕，彻底消除多屏会话下新订阅副屏首帧 Reset 丢失 `display_id` 的盲区。
+/// Rescues the `display_id` and `frame_seq` attribution from the frame header prefix bytes of a
+/// first frame truncated by `RESET_STREAM` halfway:
+/// - in the big-endian `VideoFrameHeader` layout, `[0..8]` is `frame_seq`, `[16..18]` is
+///   `display_id`, `[18]` is `codec` and `[19]` is `flags`;
+/// - when `>= 20` bytes have been read with valid `codec`/`flags`, or `>= 18` bytes with
+///   `display_id < MAX_TRACKED_DISPLAYS`,
+///   the owning display can be restored precisely, removing the blind spot of losing `display_id`
+///   when a newly subscribed secondary display's first frame is Reset in multi-display sessions.
 pub fn salvage_partial_header_attribution(header_prefix: &[u8]) -> (Option<u16>, Option<u64>) {
     if header_prefix.len() < 18 {
         return (None, None);
@@ -65,8 +73,10 @@ pub fn salvage_partial_header_attribution(header_prefix: &[u8]) -> (Option<u16>,
     }
 }
 
-/// 后台 Plane 2 视频帧接收循环：通过 `JoinSet` 监管所有入站 Uni-Stream 读取任务，
-/// 在检测到未被新关键帧覆盖的有效 `StreamReset` 时即时通知，并按 `500ms` 周期催促自愈。
+/// Background Plane 2 video frame receive loop: supervises every inbound Uni-Stream read task
+/// through a `JoinSet`,
+/// notifying immediately when a valid `StreamReset` not covered by a new keyframe is detected, and
+/// nagging for self-healing on a `500ms` period.
 pub async fn run_video_receiver(
     conn: QuicConn,
     epoch: Arc<std::sync::atomic::AtomicU64>,
@@ -159,7 +169,8 @@ enum HeaderReadResult {
     },
 }
 
-/// 分段读取 28 字节视频帧头：保留已到达前缀字节，使流在帧头中途被 `Reset` 时仍能抢救 `display_id` 归因。
+/// Reads the 28-byte video frame header in pieces: keeps the prefix bytes already received, so the
+/// `display_id` attribution can still be rescued if the stream is `Reset` mid-header.
 async fn read_header_preserving_prefix(recv: &mut RecvStream) -> HeaderReadResult {
     let mut buf = [0u8; VIDEO_FRAME_HEADER_SIZE];
     let mut filled = 0usize;
@@ -193,8 +204,10 @@ async fn read_header_preserving_prefix(recv: &mut RecvStream) -> HeaderReadResul
     HeaderReadResult::Complete(buf)
 }
 
-/// 读取单条入站视频 GoP Uni-Stream：按 QUIC 单调流序号送入 `IncomingVideoQueue`，
-/// 确保 `draining_gop` 晚于新 IDR 到达的迟到旧帧被严密丢弃，并在 `Reset` 时精确回传屏幕与序号上下文。
+/// Reads a single inbound video GoP Uni-Stream: feeds it into `IncomingVideoQueue` by QUIC
+/// monotonic stream sequence,
+/// making sure late old frames of a `draining_gop` arriving after the new IDR are strictly dropped,
+/// and returning the display and sequence context precisely on `Reset`.
 pub async fn read_video_gop_stream(
     recv: RecvStream,
     incoming_video: Arc<IncomingVideoQueue>,
@@ -204,7 +217,8 @@ pub async fn read_video_gop_stream(
     read_namespaced_stream(recv, &mut stream_seq, None, incoming_video, backlog).await
 }
 
-/// 两条认证连接共享对端发送代次，只由合法前导推进，独立于本端发送路径。
+/// Both authenticated connections share the peer's send generation, advanced only by valid
+/// preambles and independent of this side's send path.
 async fn read_namespaced_stream(
     mut recv: RecvStream,
     stream_seq: &mut u64,

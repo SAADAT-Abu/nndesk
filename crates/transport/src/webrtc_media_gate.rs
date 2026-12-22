@@ -1,4 +1,5 @@
-//! `webrtc-host` 视频分片丢包按屏锁死 P 帧自愈门禁与真实 ICE 候选对 RTT/吞吐统计聚合器。
+//! `webrtc-host` gate for per-display P-frame lock self-healing on video fragment loss, and
+//! aggregator of real ICE candidate pair RTT/throughput statistics.
 //!
 //! @author kongweiguang
 
@@ -26,7 +27,8 @@ use crate::{
 
 const IDR_REMINDER_INTERVAL: Duration = Duration::from_millis(350);
 
-/// 发送侧按 `display_id` 独立维护的丢片/拥塞 P 帧锁死与节流催促状态表。
+/// Sender-side table of per-`display_id` fragment loss/congestion P-frame locks and throttled nag
+/// state.
 #[derive(Default)]
 pub(crate) struct DisplayPframeLockTable {
     pending_displays: std::collections::BTreeSet<u16>,
@@ -35,12 +37,14 @@ pub(crate) struct DisplayPframeLockTable {
 }
 
 impl DisplayPframeLockTable {
-    /// 记录协商期间由中继承载的屏幕，切换时必须为这些参考链补发关键帧。
+    /// Records displays carried by the relay during negotiation; at the switch, keyframes must be
+    /// resent for those reference chains.
     pub(crate) fn record_relay_display(&mut self, display_id: u16) {
         self.pending_displays.insert(display_id);
     }
 
-    /// 切换前锁住增量帧，直至新路径写出关键帧；尚未收到视频时先请求主屏。
+    /// Locks delta frames before the switch until the new path writes a keyframe; asks for the
+    /// primary display first when no video has been received yet.
     pub(crate) fn begin_upgrade(&mut self) -> Vec<u16> {
         if self.pending_displays.is_empty() {
             self.pending_displays.insert(0);
@@ -61,7 +65,8 @@ impl DisplayPframeLockTable {
         self.locked_since.remove(&display_id);
     }
 
-    /// 锁死指定屏幕的 P 帧发送，并按 150ms 节流判定是否应立即请求新 IDR。
+    /// Locks P-frame sending of a given display, deciding by a 150ms throttle whether to request a
+    /// new IDR immediately.
     pub(crate) fn lock_and_should_request_idr(&mut self, display_id: u16, now: Instant) -> bool {
         self.locked_since.entry(display_id).or_insert(now);
         let should_fire = self
@@ -74,7 +79,8 @@ impl DisplayPframeLockTable {
         should_fire
     }
 
-    /// 在屏幕已处于锁死丢 P 帧期间检查是否到达 350ms 周期催促时刻。
+    /// While a display is in the locked P-frame drop state, checks whether the 350ms periodic nag
+    /// time has been reached.
     pub(crate) fn should_remind_locked_idr(&mut self, display_id: u16, now: Instant) -> bool {
         if !self.is_locked(display_id) {
             return false;
@@ -90,7 +96,8 @@ impl DisplayPframeLockTable {
     }
 }
 
-/// 接收侧 `nndesk-media` 15KiB 分片重组与丢片锁死 P 帧至 IDR 自愈状态机（纯内存确定性可测）。
+/// Receiver-side `nndesk-media` 15KiB fragment reassembly and fragment-loss P-frame lock to IDR
+/// self-healing state machine (pure in-memory, deterministically testable).
 #[derive(Default)]
 pub struct WebRtcVideoRxGate {
     reassembler: WebRtcReassembler,
@@ -100,37 +107,44 @@ pub struct WebRtcVideoRxGate {
     last_active_display: Option<u16>,
 }
 
-/// 接收侧喂入单个 `nndesk-media` 分片后的处理结果。
+/// Result after feeding a single `nndesk-media` fragment on the receive side.
 #[derive(Debug, Eq, PartialEq)]
 pub enum VideoChunkFeedOutcome {
-    /// 分片尚在等待同帧其余分片，或已被 P 帧锁死门禁静默拦截。
+    /// The fragment is still waiting for the rest of the same frame, or was silently blocked by the
+    /// P-frame lock gate.
     BufferedOrLocked { request_idr_for: Option<u16> },
-    /// 完整重组并通过参考链完整性校验的视频帧（附带可选的另一屏幕缺片补救 IDR 请求）。
+    /// A video frame fully reassembled and passing the reference chain integrity check (with an
+    /// optional rescue IDR request for another display's missing fragments).
     Frame {
         frame: IncomingVideoFrame,
         request_idr_for: Option<u16>,
     },
-    /// 完整重组的音频/Datagram 包。
+    /// A fully reassembled audio/datagram packet.
     Datagram(DatagramPacket),
 }
 
 impl WebRtcVideoRxGate {
-    /// 创建空的接收侧媒体分片重组与参考链自愈门禁。
+    /// Creates an empty receiver-side media fragment reassembly and reference chain self-healing
+    /// gate.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 查询指定屏幕当前是否因丢片处于“锁死 P 帧等待 IDR”状态。
+    /// Queries whether a given display is currently in the "P-frames locked waiting for IDR" state
+    /// due to fragment loss.
     pub fn is_display_locked(&self, display_id: u16) -> bool {
         self.locked_displays.contains_key(&display_id)
     }
 
-    /// 显式将指定屏幕置入等待全新 IDR 的 P 帧锁死状态（如下游消费通道瞬时满载丢帧时保证参考链不花屏）。
+    /// Explicitly puts a given display into the P-frame lock state waiting for a brand-new IDR
+    /// (e.g. when the downstream consumer channel is momentarily full and drops frames, so the
+    /// reference chain does not corrupt the picture).
     pub fn lock_display(&mut self, display_id: u16) {
         self.locked_displays.insert(display_id, Instant::now());
     }
 
-    /// 喂入一条 `nndesk-media` 原始分片：自动识别首片 `display_id`、检测 `WebRtcReassembler` 丢片与序号缺口。
+    /// Feeds a raw `nndesk-media` fragment: recognizes the first fragment's `display_id`
+    /// automatically and detects `WebRtcReassembler` fragment loss and sequence gaps.
     pub fn feed_chunk(&mut self, chunk: &[u8]) -> Result<VideoChunkFeedOutcome, String> {
         let header = WebRtcChunkHeader::decode(chunk).map_err(|e| e.to_string())?;
         if header.kind == WebRtcChannelKind::Video
@@ -178,13 +192,13 @@ impl WebRtcVideoRxGate {
             WebRtcChannelKind::Video => {
                 self.msg_display_hint.remove(&header.message_id);
                 if full.len() < VIDEO_FRAME_HEADER_SIZE {
-                    return Err("重组后的 WebRTC 视频消息不足 28 字节帧头".to_owned());
+                    return Err("The reassembled WebRTC video message is shorter than the 28-byte frame header".to_owned());
                 }
                 let vh = VideoFrameHeader::decode(&full[..VIDEO_FRAME_HEADER_SIZE])
                     .map_err(|e| e.to_string())?;
                 let payload = full[VIDEO_FRAME_HEADER_SIZE..].to_vec();
                 if payload.len() != vh.payload_len as usize {
-                    return Err("重组后的 WebRTC 视频帧载荷长度与帧头不一致".to_owned());
+                    return Err("The reassembled WebRTC video frame payload length does not match the frame header".to_owned());
                 }
                 let display_id = vh.display_id;
                 self.last_active_display = Some(display_id);
@@ -233,12 +247,13 @@ impl WebRtcVideoRxGate {
                     request_idr_for: need_idr,
                 })
             }
-            _ => Err("nndesk-media 收到非媒体类型分片".to_owned()),
+            _ => Err("nndesk-media received a non-media fragment".to_owned()),
         }
     }
 }
 
-/// 聚合 `str0m::stats::PeerStats` 真实提名 ICE 候选对 STUN RTT、通道 `Ping`/`Pong` 微秒 RTT 与实时 UDP 字节吞吐。
+/// Aggregates the STUN RTT of real nominated ICE candidate pairs from `str0m::stats::PeerStats`,
+/// channel `Ping`/`Pong` microsecond RTT and live UDP byte throughput.
 #[derive(Default)]
 pub(crate) struct SharedIceStats {
     pub(crate) stats: PeerConnectionStats,
@@ -252,12 +267,14 @@ pub(crate) struct SharedIceStats {
 }
 
 impl SharedIceStats {
-    /// 记录底层 ICE UDP 套接字真实发出的加密包字节数（覆盖 DataChannel / SCTP / DTLS 全流量）。
+    /// Records the encrypted packet bytes really sent by the underlying ICE UDP sockets (covering
+    /// all DataChannel / SCTP / DTLS traffic).
     pub(crate) fn record_udp_tx(&mut self, bytes: usize) {
         self.total_udp_tx_bytes = self.total_udp_tx_bytes.saturating_add(bytes as u64);
     }
 
-    /// 记录底层 ICE UDP 套接字真实收到的加密包字节数并补填远端路径分类。
+    /// Records the encrypted packet bytes really received by the underlying ICE UDP sockets and
+    /// fills in the remote path classification.
     pub(crate) fn record_udp_rx(&mut self, bytes: usize, source: SocketAddr) {
         self.total_udp_rx_bytes = self.total_udp_rx_bytes.saturating_add(bytes as u64);
         if self.stats.path_kind == TransportPathKind::Connecting {
@@ -266,7 +283,8 @@ impl SharedIceStats {
         }
     }
 
-    /// 按当前时间窗口刷新上下行码率（kbps），供 `stats_with_jitter()` 按需读取与 `PeerStats` 定时刷新共用。
+    /// Refreshes the up/down bitrates (kbps) for the current time window, shared by on-demand reads
+    /// in `stats_with_jitter()` and timed `PeerStats` refreshes.
     pub(crate) fn refresh_bitrates(&mut self, now: Instant) {
         if let Some(prev_at) = self.last_at {
             let dt = now.saturating_duration_since(prev_at).as_secs_f64();
@@ -286,8 +304,10 @@ impl SharedIceStats {
         }
     }
 
-    /// 吸收 `str0m` `Event::PeerStats` 提名 ICE 候选对统计：本机 `<1ms` 环回/局域网 STUN RTT
-    /// 在 `responses_received > 0` 时保底映射为 `1ms`，绝不用 `Duration::ZERO` 覆盖已测得的 `Pong` RTT。
+    /// Absorbs `str0m` `Event::PeerStats` nominated ICE candidate pair statistics: a local `<1ms`
+    /// loopback/LAN STUN RTT
+    /// is floored to `1ms` when `responses_received > 0`, never overwriting an already measured
+    /// `Pong` RTT with `Duration::ZERO`.
     pub(crate) fn observe_peer_stats(
         &mut self,
         ps: &PeerStats,
@@ -328,7 +348,8 @@ impl SharedIceStats {
         self.refresh_bitrates(ps.timestamp);
     }
 
-    /// 吸收 `nndesk-ctrl` DataChannel `Ping`/`Pong` 微秒级往返样本，实时刷新 `stats.rtt_ms` 与平滑抖动。
+    /// Absorbs `nndesk-ctrl` DataChannel `Ping`/`Pong` microsecond round-trip samples, refreshing
+    /// `stats.rtt_ms` and smoothed jitter live.
     pub(crate) fn observe_ping_rtt(&mut self, rtt_us: u64, fallback_remote: Option<SocketAddr>) {
         let rtt = Duration::from_micros(rtt_us.max(1));
         let rtt_f32 = duration_to_millis_f32(rtt);

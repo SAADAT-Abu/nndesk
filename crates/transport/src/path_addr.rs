@@ -1,5 +1,7 @@
-//! 传输路径地址分类与本机展示 IP 选择：局域网/公网判定（含 TUN Fake-IP 剔除）、
-//! IPv4-mapped 解包与按对端地址同子网最长前缀匹配选择承载会话的本机网卡 IP。
+//! Transport path address classification and local display IP selection: LAN/public decisions (with
+//! TUN Fake-IP removal),
+//! IPv4-mapped unwrapping, and selecting the local NIC IP carrying the session by longest prefix
+//! match on the same subnet as the peer address.
 //!
 //! @author kongweiguang
 
@@ -11,8 +13,10 @@ use crate::net_env::{
     is_tun_fake_ipv4, is_tun_virtual_ip, is_tun_virtual_ipv6, is_unusable_direct_ip,
 };
 
-/// 判断给定候选直连地址列表是否包含至少一个真实可用的局域网/环回直连地址（剔除 `198.18.0.0/15` 等无效 TUN 地址）：
-/// 存在真实局域网直连地址时，拨号无需先阻塞等待海外/公网中继上线，可立即并发发起毫秒级直连。
+/// Returns whether a list of candidate direct addresses contains at least one really usable
+/// LAN/loopback direct address (removing invalid TUN addresses like `198.18.0.0/15`):
+/// when a real LAN direct address exists, dialing need not block waiting for an overseas/public
+/// relay to come online first and can start millisecond direct connects concurrently right away.
 pub fn has_lan_direct_addr(direct_addrs: &[String]) -> bool {
     direct_addrs.iter().any(|raw| {
         raw.trim()
@@ -24,10 +28,13 @@ pub fn has_lan_direct_addr(direct_addrs: &[String]) -> bool {
     })
 }
 
-/// 地址作用域分类：把 CGNAT 共享地址段从局域网中独立出来，避免被误判为可达 LAN 候选。
+/// Address scope classification: separates the CGNAT shared address range from LAN, so it is not
+/// mistaken for a reachable LAN candidate.
 ///
-/// 硬边界：运营商级 NAT（`100.64.0.0/10`）虽然不可从公网直接路由，但不属于本地二层局域网，
-/// 其可达性仍取决于映射与打洞；把它当 LAN 会误导 HUD、优先级与直连候选筛选。
+/// Hard boundary: carrier-grade NAT (`100.64.0.0/10`) is not directly routable from the internet,
+/// but it is not a local layer-2 LAN either;
+/// its reachability still depends on mappings and hole punching, and treating it as LAN would
+/// mislead the HUD, priorities and direct candidate filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum IpAddressScope {
     Loopback,
@@ -38,13 +45,15 @@ pub enum IpAddressScope {
     GlobalUnicast,
 }
 
-/// 判定 IPv4 是否属于 RFC 6598 运营商级共享地址空间 `100.64.0.0/10`。
+/// Returns whether an IPv4 address belongs to the RFC 6598 carrier-grade shared address space
+/// `100.64.0.0/10`.
 pub const fn is_cgnat_shared_ipv4(addr: Ipv4Addr) -> bool {
     let octets = addr.octets();
     octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000
 }
 
-/// 按 RFC 语义细分单个 IP 的作用域，供候选筛选与局域网判定共同使用。
+/// Classifies the scope of a single IP by RFC semantics, shared by candidate filtering and LAN
+/// decisions.
 pub fn classify_ip_address_scope(ip: IpAddr) -> IpAddressScope {
     match ip {
         IpAddr::V4(v4) => {
@@ -97,8 +106,10 @@ pub fn classify_ip_address_scope(ip: IpAddr) -> IpAddressScope {
     }
 }
 
-/// 判断给定 IP 地址是否属于局域网/内网/虚拟隧道地址段（环回、RFC1918、链路本地、ULA、TUN Fake-IP）。
-/// CGNAT 共享地址不属于 LAN，按其打洞属性归入广域直连路径类别并保留独立作用域分类。
+/// Returns whether an IP address belongs to LAN/private/virtual tunnel ranges (loopback, RFC1918,
+/// link-local, ULA, TUN Fake-IP).
+/// CGNAT shared addresses are not LAN; by their hole punching properties they fall into the
+/// wide-area direct path category while keeping their own scope classification.
 pub fn classify_ip_path_kind(ip: IpAddr) -> TransportPathKind {
     match classify_ip_address_scope(ip) {
         IpAddressScope::Loopback
@@ -111,7 +122,8 @@ pub fn classify_ip_path_kind(ip: IpAddr) -> TransportPathKind {
     }
 }
 
-/// 将 `IpAddr` 归一化为面向界面展示的清晰 IP 文本：自动解包双栈套接字产生的 `::ffff:x.x.x.x` 为标准 IPv4。
+/// Normalizes an `IpAddr` into clear display text: dual-stack `::ffff:x.x.x.x` produced by sockets
+/// is unwrapped to standard IPv4 automatically.
 pub fn format_display_ip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
@@ -122,11 +134,14 @@ pub fn format_display_ip(ip: IpAddr) -> String {
     }
 }
 
-/// 按当前活跃传输路径类型（`DirectLan` / `DirectWan` / `Relay`）从本机观测地址候选列表中选出最匹配的控制端 IP：
-/// - `DirectLan`：优先非环回局域网 IPv4，其次局域网 IPv6，再次环回地址；
-/// - `DirectWan` / `Relay`：优先 STUN/QAD 探测到的公网 IPv4，其次公网 IPv6，最后回退非环回局域网 IPv4；
-/// - TUN Fake-IP（`198.18.0.0/15`）与 TUN IPv6（`fdfe:dcba:9876::/48`）虚拟地址一律剔除；
-/// - `Connecting` 或候选为空：返回 `None`，绝不伪造地址。
+/// Picks the best matching viewer IP from the locally observed address candidates by the current
+/// active transport path type (`DirectLan` / `DirectWan` / `Relay`):
+/// - `DirectLan`: non-loopback LAN IPv4 first, then LAN IPv6, then loopback;
+/// - `DirectWan` / `Relay`: public IPv4 found by STUN/QAD first, then public IPv6, finally falling
+///   back to non-loopback LAN IPv4;
+/// - TUN Fake-IP (`198.18.0.0/15`) and TUN IPv6 (`fdfe:dcba:9876::/48`) virtual addresses are
+///   always removed;
+/// - `Connecting` or empty candidates: returns `None`, never inventing an address.
 pub fn select_local_display_ip(
     path_kind: TransportPathKind,
     direct_addrs: &[String],
@@ -134,7 +149,8 @@ pub fn select_local_display_ip(
     select_local_display_ip_for_remote(path_kind, direct_addrs, None)
 }
 
-/// 解析候选地址文本（`IP:Port` 或裸 IP）并解包 IPv4-mapped IPv6，过滤未指定、链路本地与 TUN 虚拟地址。
+/// Parses candidate address text (`IP:Port` or a bare IP) and unwraps IPv4-mapped IPv6, filtering
+/// unspecified, link-local and TUN virtual addresses.
 fn parse_candidate_ip(raw: &str) -> Option<IpAddr> {
     let trimmed = raw.trim();
     let ip = trimmed
@@ -155,7 +171,8 @@ fn parse_candidate_ip(raw: &str) -> Option<IpAddr> {
     Some(normalized)
 }
 
-/// 计算两个同族 IP 的公共前缀比特数（不同族返回 0），用于同子网最长前缀匹配。
+/// Computes the number of common prefix bits of two IPs of the same family (0 for different
+/// families), for same-subnet longest prefix matching.
 pub fn common_prefix_bits(a: IpAddr, b: IpAddr) -> u32 {
     match (a, b) {
         (IpAddr::V4(x), IpAddr::V4(y)) => (u32::from(x) ^ u32::from(y)).leading_zeros(),
@@ -164,7 +181,9 @@ pub fn common_prefix_bits(a: IpAddr, b: IpAddr) -> u32 {
     }
 }
 
-/// 返回与对端地址判定“属于同一私网大段/地址域”所需的最小公共前缀位数，防止跨私网段或公私网偶然共享高位比特误命中。
+/// Returns the minimum common prefix bits needed to consider an address "in the same private
+/// block/address domain" as the peer, so addresses across private ranges, or public and private
+/// ones that happen to share high bits, do not match.
 fn min_matching_prefix_bits(remote: IpAddr) -> u32 {
     match remote {
         IpAddr::V4(v4) => {
@@ -193,8 +212,10 @@ fn min_matching_prefix_bits(remote: IpAddr) -> u32 {
     }
 }
 
-/// 在 `select_local_display_ip` 基础上，若已知对端活跃路径 IP（`remote_addr`），
-/// 优先选择与对端**同路径作用域、同地址族且同子网公共前缀最长**的本机地址（多网卡/多网段时精确命中承载会话的物理网卡）。
+/// Building on `select_local_display_ip`, when the peer's active path IP (`remote_addr`) is known,
+/// prefers the local address with the **same path scope, same address family and longest common
+/// subnet prefix** as the peer (hitting the physical NIC carrying the session exactly on
+/// multi-NIC/multi-subnet hosts).
 pub fn select_local_display_ip_for_remote(
     path_kind: TransportPathKind,
     direct_addrs: &[String],

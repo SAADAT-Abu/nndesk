@@ -29,7 +29,7 @@ fn timeout_before_lock_never_writes_later() {
         move |state| async move {
             let _guard = task_lock.lock().await;
             if !app_edit_wait::begin_edit(&state) {
-                return Err("已取消".into());
+                return Err("Cancelled".into());
             }
             task_wrote.store(true, Ordering::SeqCst);
             let _ = done_sender.send(());

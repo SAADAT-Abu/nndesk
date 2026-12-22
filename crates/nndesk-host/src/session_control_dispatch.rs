@@ -97,7 +97,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
         }
         ControlMessage::UpdateProfile(_) if !ctx.video_free => {
             let Some(tx) = media_profile_transaction else {
-                tracing::error!(session_id = %ctx.session_id, "Profile 更新缺少原子事务");
+                tracing::error!(session_id = %ctx.session_id, "Profile update is missing an atomic transaction");
                 return;
             };
             spawn_hot_profile_update_op(Arc::clone(ctx), tx);
@@ -115,7 +115,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                     .confirm_primary_display_switch(display_id, c_switch.capture_backend)
                     .await
                 {
-                    tracing::warn!(%err, display_id, "确认主屏切屏失败，保留旧绑定");
+                    tracing::warn!(%err, display_id, "Failed to confirm the primary display switch; keeping the old binding");
                 }
             });
         }
@@ -214,7 +214,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
             spawn_bounded_system_ack_op(
                 Arc::clone(ctx),
                 SystemControlKind::PowerAction(action),
-                "执行远端电源或安全控制动作",
+                "Run a remote power or security control action",
                 |_| {},
                 move || control.execute_power_action(action),
             );
@@ -250,7 +250,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
             spawn_bounded_system_ack_op(
                 Arc::clone(ctx),
                 SystemControlKind::MuteHostAudio,
-                "切换被控端物理扬声器静音",
+                "Toggle the host physical speaker mute",
                 move |state| {
                     state.host_audio_muted.store(muted, Ordering::SeqCst);
                 },
@@ -351,7 +351,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
             spawn_bounded_system_ack_op(
                 Arc::clone(ctx),
                 SystemControlKind::LaunchApp,
-                "远程启动桌面应用",
+                "Launch a desktop app remotely",
                 |_| {},
                 move || control.launch_remote_app(&name, &executable_path, &args),
             );
@@ -364,7 +364,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                     &ctx.webrtc_slot,
                     SystemControlKind::EnableHostService,
                     true,
-                    Some("被控端已运行于系统服务高权限模式".to_owned()),
+                    Some("The host is already running in elevated system service mode".to_owned()),
                 );
             } else {
                 enqueue_system_control_ack(
@@ -372,7 +372,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                     &ctx.webrtc_slot,
                     SystemControlKind::EnableHostService,
                     false,
-                    Some("观看模式会话禁止请求启用被控端高权限系统服务".to_owned()),
+                    Some("View-only sessions cannot request enabling the host elevated system service".to_owned()),
                 );
             }
         }

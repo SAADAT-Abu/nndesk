@@ -1,4 +1,5 @@
-//! macOS ScreenCaptureKit C ABI 桥接声明、多显示器物理/逻辑枚举与全局防窥排除窗口控制子模块（`mac_sck` 私有子模块）。
+//! macOS ScreenCaptureKit C ABI bridge declarations, multi-display physical/logical enumeration and
+//! global privacy exclusion window control submodule (a private submodule of `mac_sck`).
 //!
 //! @author kongweiguang
 
@@ -26,10 +27,12 @@ use crate::{
 
 const MAX_MAC_DISPLAYS: usize = 32;
 const DISPLAY_NAME_CAP: usize = 128;
-/// 原生配置已提交但结果不确定：必须隔离采样并显式恢复，不能按普通超时重试。
+/// The native config was committed but the result is indeterminate: sampling must be isolated and
+/// recovered explicitly, not retried like an ordinary timeout.
 pub(super) const SCK_CURSOR_CONFIG_INDETERMINATE: i32 = -5;
 
-/// macOS 零拷贝采集帧：直接持有 `+1` 引用计数的 `IOSurface` `CVPixelBufferRef` 与对齐后的光标坐标。
+/// macOS zero-copy capture frame: directly holds a `+1` retained `IOSurface` `CVPixelBufferRef` and
+/// the aligned cursor coordinates.
 #[derive(Clone)]
 pub struct MacZeroCopyFrame {
     pub pixel_buffer: SendCvPixelBuffer,
@@ -42,14 +45,15 @@ pub struct MacZeroCopyFrame {
     pub cursor: Option<CursorInfo>,
 }
 
-/// macOS 零拷贝采集结果枚举（与 `CaptureOutcome` / `GpuCaptureOutcome` 对称）。
+/// macOS zero-copy capture result enum (symmetric with `CaptureOutcome` / `GpuCaptureOutcome`).
 pub enum MacZeroCopyOutcome {
     Frame(MacZeroCopyFrame),
     Unchanged,
     AccessLost,
 }
 
-/// 按协商色度与位深推导 ScreenCaptureKit 零拷贝首选像素格式 FourCC。
+/// Derives the preferred ScreenCaptureKit zero-copy pixel format FourCC from the negotiated chroma
+/// and bit depth.
 pub(super) const fn select_sck_pixel_format(chroma: ChromaSubsampling, depth: ColorDepth) -> u32 {
     if matches!(depth, ColorDepth::Bit10) {
         K_CV_PIXEL_FORMAT_TYPE_P010_VIDEO
@@ -60,12 +64,13 @@ pub(super) const fn select_sck_pixel_format(chroma: ChromaSubsampling, depth: Co
     }
 }
 
-/// 与 `mac_sck_bridge_common.h` 中 `NNDeskMacDisplayInfo` 精确对齐的 C ABI 显示器结构体。
+/// C ABI display struct aligned exactly with `NNDeskMacDisplayInfo` in `mac_sck_bridge_common.h`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct NativeMacDisplayInfo {
     pub cg_display_id: u32,
-    /// 驱动厂商号：由 C 侧 `CGDisplayVendorNumber` 填入，供采集层精确识别自有虚拟屏。
+    /// Driver vendor number: filled in by the C side from `CGDisplayVendorNumber`, letting the
+    /// capture layer precisely recognize its own virtual displays.
     pub vendor_id: u32,
     pub pixel_width: u32,
     pub pixel_height: u32,
@@ -100,7 +105,8 @@ impl Default for NativeMacDisplayInfo {
     }
 }
 
-/// 与 `mac_sck_bridge_common.h` 中 `NNDeskSckFrameResult` 字节对齐的单帧零拷贝交付结果。
+/// Single frame zero-copy delivery result byte-aligned with `NNDeskSckFrameResult` in
+/// `mac_sck_bridge_common.h`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct NativeSckFrameResult {
@@ -181,20 +187,22 @@ unsafe extern "C" {
     pub(super) fn nndesk_sck_destroy(handle: *mut c_void);
 }
 
-/// 内部显示器绑定：保存对外 `DisplayInfo` 与底层 `CGDirectDisplayID`。
+/// Internal display binding: stores the public `DisplayInfo` and the underlying
+/// `CGDirectDisplayID`.
 #[derive(Clone, Debug)]
 pub(super) struct MacDisplayBinding {
     pub info: DisplayInfo,
     pub cg_display_id: u32,
 }
 
-/// 检测当前 macOS 运行环境是否支持 ScreenCaptureKit（macOS 12.3+）。
+/// Detects whether the current macOS runtime supports ScreenCaptureKit (macOS 12.3+).
 pub fn is_sck_available() -> bool {
-    // SAFETY: 纯版本只读查询。
+    // SAFETY: a pure read-only version query.
     unsafe { nndesk_sck_is_available() }
 }
 
-/// 枚举当前 macOS 主机所有活跃显示器（`width`/`height` 为物理像素分辨率，`x`/`y` 为逻辑点原点）。
+/// Enumerates every active display on the current macOS host (`width`/`height` are physical pixel
+/// resolution, `x`/`y` the logical point origin).
 pub fn enumerate_macos_displays() -> Result<Vec<DisplayInfo>, AppError> {
     Ok(collect_mac_display_bindings()
         .into_iter()
@@ -202,25 +210,30 @@ pub fn enumerate_macos_displays() -> Result<Vec<DisplayInfo>, AppError> {
         .collect())
 }
 
-/// 全局设置所有活跃及未来新建 ScreenCaptureKit 采集流需排除的防窥窗 `CGWindowID` 列表，
-/// 同步等待底层 `SCContentFilter` 生效并清空旧缓存帧后返回单调确认代数 `filter_epoch`。
+/// Globally sets the list of privacy curtain `CGWindowID`s that every active and future
+/// ScreenCaptureKit capture stream must exclude,
+/// waiting synchronously for the underlying `SCContentFilter` to take effect and old cached frames
+/// to be cleared, then returning the monotonic confirmation generation `filter_epoch`.
 pub fn set_global_excluded_windows(window_ids: &[u32]) -> Result<u64, AppError> {
     let ptr = if window_ids.is_empty() {
         ptr::null()
     } else {
         window_ids.as_ptr()
     };
-    // SAFETY: `ptr` 与 `window_ids.len()` 边界匹配，C 侧立即拷贝数组。
+    // SAFETY: `ptr` matches the bounds of `window_ids.len()`, and the C side copies the array
+    // immediately.
     let epoch = unsafe { nndesk_sck_set_global_excluded_windows(ptr, window_ids.len() as u32) };
     if epoch == 0 {
         return Err(AppError::Media(
-            "更新 macOS ScreenCaptureKit 全局防窥排除窗口过滤器失败".to_owned(),
+            "Failed to update the macOS ScreenCaptureKit global privacy exclusion window filter"
+                .to_owned(),
         ));
     }
     Ok(epoch)
 }
 
-/// 在底层非空或空 `SCStream` 桥接句柄上应用防窥排除窗口列表并返回单调 `filter_epoch`。
+/// Applies the privacy exclusion window list on an underlying non-null or null `SCStream` bridge
+/// handle and returns the monotonic `filter_epoch`.
 pub(super) fn apply_handle_excluded_windows(
     handle: *mut c_void,
     window_ids: &[u32],
@@ -233,60 +246,66 @@ pub(super) fn apply_handle_excluded_windows(
     } else {
         window_ids.as_ptr()
     };
-    // SAFETY: `handle` 由采集器独占持有且切片指针在调用期间有效。
+    // SAFETY: `handle` is held exclusively by the capturer, and the slice pointer is valid during
+    // the call.
     let epoch = unsafe { nndesk_sck_set_excluded_windows(handle, ptr, window_ids.len() as u32) };
     if epoch == 0 {
         return Err(AppError::Media(
-            "更新 SCK 防窥排除窗口过滤器失败".to_owned(),
+            "Failed to update the SCK privacy exclusion window filter".to_owned(),
         ));
     }
     Ok(epoch)
 }
 
-/// 读取全局最新确认生效的防窥排除窗口代数 `filter_epoch`。
+/// Reads the global latest confirmed privacy exclusion window generation `filter_epoch`.
 pub fn global_active_filter_epoch() -> u64 {
-    // SAFETY: 传入空句柄时桥接层读取全局互斥保护的生效代数。
+    // SAFETY: when a null handle is passed the bridge layer reads the effective generation
+    // protected by the global mutex.
     unsafe { nndesk_sck_get_active_filter_epoch(ptr::null_mut()) }
 }
 
-/// 将底层 `nndesk_sck_start` 返回码映射为领域 `AppError`（区分 TCC `-3801` 权限拒绝与媒体流异常）。
+/// Maps the underlying `nndesk_sck_start` return code to a domain `AppError` (telling a TCC `-3801`
+/// permission denial from media stream failures).
 pub(super) fn map_sck_start_error(start_rc: i32, cg_display_id: u32) -> AppError {
     match start_rc {
         -2 => AppError::PermissionDenied(
-            "macOS 屏幕录制权限被拒绝（SCStreamErrorUserDeclined），请在「系统设置 -> 隐私与安全性 -> 屏幕录制」授权 nnDesk".to_owned(),
+            "The macOS screen recording permission was denied (SCStreamErrorUserDeclined). Grant nnDesk access in “System Settings -> Privacy & Security -> Screen Recording”".to_owned(),
         ),
         -3 => AppError::Media(format!(
-            "启动 ScreenCaptureKit 采集流超时（cg_display_id={cg_display_id}）"
+            "Starting the ScreenCaptureKit capture stream timed out (cg_display_id={cg_display_id})"
         )),
         -1 => AppError::Media(format!(
-            "ScreenCaptureKit 未找到目标显示器（cg_display_id={cg_display_id}）"
+            "ScreenCaptureKit did not find the target display (cg_display_id={cg_display_id})"
         )),
         other => AppError::Media(format!(
-            "启动 ScreenCaptureKit 采集流失败（rc={other}, cg_display_id={cg_display_id}）"
+            "Failed to start the ScreenCaptureKit capture stream (rc={other}, cg_display_id={cg_display_id})"
         )),
     }
 }
 
-/// 将光标配置请求的原生返回码保留为结构化错误，避免 1500ms 超时被误报为通用媒体失败。
+/// Keeps the native return code of a cursor config request as a structured error, so a 1500ms
+/// timeout is not misreported as a generic media failure.
 pub(super) fn map_sck_cursor_error(rc: i32) -> AppError {
     match rc {
         -2 | -3801 => {
-            AppError::PermissionDenied(format!("macOS 屏幕录制权限拒绝更新光标合成形态（rc={rc}）"))
+            AppError::PermissionDenied(format!("The macOS screen recording permission refused updating the cursor composition mode (rc={rc})"))
         }
         SCK_CURSOR_CONFIG_INDETERMINATE => AppError::InvalidState(
-            "ScreenCaptureKit 光标配置结果不确定，采样已隔离并等待显式恢复".to_owned(),
+            "The ScreenCaptureKit cursor config result is uncertain; sampling is isolated and waiting for an explicit recovery".to_owned(),
         ),
-        -3 => AppError::Timeout("更新 ScreenCaptureKit 光标合成形态超时（1500ms）".to_owned()),
+        -3 => AppError::Timeout("Updating the ScreenCaptureKit cursor composition mode timed out (1500ms)".to_owned()),
         -4 => AppError::InvalidState(
-            "ScreenCaptureKit 光标配置没有活动流，或请求已被更新的配置取代".to_owned(),
+            "The ScreenCaptureKit cursor config has no active stream, or the request was superseded by a newer config".to_owned(),
         ),
         other => AppError::Media(format!(
-            "更新 ScreenCaptureKit 光标合成形态失败（rc={other}）"
+            "Failed to update the ScreenCaptureKit cursor composition mode (rc={other})"
         )),
     }
 }
 
-/// 对照当前选中显示器的实时物理像素宽高解析等比缩小尺寸（上限覆盖源尺寸时返回 `None` 保持原生 1:1 动态跟随）。
+/// Resolves the proportional downscale size against the currently selected display's live physical
+/// pixel size (returns `None` when the cap covers the source size, keeping native 1:1 dynamic
+/// following).
 pub(super) fn resolve_desired_for_display(
     selected_cg_display_id: u32,
     selected_display_id: u16,
@@ -305,7 +324,8 @@ pub(super) fn resolve_desired_for_display(
     }
 }
 
-/// 按显式 `display_id` 或主显示器优先级从绑定列表中选择初始采集显示器。
+/// Chooses the initial capture display from the binding list by explicit `display_id` or primary
+/// display priority.
 pub(super) fn select_initial_display(
     bindings: &[MacDisplayBinding],
     display_id: Option<u16>,
@@ -314,7 +334,9 @@ pub(super) fn select_initial_display(
         Some(id) => bindings
             .iter()
             .find(|entry| entry.info.id == id)
-            .ok_or_else(|| AppError::Media(format!("未找到指定的 macOS 显示器 id={id}"))),
+            .ok_or_else(|| {
+                AppError::Media(format!("The specified macOS display id={id} was not found"))
+            }),
         None => Ok(bindings
             .iter()
             .find(|entry| entry.info.is_primary)
@@ -322,7 +344,8 @@ pub(super) fn select_initial_display(
     }
 }
 
-/// 在流中断自动恢复时按 `cg_display_id -> display_id -> primary -> first` 顺序定位目标显示器。
+/// Locates the target display in the order `cg_display_id -> display_id -> primary -> first` during
+/// automatic recovery from a stream interruption.
 pub(super) fn select_recovery_display(
     bindings: &[MacDisplayBinding],
     cg_display_id: u32,
@@ -336,16 +359,16 @@ pub(super) fn select_recovery_display(
         .or_else(|| bindings.first())
 }
 
-/// 枚举并构建 `display_id -> CGDirectDisplayID` 稳定映射表。
+/// Enumerates and builds the stable `display_id -> CGDirectDisplayID` mapping table.
 pub(super) fn collect_mac_display_bindings() -> Vec<MacDisplayBinding> {
     let mut raw = [NativeMacDisplayInfo::default(); MAX_MAC_DISPLAYS];
-    // SAFETY: 缓冲区容量与 `MAX_MAC_DISPLAYS` 一致。
+    // SAFETY: the buffer capacity matches `MAX_MAC_DISPLAYS`.
     let count = unsafe { nndesk_sck_enumerate_displays(raw.as_mut_ptr(), MAX_MAC_DISPLAYS as u32) };
     let usable = (count as usize).min(MAX_MAC_DISPLAYS);
     let mut bindings = Vec::with_capacity(usable);
 
     for (idx, item) in raw.iter().take(usable).enumerate() {
-        // SAFETY: 桥接层保证 `item.name` 以 `\0` 结尾。
+        // SAFETY: the bridge layer guarantees `item.name` ends with `\0`.
         let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -354,8 +377,10 @@ pub(super) fn collect_mac_display_bindings() -> Vec<MacDisplayBinding> {
         } else {
             name
         };
-        // 虚拟屏只按驱动厂商号判定，名称改用真实 `CGDirectDisplayID` 与驱动句柄令牌对齐；
-        // 物理屏（含普通外接屏）保持原系统名称与物理身份，普通屏呈现不变。
+        // Virtual displays are judged only by the driver vendor number, and their names use the
+        // real `CGDirectDisplayID` to align with the driver handle token;
+        // physical displays (including ordinary external displays) keep the original system name
+        // and physical identity, so ordinary displays look the same.
         let is_virtual = is_mac_virtual_display(item.vendor_id) || item.is_virtual != 0;
         let display_name = mac_display_name(item.cg_display_id, is_virtual, &system_name);
         let model_name = crate::capture::normalize_monitor_model_name(&display_name);

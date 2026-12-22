@@ -1,4 +1,5 @@
-//! `RelayPolicy` URL 校验、Home Relay 健康度快照、Cloudflare 无 QAD 中继配置组装与建链失败诊断辅助模块。
+//! Helper module for `RelayPolicy` URL validation, Home Relay health snapshots, Cloudflare no-QAD
+//! relay config assembly and connection failure diagnostics.
 //!
 //! @author kongweiguang
 
@@ -15,7 +16,8 @@ use nndesk_application::{
 };
 use tracing::warn;
 
-/// 经严格校验后的中继运行模式，确保 `Custom` 与 `Disabled` 绝不隐式连接公共 N0 基础设施。
+/// Strictly validated relay operating mode, ensuring `Custom` and `Disabled` never implicitly
+/// connect to the public N0 infrastructure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ValidatedRelayMode {
     DefaultN0,
@@ -24,13 +26,14 @@ pub enum ValidatedRelayMode {
 }
 
 impl ValidatedRelayMode {
-    /// 判断当前策略是否允许使用中继转发路径。
+    /// Returns whether the current policy allows using the relay forwarding path.
     pub fn allows_relay(&self) -> bool {
         !matches!(self, Self::Disabled)
     }
 }
 
-/// 校验并解析 `RelayPolicy`：拒绝空列表或非 `http(s)://` 畸形地址，对合法 URL 保序去重。
+/// Validates and parses `RelayPolicy`: rejects empty lists or malformed non-`http(s)://` addresses,
+/// and dedupes valid URLs while keeping order.
 pub fn validate_relay_policy(policy: &RelayPolicy) -> Result<ValidatedRelayMode, AppError> {
     match policy {
         RelayPolicy::DefaultN0 => Ok(ValidatedRelayMode::DefaultN0),
@@ -39,7 +42,8 @@ pub fn validate_relay_policy(policy: &RelayPolicy) -> Result<ValidatedRelayMode,
             let parsed = parse_relay_policy_urls(raw_urls)?;
             if parsed.is_empty() {
                 return Err(AppError::InvalidState(
-                    "自定义中继模式至少需要提供一个合法的 http(s):// 中继地址".to_owned(),
+                    "Custom relay mode needs at least one valid http(s):// relay address"
+                        .to_owned(),
                 ));
             }
             Ok(ValidatedRelayMode::Custom(parsed))
@@ -47,7 +51,8 @@ pub fn validate_relay_policy(policy: &RelayPolicy) -> Result<ValidatedRelayMode,
     }
 }
 
-/// 解析多条或分隔符拼接的自定义 `iroh-relay` 地址并执行协议头校验与去重。
+/// Parses multiple or separator-joined custom `iroh-relay` addresses, validating the scheme and
+/// deduplicating.
 pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, AppError> {
     let mut urls = Vec::new();
     for entry in raw_entries {
@@ -57,17 +62,17 @@ pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, 
                 continue;
             }
             let url = RelayUrl::from_str(trimmed).map_err(|err| {
-                AppError::InvalidState(format!("非法自定义中继地址 `{trimmed}`：{err}"))
+                AppError::InvalidState(format!("Invalid custom relay address `{trimmed}`: {err}"))
             })?;
             let scheme = url.scheme();
             if scheme != "https" && scheme != "http" {
                 return Err(AppError::InvalidState(format!(
-                    "自定义中继地址必须使用 http:// 或 https:// 协议：`{trimmed}`"
+                    "Custom relay addresses must use the http:// or https:// scheme: `{trimmed}`"
                 )));
             }
             if url.host_str().is_none() {
                 return Err(AppError::InvalidState(format!(
-                    "自定义中继地址缺少有效主机名：`{trimmed}`"
+                    "The custom relay address has no valid host name: `{trimmed}`"
                 )));
             }
             if !urls.contains(&url) {
@@ -78,56 +83,71 @@ pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, 
     Ok(urls)
 }
 
-/// 自定义中继附加连接提示：逐中继 QUIC QAD 状态、NAT 发现站点与自建服固定证书（DER）。
-/// DNS 站点数与解析后地址数硬上限，避免恶意/异常服务通告拖慢端点启动。
+/// Extra connection hints for custom relays: per-relay QUIC QAD state, NAT discovery sites and
+/// pinned certificates (DER) for self-hosted servers.
+/// Hard caps on the number of DNS sites and resolved addresses, so malicious/abnormal service
+/// announcements cannot slow endpoint startup.
 const MAX_STUN_HOSTS: usize = 8;
 const MAX_STUN_ADDRS: usize = 16;
-/// 单轮站点 DNS 预算：只取消未完成的查询，已完成结果必须在超时后继续生效。
+/// DNS budget per round of sites: only unfinished queries are cancelled, and completed results must
+/// stay in effect after the timeout.
 const STUN_DNS_BUDGET: Duration = Duration::from_millis(350);
 
-/// 单条中继 URL 的 QUIC 地址发现（QAD）状态。
+/// QUIC address discovery (QAD) state of a single relay URL.
 ///
-/// 设计原因：`relay_quic_port: Option<u16>` 无法区分「服务器没通告」与「服务器明确关闭」，
-/// 前者可以沿用 Iroh 默认 7842，后者必须映射为 `RelayConfig::new(url, None)`，
-/// 否则会把 UDP 7842 探针打到明确关闭 QAD 的服务器上（审计 P1-10）。
+/// Design: `relay_quic_port: Option<u16>` cannot distinguish "the server did not announce" from
+/// "the server explicitly turned it off";
+/// the former may keep Iroh's default 7842, while the latter must map to
+/// `RelayConfig::new(url, None)`,
+/// otherwise UDP 7842 probes would hit a server that explicitly turned off QAD (audit P1-10).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum QadState {
-    /// 服务器未通告任何 QAD 信息（旧服务器或字段缺失），允许 Iroh 默认端口与 Cloudflare 探测参与判定。
+    /// The server announced no QAD information (old server or missing field), allowing Iroh's
+    /// default port and the Cloudflare probe to take part in the decision.
     #[default]
     Unknown,
-    /// 服务器显式关闭 QAD：严禁任何默认值重新打开。
+    /// The server explicitly turned off QAD: no default may ever turn it back on.
     Disabled,
-    /// 服务器显式通告 QAD 主机与端口；端口只作用于该条规范化中继 URL。
+    /// The server explicitly announced a QAD host and port; the port only applies to that
+    /// normalized relay URL.
     Configured { host: String, port: u16 },
 }
 
-/// 规范化中继 URL 作为逐中继状态键：忽略大小写、首尾空白与尾部斜杠。
+/// The normalized relay URL is the per-relay state key: case, leading/trailing whitespace and
+/// trailing slashes are ignored.
 pub fn normalize_relay_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// 提取 URL 主机（去方括号、小写），用于判断 QAD 是否与中继同一主机。
+/// Extracts the URL host (brackets removed, lowercased), to decide whether QAD is on the same host
+/// as the relay.
 fn normalized_host(host: &str) -> String {
     host.trim().trim_matches(['[', ']']).to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CustomRelayHint {
-    /// 域名只在异步绑定时解析，避免账号状态锁内发生 DNS I/O。
+    /// Domain names are only resolved during async binding, so no DNS I/O happens under the account
+    /// state lock.
     pub stun_host: Option<(String, [u16; 2])>,
-    /// NAT 发现 v2 多站点域名列表；与 `stun_host` 共存以保持旧会话反序列化兼容。
+    /// NAT discovery v2 multi-site domain list; coexists with `stun_host` to keep deserialization
+    /// of old sessions compatible.
     pub stun_hosts: Vec<(String, [u16; 2])>,
-    /// 自建 STUN 双端口直接寻址，避免云端地址发现依赖公共 DNS。
-    /// 始终排序去重，DNS 完成顺序绝不改变端点复用比较结果。
+    /// Self-hosted STUN dual ports addressed directly, so cloud address discovery does not depend
+    /// on public DNS.
+    /// Always sorted and deduped, so the DNS completion order never changes the endpoint reuse
+    /// comparison.
     pub stun_addrs: Vec<std::net::SocketAddr>,
-    /// 规范化中继 URL -> QAD 状态；`BTreeMap` 保证遍历顺序稳定且逐中继隔离。
+    /// Normalized relay URL -> QAD state; `BTreeMap` keeps iteration order stable and relays
+    /// isolated.
     qad: BTreeMap<String, QadState>,
-    /// 额外信任的 X.509 证书 DER 字节列表（与内置 Mozilla 根证书合并，绝不跳过 TLS 校验）。
+    /// Extra trusted X.509 certificate DER bytes (merged with the built-in Mozilla roots; TLS
+    /// validation is never skipped).
     pub extra_root_certs_der: Vec<Vec<u8>>,
 }
 
 impl CustomRelayHint {
-    /// 记录指定中继的 QAD 状态；端口 0 视为服务器显式关闭。
+    /// Records the QAD state of a relay; port 0 means the server explicitly turned it off.
     pub fn set_qad(&mut self, relay_url: &str, state: QadState) {
         let state = match state {
             QadState::Configured { port: 0, .. } => QadState::Disabled,
@@ -136,7 +156,7 @@ impl CustomRelayHint {
         self.qad.insert(normalize_relay_key(relay_url), state);
     }
 
-    /// 记录指定中继的显式 QAD 主机与端口。
+    /// Records an explicit QAD host and port for a relay.
     pub fn set_qad_configured(&mut self, relay_url: &str, host: &str, port: u16) {
         self.set_qad(
             relay_url,
@@ -147,12 +167,12 @@ impl CustomRelayHint {
         );
     }
 
-    /// 记录指定中继显式关闭 QAD。
+    /// Records that a relay explicitly turned off QAD.
     pub fn set_qad_disabled(&mut self, relay_url: &str) {
         self.set_qad(relay_url, QadState::Disabled);
     }
 
-    /// 返回指定中继的 QAD 状态；未通告时严格为 `Unknown`。
+    /// Returns a relay's QAD state; strictly `Unknown` when not announced.
     pub fn qad_state(&self, relay_url: &str) -> QadState {
         self.qad
             .get(&normalize_relay_key(relay_url))
@@ -160,7 +180,8 @@ impl CustomRelayHint {
             .unwrap_or_default()
     }
 
-    /// 返回仍需 Cloudflare 无 QAD 嗅探的中继：只有 `Unknown` 才允许被探测结果关闭。
+    /// Returns the relays still needing the Cloudflare no-QAD sniff: only `Unknown` may be turned
+    /// off by the probe result.
     pub fn qad_urls_needing_probe(&self, urls: &[RelayUrl]) -> Vec<RelayUrl> {
         urls.iter()
             .filter(|url| matches!(self.qad_state(url.as_str()), QadState::Unknown))
@@ -168,13 +189,15 @@ impl CustomRelayHint {
             .collect()
     }
 
-    /// 清空全部逐中继 QAD 与证书提示，只保留与中继无关的 NAT 发现信息。
+    /// Clears every per-relay QAD and certificate hint, keeping only relay-independent NAT
+    /// discovery information.
     pub fn clear_relay_scoped(&mut self) {
         self.qad.clear();
         self.extra_root_certs_der.clear();
     }
 
-    /// 字面地址立即可用，保留域名以便在重新绑定时刷新 DNS。
+    /// Literal addresses are usable immediately, and domain names are kept so DNS can be refreshed
+    /// on rebind.
     pub fn from_stun_ports(url: Option<&str>, ports: Option<[u16; 2]>) -> Self {
         let mut hint = Self::default();
         if let (Some(url), Some(ports)) = (url.and_then(|url| url.parse::<RelayUrl>().ok()), ports)
@@ -190,7 +213,8 @@ impl CustomRelayHint {
         hint
     }
 
-    /// 追加一个 NAT 发现站点；IP 字面量直接入列，域名保留待绑定时解析，忽略禁用端口与重复项。
+    /// Appends a NAT discovery site; IP literals are added directly, domain names kept for
+    /// resolution at bind time, ignoring disabled ports and duplicates.
     pub fn add_stun_site(&mut self, host: &str, ports: [u16; 2]) {
         let host = host.trim().trim_matches(['[', ']']);
         if host.is_empty() || ports.iter().all(|port| *port == 0) {
@@ -206,7 +230,7 @@ impl CustomRelayHint {
         }
     }
 
-    /// 忽略禁用端口与重复记录，保留通告顺序供步长分析。
+    /// Ignores disabled ports and duplicate records, keeping announcement order for step analysis.
     fn add_ports(&mut self, ip: std::net::IpAddr, ports: [u16; 2]) {
         for port in ports {
             let addr = std::net::SocketAddr::new(ip, port);
@@ -219,10 +243,13 @@ impl CustomRelayHint {
         }
     }
 
-    /// 将解析结果写入站点列表：先全量合并，再按 `(IP, 端口)` 排序去重并截断。
+    /// Writes resolution results into the site list: merges everything first, then sorts and
+    /// dedupes by `(IP, port)` and truncates.
     ///
-    /// 关键约束：**不能**在合并阶段按完成顺序截断，否则同一组地址在 DNS 返回顺序不同时会得出
-    /// 不同子集，从而触发不必要的端点重建（审计 P1-04）。
+    /// Key constraint: results **must not** be truncated in completion order during the merge,
+    /// otherwise the same set of addresses would give different subsets
+    /// when DNS returns in a different order, triggering unnecessary endpoint rebuilds (audit
+    /// P1-04).
     pub(crate) fn merge_resolved_stun_sites(&mut self, resolved: Vec<(Vec<IpAddr>, [u16; 2])>) {
         for (ips, ports) in resolved {
             for ip in ips {
@@ -239,7 +266,8 @@ impl CustomRelayHint {
         self.stun_addrs.truncate(MAX_STUN_ADDRS);
     }
 
-    /// 对端点绑定施加独立 DNS 预算，离线时沿用国内 STUN 回退；多站点域名并发解析并使用总预算。
+    /// Applies a separate DNS budget to endpoint binding, keeping the domestic STUN fallback when
+    /// offline; multi-site domains resolve concurrently under a total budget.
     pub(crate) async fn resolve_stun_host(&mut self) {
         let mut entries = self.stun_hosts.clone();
         if let Some(legacy) = self.stun_host.clone()
@@ -260,10 +288,13 @@ impl CustomRelayHint {
     }
 }
 
-/// 在总预算内并发解析全部站点，并**在超时之外**累积已完成结果。
+/// Resolves every site concurrently within the total budget and accumulates completed results
+/// **outside** the timeout.
 ///
-/// 设计原因：把累积向量放进 `timeout` 内部会让一个挂起的解析器丢弃其余已成功结果（审计 P1-03），
-/// 因此每个完成的查询立即写入返回值，只有未完成的任务在截止时刻被取消。
+/// Design: putting the accumulator inside the `timeout` would let one hanging resolver discard all
+/// the other successful results (audit P1-03),
+/// so each completed query is written to the return value immediately, and only unfinished tasks
+/// are cancelled at the deadline.
 pub(crate) async fn resolve_hosts_with_budget<F, Fut>(
     entries: Vec<(String, [u16; 2])>,
     budget: Duration,
@@ -292,11 +323,15 @@ where
     resolved
 }
 
-/// 按逐中继 QAD 状态与 Cloudflare 无 QAD 识别结果构造单条 `RelayConfig`。
+/// Builds a single `RelayConfig` from the per-relay QAD state and the Cloudflare no-QAD detection
+/// result.
 ///
-/// 设计原因：QAD 端口只属于通告它的中继；`Unknown` 才允许 Iroh 默认端口，
-/// `Disabled` 必须彻底关闭，`Configured` 只在主机一致时应用（Iroh 1.5 的 `RelayQuicConfig`
-/// 只有端口字段，无法把 QAD 发往独立的 UDP 域名，因此拆分子域时宁可关闭也不打到错误主机）。
+/// Design: a QAD port only belongs to the relay that announced it; only `Unknown` allows Iroh's
+/// default port,
+/// `Disabled` must be fully off, and `Configured` is only applied when the host matches (Iroh 1.5's
+/// `RelayQuicConfig`
+/// only has a port field and cannot send QAD to a separate UDP domain, so with a split subdomain it
+/// is better off than probing the wrong host).
 pub fn build_custom_relay_config(
     url: RelayUrl,
     hint: &CustomRelayHint,
@@ -307,7 +342,8 @@ pub fn build_custom_relay_config(
         QadState::Disabled => RelayConfig::new(url, None),
         QadState::Configured { host, port } => {
             if port == 0 {
-                // 端口 0 在任何构造路径上都等同“不使用 QAD”，绝不能让 Iroh 发 UDP 0 探针。
+                // Port 0 means "no QAD" on every construction path, and Iroh must never send UDP
+                // probes to port 0.
                 return RelayConfig::new(url, None);
             }
             let advertised = normalized_host(&host);
@@ -334,7 +370,8 @@ pub fn build_custom_relay_config(
     }
 }
 
-/// 本地端点与 Home Relay 的真实连接健康快照（用于状态栏准确呈现与建链失败根因诊断）。
+/// Real connection health snapshot of the local endpoint and Home Relay (for accurate status bar
+/// display and root-cause diagnosis of connection failures).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RelayConnectionSnapshot {
     pub connected: bool,
@@ -343,7 +380,8 @@ pub struct RelayConnectionSnapshot {
     pub observed_public_addrs: usize,
 }
 
-/// 读取底层 `iroh::Endpoint` 的实时 Home Relay 连接状态与真实公网直连地址数量（剔除 TUN Fake-IP）。
+/// Reads the underlying `iroh::Endpoint`'s live Home Relay connection state and the real number of
+/// public direct addresses (excluding TUN Fake-IP).
 pub fn inspect_relay_connection(endpoint: &Endpoint) -> RelayConnectionSnapshot {
     let statuses = endpoint.home_relay_status().get();
     let connected_relay = statuses
@@ -382,7 +420,8 @@ pub fn inspect_relay_connection(endpoint: &Endpoint) -> RelayConnectionSnapshot 
     }
 }
 
-/// 根据本机中继健康度、当前策略与目标票据完整度，生成可直接指导排查的中文建链失败原因。
+/// Produces a localized connection failure reason that directly guides troubleshooting, from the
+/// local relay health, current policy and the target ticket's completeness.
 pub fn diagnose_connect_failure(
     policy: &RelayPolicy,
     target: &PeerAddress,
@@ -391,35 +430,35 @@ pub fn diagnose_connect_failure(
     raw_error: Option<&str>,
 ) -> String {
     let prefix = if timed_out {
-        "连接对端 Iroh 节点超时"
+        "Timed out connecting to the peer Iroh node"
     } else {
-        "连接对端 Iroh 节点失败"
+        "Failed to connect to the peer Iroh node"
     };
     let detail_suffix = raw_error
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("（底层错误：{s}）"))
+        .map(|s| format!(" (underlying error: {s})"))
         .unwrap_or_default();
 
     if matches!(policy, RelayPolicy::Disabled) {
         return format!(
-            "{prefix}：当前已禁用公网中继（仅允许局域网直连），跨网连接请在「设置 → 网络」启用默认 N0 或自建中继{detail_suffix}"
+            "{prefix}: the public relay is disabled (LAN direct connections only). For cross-network connections enable the default N0 or a self-hosted relay in “Settings → Network”{detail_suffix}"
         );
     }
 
     if !local_relay.connected {
         let relay_kind = match policy {
-            RelayPolicy::DefaultN0 => "海外默认 N0 公共中继",
-            RelayPolicy::Custom(_) => "自定义私有中继",
-            RelayPolicy::Disabled => "中继",
+            RelayPolicy::DefaultN0 => "default overseas N0 public relay",
+            RelayPolicy::Custom(_) => "custom private relay",
+            RelayPolicy::Disabled => "relay",
         };
         let err_hint = local_relay
             .last_error
             .as_deref()
-            .map(|e| format!("：{e}"))
+            .map(|e| format!(": {e}"))
             .unwrap_or_default();
         return format!(
-            "{prefix}：本机尚未连通{relay_kind}{err_hint}。公网跨家庭网连接需双方均连通同一套中继，请检查网络/系统代理或部署国内自建 nndesk-server 中继{detail_suffix}"
+            "{prefix}: this computer is not connected to the {relay_kind} yet{err_hint}. Cross-network connections over the internet need both sides connected to the same relay set. Check the network/system proxy or deploy a self-hosted nndesk-server relay{detail_suffix}"
         );
     }
 
@@ -427,7 +466,7 @@ pub fn diagnose_connect_failure(
         .home_relay_url
         .as_deref()
         .map(short_relay_host)
-        .unwrap_or("已连通");
+        .unwrap_or("connected");
 
     match target
         .relay_url
@@ -438,12 +477,12 @@ pub fn diagnose_connect_failure(
         Some(peer_relay) => {
             let peer_host = short_relay_host(peer_relay);
             format!(
-                "{prefix}（本机中继 {local_host} 已连通，对端中继 {peer_host}）：请确认对端未关闭程序、双方使用同一套中继且对端网络可访问该中继；国内跨家庭网若海外 N0 丢包/受限，建议改用自建 nndesk-server 中继{detail_suffix}"
+                "{prefix} (local relay {local_host} connected, peer relay {peer_host}): make sure the peer has not closed the app, both sides use the same relay set and the peer network can reach that relay. If the overseas N0 relay drops packets or is limited, use a self-hosted nndesk-server relay instead{detail_suffix}"
             )
         }
         None => {
             format!(
-                "{prefix}（本机中继 {local_host} 已连通，但目标未附带中继地址且公网 Pkarr 节点查询未命中）：请让对端刷新并重新复制最新 nnd1: 分享票据，或确认双方均可访问 dns.iroh.link / 改用自建中继{detail_suffix}"
+                "{prefix} (local relay {local_host} connected, but the target has no relay address and the public Pkarr node lookup missed): ask the peer to refresh and copy the latest nnd1: share ticket again, or make sure both sides can reach dns.iroh.link / use a self-hosted relay instead{detail_suffix}"
             )
         }
     }

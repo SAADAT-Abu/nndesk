@@ -40,7 +40,7 @@ impl DesktopSessionBridge {
         let transport = self
             .session
             .active_transport()
-            .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
+            .ok_or_else(|| "The current session is not connected yet".to_owned())?;
         self.session.begin_host_mute_request(muted);
         let session = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
@@ -52,7 +52,7 @@ impl DesktopSessionBridge {
                 session.push_system_control_ack(SystemControlAck {
                     action: SystemControlKind::MuteHostAudio,
                     accepted: false,
-                    detail: Some(format!("指令发送失败：{err}")),
+                    detail: Some(format!("Failed to send the command: {err}")),
                 });
             }
         });
@@ -64,7 +64,7 @@ impl DesktopSessionBridge {
         let transport = self
             .session
             .active_transport()
-            .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
+            .ok_or_else(|| "The current session is not connected yet".to_owned())?;
         if enabled
             && self
                 .session
@@ -74,7 +74,7 @@ impl DesktopSessionBridge {
                 .is_none_or(|caps| !caps.supports_mic_passthrough)
         {
             return Err(
-                "被控端未配置成对虚拟声卡，可在被控端「设置 → 驱动」配置后开启虚拟麦克风"
+                "The host has no paired virtual sound card configured; configure it in “Settings → Drivers” on the host to enable the virtual microphone"
                     .to_owned(),
             );
         }
@@ -96,7 +96,7 @@ impl DesktopSessionBridge {
                 session.push_system_control_ack(SystemControlAck {
                     action: SystemControlKind::MicPassthrough,
                     accepted: false,
-                    detail: Some(format!("指令发送失败：{err}")),
+                    detail: Some(format!("Failed to send the command: {err}")),
                 });
             }
         });
@@ -110,7 +110,7 @@ impl DesktopSessionBridge {
         let transport = self
             .session
             .active_transport()
-            .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
+            .ok_or_else(|| "The current session is not connected yet".to_owned())?;
         if enabled
             && self
                 .session
@@ -119,7 +119,10 @@ impl DesktopSessionBridge {
                 .as_ref()
                 .is_none_or(|caps| !caps.supports_voice_intercom)
         {
-            return Err("远端被控主机未声明支持扬声器语音对讲通道".to_owned());
+            return Err(
+                "The remote host did not declare support for the speaker voice chat channel"
+                    .to_owned(),
+            );
         }
         self.session.set_voice_intercom_requested(enabled);
         if !enabled {
@@ -139,7 +142,7 @@ impl DesktopSessionBridge {
                 session.push_system_control_ack(SystemControlAck {
                     action: SystemControlKind::VoiceIntercom,
                     accepted: false,
-                    detail: Some(format!("指令发送失败：{err}")),
+                    detail: Some(format!("Failed to send the command: {err}")),
                 });
             }
         });
@@ -189,9 +192,10 @@ impl DesktopSessionBridge {
         let frame = self
             .session
             .last_frame_snapshot_for(self.secondary_display_id)
-            .ok_or_else(|| "尚未收到可截取的远端桌面画面".to_owned())?;
+            .ok_or_else(|| "No remote desktop frame to capture has been received yet".to_owned())?;
         let dir = self.session.diagnostics_dir.join("screenshots");
-        fs::create_dir_all(&dir).map_err(|err| format!("创建截屏目录失败：{err}"))?;
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("Failed to create the screenshot directory: {err}"))?;
         let filename = format!("nndesk-{}.png", Utc::now().format("%Y%m%d-%H%M%S"));
         let path = dir.join(&filename);
         let mut rgba = Vec::with_capacity((frame.width * frame.height * 4) as usize);
@@ -201,7 +205,7 @@ impl DesktopSessionBridge {
             let start = row * stride;
             let end = start + row_bytes;
             if end > frame.data.len() {
-                return Err("当前画面缓冲区长度不足，无法编码 PNG".to_owned());
+                return Err("The current frame buffer is too short to encode a PNG".to_owned());
             }
             for px in frame.data[start..end].as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
@@ -210,15 +214,17 @@ impl DesktopSessionBridge {
         let mut png_bytes = Vec::new();
         PngEncoder::new(&mut png_bytes)
             .write_image(&rgba, frame.width, frame.height, ExtendedColorType::Rgba8)
-            .map_err(|err| format!("编码 PNG 截屏失败：{err}"))?;
-        fs::write(&path, &png_bytes).map_err(|err| format!("保存截屏文件失败：{err}"))?;
-        Ok(format!("截屏已保存至 {}", path.display()))
+            .map_err(|err| format!("Failed to encode the PNG screenshot: {err}"))?;
+        fs::write(&path, &png_bytes)
+            .map_err(|err| format!("Failed to save the screenshot file: {err}"))?;
+        Ok(format!("Screenshot saved to {}", path.display()))
     }
 
     /// 导出当前会话网络遥测、编解码协商与多屏订阅诊断报告。
     pub(super) fn export_diagnostics_impl(&self) -> Result<String, String> {
         let dir = self.session.diagnostics_dir.join("diagnostics");
-        fs::create_dir_all(&dir).map_err(|err| format!("创建诊断目录失败：{err}"))?;
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("Failed to create the diagnostics directory: {err}"))?;
         let snap = self.session.snapshot();
         let report = serde_json::json!({
             "exported_at": Utc::now().to_rfc3339(),
@@ -239,9 +245,10 @@ impl DesktopSessionBridge {
             Utc::now().format("%Y%m%d-%H%M%S")
         ));
         let content = serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("序列化诊断报告失败：{err}"))?;
-        fs::write(&path, content).map_err(|err| format!("写入诊断报告失败：{err}"))?;
-        Ok(format!("诊断日志已导出至 {}", path.display()))
+            .map_err(|err| format!("Failed to serialize the diagnostic report: {err}"))?;
+        fs::write(&path, content)
+            .map_err(|err| format!("Failed to write the diagnostic report: {err}"))?;
+        Ok(format!("Diagnostic logs exported to {}", path.display()))
     }
 
     /// 上传拖拽到当前远控画布上的本地文件列表（按 `effective_device_id` 精确归属，支持可选落点坐标）。
@@ -254,12 +261,11 @@ impl DesktopSessionBridge {
         drop_target: Option<(u16, u16, u16)>,
     ) -> Result<(), String> {
         if paths.is_empty() {
-            return Err("未提供待上传的本地文件路径".to_owned());
+            return Err("No local file path to upload was provided".to_owned());
         }
-        let transport = self
-            .session
-            .active_transport()
-            .ok_or_else(|| "会话未连接，无法上传文件".to_owned())?;
+        let transport = self.session.active_transport().ok_or_else(|| {
+            "The session is not connected, so files cannot be uploaded".to_owned()
+        })?;
         let target_marker = drop_target
             .map(|(display_id, x_norm, y_norm)| format!("/@drop/{display_id}/{x_norm}/{y_norm}"));
         if let Some(mgr) = &self.transfer_manager {
@@ -317,7 +323,7 @@ impl DesktopSessionBridge {
             }
             let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(4));
             if let Err(err) = session.disconnect_and_stop(&reason, deadline).await {
-                warn!("主控端优雅断开失败：{err}");
+                warn!("Controller graceful disconnect failed: {err}");
             }
         });
         Ok(())
@@ -346,16 +352,16 @@ impl DesktopSessionBridge {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
             let reason = if lock_before_disconnect {
-                "用户断开会话并自动锁屏"
+                "User disconnected the session and locked the screen automatically"
             } else {
-                "用户主动退出远控"
+                "User exited remote control"
             };
             if let Some(tx) = window_cmd_tx {
                 let _ = tx.send(WindowCommand::CloseSessionWindow { session_id });
             }
             let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(4));
             if let Err(err) = session.disconnect_and_stop(reason, deadline).await {
-                warn!("主控端自动锁屏并断开失败：{err}");
+                warn!("Controller auto lock and disconnect failed: {err}");
             }
         });
         Ok(())
@@ -395,7 +401,7 @@ impl DesktopSessionBridge {
                     )
                     .await
                 {
-                    warn!("挂载远端独占超级屏失败：{err}");
+                    warn!("Failed to mount the remote dedicated super display: {err}");
                 }
             });
             return Ok(());
@@ -451,7 +457,7 @@ impl DesktopSessionBridge {
         let tx = self
             .window_cmd_tx
             .as_ref()
-            .ok_or_else(|| "当前会话未挂载窗口管理器，无法拆出独立副屏窗口".to_owned())?
+            .ok_or_else(|| "The current session has no window manager mounted, so a separate secondary display window cannot be split out".to_owned())?
             .clone();
         let snap = self.session.snapshot();
         if self.secondary_display_id.is_none()
@@ -468,7 +474,9 @@ impl DesktopSessionBridge {
             session: Arc::clone(&self.session),
             display_id,
         })
-        .map_err(|err| format!("发送打开独立副屏窗口指令失败：{err}"))
+        .map_err(|err| {
+            format!("Failed to send the command to open a separate secondary display window: {err}")
+        })
     }
 
     /// 通过 Plane 0 向被控端发送 `ControlMessage::RequestInputElevation`，请求启用高权限系统服务接管输入注入。

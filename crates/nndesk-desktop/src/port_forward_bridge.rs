@@ -74,7 +74,9 @@ pub async fn handle_host_port_forward_stream(
             .send_frame(&BulkFrame::PortForward(PortForwardFrame::OpenAck {
                 stream_id,
                 accepted: false,
-                reason: Some("被控端当前仅支持 TCP 端口映射协议".to_owned()),
+                reason: Some(
+                    "The host currently only supports the TCP port forwarding protocol".to_owned(),
+                ),
             }))
             .await;
         let _ = stream.close().await;
@@ -103,7 +105,7 @@ pub async fn handle_host_port_forward_stream(
                     stream_id,
                     accepted: false,
                     reason: Some(format!(
-                        "被控端连接目标 {connect_host}:{target_port} 失败：{err}"
+                        "The host failed to connect to the target {connect_host}:{target_port}: {err}"
                     )),
                 }))
                 .await;
@@ -115,7 +117,9 @@ pub async fn handle_host_port_forward_stream(
                 .send_frame(&BulkFrame::PortForward(PortForwardFrame::OpenAck {
                     stream_id,
                     accepted: false,
-                    reason: Some(format!("被控端连接目标 {connect_host}:{target_port} 超时")),
+                    reason: Some(format!(
+                        "The host timed out connecting to the target {connect_host}:{target_port}"
+                    )),
                 }))
                 .await;
             let _ = stream.close().await;
@@ -183,14 +187,14 @@ pub(crate) async fn run_viewer_tcp_tunnel(
     let ack_frame = tokio::select! {
         _ = cancel.cancelled() => {
             let _ = stream.close().await;
-            return Err(AppError::Cancelled("端口映射握手期间监听已停止".to_owned()));
+            return Err(AppError::Cancelled("Listening stopped during the port forwarding handshake".to_owned()));
         }
         res = tokio::time::timeout(PORT_FORWARD_CONNECT_TIMEOUT, stream.recv_frame()) => {
             match res {
                 Ok(frame_res) => frame_res?,
                 Err(_) => {
                     let _ = stream.close().await;
-                    return Err(AppError::Transport("等待对端端口映射 OpenAck 握手超时".to_owned()));
+                    return Err(AppError::Transport("Timed out waiting for the peer port forwarding OpenAck handshake".to_owned()));
                 }
             }
         }
@@ -204,14 +208,14 @@ pub(crate) async fn run_viewer_tcp_tunnel(
         })) if ack_id == stream_id => {}
         Some(BulkFrame::PortForward(PortForwardFrame::OpenAck { reason, .. })) => {
             let _ = stream.close().await;
-            return Err(AppError::Transport(
-                reason.unwrap_or_else(|| "对端拒绝端口映射隧道".to_owned()),
-            ));
+            return Err(AppError::Transport(reason.unwrap_or_else(|| {
+                "The peer refused the port forwarding tunnel".to_owned()
+            })));
         }
         other => {
             let _ = stream.close().await;
             return Err(AppError::Transport(format!(
-                "端口映射握手收到非预期响应：{other:?}"
+                "The port forwarding handshake received an unexpected response: {other:?}"
             )));
         }
     }

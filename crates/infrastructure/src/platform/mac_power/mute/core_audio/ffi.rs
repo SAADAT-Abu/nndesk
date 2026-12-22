@@ -1,4 +1,5 @@
-//! CoreAudio/CoreFoundation 底层 FFI、属性读写与稳定设备身份解析。
+//! Low-level CoreAudio/CoreFoundation FFI, property reads/writes and stable device identity
+//! resolution.
 //!
 //! @author kongweiguang
 
@@ -108,11 +109,12 @@ pub(super) const fn address(selector: u32, scope: u32, element: u32) -> AudioObj
     }
 }
 
-/// 读取一个 `u32` 设备属性。
+/// Reads a `u32` device property.
 pub(super) fn get_u32(device_id: u32, address: &AudioObjectPropertyAddress) -> Result<u32, i32> {
     let mut value: u32 = 0;
     let mut size = size_of::<u32>() as u32;
-    // SAFETY: 属性地址来自已知 4 字节整型属性，输出缓冲区与声明长度匹配。
+    // SAFETY: the property address is a known 4-byte integer property, and the output buffer
+    // matches the declared length.
     let rc = unsafe {
         AudioObjectGetPropertyData(
             device_id,
@@ -130,11 +132,12 @@ pub(super) fn get_u32(device_id: u32, address: &AudioObjectPropertyAddress) -> R
     }
 }
 
-/// 读取一个 `f32` 设备属性。
+/// Reads an `f32` device property.
 pub(super) fn get_f32(device_id: u32, address: &AudioObjectPropertyAddress) -> Result<f32, i32> {
     let mut value: f32 = 0.0;
     let mut size = size_of::<f32>() as u32;
-    // SAFETY: 属性地址来自已知 4 字节浮点标量属性，输出缓冲区与声明长度匹配。
+    // SAFETY: the property address is a known 4-byte float scalar property, and the output buffer
+    // matches the declared length.
     let rc = unsafe {
         AudioObjectGetPropertyData(
             device_id,
@@ -152,10 +155,11 @@ pub(super) fn get_f32(device_id: u32, address: &AudioObjectPropertyAddress) -> R
     }
 }
 
-/// 将 CFStringRef 转为 UTF-8 Rust 字符串。
+/// Converts a CFStringRef into a UTF-8 Rust string.
 fn cf_string_to_string(cf: *const c_void) -> Option<String> {
     let mut buffer = [0i8; 512];
-    // SAFETY: `cf` 为有效 CFStringRef，缓冲区由本栈帧独占并传入真实长度。
+    // SAFETY: `cf` is a valid CFStringRef, and the buffer is owned exclusively by this stack frame
+    // with its real length passed.
     let ok = unsafe {
         CFStringGetCString(
             cf,
@@ -167,12 +171,12 @@ fn cf_string_to_string(cf: *const c_void) -> Option<String> {
     if ok == 0 {
         return None;
     }
-    // SAFETY: CFStringGetCString 成功时保证以 NUL 结尾。
+    // SAFETY: CFStringGetCString guarantees NUL termination on success.
     let cstr = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
     Some(cstr.to_string_lossy().into_owned())
 }
 
-/// 读取全局作用域 CFString 属性（设备 UID / 名称）。
+/// Reads a global scope CFString property (device UID / name).
 pub(super) fn get_cf_string_property(device_id: u32, selector: u32) -> Result<String, InfraError> {
     let addr = address(
         selector,
@@ -181,7 +185,7 @@ pub(super) fn get_cf_string_property(device_id: u32, selector: u32) -> Result<St
     );
     let mut cf: *const c_void = ptr::null();
     let mut size = size_of::<*const c_void>() as u32;
-    // SAFETY: 输出缓冲区为 CFStringRef 指针，大小与属性类型一致。
+    // SAFETY: the output buffer is a CFStringRef pointer, with a size matching the property type.
     let rc = unsafe {
         AudioObjectGetPropertyData(
             device_id,
@@ -195,19 +199,22 @@ pub(super) fn get_cf_string_property(device_id: u32, selector: u32) -> Result<St
     if rc != 0 || cf.is_null() {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("读取 CoreAudio 设备属性 {selector:#x} 失败（OSStatus={rc}）"),
+            reason: format!(
+                "Failed to read CoreAudio device property {selector:#x} (OSStatus={rc})"
+            ),
         });
     }
     let text = cf_string_to_string(cf);
-    // SAFETY: 属性读取返回的 CFString 由本函数拥有，转换后必须释放。
+    // SAFETY: the CFString returned by the property read is owned by this function and must be
+    // released after conversion.
     unsafe { CFRelease(cf) };
     text.ok_or_else(|| InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: format!("CoreAudio 设备属性 {selector:#x} 文本解码失败"),
+        reason: format!("Failed to decode the text of CoreAudio device property {selector:#x}"),
     })
 }
 
-/// 读取系统默认输出设备 `AudioDeviceID`。
+/// Reads the system default output device `AudioDeviceID`.
 pub(super) fn default_output_device_id() -> Result<u32, InfraError> {
     let addr = address(
         K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
@@ -216,7 +223,8 @@ pub(super) fn default_output_device_id() -> Result<u32, InfraError> {
     );
     let mut device_id: u32 = 0;
     let mut size = size_of::<u32>() as u32;
-    // SAFETY: 查询系统根音频对象的默认输出设备 ID，输出缓冲区大小匹配。
+    // SAFETY: queries the default output device ID of the system root audio object, with a matching
+    // output buffer size.
     let rc = unsafe {
         AudioObjectGetPropertyData(
             K_AUDIO_OBJECT_SYSTEM_OBJECT,
@@ -231,33 +239,35 @@ pub(super) fn default_output_device_id() -> Result<u32, InfraError> {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
             reason: format!(
-                "获取 macOS 默认音频输出设备失败（OSStatus={rc}, device_id={device_id}）"
+                "Failed to get the macOS default audio output device (OSStatus={rc}, device_id={device_id})"
             ),
         });
     }
     Ok(device_id)
 }
 
-/// 通过 `kAudioHardwarePropertyTranslateUIDToDevice` 将稳定设备 UID 精确解析回 `AudioDeviceID`。
+/// Resolves a stable device UID exactly back to an `AudioDeviceID` through
+/// `kAudioHardwarePropertyTranslateUIDToDevice`.
 pub(super) fn translate_uid_to_device_id(uid: &str) -> Result<u32, InfraError> {
     if !is_valid_core_audio_device_uid(uid) {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "设备 UID 为空或无效，拒绝查询 CoreAudio 设备".to_owned(),
+            reason: "The device UID is empty or invalid; refusing to query the CoreAudio device"
+                .to_owned(),
         });
     }
     let c_uid = CString::new(uid).map_err(|_| InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: "设备 UID 包含非法 NUL 字节".to_owned(),
+        reason: "The device UID contains an illegal NUL byte".to_owned(),
     })?;
-    // SAFETY: 由合法 C 字符串创建 UTF-8 CFString。
+    // SAFETY: creates a UTF-8 CFString from a legal C string.
     let cf = unsafe {
         CFStringCreateWithCString(ptr::null(), c_uid.as_ptr(), K_CF_STRING_ENCODING_UTF8)
     };
     if cf.is_null() {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "创建设备 UID 的 CFString 失败".to_owned(),
+            reason: "Failed to create the CFString for the device UID".to_owned(),
         });
     }
     let addr = address(
@@ -267,7 +277,8 @@ pub(super) fn translate_uid_to_device_id(uid: &str) -> Result<u32, InfraError> {
     );
     let mut device_id: u32 = 0;
     let mut size = size_of::<u32>() as u32;
-    // SAFETY: qualifier 传入 CFStringRef 指针，输出缓冲区为 AudioDeviceID。
+    // SAFETY: the qualifier passes a CFStringRef pointer, and the output buffer is an
+    // AudioDeviceID.
     let rc = unsafe {
         AudioObjectGetPropertyData(
             K_AUDIO_OBJECT_SYSTEM_OBJECT,
@@ -278,20 +289,21 @@ pub(super) fn translate_uid_to_device_id(uid: &str) -> Result<u32, InfraError> {
             (&mut device_id as *mut u32).cast::<c_void>(),
         )
     };
-    // SAFETY: 查询完成后释放本地 CFString。
+    // SAFETY: releases the local CFString after the query completes.
     unsafe { CFRelease(cf) };
     if rc != 0 || device_id == 0 {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
             reason: format!(
-                "按保存的设备 UID（{uid}）解析 AudioDeviceID 失败（OSStatus={rc}）；拒绝盲改当前默认输出设备"
+                "Failed to resolve the AudioDeviceID from the saved device UID ({uid}) (OSStatus={rc}); refusing to blindly change the current default output device"
             ),
         });
     }
     Ok(device_id)
 }
 
-/// 通过 `kAudioDevicePropertyStreamConfiguration` 枚举真实输出通道总数，替代历史硬编码 0/1/2。
+/// Enumerates the real total output channel count through
+/// `kAudioDevicePropertyStreamConfiguration`, replacing the historical hardcoded 0/1/2.
 pub(super) fn output_channel_count(device_id: u32) -> Result<u32, InfraError> {
     let addr = address(
         K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION,
@@ -299,19 +311,19 @@ pub(super) fn output_channel_count(device_id: u32) -> Result<u32, InfraError> {
         K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
     );
     let mut size: u32 = 0;
-    // SAFETY: 只读查询属性数据大小。
+    // SAFETY: read-only query of the property data size.
     let rc = unsafe { AudioObjectGetPropertyDataSize(device_id, &addr, 0, ptr::null(), &mut size) };
     if rc != 0 || size < 4 {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
             reason: format!(
-                "查询 CoreAudio StreamConfiguration 大小失败（OSStatus={rc}, size={size}）"
+                "Failed to query the CoreAudio StreamConfiguration size (OSStatus={rc}, size={size})"
             ),
         });
     }
     let mut bytes = vec![0u8; size as usize];
     let mut io_size = size;
-    // SAFETY: 缓冲区长度来自上一查询，读取输出流布局。
+    // SAFETY: the buffer length comes from the previous query, reading the output stream layout.
     let rc = unsafe {
         AudioObjectGetPropertyData(
             device_id,
@@ -326,7 +338,7 @@ pub(super) fn output_channel_count(device_id: u32) -> Result<u32, InfraError> {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
             reason: format!(
-                "读取 CoreAudio StreamConfiguration 失败（OSStatus={rc}, size={io_size}）"
+                "Failed to read the CoreAudio StreamConfiguration (OSStatus={rc}, size={io_size})"
             ),
         });
     }
@@ -335,15 +347,15 @@ pub(super) fn output_channel_count(device_id: u32) -> Result<u32, InfraError> {
     parse_stream_configuration_channel_count(&bytes, io_size as usize, offset, stride)
 }
 
-/// 判断指定元素上的整型/浮点属性是否同时可读且可写。
+/// Returns whether an integer/float property on the given element is both readable and writable.
 pub(super) fn property_readable_writable(device_id: u32, selector: u32, element: u32) -> bool {
     let addr = address(selector, K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT, element);
-    // SAFETY: 只读属性存在性与可写性检查。
+    // SAFETY: read-only property existence and settability check.
     if unsafe { AudioObjectHasProperty(device_id, &addr) } == 0 {
         return false;
     }
     let mut settable: u8 = 0;
-    // SAFETY: 可写性查询只写本地 `settable`。
+    // SAFETY: the settability query only writes the local `settable`.
     let rc = unsafe { AudioObjectIsPropertySettable(device_id, &addr, &mut settable) };
     if rc != 0 || settable == 0 {
         return false;
@@ -355,7 +367,7 @@ pub(super) fn property_readable_writable(device_id: u32, selector: u32, element:
     }
 }
 
-/// 写回单个元素的静音标志或音量标量值。
+/// Writes back the mute flag or volume scalar value of a single element.
 pub(super) fn write_channel(
     device_id: u32,
     element: u32,
@@ -369,7 +381,7 @@ pub(super) fn write_channel(
                 element,
             );
             let target: u32 = u32::from(muted);
-            // SAFETY: 写入 4 字节静音标志，地址与缓冲区类型匹配。
+            // SAFETY: writes the 4-byte mute flag, with matching address and buffer types.
             let rc = unsafe {
                 AudioObjectSetPropertyData(
                     device_id,
@@ -386,7 +398,7 @@ pub(super) fn write_channel(
                 Err(InfraError::SystemControl {
                     action: "host_audio_mute",
                     reason: format!(
-                        "CoreAudio 设置静音（element={element}, muted={muted}）失败（OSStatus={rc}）"
+                        "CoreAudio failed to set mute (element={element}, muted={muted}) (OSStatus={rc})"
                     ),
                 })
             }
@@ -398,7 +410,7 @@ pub(super) fn write_channel(
                 element,
             );
             let target: f32 = volume.clamp(0.0, 1.0);
-            // SAFETY: 写入 4 字节音量标量，地址与缓冲区类型匹配。
+            // SAFETY: writes the 4-byte volume scalar, with matching address and buffer types.
             let rc = unsafe {
                 AudioObjectSetPropertyData(
                     device_id,
@@ -415,7 +427,7 @@ pub(super) fn write_channel(
                 Err(InfraError::SystemControl {
                     action: "host_audio_mute",
                     reason: format!(
-                        "CoreAudio 设置音量标量（element={element}, volume={target:.4}）失败（OSStatus={rc}）"
+                        "CoreAudio failed to set the volume scalar (element={element}, volume={target:.4}) (OSStatus={rc})"
                     ),
                 })
             }

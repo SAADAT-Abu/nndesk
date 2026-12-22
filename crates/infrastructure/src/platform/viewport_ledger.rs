@@ -143,7 +143,8 @@ impl ViewportLedger {
     fn guard_mutation(&self) -> Result<(), InfraError> {
         if self.handoff.is_some() {
             return Err(InfraError::Conflict {
-                reason: "视口账本交接中已冻结，拒绝修改窗口".to_owned(),
+                reason: "The viewport ledger is frozen during handover; refusing to modify windows"
+                    .to_owned(),
             });
         }
         Ok(())
@@ -156,7 +157,7 @@ impl ViewportLedger {
         {
             return Err(InfraError::Conflict {
                 reason: format!(
-                    "视口账本已被 epoch {} 的持有者接手（当前 epoch {}），本实例不再拥有控制权",
+                    "The viewport ledger was taken over by the holder of epoch {} (current epoch {}); this instance no longer has control",
                     disk.epoch, self.epoch
                 ),
             });

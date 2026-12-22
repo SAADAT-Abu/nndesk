@@ -68,7 +68,7 @@ pub fn resolve_upload_target_path(
         let dest_path = dest_dir.join(safe_name);
         if dest_path.parent() != Some(dest_dir.as_path()) {
             return Err(AppError::PermissionDenied(format!(
-                "目标文件路径越出接收目录：{safe_name}"
+                "The target file path escapes the receive directory: {safe_name}"
             )));
         }
         return Ok((dest_dir, dest_path));
@@ -80,7 +80,7 @@ pub fn resolve_upload_target_path(
         .any(|comp| matches!(comp, Component::ParentDir))
     {
         return Err(AppError::PermissionDenied(format!(
-            "上传目标路径包含非法相对回溯组件：{trimmed}"
+            "The upload target path contains an illegal relative parent component: {trimmed}"
         )));
     }
 
@@ -89,7 +89,7 @@ pub fn resolve_upload_target_path(
         let dest_path = dest_dir.join(safe_name);
         if dest_path.parent() != Some(dest_dir.as_path()) {
             return Err(AppError::PermissionDenied(format!(
-                "目标文件路径越出指定目录：{safe_name}"
+                "The target file path escapes the given directory: {safe_name}"
             )));
         }
         return Ok((dest_dir, dest_path));
@@ -108,7 +108,7 @@ pub fn resolve_upload_target_path(
         let dest_path = dest_dir.join(&leaf_name);
         if dest_path.parent() != Some(dest_dir.as_path()) {
             return Err(AppError::PermissionDenied(format!(
-                "目标文件路径越出父目录：{leaf_name}"
+                "The target file path escapes the parent directory: {leaf_name}"
             )));
         }
         return Ok((dest_dir, dest_path));
@@ -135,7 +135,7 @@ pub(crate) async fn dispatch_file_transfer_stream_with_shelf(
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let first_frame = tokio::select! {
-        _ = cancel.cancelled() => return Err(AppError::Cancelled("会话已取消".to_owned())),
+        _ = cancel.cancelled() => return Err(AppError::Cancelled("Session cancelled".to_owned())),
         res = stream.recv_frame() => res?,
     };
 
@@ -185,7 +185,7 @@ pub(crate) async fn dispatch_file_transfer_stream_with_shelf(
             max_bytes,
         })) => {
             let Some((file_transfer, shelf)) = shelf_ctx else {
-                let reason = "当前会话未启用双向虚拟文件剪贴板窗口拉流服务".to_owned();
+                let reason = "The bidirectional virtual file clipboard window pull service is not enabled for this session".to_owned();
                 send_file_reject(stream, transfer_id, reason.clone()).await;
                 return Err(AppError::PermissionDenied(reason));
             };
@@ -201,7 +201,7 @@ pub(crate) async fn dispatch_file_transfer_stream_with_shelf(
             .await
         }
         other => Err(AppError::Transport(format!(
-            "期望 FileTransferFrame::Offer、DownloadRequest 或 StreamRangeRequest，收到 {other:?}"
+            "Expected FileTransferFrame::Offer, DownloadRequest or StreamRangeRequest, got {other:?}"
         ))),
     }
 }
@@ -249,7 +249,7 @@ pub(crate) async fn receive_file_from_offer(
         }
     }
     if let Err(err) = tokio::fs::create_dir_all(&dest_dir).await {
-        let reason = format!("创建目标接收目录失败：{err}");
+        let reason = format!("Failed to create the target receive directory: {err}");
         send_file_reject(stream, transfer_id, reason.clone()).await;
         return Err(AppError::Storage(reason));
     }
@@ -258,7 +258,8 @@ pub(crate) async fn receive_file_from_offer(
     if let Ok(meta) = tokio::fs::symlink_metadata(&part_path).await
         && meta.file_type().is_symlink()
     {
-        let reason = "临时传输文件为符号链接，已拒绝覆盖写入".to_owned();
+        let reason =
+            "The temporary transfer file is a symlink; refusing to overwrite it".to_owned();
         send_file_reject(stream, transfer_id, reason.clone()).await;
         return Err(AppError::PermissionDenied(reason));
     }
@@ -299,13 +300,13 @@ pub(crate) async fn receive_file_from_offer(
         let next_frame = tokio::select! {
             _ = cancel.cancelled() => {
                 keep_part_for_resume = received_bytes > 0;
-                break Err(AppError::Cancelled("文件接收因会话结束被取消".to_owned()));
+                break Err(AppError::Cancelled("File receiving was cancelled because the session ended".to_owned()));
             }
             res = stream.recv_frame() => match res {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
                     keep_part_for_resume = received_bytes > 0;
-                    break Err(AppError::Transport("文件传输流在完成前意外中断".to_owned()));
+                    break Err(AppError::Transport("The file transfer stream was interrupted unexpectedly before completing".to_owned()));
                 }
                 Err(err) => {
                     keep_part_for_resume = received_bytes > 0;
@@ -322,13 +323,13 @@ pub(crate) async fn receive_file_from_offer(
             }) if id == transfer_id => {
                 let end_offset = offset.checked_add(data.len() as u64);
                 if offset != received_bytes || end_offset.is_none_or(|end| end > total_bytes) {
-                    let reason = "收到乱序或超出声明总长度的非法文件分块".to_owned();
+                    let reason = "Received an out-of-order file chunk or one beyond the declared total length".to_owned();
                     send_file_reject(stream, transfer_id, reason.clone()).await;
                     break Err(AppError::Transport(reason));
                 }
                 for piece in data.chunks(STREAMING_FILE_CHUNK_BYTES) {
                     if let Err(err) = writer.write_all(piece).await {
-                        let reason = format!("流式写入临时文件失败：{err}");
+                        let reason = format!("Failed to stream to the temporary file: {err}");
                         send_file_reject(stream, transfer_id, reason.clone()).await;
                         drop(writer);
                         let _ = tokio::fs::remove_file(&part_path).await;
@@ -343,25 +344,28 @@ pub(crate) async fn receive_file_from_offer(
                 blake3_hash: complete_hash,
             }) if id == transfer_id => {
                 if received_bytes != total_bytes {
-                    let reason =
-                        format!("接收文件字节数不完整：期望 {total_bytes}，实际 {received_bytes}");
+                    let reason = format!(
+                        "Incomplete received file bytes: expected {total_bytes}, got {received_bytes}"
+                    );
                     send_file_reject(stream, transfer_id, reason.clone()).await;
                     break Err(AppError::Transport(reason));
                 }
                 let actual_hash = hasher.finalize();
                 let offer_matches = expected_hash == [0u8; 32] || actual_hash == expected_hash;
                 if !offer_matches || actual_hash != complete_hash {
-                    let reason = "接收文件增量 BLAKE3 完整性校验不匹配".to_owned();
+                    let reason =
+                        "The incremental BLAKE3 integrity check of the received file did not match"
+                            .to_owned();
                     send_file_reject(stream, transfer_id, reason.clone()).await;
                     break Err(AppError::Transport(reason));
                 }
                 if let Err(err) = writer.flush().await {
-                    let reason = format!("冲刷接收文件缓冲失败：{err}");
+                    let reason = format!("Failed to flush the received file buffer: {err}");
                     send_file_reject(stream, transfer_id, reason.clone()).await;
                     break Err(AppError::Storage(reason));
                 }
                 if let Err(err) = writer.get_ref().sync_data().await {
-                    let reason = format!("同步接收文件至磁盘失败：{err}");
+                    let reason = format!("Failed to sync the received file to disk: {err}");
                     send_file_reject(stream, transfer_id, reason.clone()).await;
                     break Err(AppError::Storage(reason));
                 }
@@ -372,7 +376,7 @@ pub(crate) async fn receive_file_from_offer(
                 break Err(AppError::Cancelled(reason));
             }
             other => {
-                let reason = format!("收到非预期文件传输帧：{other:?}");
+                let reason = format!("Received an unexpected file transfer frame: {other:?}");
                 send_file_reject(stream, transfer_id, reason.clone()).await;
                 break Err(AppError::Transport(reason));
             }
@@ -393,7 +397,7 @@ pub(crate) async fn receive_file_from_offer(
 
     if let Err(err) = tokio::fs::rename(&part_path, &dest_path).await {
         let _ = tokio::fs::remove_file(&part_path).await;
-        let reason = format!("原子重命名接收文件失败：{err}");
+        let reason = format!("Failed to atomically rename the received file: {err}");
         send_file_reject(stream, transfer_id, reason.clone()).await;
         return Err(AppError::Storage(reason));
     }
@@ -420,19 +424,20 @@ async fn prepare_part_file_for_resume(
         && meta.len() <= total_bytes
     {
         let existing_len = meta.len();
-        let mut existing = File::open(part_path)
-            .await
-            .map_err(|err| AppError::Storage(format!("打开续传临时文件失败：{err}")))?;
+        let mut existing = File::open(part_path).await.map_err(|err| {
+            AppError::Storage(format!("Failed to open the resume temporary file: {err}"))
+        })?;
         let mut buf = vec![0u8; STREAMING_FILE_CHUNK_BYTES];
         let mut hashed = 0u64;
         while hashed < existing_len {
             if cancel.is_cancelled() {
-                return Err(AppError::Cancelled("计算续传前缀哈希被取消".to_owned()));
+                return Err(AppError::Cancelled(
+                    "Computing the resume prefix hash was cancelled".to_owned(),
+                ));
             }
-            let n = existing
-                .read(&mut buf)
-                .await
-                .map_err(|err| AppError::Storage(format!("读取续传临时文件失败：{err}")))?;
+            let n = existing.read(&mut buf).await.map_err(|err| {
+                AppError::Storage(format!("Failed to read the resume temporary file: {err}"))
+            })?;
             if n == 0 {
                 break;
             }
@@ -446,10 +451,16 @@ async fn prepare_part_file_for_resume(
                 .write(true)
                 .open(part_path)
                 .await
-                .map_err(|err| AppError::Storage(format!("打开续传临时文件写入失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Storage(format!(
+                        "Failed to open the resume temporary file for writing: {err}"
+                    ))
+                })?;
             file.seek(SeekFrom::Start(existing_len))
                 .await
-                .map_err(|err| AppError::Storage(format!("定位续传写入偏移失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Storage(format!("Failed to seek to the resume write offset: {err}"))
+                })?;
             return Ok((file, existing_len, hasher));
         }
         hasher = StreamingBlake3Hasher::new();
@@ -461,7 +472,11 @@ async fn prepare_part_file_for_resume(
         .write(true)
         .open(part_path)
         .await
-        .map_err(|err| AppError::Storage(format!("创建流式接收临时文件失败：{err}")))?;
+        .map_err(|err| {
+            AppError::Storage(format!(
+                "Failed to create the streaming receive temporary file: {err}"
+            ))
+        })?;
     Ok((file, 0, hasher))
 }
 

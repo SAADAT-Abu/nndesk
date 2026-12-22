@@ -372,7 +372,7 @@ pub fn build_display_switcher_labels(displays: &[DisplayDescriptor]) -> Vec<(u16
         .map(|(resolved, disp)| {
             (
                 resolved.display_id,
-                format!("{}（{} × {}）", resolved.title, disp.width, disp.height),
+                format!("{} ({} × {})", resolved.title, disp.width, disp.height),
             )
         })
         .collect()

@@ -70,10 +70,11 @@ impl WindowsIddDriverTransport {
         &self,
         mut rebindings: Vec<(String, String)>,
     ) -> Result<(), MttVddOpError> {
-        let mut guard = self
-            .pending_rebindings
-            .lock()
-            .map_err(|_| MttVddOpError::IoFailure("MttVDD 待回填设备名队列锁已中毒".to_owned()))?;
+        let mut guard = self.pending_rebindings.lock().map_err(|_| {
+            MttVddOpError::IoFailure(
+                "The MttVDD pending device name backfill queue lock is poisoned".to_owned(),
+            )
+        })?;
         for pair in rebindings.drain(..) {
             if !guard.iter().any(|existing| {
                 existing.0.eq_ignore_ascii_case(&pair.0) && existing.1.eq_ignore_ascii_case(&pair.1)
@@ -127,7 +128,11 @@ impl IddDriverTransport for WindowsIddDriverTransport {
         self.pending_rebindings
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
-            .map_err(|_| MttVddOpError::IoFailure("MttVDD 待回填设备名队列锁已中毒".to_owned()))
+            .map_err(|_| {
+                MttVddOpError::IoFailure(
+                    "The MttVDD pending device name backfill queue lock is poisoned".to_owned(),
+                )
+            })
     }
 
     /// 空闲回收：独占锁下写 count=0 并停用 PnP；无头唯一显示保持 count=1 存活。
@@ -154,8 +159,8 @@ impl IddDriverTransport for WindowsIddDriverTransport {
         let out = sys_ioctl::parsec_ioctl(PARSEC_VDD_IOCTL_ADD, &in_buf)?;
         u16::try_from(out).map_err(|_| VirtualDisplayDiagnostic {
             kind: VirtualDisplayDiagKind::DriverNotInstalled,
-            message: format!("Parsec VDD 返回异常槽位索引 {out}"),
-            user_action_hint: "请检查 Parsec Virtual Display Adapter 驱动状态".to_owned(),
+            message: format!("Parsec VDD returned an abnormal slot index {out}"),
+            user_action_hint: "Check the Parsec Virtual Display Adapter driver state".to_owned(),
         })
     }
 
@@ -299,8 +304,8 @@ mod sys_ioctl {
         let path = first_device_interface_path(PARSEC_VDD_ADAPTER_GUID_U128).ok_or_else(|| {
             VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverNotInstalled,
-                message: "未检测到 Parsec VDD 在线设备接口".to_owned(),
-                user_action_hint: "请安装受支持的虚拟显示器驱动".to_owned(),
+                message: "No online Parsec VDD device interface was detected".to_owned(),
+                user_action_hint: "Install a supported virtual display driver".to_owned(),
             }
         })?;
         let handle = unsafe {
@@ -323,8 +328,11 @@ mod sys_ioctl {
             };
             return Err(VirtualDisplayDiagnostic {
                 kind,
-                message: format!("打开 Parsec VDD 接口失败（错误码 {}）", err.0),
-                user_action_hint: "请以管理员或系统服务运行".to_owned(),
+                message: format!(
+                    "Failed to open the Parsec VDD interface (error code {})",
+                    err.0
+                ),
+                user_action_hint: "Run as administrator or as the system service".to_owned(),
             });
         }
         let _dev_guard = OwnedRawHandle(handle);
@@ -336,10 +344,10 @@ mod sys_ioctl {
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
                 message: format!(
-                    "创建 Parsec VDD Overlapped 事件句柄失败（错误码 {}）",
+                    "Failed to create the Parsec VDD Overlapped event handle (error code {})",
                     err.0
                 ),
-                user_action_hint: "请检查系统内核句柄配额后重试".to_owned(),
+                user_action_hint: "Check the system kernel handle quota and try again".to_owned(),
             });
         }
         let _evt_guard = OwnedRawHandle(event);
@@ -372,8 +380,8 @@ mod sys_ioctl {
         if ok == 0 {
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
-                message: format!("Parsec VDD IOCTL 0x{code:08x} 失败"),
-                user_action_hint: "请检查 Parsec VDD 驱动状态".to_owned(),
+                message: format!("Parsec VDD IOCTL 0x{code:08x} failed"),
+                user_action_hint: "Check the Parsec VDD driver state".to_owned(),
             });
         }
         Ok(out_val)
@@ -383,8 +391,9 @@ mod sys_ioctl {
         let path = first_device_interface_path(AMYUNI_USBMMIDD_GUID_U128).ok_or_else(|| {
             VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverNotInstalled,
-                message: "未检测到 Amyuni usbmmidd_v2 在线接口".to_owned(),
-                user_action_hint: "请安装 WHQL 签名 MttVDD 虚拟显示器驱动".to_owned(),
+                message: "No online Amyuni usbmmidd_v2 interface was detected".to_owned(),
+                user_action_hint: "Install the WHQL-signed MttVDD virtual display driver"
+                    .to_owned(),
             }
         })?;
         let handle = unsafe {
@@ -407,8 +416,8 @@ mod sys_ioctl {
             };
             return Err(VirtualDisplayDiagnostic {
                 kind,
-                message: format!("打开 Amyuni usbmmidd_v2 失败（错误码 {}）", err.0),
-                user_action_hint: "请以管理员或系统服务运行".to_owned(),
+                message: format!("Failed to open Amyuni usbmmidd_v2 (error code {})", err.0),
+                user_action_hint: "Run as administrator or as the system service".to_owned(),
             });
         }
         let _dev_guard = OwnedRawHandle(handle);
@@ -428,8 +437,10 @@ mod sys_ioctl {
         if ok == 0 {
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
-                message: format!("Amyuni IOCTL 0x{code:08x} 失败"),
-                user_action_hint: "Windows 11 24H2+ 建议改用 WHQL MttVDD 驱动".to_owned(),
+                message: format!("Amyuni IOCTL 0x{code:08x} failed"),
+                user_action_hint:
+                    "On Windows 11 24H2+, switching to the WHQL MttVDD driver is recommended"
+                        .to_owned(),
             });
         }
         Ok(())
@@ -446,7 +457,7 @@ mod sys_ioctl {
     ) -> Result<u32, VirtualDisplayDiagnostic> {
         Err(VirtualDisplayDiagnostic {
             kind: VirtualDisplayDiagKind::DriverNotInstalled,
-            message: "非 Windows 平台不支持 Parsec IOCTL".to_owned(),
+            message: "Parsec IOCTL is not supported on non-Windows platforms".to_owned(),
             user_action_hint: String::new(),
         })
     }
@@ -454,7 +465,7 @@ mod sys_ioctl {
     pub(super) fn amyuni_ioctl(_code: u32, _packet: &[u8]) -> Result<(), VirtualDisplayDiagnostic> {
         Err(VirtualDisplayDiagnostic {
             kind: VirtualDisplayDiagKind::DriverNotInstalled,
-            message: "非 Windows 平台不支持 Amyuni IOCTL".to_owned(),
+            message: "Amyuni IOCTL is not supported on non-Windows platforms".to_owned(),
             user_action_hint: String::new(),
         })
     }

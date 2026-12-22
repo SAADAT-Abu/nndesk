@@ -1,4 +1,5 @@
-//! 运行期编码器持续失败恢复策略与恢复请求推进回归测试。
+//! Regression tests for the runtime encoder persistent failure recovery policy and recovery request
+//! advancement.
 #![cfg(feature = "desktop")]
 //!
 //! @author kongweiguang
@@ -81,7 +82,8 @@ fn h264_hw_encoder(candidate: &EncoderCandidate) -> (CodecBackendKind, Box<dyn V
     )
 }
 
-/// 临时单帧/双帧失败低于阈值不得触发恢复，后续成功立即清空连续失败计数。
+/// Transient single/double frame failures below the threshold must not trigger recovery, and a
+/// later success clears the consecutive failure count immediately.
 #[test]
 fn transient_encode_failure_recovers_without_codec_change() {
     let mut tracker = EncoderFailureTracker::new();
@@ -109,7 +111,8 @@ fn transient_encode_failure_recovers_without_codec_change() {
     );
 }
 
-/// 连续失败达到阈值后上报一次可恢复故障，并在节流间隔内抑制重复广播。
+/// After consecutive failures reach the threshold one recoverable fault is reported, suppressing
+/// repeated broadcasts within the throttle interval.
 #[test]
 fn persistent_hevc_failure_advances_to_h264() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -182,7 +185,8 @@ fn persistent_hevc_failure_advances_to_h264() {
     );
 }
 
-/// 当前 H.264 硬件失败后，恢复请求跳到 OpenH264 软件兜底并保持用户硬件偏好不变。
+/// After the current H.264 hardware fails, the recovery request jumps to the OpenH264 software
+/// fallback while keeping the user's hardware preference unchanged.
 #[test]
 fn failed_hardware_reset_advances_to_software() {
     let _guard = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -218,7 +222,8 @@ fn failed_hardware_reset_advances_to_software() {
     assert!(request.prefer_hardware, "运行期降级不得篡改用户硬件偏好");
 }
 
-/// 热重配失败无需等待连续 3 帧即立即请求恢复，且归类为 ReconfigureFailed。
+/// A hot reconfiguration failure requests recovery immediately without waiting for 3 consecutive
+/// frames, classified as ReconfigureFailed.
 #[test]
 fn failed_reconfigure_requests_recovery() {
     let mut tracker = EncoderFailureTracker::new();

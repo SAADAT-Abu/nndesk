@@ -99,25 +99,25 @@ fn settings_tabs_include_dedicated_about_tab() {
     assert_eq!(tabs.len(), 6);
     assert_eq!(
         tabs[0],
-        (SettingsTab::General, "settings-tab-general", "常规")
+        (SettingsTab::General, "settings-tab-general", "General")
     );
     assert_eq!(
         tabs[1],
-        (SettingsTab::Security, "settings-tab-security", "安全")
+        (SettingsTab::Security, "settings-tab-security", "Security")
     );
     assert_eq!(
         tabs[2],
-        (SettingsTab::Keyboard, "settings-tab-keyboard", "键盘")
+        (SettingsTab::Keyboard, "settings-tab-keyboard", "Keyboard")
     );
     assert_eq!(
         tabs[3],
-        (SettingsTab::Network, "settings-tab-network", "网络")
+        (SettingsTab::Network, "settings-tab-network", "Network")
     );
     assert_eq!(
         tabs[4],
-        (SettingsTab::Drivers, "settings-tab-drivers", "驱动")
+        (SettingsTab::Drivers, "settings-tab-drivers", "Drivers")
     );
-    assert_eq!(tabs[5], (SettingsTab::About, "settings-tab-about", "关于"));
+    assert_eq!(tabs[5], (SettingsTab::About, "settings-tab-about", "About"));
 }
 
 /// 验证裸 EndpointId 入簿时使用友好默认名称而非裸十六进制短码占位。
@@ -133,7 +133,7 @@ fn bare_endpoint_entry_uses_friendly_name_instead_of_short_hash() {
         .toggle_recent_target_favorite(peer.as_str())
         .expect("register ok")
         .expect("device created");
-    assert_eq!(created.name, "未命名设备");
+    assert_eq!(created.name, "Unnamed device");
     assert_ne!(created.name, peer.short_label());
     assert!(nndesk_application::is_placeholder_device_name(
         &created.name
@@ -147,10 +147,10 @@ fn titlebar_hosts_settings_sidebar_is_flat_and_nav_change_clears_overlays() {
         TITLEBAR_FIXED_TOOL_IDS,
         ["titlebar-account", "titlebar-settings"]
     );
-    assert_eq!(SIDEBAR_PRIMARY_NAV_LABELS, ["快速连接"]);
+    assert_eq!(SIDEBAR_PRIMARY_NAV_LABELS, ["Quick connect"]);
     assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"全部设备"));
     assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"收藏设备"));
-    assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"设置"));
+    assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"Settings"));
 
     let mut active_modal = Some("rename_modal");
     let mut device_menu_open = true;

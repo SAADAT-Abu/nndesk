@@ -1,10 +1,14 @@
-//! macOS 原物理屏活动窗口就地自适应后端（`ApplicationServices` `AXUIElement` FFI）。
+//! macOS backend for in-place adaptation of active windows on the original physical displays
+//! (`ApplicationServices` `AXUIElement` FFI).
 //!
-//! 约束与取舍：
-//! - macOS 平台操作前必须先检查 `AXIsProcessTrusted()`，并为每个 `AXUIElement` 设置 `0.15s`
-//!   `AXUIElementSetMessagingTimeout` 超时，避免无响应进程阻塞宿主；
-//! - 窗口句柄采用 `((pid as u32 as u64) << 32) | u64::from(cg_window_id)` 精确编码，禁止无 ID 时退化为首个窗口；
-//! - 非 macOS 平台保留同名类型与编解码纯函数，后端写操作返回 `Unsupported`。
+//! Constraints and trade-offs:
+//! - before any operation on macOS, `AXIsProcessTrusted()` must be checked first, and a `0.15s`
+//!   `AXUIElementSetMessagingTimeout` set on every `AXUIElement`, so unresponsive processes cannot
+//!   block the host;
+//! - window handles are encoded exactly as `((pid as u32 as u64) << 32) | u64::from(cg_window_id)`,
+//!   forbidding a degradation to the first window when there is no ID;
+//! - non-macOS platforms keep the same-named types and pure coding functions, with backend write
+//!   operations returning `Unsupported`.
 //!
 //! @author kongweiguang
 
@@ -16,12 +20,15 @@ use crate::{
     platform::viewport_ledger::{WindowFitBackend, WindowRect, WindowState},
 };
 
-/// macOS `AXUIElementSetMessagingTimeout` 统一超时（秒）：150ms 足以完成本机 IPC 且不会拖死主流程。
+/// Unified timeout (seconds) of macOS `AXUIElementSetMessagingTimeout`: 150ms is enough to finish
+/// local IPC without hanging the main flow.
 pub const MAC_AX_MESSAGING_TIMEOUT_SECS: f32 = 0.15;
 
-/// 将 macOS 进程 `pid` 与 `CGWindowID` 编码为跨平台 `WindowFitBackend` 使用的 `u64` 句柄。
+/// Encodes a macOS process `pid` and `CGWindowID` into the `u64` handle the cross-platform
+/// `WindowFitBackend` uses.
 ///
-/// 约束：`pid` 必须大于 0 且 `cg_window_id` 非零，拒绝模糊句柄以免误移多窗口应用中的其他窗口。
+/// Constraint: `pid` must be greater than 0 and `cg_window_id` non-zero, refusing ambiguous handles
+/// so other windows of multi-window apps are not moved by mistake.
 pub const fn encode_mac_window_id(pid: i32, cg_window_id: u32) -> Option<u64> {
     if pid <= 0 || cg_window_id == 0 {
         return None;
@@ -29,7 +36,7 @@ pub const fn encode_mac_window_id(pid: i32, cg_window_id: u32) -> Option<u64> {
     Some(((pid as u32 as u64) << 32) | (cg_window_id as u64))
 }
 
-/// 将 `u64` 句柄还原为 `(pid, cg_window_id)`；非法或空句柄返回 `None`。
+/// Restores a `u64` handle into `(pid, cg_window_id)`; returns `None` for illegal or empty handles.
 pub const fn decode_mac_window_id(window_id: u64) -> Option<(i32, u32)> {
     let pid = (window_id >> 32) as i32;
     let wid = (window_id & 0xFFFF_FFFF) as u32;
@@ -39,44 +46,47 @@ pub const fn decode_mac_window_id(window_id: u64) -> Option<(i32, u32)> {
     Some((pid, wid))
 }
 
-/// macOS `AXUIElement` 窗口就地自适应后端。
+/// macOS `AXUIElement` window in-place adaptation backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacWindowFitBackend;
 
 impl MacWindowFitBackend {
-    /// 构造 macOS 窗口后端实例（无状态零开销）。
+    /// Builds a macOS window backend instance (stateless and zero cost).
     pub const fn new() -> Self {
         Self
     }
 
-    /// 非 macOS 平台统一的不可用错误。
+    /// Unified unavailable error on non-macOS platforms.
     #[cfg(not(target_os = "macos"))]
     fn unsupported() -> InfraError {
         InfraError::Unsupported {
             feature: "mac_window_fit",
-            reason: "MacWindowFitBackend 仅在 macOS 平台可用".to_owned(),
+            reason: "MacWindowFitBackend is only available on macOS".to_owned(),
         }
     }
 
-    /// 校验辅助功能权限并按编码句柄解析目标窗口的 `(app_ax, win_ax)`。
+    /// Checks the accessibility permission and resolves the target window's `(app_ax, win_ax)` from
+    /// the encoded handle.
     #[cfg(target_os = "macos")]
     fn resolve_live_window(
         window_id: u64,
         action: &'static str,
     ) -> Result<(ax_ffi::CfOwned, ax_ffi::CfOwned), InfraError> {
         ax_ffi::ensure_accessibility_trusted()?;
-        let (pid, wid) = decode_mac_window_id(window_id)
-            .ok_or_else(|| InfraError::invalid_input("window_id", "macOS 窗口句柄编码无效"))?;
+        let (pid, wid) = decode_mac_window_id(window_id).ok_or_else(|| {
+            InfraError::invalid_input("window_id", "Invalid macOS window handle encoding")
+        })?;
         ax_ffi::find_window_element(pid, wid).ok_or_else(|| InfraError::SystemControl {
             action,
-            reason: format!("未找到目标 macOS 窗口（pid={pid}, wid={wid}）"),
+            reason: format!("The target macOS window was not found (pid={pid}, wid={wid})"),
         })
     }
 }
 
 #[cfg(target_os = "macos")]
 impl WindowFitBackend for MacWindowFitBackend {
-    /// 读取前台应用的焦点窗口句柄；未授予辅助功能权限时返回 `PermissionDenied`。
+    /// Reads the focused window handle of the foreground app; returns `PermissionDenied` when the
+    /// accessibility permission is not granted.
     fn foreground_window(&self) -> Result<Option<u64>, InfraError> {
         let Some((pid, wid)) = ax_ffi::foreground_window_pid_and_id()? else {
             return Ok(None);
@@ -84,7 +94,8 @@ impl WindowFitBackend for MacWindowFitBackend {
         Ok(encode_mac_window_id(pid, wid))
     }
 
-    /// 读取窗口的全局点坐标、最小化与全屏态；窗口已关闭返回 `Ok(None)`。
+    /// Reads a window's global point coordinates and minimized and full-screen state; returns
+    /// `Ok(None)` when the window has closed.
     fn window_state(&self, window_id: u64) -> Result<Option<WindowState>, InfraError> {
         ax_ffi::ensure_accessibility_trusted()?;
         let Some((pid, wid)) = decode_mac_window_id(window_id) else {
@@ -106,13 +117,15 @@ impl WindowFitBackend for MacWindowFitBackend {
         }))
     }
 
-    /// 调整窗口位置与尺寸（内部执行 `AXSize` → `AXPosition` → `AXSize` 三步防跨屏钳制）。
+    /// Adjusts a window's position and size (internally running the three steps `AXSize` ->
+    /// `AXPosition` -> `AXSize` to avoid cross-screen clamping).
     fn set_rect(&self, window_id: u64, rect: WindowRect) -> Result<(), InfraError> {
         let (_app, win) = Self::resolve_live_window(window_id, "mac_set_rect")?;
         ax_ffi::set_window_rect(win.as_ptr(), rect)
     }
 
-    /// 恢复窗口为普通态：取消最小化，若处于原生全屏则退出全屏。
+    /// Restores a window to the normal state: unminimizes it, and exits full screen if it is in
+    /// native full screen.
     fn restore_normal(&self, window_id: u64) -> Result<(), InfraError> {
         let (_app, win) = Self::resolve_live_window(window_id, "mac_restore_normal")?;
         if ax_ffi::read_bool_attr(win.as_ptr(), "AXMinimized") {
@@ -124,19 +137,20 @@ impl WindowFitBackend for MacWindowFitBackend {
         Ok(())
     }
 
-    /// 将窗口恢复为 macOS 原生全屏态（对应账本的 `was_maximized`）。
+    /// Restores a window to the macOS native full-screen state (matching the ledger's
+    /// `was_maximized`).
     fn set_maximized(&self, window_id: u64) -> Result<(), InfraError> {
         let (_app, win) = Self::resolve_live_window(window_id, "mac_set_maximized")?;
         ax_ffi::set_bool_attr(win.as_ptr(), "AXFullScreen", true, "mac_set_maximized")
     }
 
-    /// 将窗口恢复为最小化态。
+    /// Restores a window to the minimized state.
     fn set_minimized(&self, window_id: u64) -> Result<(), InfraError> {
         let (_app, win) = Self::resolve_live_window(window_id, "mac_set_minimized")?;
         ax_ffi::set_bool_attr(win.as_ptr(), "AXMinimized", true, "mac_set_minimized")
     }
 
-    /// 向目标窗口发送 `Cmd+=` / `Cmd+-` 字号调节按键。
+    /// Sends `Cmd+=` / `Cmd+-` font size keys to the target window.
     fn send_zoom_steps(&self, window_id: u64, steps: i32) -> Result<(), InfraError> {
         if steps == 0 {
             return Ok(());
@@ -148,37 +162,37 @@ impl WindowFitBackend for MacWindowFitBackend {
 
 #[cfg(not(target_os = "macos"))]
 impl WindowFitBackend for MacWindowFitBackend {
-    /// 非 macOS 平台无 AX 前台窗口，返回 `Ok(None)`。
+    /// Non-macOS platforms have no AX foreground window, returning `Ok(None)`.
     fn foreground_window(&self) -> Result<Option<u64>, InfraError> {
         Ok(None)
     }
 
-    /// 非 macOS 平台无 AX 窗口状态，返回 `Ok(None)`。
+    /// Non-macOS platforms have no AX window state, returning `Ok(None)`.
     fn window_state(&self, _window_id: u64) -> Result<Option<WindowState>, InfraError> {
         Ok(None)
     }
 
-    /// 非 macOS 平台拒绝执行 macOS 改窗。
+    /// Non-macOS platforms refuse macOS window changes.
     fn set_rect(&self, _window_id: u64, _rect: WindowRect) -> Result<(), InfraError> {
         Err(Self::unsupported())
     }
 
-    /// 非 macOS 平台拒绝执行 macOS 还原。
+    /// Non-macOS platforms refuse macOS restores.
     fn restore_normal(&self, _window_id: u64) -> Result<(), InfraError> {
         Err(Self::unsupported())
     }
 
-    /// 非 macOS 平台拒绝执行 macOS 全屏恢复。
+    /// Non-macOS platforms refuse macOS full-screen restores.
     fn set_maximized(&self, _window_id: u64) -> Result<(), InfraError> {
         Err(Self::unsupported())
     }
 
-    /// 非 macOS 平台拒绝执行 macOS 最小化恢复。
+    /// Non-macOS platforms refuse macOS minimize restores.
     fn set_minimized(&self, _window_id: u64) -> Result<(), InfraError> {
         Err(Self::unsupported())
     }
 
-    /// 非 macOS 平台拒绝执行 macOS 字号注入。
+    /// Non-macOS platforms refuse macOS font size injection.
     fn send_zoom_steps(&self, _window_id: u64, _steps: i32) -> Result<(), InfraError> {
         Err(Self::unsupported())
     }

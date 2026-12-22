@@ -118,8 +118,8 @@ fn render_screens_card(
 
     let mut card = apple_group_card(theme).child(apple_section_header(
         theme,
-        "屏幕切换",
-        Some(SharedString::from(format!("{} 块屏幕", displays.len()))),
+        "Switch screen",
+        Some(SharedString::from(format!("{} displays", displays.len()))),
     ));
 
     for (info, disp) in resolved.into_iter().zip(displays.iter()) {
@@ -242,9 +242,9 @@ fn render_screen_row_actions(
         .gap(px(4.0))
         .when(show_split, |actions| {
             let split_tip = if is_detached {
-                "合并回主窗口"
+                "Merge back into main window"
             } else {
-                "拆分为独立副屏窗口"
+                "Split into a separate secondary display window"
             };
             actions.child(
                 div()
@@ -296,9 +296,9 @@ fn render_screen_row_actions(
                     .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
                     .tooltip(move |w, cx| {
                         Tooltip::new(if is_exclusive {
-                            "退出独占虚拟屏"
+                            "Exit dedicated virtual display"
                         } else {
-                            "关闭此扩展虚拟屏"
+                            "Close this extended virtual display"
                         })
                         .build(w, cx)
                     })
@@ -352,10 +352,9 @@ fn render_resolution_card(
     let local_spec = view.local_display_spec;
     let selection = resolve_resolution_menu_selection(active_resolution_mode_for(view, active_id));
     let mode_cap = view.feature_capability(SessionFeature::DisplayModeSwitch);
-    let mode_reason = mode_cap
-        .disabled_reason
-        .clone()
-        .unwrap_or_else(|| "远端暂不支持动态切换分辨率".to_owned());
+    let mode_reason = mode_cap.disabled_reason.clone().unwrap_or_else(|| {
+        "The remote does not support changing the resolution dynamically".to_owned()
+    });
 
     let custom_meta = selection
         .custom_selected
@@ -363,7 +362,7 @@ fn render_resolution_card(
 
     let mut card = apple_group_card(theme).child(apple_section_header(
         theme,
-        "分辨率适配",
+        "Resolution fit",
         Some(SharedString::from(format_clean_resolution_label(
             current_res.0,
             current_res.1,
@@ -382,7 +381,7 @@ fn render_resolution_card(
             apple_option_row(
                 "cc-disp-res-local",
                 theme,
-                "匹配本地屏幕",
+                "Match local screen",
                 Some(SharedString::from(format_clean_resolution_label(
                     local_spec.width,
                     local_spec.height,
@@ -404,7 +403,7 @@ fn render_resolution_card(
             apple_option_row(
                 "cc-disp-res-remote",
                 theme,
-                "远端原生",
+                "Remote native",
                 Some(SharedString::from(format_clean_resolution_label(
                     baseline_res.0,
                     baseline_res.1,
@@ -428,7 +427,7 @@ fn render_resolution_card(
             apple_option_row(
                 "cc-disp-res-adaptive",
                 theme,
-                "随窗自适应",
+                "Adapt to window",
                 None,
                 selection.adaptive_window_checked,
             )
@@ -448,9 +447,9 @@ fn render_resolution_card(
                 "cc-disp-res-custom-toggle",
                 theme,
                 if view.control_center.show_more_resolutions {
-                    "指定分辨率 ▾"
+                    "Custom resolution ▾"
                 } else {
-                    "指定分辨率 ▸"
+                    "Custom resolution ▸"
                 },
                 custom_meta,
                 selection.custom_selected.is_some(),

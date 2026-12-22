@@ -146,7 +146,7 @@ impl DesktopUiBridge {
                 || (mode == QuickAppLaunchMode::StandaloneApp
                     && app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()))
             {
-                return Err("应用模式不匹配或缺少远端目录标识".into());
+                return Err("App mode mismatch or missing remote directory identifier".into());
             }
             app.validate().map_err(|err| err.to_string())?;
         }
@@ -188,7 +188,7 @@ impl DesktopUiBridge {
         Fut: Future<Output = Result<Device, nndesk_application::AppError>> + Send + 'static,
     {
         if is_real_gui_thread() {
-            return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".into());
+            return Err("Internal safety block: synchronously waiting on network or disk I/O on the GPUI main render thread is forbidden".into());
         }
         let discovered = self
             .runtime
@@ -198,7 +198,7 @@ impl DesktopUiBridge {
         let work = move |state: Arc<std::sync::atomic::AtomicU8>| async move {
             let _guard = rt.app_edit_lock.lock().await;
             if !app_edit_wait::begin_edit(&state) {
-                return Err("等待后台异步操作响应超时".into());
+                return Err("Timed out waiting for the background async operation response".into());
             }
             let id = match discovered {
                 Some(device) => rt
@@ -263,7 +263,7 @@ impl DesktopUiBridge {
             if !light_cached.is_empty() {
                 return Ok(light_cached);
             }
-            return Err("内部安全拦截：请通过后台异步执行器扫描远端已安装应用列表".to_owned());
+            return Err("Internal safety block: scan the remote installed app list through the background async executor".to_owned());
         }
 
         let rt = Arc::clone(&self.runtime);
@@ -280,7 +280,7 @@ impl DesktopUiBridge {
         device_id: DeviceId,
     ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
         if is_real_gui_thread() {
-            return Err("内部安全拦截：请通过后台异步执行器扫描远端单应用目录".to_owned());
+            return Err("Internal safety block: scan the remote single app directory through the background async executor".to_owned());
         }
         let rt = Arc::clone(&self.runtime);
         await_off_gui(
@@ -298,7 +298,7 @@ impl DesktopUiBridge {
         app: QuickLaunchApp,
     ) -> Result<(), String> {
         if app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
-            return Err("应用缺少稳定标识，请重新添加应用".into());
+            return Err("The app is missing a stable identifier. Please add the app again".into());
         }
         let mut sessions = self
             .runtime
@@ -359,7 +359,7 @@ impl DesktopUiBridge {
                     })
                     .await
                 {
-                    warn!("向活跃远控会话发送快速启动应用指令失败：{err}");
+                    warn!("Failed to send the quick launch app command to the active remote control session: {err}");
                 }
             });
             return Ok(());
@@ -368,7 +368,9 @@ impl DesktopUiBridge {
         let device = self
             .runtime
             .resolve_device_record(device_id)
-            .ok_or_else(|| "未找到目标设备记录，无法启动远端应用".to_owned())?;
+            .ok_or_else(|| {
+                "Target device record not found, so the remote app cannot be launched".to_owned()
+            })?;
         let request = SessionLaunchRequest {
             device_id: Some(device.id),
             target_input: device.endpoint_id.as_str().to_owned(),

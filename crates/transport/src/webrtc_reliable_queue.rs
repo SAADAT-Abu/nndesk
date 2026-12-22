@@ -1,14 +1,21 @@
-//! `webrtc-host` 有序可靠 DataChannel（`nndesk-ctrl` / `nndesk-bulk`）基于 `ChannelBufferedAmountLow`
-//! 的无损异步背压发送队列与无损入站事件缓冲器。
+//! `webrtc-host` lossless async backpressure send queue for ordered reliable DataChannels
+//! (`nndesk-ctrl` / `nndesk-bulk`) based on `ChannelBufferedAmountLow`,
+//! and a lossless inbound event buffer.
 //!
-//! 设计原因与关键不变量：
-//! - **严禁静默丢弃可靠分片**：当 `str0m` 4 MiB SCTP 发送窗口写满（`ch.write() -> Ok(false)`）时，
-//!   未写出的分片必须原位保留在队首，待 `Event::ChannelBufferedAmountLow` 或入站 SCTP SACK 释放空间后按严格 FIFO 续写；
-//! - **端到端异步背压流控**：当单通道 `buffered_amount > WEBRTC_RELIABLE_HIGH_WATER_BYTES (1 MiB)` 或仍有待写分片时，
-//!   `send_bulk_frame().await` / `send_control().await` 的 `oneshot` 完成凭证将挂起，直至水位回落至低水位阈值后唤醒，
-//!   即使传输数十 GiB 大文件也能将内存严格收敛在 ~1 MiB 量级；
-//! - **入站可靠事件零 `try_send` 丢包**：`Control` / `Bulk` / `FallbackToRelay` 与 Plane 0 信令在下游 `mpsc::Sender`
-//!   瞬时满载时自动进入保序待投递队列，并在事件循环 `reserve()` 就绪时无损排空。
+//! Design and key invariants:
+//! - **Reliable fragments must never be dropped silently**: when the `str0m` 4 MiB SCTP send window
+//!   is full (`ch.write() -> Ok(false)`),
+//!   unwritten fragments must stay in place at the queue head and continue in strict FIFO order
+//!   once `Event::ChannelBufferedAmountLow` or an inbound SCTP SACK frees space;
+//! - **End-to-end async backpressure flow control**: when a single channel's
+//!   `buffered_amount > WEBRTC_RELIABLE_HIGH_WATER_BYTES (1 MiB)` or fragments are still pending,
+//!   the `oneshot` completion token of `send_bulk_frame().await` / `send_control().await` pends
+//!   until the watermark drops below the low threshold and wakes it,
+//!   so even transferring tens of GiB of large files keeps memory strictly around ~1 MiB;
+//! - **Zero `try_send` drops of inbound reliable events**: `Control` / `Bulk` / `FallbackToRelay`
+//!   and Plane 0 signalling automatically enter an ordered pending queue
+//!   when the downstream `mpsc::Sender` is momentarily full, draining losslessly when the event
+//!   loop's `reserve()` is ready.
 //!
 //! @author kongweiguang
 
@@ -18,13 +25,18 @@ use nndesk_application::AppError;
 use str0m::{Rtc, channel::ChannelId};
 use tokio::sync::{mpsc, oneshot};
 
-/// 可靠 DataChannel（`nndesk-ctrl` / `nndesk-bulk`）触发异步背压挂起的高水位阈值（1 MiB）。
+/// High watermark (1 MiB) at which reliable DataChannels (`nndesk-ctrl` / `nndesk-bulk`) trigger
+/// async backpressure pending.
 pub const WEBRTC_RELIABLE_HIGH_WATER_BYTES: usize = 1024 * 1024;
-/// 配置给 `str0m::Channel::set_buffered_amount_low_threshold` 的唤醒低水位阈值（256 KiB）。
+/// Wakeup low watermark (256 KiB) configured on
+/// `str0m::Channel::set_buffered_amount_low_threshold`.
 pub const WEBRTC_RELIABLE_LOW_WATER_BYTES: usize = 256 * 1024;
-/// 非阻塞 `try_send_*` 路径允许在应用层暂存的未刷入 SCTP 字节硬上限（16 MiB，防无 `.await` 调用方无限堆积内存）。
+/// Hard cap (16 MiB) on bytes not yet flushed into SCTP that the non-blocking `try_send_*` path may
+/// stage in the application layer (so callers without `.await` cannot pile up memory without
+/// bound).
 pub const WEBRTC_RELIABLE_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// 入站可靠事件队列安全上限（防止极端死锁消费者导致无界内存增长）。
+/// Safety cap on the inbound reliable event queue (so an extreme deadlocked consumer cannot cause
+/// unbounded memory growth).
 const MAX_PENDING_RELIABLE_INBOUND_ITEMS: usize = 8192;
 
 pub(crate) type ReliableWriteAck = oneshot::Sender<Result<(), AppError>>;
@@ -35,7 +47,8 @@ struct QueuedReliableMessage {
     ack: Option<ReliableWriteAck>,
 }
 
-/// 单条有序可靠 DataChannel 的无损分片刷写与 `ChannelBufferedAmountLow` 背压唤醒队列。
+/// Lossless fragment flush and `ChannelBufferedAmountLow` backpressure wakeup queue of a single
+/// ordered reliable DataChannel.
 #[derive(Default)]
 pub(crate) struct ReliableChannelTxQueue {
     entries: VecDeque<QueuedReliableMessage>,
@@ -45,7 +58,8 @@ pub(crate) struct ReliableChannelTxQueue {
 }
 
 impl ReliableChannelTxQueue {
-    /// 在 `Event::ChannelOpen` 到达时挂载 `buffered_amount_low_threshold` 并立即刷写可能已预入队的分片。
+    /// Attaches `buffered_amount_low_threshold` when `Event::ChannelOpen` arrives and immediately
+    /// flushes fragments that may already have been enqueued.
     pub(crate) fn on_channel_open(&mut self, rtc: &mut Rtc, cid: ChannelId) {
         if let Some(mut ch) = rtc.channel(cid) {
             ch.set_buffered_amount_low_threshold(WEBRTC_RELIABLE_LOW_WATER_BYTES);
@@ -53,17 +67,20 @@ impl ReliableChannelTxQueue {
         self.flush(rtc, Some(cid));
     }
 
-    /// 在 `Event::ChannelBufferedAmountLow` 触发时继续刷写挂起分片并唤醒背压等待者。
+    /// When `Event::ChannelBufferedAmountLow` fires, continues flushing pending fragments and wakes
+    /// backpressure waiters.
     pub(crate) fn on_buffered_amount_low(&mut self, rtc: &mut Rtc, cid: Option<ChannelId>) {
         self.flush(rtc, cid);
     }
 
-    /// 返回当前是否仍有尚未写进 `str0m` SCTP 缓冲区的挂起分片或待唤醒的背压调用方。
+    /// Returns whether there are still pending fragments not yet written into the `str0m` SCTP
+    /// buffer, or backpressure callers waiting to be woken.
     pub(crate) fn has_pending(&self) -> bool {
         !self.entries.is_empty() || !self.low_water_waiters.is_empty()
     }
 
-    /// 将已拆分为 `<= 15KiB` 的可靠消息分片序列排入发送队列并尝试立即刷入 `str0m` SCTP。
+    /// Queues a reliable message's fragment sequence already split into `<= 15KiB` pieces and tries
+    /// to flush it into `str0m` SCTP immediately.
     pub(crate) fn enqueue(
         &mut self,
         chunks: Vec<Vec<u8>>,
@@ -74,7 +91,7 @@ impl ReliableChannelTxQueue {
         let Some(active_cid) = cid else {
             if let Some(tx) = ack {
                 let _ = tx.send(Err(AppError::Transport(
-                    "WebRTC 可靠 DataChannel 尚未就绪或已关闭".to_owned(),
+                    "The WebRTC reliable DataChannel is not ready yet or is closed".to_owned(),
                 )));
             }
             return;
@@ -84,7 +101,8 @@ impl ReliableChannelTxQueue {
         if self.queued_bytes.saturating_add(msg_bytes) > WEBRTC_RELIABLE_QUEUE_MAX_BYTES {
             if let Some(tx) = ack {
                 let _ = tx.send(Err(AppError::Transport(
-                    "WebRTC 可靠 DataChannel 待发队列超过 16MiB 安全上限".to_owned(),
+                    "The WebRTC reliable DataChannel send queue exceeds the 16MiB safety limit"
+                        .to_owned(),
                 )));
             }
             return;
@@ -99,14 +117,16 @@ impl ReliableChannelTxQueue {
         self.flush(rtc, Some(active_cid));
     }
 
-    /// 尽可能多地将队首分片按序写入 `str0m` SCTP；一旦 SCTP 空间不足（`Ok(false)`）立即原位停住不丢片，
-    /// 并在 SCTP 缓冲水位处于安全区间时唤醒已完成分片入队的异步发送方。
+    /// Writes as many head fragments as possible into `str0m` SCTP in order; as soon as SCTP is out
+    /// of space (`Ok(false)`) it stops in place without dropping fragments,
+    /// and wakes async senders whose fragments have been fully queued while the SCTP buffer
+    /// watermark is in the safe range.
     pub(crate) fn flush(&mut self, rtc: &mut Rtc, cid: Option<ChannelId>) {
         let Some(active_cid) = cid else {
             return;
         };
         let Some(mut ch) = rtc.channel(active_cid) else {
-            self.fail_all("WebRTC 可靠 DataChannel 已断开");
+            self.fail_all("The WebRTC reliable DataChannel disconnected");
             return;
         };
         ch.set_buffered_amount_low_threshold(WEBRTC_RELIABLE_LOW_WATER_BYTES);
@@ -125,7 +145,9 @@ impl ReliableChannelTxQueue {
                         return;
                     }
                     Err(err) => {
-                        self.fail_all(&format!("写入 WebRTC 可靠 DataChannel 失败：{err}"));
+                        self.fail_all(&format!(
+                            "Failed to write the WebRTC reliable DataChannel: {err}"
+                        ));
                         return;
                     }
                 }
@@ -151,7 +173,8 @@ impl ReliableChannelTxQueue {
         }
     }
 
-    /// 在通道关闭、ICE 断开回退或桥关闭时，以明确传输错误唤醒所有挂起的异步发送者，杜绝协程永久挂死。
+    /// When the channel closes, ICE disconnects and falls back, or the bridge closes, every pending
+    /// async sender is woken with an explicit transport error, so tasks never hang forever.
     pub(crate) fn fail_all(&mut self, reason: &str) {
         self.queued_bytes = 0;
         self.high_water_tripped = false;
@@ -166,7 +189,8 @@ impl ReliableChannelTxQueue {
     }
 }
 
-/// 面向下游 `mpsc::Sender<T>` 的保序无损缓冲器：快路无积压时直接 `try_send`，满载时暂存并在 `select!` 中异步排空。
+/// Order-preserving lossless buffer in front of a downstream `mpsc::Sender<T>`: `try_send` directly
+/// on the fast path with no backlog, staging when full and draining asynchronously in `select!`.
 pub(crate) struct LosslessMpscOutbox<T> {
     tx: mpsc::Sender<T>,
     pending: VecDeque<T>,
@@ -184,7 +208,8 @@ impl<T> LosslessMpscOutbox<T> {
         !self.pending.is_empty()
     }
 
-    /// 保序入队一条可靠消息或控制信令，绝不因 `mpsc` 瞬时满载而静默丢弃。
+    /// Enqueues a reliable message or control signalling in order, never dropping it silently
+    /// because `mpsc` is momentarily full.
     pub(crate) fn push_lossless(&mut self, item: T) -> bool {
         if self.pending.is_empty() {
             match self.tx.try_send(item) {
@@ -203,24 +228,28 @@ impl<T> LosslessMpscOutbox<T> {
         true
     }
 
-    /// 供不可靠实时媒体（视频/音频 Datagram）在不干扰可靠队列的前提下执行非阻塞最佳努力投递。
+    /// Lets unreliable real-time media (video/audio datagrams) do non-blocking best-effort delivery
+    /// without disturbing the reliable queue.
     pub(crate) fn try_send_best_effort(&self, item: T) -> bool {
         self.tx.try_send(item).is_ok()
     }
 
-    /// 在下游接收端已关闭时清空全部挂起项，避免 `select!` 反复命中 `Err` 形成忙轮询。
+    /// Clears every pending item when the downstream receiver has closed, so `select!` does not
+    /// keep hitting `Err` in a busy loop.
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
     }
 
-    /// 预约独立所有权的下游通道槽位（`'static` 生命周期，专为 `tokio::select!` 无借用冲突设计）。
+    /// Reserves an independently owned downstream channel slot (`'static` lifetime, designed so
+    /// `tokio::select!` has no borrow conflicts).
     pub(crate) async fn reserve_owned(
         &self,
     ) -> Result<mpsc::OwnedPermit<T>, mpsc::error::SendError<()>> {
         self.tx.clone().reserve_owned().await
     }
 
-    /// 使用已获取的 `OwnedPermit` 弹出并投递队首挂起项，同时顺带非阻塞排空后续可写入项。
+    /// Pops and delivers the head pending item with an acquired `OwnedPermit`, non-blockingly
+    /// draining further writable items along the way.
     pub(crate) fn commit_permit(&mut self, permit: mpsc::OwnedPermit<T>) {
         if let Some(first) = self.pending.pop_front() {
             permit.send(first);
@@ -240,7 +269,8 @@ impl<T> LosslessMpscOutbox<T> {
         }
     }
 
-    /// 事件循环退出前在有界预算内排空残余可靠事件（确保 `FallbackRelay` / 末块 `Complete` 必达上层）。
+    /// Drains leftover reliable events within a bounded budget before the event loop exits (making
+    /// sure `FallbackRelay` / the final `Complete` reach the upper layer).
     pub(crate) async fn drain_bounded(&mut self, budget: Duration) {
         if self.pending.is_empty() {
             return;

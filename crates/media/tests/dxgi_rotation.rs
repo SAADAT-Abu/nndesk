@@ -1,4 +1,5 @@
-//! DXGI 竖屏旋转数学、脏区、光标坐标与 Windows WARP GPU 回归测试。
+//! Regression tests for DXGI portrait rotation math, dirty rects, cursor coordinates and Windows
+//! WARP GPU.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -22,7 +23,8 @@ const ROTATIONS: [DisplayRotation; 4] = [
     DisplayRotation::Rotate270,
 ];
 
-/// 测试専用的独立前向映射；故意不调用生产反向映射，避免两个实现共同错误时测试假绿。
+/// A separate test-only forward mapping; it deliberately does not call the production inverse
+/// mapping, so a shared error in both implementations cannot give a false green.
 fn forward_pixel(x: u32, y: u32, width: u32, height: u32, rotation: DisplayRotation) -> (u32, u32) {
     match rotation {
         DisplayRotation::Identity => (x, y),
@@ -32,7 +34,7 @@ fn forward_pixel(x: u32, y: u32, width: u32, height: u32, rotation: DisplayRotat
     }
 }
 
-/// 构造带独特四字节像素和非零步长填充的源图。
+/// Builds a source image with unique four-byte pixels and non-zero stride padding.
 fn patterned_source(width: u32, height: u32, stride: usize) -> Vec<u8> {
     let mut bytes = vec![0xCD; stride * height as usize];
     for y in 0..height {
@@ -51,7 +53,8 @@ fn patterned_source(width: u32, height: u32, stride: usize) -> Vec<u8> {
     bytes
 }
 
-/// 验证权威值、UNSPECIFIED 回退、不一致诊断标记和未知枚举拒绝边界。
+/// Verifies the authoritative value, the UNSPECIFIED fallback, the inconsistency diagnostic marker
+/// and the unknown enum rejection boundary.
 #[test]
 fn dxgi_rotation_resolution_covers_fallback_mismatch_and_unknown_values() {
     assert_eq!(
@@ -91,7 +94,8 @@ fn dxgi_rotation_resolution_covers_fallback_mismatch_and_unknown_values() {
     assert_eq!(resolve_dxgi_rotation(0, i32::MAX), Err(i32::MAX));
 }
 
-/// 用独立前向映射交叉验证四种旋转、非对称尺寸及任意源/目标步长。
+/// Cross-checks the four rotations, asymmetric sizes and arbitrary source/target strides with the
+/// separate forward mapping.
 #[test]
 fn cpu_rotation_matches_independent_forward_mapping_with_padded_strides() {
     for (width, height) in [(3, 2), (5, 3)] {
@@ -141,7 +145,8 @@ fn cpu_rotation_matches_independent_forward_mapping_with_padded_strides() {
     }
 }
 
-/// 验证非法尺寸、步长和缓冲在写入前被拒绝，避免局部污染目标帧。
+/// Verifies illegal sizes, strides and buffers are rejected before writing, avoiding partial
+/// corruption of the target frame.
 #[test]
 fn cpu_rotation_rejects_invalid_geometry_without_writing_destination() {
     let src = patterned_source(3, 2, 16);
@@ -154,7 +159,8 @@ fn cpu_rotation_rejects_invalid_geometry_without_writing_destination() {
     assert_eq!(dst, [0x7B; 128]);
 }
 
-/// 验证 half-open 脏区裁剪、空矩形、越界和奇数尺寸单像素边界。
+/// Verifies half-open dirty rect clipping, empty rects, out-of-bounds and single-pixel boundaries
+/// at odd sizes.
 #[test]
 fn dirty_rect_rotation_clips_half_open_rects_and_preserves_odd_boundaries() {
     let rect = DirtyRect {
@@ -287,7 +293,8 @@ fn dirty_rect_rotation_clips_half_open_rects_and_preserves_odd_boundaries() {
     );
 }
 
-/// 验证竖屏且原点为负坐标时光标热点不因帧旋转被二次变换。
+/// Verifies the cursor hotspot is not transformed twice by frame rotation in portrait mode with a
+/// negative origin.
 #[test]
 fn rotated_portrait_monitor_keeps_negative_origin_cursor_and_hotspot_upright() {
     let hotspot = pointer_origin_to_hotspot((10, 20), (7, 13));
@@ -352,7 +359,8 @@ mod windows_tests {
         core::Interface,
     };
 
-    /// 创建无头 WARP 设备，避免测试依赖物理 GPU 或真实桌面会话。
+    /// Creates a headless WARP device, so the test does not depend on a physical GPU or a real
+    /// desktop session.
     fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
         let (mut device, mut context) = (None, None);
         unsafe {
@@ -372,7 +380,7 @@ mod windows_tests {
         (device.expect("device"), context.expect("context"))
     }
 
-    /// 构造单层单采样 BGRA 纹理描述。
+    /// Builds a single-layer single-sample BGRA texture description.
     fn texture_desc(width: u32, height: u32, format: DXGI_FORMAT) -> D3D11_TEXTURE2D_DESC {
         D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -391,7 +399,8 @@ mod windows_tests {
         }
     }
 
-    /// 以上传步长创建源纹理，覆盖 D3D11 行填充不会改变有效像素的约束。
+    /// Creates the source texture with an upload stride, covering the constraint that D3D11 row
+    /// padding does not change valid pixels.
     fn create_bgra(
         device: &ID3D11Device,
         data: &[u8],
@@ -418,7 +427,8 @@ mod windows_tests {
         texture.expect("source texture")
     }
 
-    /// 将任意测试纹理读回为紧凑字节，逐行移除 staging `RowPitch` 填充。
+    /// Reads any test texture back as compact bytes, removing the staging `RowPitch` padding row by
+    /// row.
     fn readback(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -465,7 +475,7 @@ mod windows_tests {
         }
     }
 
-    /// 验证转换器没有把任何当帧资源留在立即上下文中。
+    /// Verifies the converter leaves no per-frame resource bound in the immediate context.
     fn assert_unbound(context: &ID3D11DeviceContext) {
         unsafe {
             let mut srvs = [None::<ID3D11ShaderResourceView>];
@@ -478,7 +488,8 @@ mod windows_tests {
         }
     }
 
-    /// 四槽中的每张纹理都必须保持各自帧，不能只检查分配数量而漏掉原地覆盖。
+    /// Every texture in the four slots must keep its own frame; checking only the allocation count
+    /// would miss in-place overwrites.
     fn assert_ring(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -497,7 +508,8 @@ mod windows_tests {
         }
     }
 
-    /// 验证真实 D3D11 WARP 的 UNORM 输出逐像素等于 CPU，且每帧资源均解绑。
+    /// Verifies the real D3D11 WARP UNORM output equals the CPU per pixel, with every per-frame
+    /// resource unbound.
     #[test]
     fn warp_unorm_rotation_matches_cpu_and_unbinds_every_frame() {
         let (device, context) = warp();
@@ -546,7 +558,8 @@ mod windows_tests {
         }
     }
 
-    /// 注入超限目标尺寸，验证 CreateTexture2D 失败不污染旧缓存，后续有效帧仍可正确复用转换器。
+    /// Injects an oversized target size, verifying a CreateTexture2D failure does not pollute the
+    /// old cache and later valid frames can still reuse the converter correctly.
     #[test]
     fn warp_rotation_recovers_after_target_creation_failure() {
         let (device, context) = warp();
@@ -589,7 +602,8 @@ mod windows_tests {
         assert_unbound(&context);
     }
 
-    /// 用 0..=255 全字节 ramp 证明 TYPELESS 中转既无伽马漂移，也保留原始 SRGB 格式。
+    /// Uses a 0..=255 full byte ramp to prove the TYPELESS staging has no gamma drift and keeps the
+    /// original SRGB format.
     #[test]
     fn warp_srgb_rotation_preserves_every_byte_without_gamma_roundtrip() {
         let (device, context) = warp();
@@ -644,7 +658,8 @@ mod windows_tests {
         }
     }
 
-    /// 预置非默认共享上下文状态，验证旋转只借用管线并在返回前精确归还，而不是 ClearState 或残留视口。
+    /// Presets non-default shared context state, verifying rotation only borrows the pipeline and
+    /// returns it exactly before returning, rather than ClearState or a leftover viewport.
     #[test]
     fn warp_rotation_restores_preexisting_pipeline_state() {
         let (device, context) = warp();
@@ -770,12 +785,13 @@ mod windows_tests {
         assert_unbound(&context);
     }
 
-    /// 验证 FP16 HDR tonemap 与旋转串联后仍输出正确的 upright sRGB 方向和尺寸。
+    /// Verifies FP16 HDR tonemapping chained with rotation still outputs the correct upright sRGB
+    /// orientation and size.
     #[test]
     fn warp_hdr_tonemap_then_rotation_produces_upright_srgb() {
         let (device, context) = warp();
         let (vs_bytes, ps_bytes) = hdr_tonemap_shader_bytecode().expect("compile HDR shaders");
-        // 两个 scRGB 原色：R=(1,0,0)、B=(0,0,1)，half 1.0 = 0x3c00。
+        // Two scRGB primaries: R=(1,0,0) and B=(0,0,1), with half 1.0 = 0x3c00.
         let pixels = [[0x3c00, 0, 0, 0x3c00], [0, 0, 0x3c00, 0x3c00]];
         let src_desc = D3D11_TEXTURE2D_DESC {
             Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -892,7 +908,8 @@ mod windows_tests {
         assert_unbound(&context);
     }
 
-    /// 验证两种 BGRA 格式下 GPU 旋转后的四次环形拷贝均不别名、不改格式且不覆盖早帧。
+    /// Verifies that for both BGRA formats the four ring copies after GPU rotation do not alias,
+    /// keep the format and do not overwrite earlier frames.
     #[test]
     fn warp_gpu_rotation_ring_keeps_four_distinct_exact_frames() {
         let (device, context) = warp();
@@ -939,7 +956,8 @@ mod windows_tests {
         }
     }
 
-    /// 验证 CPU 回退同时保留 UNORM/UNORM_SRGB、四槽隔离，以及非法输入不推进环游标。
+    /// Verifies the CPU fallback also keeps UNORM/UNORM_SRGB and four-slot isolation, and that
+    /// illegal input does not advance the ring cursor.
     #[test]
     fn warp_cpu_fallback_upload_ring_keeps_four_distinct_exact_frames() {
         let (device, context) = warp();

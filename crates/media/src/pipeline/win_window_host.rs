@@ -1,5 +1,7 @@
-//! 窗口捕获与编码共享一个线程，设备资源不得跨窗口迁移。
-//! 窗口编码器与普通主屏共用同一候选回退策略，帧头必须携带实际编码器类型与真实色彩标志。
+//! Window capture and encoding share one thread, and device resources must not migrate across
+//! windows.
+//! The window encoder shares the same candidate fallback policy as the ordinary primary display,
+//! and frame headers must carry the actual encoder type and real color flags.
 //! @author kongweiguang
 
 use crate::{
@@ -30,10 +32,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 窗口媒体失败后的最大自动重试次数，避免硬件长时间不可用时每秒无限重建循环。
+/// Maximum number of automatic retries after a window media failure, avoiding an endless
+/// once-per-second rebuild loop when hardware is unavailable for a long time.
 pub const MAX_WINDOW_MEDIA_RETRIES: u8 = 2;
 
-/// 判断窗口媒体失败是否仍允许按退避策略重试一次。
+/// Returns whether a window media failure still allows one more retry under the backoff policy.
 pub const fn window_media_retry_allowed(status: &WindowMediaStatus, failed_attempts: u8) -> bool {
     matches!(status, WindowMediaStatus::Failed) && failed_attempts < MAX_WINDOW_MEDIA_RETRIES
 }
@@ -55,11 +58,13 @@ pub struct WindowMediaSpec {
     pub hardware: bool,
     pub vram: bool,
     pub config: EncoderConfig,
-    /// 对端 H.264 档次要求，启动与回退到 H.264 时必须一致传递。
+    /// The peer's H.264 profile requirement, which must be passed consistently at startup and on
+    /// fallback to H.264.
     pub h264_profile_hint: H264ProfileHint,
-    /// 对端支持的编码标准集合，用于裁剪回退候选。
+    /// Set of codec standards the peer supports, used to trim fallback candidates.
     pub peer_supported_codecs: Vec<VideoCodecKind>,
-    /// 仅测试/诊断注入的候选构造覆盖，生产必须为 `None`。
+    /// Candidate construction override injected only for tests/diagnostics; production must be
+    /// `None`.
     pub encoder_override: Option<EncoderSelectionOverride>,
     pub send: Box<dyn Fn(EncodedFrame) -> bool + Send>,
     pub status: Box<dyn Fn(WindowMediaStatus) + Send>,
@@ -79,7 +84,8 @@ pub struct WindowMediaRunner {
 }
 
 impl WindowMediaRunner {
-    /// 设备初始化放在专属线程，失败只回报当前绑定，不影响连接上的其他编码器。
+    /// Device initialization happens on a dedicated thread, and failure is reported only for the
+    /// current binding without affecting other encoders on the connection.
     pub fn spawn(spec: WindowMediaSpec) -> Result<Self, AppError> {
         let control = Arc::new(Control {
             stop: false.into(),
@@ -109,14 +115,16 @@ impl WindowMediaRunner {
         })
     }
 
-    /// 查询工作线程是否已退出；已退出实例不得通过 reconfigure 伪装成可恢复 Runner。
+    /// Queries whether the worker thread has exited; an exited instance must not pose as a
+    /// recoverable Runner through reconfigure.
     pub fn is_finished(&self) -> bool {
         self.worker
             .as_ref()
             .is_none_or(std::thread::JoinHandle::is_finished)
     }
 
-    /// 只保留最新预算，避免积压的旧 ABR 决策覆盖热切换后的值。
+    /// Keeps only the latest budget, so stale backlogged ABR decisions cannot override the value
+    /// after a hot switch.
     pub fn reconfigure(&self, config: EncoderConfig) {
         *self
             .control
@@ -125,7 +133,7 @@ impl WindowMediaRunner {
             .unwrap_or_else(|error| error.into_inner()) = config;
     }
 
-    /// 静止期间也能唤醒编码器重发缓存帧。
+    /// The encoder can be woken to resend the cached frame even while still.
     pub fn request_idr(&self) {
         self.control.idr.store(true, Ordering::Release);
         if let Some(worker) = &self.worker {
@@ -133,12 +141,13 @@ impl WindowMediaRunner {
         }
     }
 
-    /// 仅全部窗口静止时才允许连接冻结 ABR。
+    /// The connection may only freeze ABR when every window is still.
     pub fn idle(&self) -> bool {
         self.control.idle.load(Ordering::Acquire)
     }
 
-    /// 先阻断输出再唤醒节拍器，超时分离线程避免析构时重复等待。
+    /// Output is blocked first and then the pacer woken, detaching the thread on timeout to avoid
+    /// waiting twice on drop.
     pub fn shutdown(&mut self) -> Result<(), AppError> {
         let Some(worker) = self.worker.as_ref() else {
             return Ok(());
@@ -148,7 +157,7 @@ impl WindowMediaRunner {
         let result = super::join_with_deadline(
             &mut self.worker,
             ShutdownDeadline::from_timeout(Duration::from_secs(2)),
-            "窗口编码器",
+            "window encoder",
         );
         if result.is_err() {
             self.worker.take();
@@ -158,7 +167,7 @@ impl WindowMediaRunner {
 }
 
 impl Drop for WindowMediaRunner {
-    /// 异常退出同样撤销发送许可，避免后台持续采集。
+    /// Abnormal exits also revoke the send permit, preventing continuous background capture.
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
             tracing::error!(%error, "窗口媒体回收失败");
@@ -197,7 +206,8 @@ struct BuiltWindowEncoder {
     effective: EffectiveVideoFormat,
 }
 
-/// 窗口候选选择器：按共享策略顺序推进，显存路径失败时释放旧编码器后再申请下一候选。
+/// Window candidate selector: advances in the shared policy order, releasing the old encoder before
+/// requesting the next candidate when the VRAM path fails.
 struct WindowEncoderPicker {
     candidates: Vec<EncoderCandidate>,
     cursor: usize,
@@ -224,7 +234,8 @@ impl WindowEncoderPicker {
         }
     }
 
-    /// 返回下一可用窗口编码器；每次失败都会先释放已申请资源再尝试下一候选。
+    /// Returns the next available window encoder; every failure releases the requested resources
+    /// before trying the next candidate.
     fn next(
         &mut self,
         config: &EncoderConfig,
@@ -234,7 +245,8 @@ impl WindowEncoderPicker {
         while self.cursor < self.candidates.len() {
             let mut candidate = self.candidates[self.cursor].clone();
             self.cursor += 1;
-            // 分辨率和帧率/码率来自最新热重配；色彩格式保持候选链归一化结果。
+            // Resolution and frame rate/bitrate come from the latest hot reconfiguration, while the
+            // color format keeps the candidate chain's normalized result.
             candidate.config.width = (config.width & !1).max(2);
             candidate.config.height = (config.height & !1).max(2);
             candidate.config.target_fps = config.target_fps.max(1);
@@ -302,15 +314,17 @@ impl WindowEncoderPicker {
         }
         Err(last_error.unwrap_or_else(|| {
             AppError::Media(format!(
-                "窗口无可用的 {:?} 编码器，已耗尽全部互认候选",
+                "No usable {:?} encoder for the window; all mutually supported candidates are exhausted",
                 config.color_depth
             ))
         }))
     }
 }
 
-/// 单应用窗口 GPU 路径的统一构造顺序：原生 NVENC 仅在全局护盾、编码标准准入与 DLL 可用性均放行时才尝试，
-/// 未准入或构造失败时独立回退 MF 硬件编码器，绝不因原生拒绝而丢弃 MF 路径。
+/// Unified construction order of the single-app window GPU path: native NVENC is only tried when
+/// the global shield, codec admission and DLL availability all allow it,
+/// and when not admitted or construction fails it falls back independently to the MF hardware
+/// encoder, never dropping the MF path because native refused.
 pub fn try_build_window_gpu_backend<T>(
     codec: VideoCodecKind,
     native_admitter: impl FnOnce(VideoCodecKind) -> bool,
@@ -325,7 +339,8 @@ pub fn try_build_window_gpu_backend<T>(
     create_mf()
 }
 
-/// 尝试构造显存零拷贝硬件后端，失败后由调用方继续同编码标准的 CPU 输入硬件候选。
+/// Tries to build the VRAM zero-copy hardware backend; on failure the caller continues with the
+/// CPU-input hardware candidate of the same codec.
 fn build_gpu_encoder(
     candidate: &EncoderCandidate,
     profile_hint: H264ProfileHint,
@@ -370,7 +385,8 @@ fn build_gpu_encoder(
     )
 }
 
-/// 构造窗口实际发送的视频帧头：codec 与实际编码器完全一致，H.264 永不输出 HDR/4:4:4 标志。
+/// Builds the video frame header the window actually sends: the codec matches the actual encoder
+/// exactly, and H.264 never outputs HDR/4:4:4 flags.
 pub fn window_video_frame_header(
     sequence: u64,
     timestamp: u64,
@@ -403,7 +419,8 @@ pub fn window_video_frame_header(
     .with_encode_time_us(meta.encode_time_us)
 }
 
-/// 仅测试用 CPU 候选选择入口：不启动 WGC，验证窗口回退链与帧头一致性的共用策略。
+/// Test-only CPU candidate selection entry: verifies the shared policy for the window fallback
+/// chain and frame header consistency without starting WGC.
 #[cfg(windows)]
 pub fn select_window_encoder_cpu(
     spec: &WindowMediaSpec,
@@ -418,7 +435,8 @@ pub fn select_window_encoder_cpu(
     Ok((built.effective, encoder))
 }
 
-/// 统一两种帧租约的生命周期信号，设备丢失绝不转向屏幕采集。
+/// Unifies the lifecycle signals of both frame lease kinds; device loss never turns into screen
+/// capture.
 fn capture<Raw>(
     outcome: Outcome<Raw>,
     wrap: impl FnOnce(Raw) -> Frame,
@@ -433,7 +451,8 @@ fn capture<Raw>(
     }
 }
 
-/// 构造与当前编码器 GPU 共享要求匹配的 WGC 采集器；替换编码器时旧采集器已先释放。
+/// Builds the WGC capturer matching the current encoder's GPU sharing requirement; when replacing
+/// the encoder the old capturer is released first.
 fn create_capturer(
     spec: &WindowMediaSpec,
     encoder: &Encoder,
@@ -449,7 +468,8 @@ fn create_capturer(
     Ok(capturer)
 }
 
-/// 先释放旧编码器与采集器，再安装下一候选，保证硬件会话名额先归还再申请。
+/// Releases the old encoder and capturer before installing the next candidate, so hardware session
+/// slots are returned before being requested.
 fn replace_encoder(
     spec: &WindowMediaSpec,
     picker: &mut WindowEncoderPicker,
@@ -461,7 +481,8 @@ fn replace_encoder(
 ) -> Result<EffectiveVideoFormat, AppError> {
     encoder.take();
     capturer.take();
-    // 新旧编码器输入域变化后绝不复用旧纹理/CPU 帧，必须等新采集器首帧。
+    // After the old and new encoder input domains change, old textures/CPU frames are never reused,
+    // and the new capturer's first frame must be awaited.
     *last = None;
     let built = picker.next(config, allow_gpu)?;
     let new_capturer = create_capturer(spec, &built.encoder)?;
@@ -470,7 +491,8 @@ fn replace_encoder(
     Ok(built.effective)
 }
 
-/// 每个绑定只接受一种物理尺寸，新尺寸经编排器重新分槽后才能进入视频队列。
+/// Each binding accepts only one physical size, and a new size can only enter the video queue after
+/// the orchestrator reassigns the slot.
 fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, AppError> {
     let mut picker = WindowEncoderPicker::new(spec);
     let initial = picker.next(&spec.config, true)?;
@@ -482,7 +504,9 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
     )?);
     let mut last: Option<Frame> = None;
 
-    // 初始显存编码器依赖 GPU 共享；采集器不支持时先释放硬件会话，再回退同代码的 CPU 输入硬件候选。
+    // The initial VRAM encoder depends on GPU sharing; when the capturer does not support it, the
+    // hardware session is released first, then it falls back to the CPU-input hardware candidate of
+    // the same codec.
     if matches!(encoder.as_ref(), Some(Encoder::Gpu(_)))
         && capturer
             .as_ref()
@@ -493,7 +517,9 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
         picker.allow_gpu = false;
         picker.cursor = 0;
         let built = picker.next(&spec.config, false).map_err(|err| {
-            AppError::Media(format!("窗口 GPU 共享不可用且 CPU 编码回退失败：{err}"))
+            AppError::Media(format!(
+                "Window GPU sharing is unavailable and the CPU encoding fallback failed: {err}"
+            ))
         })?;
         effective = built.effective;
         capturer = Some(create_capturer(spec, &built.encoder)?);
@@ -501,7 +527,8 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
     }
 
     let mut current = spec.config.clone();
-    // 当前配置持久保存实际生效格式，后续 ABR/Resize 不得把已拒绝的 4:4:4/10-bit 重新写回编码器。
+    // The current config persists the format actually in effect, and later ABR/Resize must not
+    // write a rejected 4:4:4/10-bit back into the encoder.
     current.chroma = effective.chroma;
     current.color_depth = effective.color_depth;
     let mut sequence = 0u64;
@@ -524,7 +551,8 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        // 归一化热重配请求到当前已生效编码格式，同时保留新预算/尺寸/帧率。
+        // Normalizes a hot reconfiguration request to the encode format currently in effect, while
+        // keeping the new budget/size/frame rate.
         desired.chroma = effective.chroma;
         desired.color_depth = effective.color_depth;
         if desired != current {
@@ -634,7 +662,7 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
             }
             _ => {
                 return Err(AppError::Media(
-                    "窗口采集帧类型与当前编码器不匹配".to_owned(),
+                    "The window capture frame type does not match the current encoder".to_owned(),
                 ));
             }
         };
@@ -645,7 +673,8 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
                 meta
             }
             Ok(_) => {
-                // MFT 异步输出超时会返回 Ok 空包；连续接受输入却长时间无可用输出视为静默卡死。
+                // An MFT async output timeout returns an empty Ok packet; continuously accepting
+                // input without usable output for a long time is treated as a silent hang.
                 consecutive_empty_outputs = consecutive_empty_outputs.saturating_add(1);
                 if consecutive_empty_outputs >= 3 {
                     match replace_encoder(
@@ -712,7 +741,9 @@ fn run(spec: &WindowMediaSpec, control: &Control) -> Result<WindowMediaStatus, A
         if control.stop.load(Ordering::Acquire) {
             continue;
         }
-        // 编码完成到入队之间可能发生锁屏或安全桌面切换，必须临门复核授权而不投递陈旧帧。
+        // A lock screen or secure desktop switch may happen between encode completion and
+        // enqueueing, so authorization must be rechecked right at the door without delivering stale
+        // frames.
         if !(spec.allowed)() {
             return Ok(WindowMediaStatus::Denied);
         }

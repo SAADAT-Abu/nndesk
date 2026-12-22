@@ -72,7 +72,9 @@ pub(crate) fn spawn_audio_tx_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if !has_audio_capture_endpoint() {
-            debug!("当前平台无可用系统环回音频采集端点，跳过音频发送泵");
+            debug!(
+                "No system loopback audio capture endpoint on this platform; skipping the audio send pump"
+            );
             return;
         }
         let mut idle_tick = tokio::time::interval(Duration::from_millis(200));
@@ -206,7 +208,7 @@ pub(crate) fn spawn_audio_tx_task(
                 debug!(
                     dropped_audio_frames = dropped,
                     audio_send_errors = errors,
-                    "桌面被控端音频发送泵统计（队列满丢弃旧帧 / 瞬时发送错误计数）"
+                    "Desktop host audio send pump stats (old frames dropped when the queue is full / transient send error count)"
                 );
             }
         }

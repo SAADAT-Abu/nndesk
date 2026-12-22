@@ -1,12 +1,18 @@
-//! 双向剪贴板同步适配器（持久单线程 `arboard` + `>4MiB` 大图压缩/分块 + 文件列表 `CF_HDROP` + 四重防回环）。
+//! Bidirectional clipboard sync adapter (persistent single-thread `arboard` + `>4MiB` large image
+//! compression/chunking + `CF_HDROP` file lists + four-layer anti-loopback).
 //!
-//! 治本设计要点：
-//! - **专用长生命周期单线程持有唯一 `arboard::Clipboard` 实例**（见 `clipboard_worker`）：根治 Linux X11/Wayland
-//!   写入即丢失与跨线程冲突；
-//! - **四重防回环**（见 `clipboard_suppressor`）：OS 序列号快路径 + 容量 32 环形多指纹池 + 像素感知哈希 +
-//!   1000ms 空读保护窗，免疫 ColorSync / GDI+ / Snipaste 重编码乒乓；
-//! - **隐私豁免**（见 `clipboard_privacy`）：读取前后双重探测密码管理器标记，命中即跳过，绝不外泄；
-//! - **粘贴前抢同步**：`sync_before_paste` 以序列号 O(1) 快检 + `<=80ms` 微超时增量读取，超时不阻塞按键。
+//! Root-cause design points:
+//! - **a dedicated long-lived single thread holds the only `arboard::Clipboard` instance** (see
+//!   `clipboard_worker`): fixing at the root Linux X11/Wayland
+//!   losing content right after writes and cross-thread conflicts;
+//! - **four-layer anti-loopback** (see `clipboard_suppressor`): an OS sequence number fast path + a
+//!   capacity-32 ring of multiple fingerprints + a pixel perceptual hash +
+//!   a 1000ms empty read protection window, immune to ColorSync / GDI+ / Snipaste re-encode
+//!   ping-pong;
+//! - **privacy exemption** (see `clipboard_privacy`): password manager markers are probed both
+//!   before and after reading, and a hit is skipped, never leaked;
+//! - **pre-paste sync**: `sync_before_paste` does an O(1) sequence number quick check + an
+//!   incremental read with a `<=80ms` micro timeout, never blocking the keypress on timeout.
 //!
 //! @author kongweiguang
 
@@ -62,48 +68,55 @@ pub use crate::platform::{
     win_virtual_file_drop::system_clipboard_has_virtual_origin_marker,
 };
 
-/// 进程级剪贴板写盘栅栏：每个剪贴板写入者持有唯一令牌，退役后其已排队但未执行的阻塞写必须放弃。
+/// Process-wide clipboard write fence: each clipboard writer holds a unique token, and after it
+/// retires its queued but not yet executed blocking writes must give up.
 ///
-/// 设计原因：`arboard` 写盘运行在 `spawn_blocking` 线程，取消异步 Future 无法中断已在执行的
-/// 阻塞调用；只有用进程级令牌栅栏在真正触碰 OS 剪贴板前复核，才能保证已取消会话不会覆盖
-/// 新会话刚写入的剪贴板内容，同时不误伤并存的其它活跃会话。
+/// Design: `arboard` writes run on a `spawn_blocking` thread, and cancelling the async Future
+/// cannot interrupt a blocking call already running;
+/// only rechecking against a process-wide token fence right before actually touching the OS
+/// clipboard guarantees a cancelled session cannot overwrite
+/// clipboard content a new session just wrote, without hurting other coexisting active sessions.
 static NEXT_CLIPBOARD_WRITE_TOKEN: AtomicU64 = AtomicU64::new(1);
 static RETIRED_CLIPBOARD_WRITE_TOKENS: OnceLock<Mutex<VecDeque<u64>>> = OnceLock::new();
-/// 退役令牌环形记录上限：只需覆盖当前并发会话数若干倍，避免无限增长。
+/// Cap of the retired token ring: it only needs to cover a few times the current number of
+/// concurrent sessions, avoiding unbounded growth.
 const RETIRED_WRITE_TOKEN_MEMORY: usize = 256;
 
-/// 申请一个唯一的剪贴板写盘令牌，供单次会话写盘生命周期使用。
+/// Requests a unique clipboard write token for a single session's write lifecycle.
 pub fn acquire_clipboard_write_token() -> u64 {
     NEXT_CLIPBOARD_WRITE_TOKEN.fetch_add(1, Ordering::AcqRel)
 }
 
-/// 写盘令牌守卫：持有唯一令牌，Drop 时自动退役。
+/// Write token guard: holds a unique token and retires it automatically on Drop.
 ///
-/// 设计原因：写入任务被 `abort()` 时不会执行任何收尾代码，只有 RAII 才能在 Future 被丢弃时
-/// 退役令牌，从而让已排队但未执行的 `spawn_blocking` 写盘在真正触碰 OS 剪贴板前放弃。
+/// Design: when the write task is `abort()`ed no cleanup code runs, and only RAII can retire the
+/// token when the Future is dropped,
+/// so a queued but not yet executed `spawn_blocking` write gives up before actually touching the OS
+/// clipboard.
 #[derive(Debug)]
 pub struct ClipboardWriteToken(u64);
 
 impl ClipboardWriteToken {
-    /// 取得一个唯一的写盘令牌。
+    /// Takes a unique write token.
     pub fn acquire() -> Self {
         Self(acquire_clipboard_write_token())
     }
 
-    /// 返回令牌编号，供阻塞写盘前复核。
+    /// Returns the token number, for rechecking before a blocking write.
     pub fn id(&self) -> u64 {
         self.0
     }
 }
 
 impl Drop for ClipboardWriteToken {
-    /// 任务结束或被中止时一律退役令牌。
+    /// The token is always retired when the task ends or is aborted.
     fn drop(&mut self) {
         retire_clipboard_write_token(self.0);
     }
 }
 
-/// 退役指定令牌：此后该令牌已排队但未落盘的阻塞写不得再触碰 OS 剪贴板。
+/// Retires the given token: after this, blocking writes of that token queued but not yet written
+/// must not touch the OS clipboard.
 pub fn retire_clipboard_write_token(token: u64) {
     let retired = RETIRED_CLIPBOARD_WRITE_TOKENS.get_or_init(|| Mutex::new(VecDeque::new()));
     let mut retired = retired.lock().unwrap_or_else(|error| error.into_inner());
@@ -113,7 +126,8 @@ pub fn retire_clipboard_write_token(token: u64) {
     retired.push_back(token);
 }
 
-/// 判断写盘令牌是否仍有效；已退役令牌的迟到阻塞写必须放弃，避免覆盖新会话剪贴板。
+/// Returns whether a write token is still valid; late blocking writes of a retired token must give
+/// up, so they do not overwrite a new session's clipboard.
 pub fn clipboard_write_token_is_active(token: u64) -> bool {
     RETIRED_CLIPBOARD_WRITE_TOKENS.get().is_none_or(|retired| {
         !retired
@@ -123,33 +137,38 @@ pub fn clipboard_write_token_is_active(token: u64) -> bool {
     })
 }
 
-/// 出站剪贴板去重代次。
+/// Outbound clipboard dedup generation.
 ///
-/// 设计原因：远端写入本机剪贴板（A→B）后，本地刻意重新复制回原内容（A）时，若仍沿用
-/// “上次已发送摘要”抑制，第二次 A 会被误判为已同步而永远到不了对端。每次远端覆盖本机
-/// 剪贴板都必须推进代次，发送侧只在代次未变且摘要相同才允许抑制。
+/// Design: after the remote writes into the local clipboard (A->B), when the user deliberately
+/// copies the original content (A) again locally, if the
+/// "last sent digest" suppression were still used, the second A would be judged already synced and
+/// never reach the peer. Every time the remote overwrites the local
+/// clipboard the generation must advance, and the send side may only suppress when the generation
+/// is unchanged and the digest is the same.
 #[derive(Clone, Debug, Default)]
 pub struct ClipboardOutboundGuard {
     generation: Arc<AtomicU64>,
 }
 
 impl ClipboardOutboundGuard {
-    /// 创建初始代次的出站去重守卫。
+    /// Creates the outbound dedup guard at the initial generation.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 返回当前代次快照。
+    /// Returns a snapshot of the current generation.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// 本机剪贴板被远端覆盖后作废全部历史出站摘要。
+    /// Invalidates every historical outbound digest after the local clipboard is overwritten by the
+    /// remote.
     pub fn invalidate(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// 跳过"上次已发送摘要"的抑制判定应结合代次，使 `A → B → A` 的第二次 `A` 必定重发。
+    /// The decision to skip the "last sent digest" suppression should take the generation into
+    /// account, so the second `A` of `A -> B -> A` is always resent.
     pub fn is_duplicate(
         &self,
         last_sent: Option<(u64, blake3::Hash)>,
@@ -160,23 +179,25 @@ impl ClipboardOutboundGuard {
     }
 }
 
-/// 带多指纹环形池、隐私豁免、OS 序列号快路径、大图压缩与文件列表同步支持的 `ClipboardPort` 实现。
+/// `ClipboardPort` implementation with a multi-fingerprint ring, privacy exemption, an OS sequence
+/// number fast path, large image compression and file list sync support.
 #[derive(Clone)]
 pub struct SystemClipboardPort {
     backend: Arc<dyn ClipboardBackend>,
     guard: Arc<Mutex<ClipboardLoopSuppressor>>,
     last_polled_seq: Arc<Mutex<Option<u64>>>,
-    /// 文件列表轮询专用序列号游标：与文本/图像游标独立，序列号未变时 O(1) 跳过且零 `OpenClipboard` 抢锁。
+    /// Sequence number cursor dedicated to file list polling: separate from the text/image cursor,
+    /// skipping in O(1) when the sequence is unchanged with zero `OpenClipboard` lock grabs.
     last_polled_files_seq: Arc<Mutex<Option<u64>>>,
 }
 
 impl SystemClipboardPort {
-    /// 使用真实操作系统剪贴板后端构造。
+    /// Builds it with the real OS clipboard backend.
     pub fn system() -> Self {
         Self::with_backend(Arc::new(ArboardClipboardBackend::new()))
     }
 
-    /// 使用注入的自定义后端构造。
+    /// Builds it with an injected custom backend.
     pub fn with_backend(backend: Arc<dyn ClipboardBackend>) -> Self {
         Self {
             backend,
@@ -186,24 +207,30 @@ impl SystemClipboardPort {
         }
     }
 
-    /// 返回底层操作系统剪贴板单调变更序列号（非阻塞、零分配），供各会话独立维护游标。
+    /// Returns the underlying OS clipboard monotonic change sequence number (non-blocking, zero
+    /// allocation), for each session to maintain its own cursor.
     pub fn change_sequence(&self) -> Option<u64> {
         self.backend.change_sequence()
     }
 
-    /// 只读、无副作用地窥探底层系统剪贴板当前变更序列号（不修改 `last_polled_seq` 也不触碰防回环锁），
-    /// 供 UI 线程在不与后台剪贴板轮询泵竞争游标的前提下判断剪贴板是否变化。
+    /// Peeks read-only and without side effects at the underlying system clipboard's current change
+    /// sequence number (neither modifying `last_polled_seq` nor touching the anti-loopback lock),
+    /// so the UI thread can decide whether the clipboard changed without competing for the cursor
+    /// with the background clipboard poll pump.
     pub fn peek_change_sequence(&self) -> Option<u64> {
         self.backend.change_sequence()
     }
 
-    /// 只读查询后台轮询泵最近一次记录的系统剪贴板变更序列号（无写副作用）。
+    /// Read-only query of the system clipboard change sequence number most recently recorded by the
+    /// background poll pump (no write side effects).
     pub fn peek_last_polled_sequence(&self) -> Option<u64> {
         self.last_polled_seq.lock().ok().and_then(|last| *last)
     }
 
-    /// 登记外部虚拟文件剪贴板写入（如 Windows `OleSetClipboard` 或 macOS `PasteboardPromise`）：
-    /// 同时记录自有序号并推进文本与文件两条轮询游标，**绝不清空容量 32 的防回环历史指纹池**。
+    /// Registers an external virtual file clipboard write (such as Windows `OleSetClipboard` or
+    /// macOS `PasteboardPromise`):
+    /// records its own sequence number and advances both the text and file poll cursors, **never
+    /// clearing the capacity-32 anti-loopback history fingerprint pool**.
     pub fn note_external_clipboard_write(&self, seq: Option<u64>) {
         let effective = seq.or_else(|| self.backend.change_sequence());
         if let Some(s) = effective {
@@ -216,18 +243,26 @@ impl SystemClipboardPort {
         self.mark_files_polled(effective);
     }
 
-    /// 非阻塞快检：自 `last_seen` 以来系统剪贴板是否变化；平台不支持序列号时返回 `None`。
+    /// Non-blocking quick check of whether the system clipboard changed since `last_seen`; returns
+    /// `None` when the platform does not support sequence numbers.
     pub fn changed_since(&self, last_seen: Option<u64>) -> Option<bool> {
         clipboard_changed_since(self.backend.change_sequence(), last_seen)
     }
 
-    /// 主控端 `Ctrl+V`/`Cmd+V` 前抢同步：序列号未变直接 `Ok(None)`；否则在 `budget`（推荐 80ms）内
-    /// 执行一次非增量读取，超时即放弃返回 `Ok(None)`，由调用方立即放行按键，绝不卡顿输入。
+    /// Pre-sync before the controller's `Ctrl+V`/`Cmd+V`: if the sequence number is unchanged it
+    /// returns `Ok(None)` directly; otherwise it does one non-incremental read within `budget`
+    /// (80ms recommended),
+    /// giving up with `Ok(None)` on timeout so the caller lets the keypress through immediately,
+    /// never stalling input.
     ///
-    /// 设计原因：此处不得复用 `poll_changed()` 的本地去重状态。后台 250ms 轮询已经通过 `read()`
-    /// 观察同一份新剪贴板时，增量去重会把抢同步误判为“未变化”而返回空；若后台任务随后才发送，
-    /// 顺序会晚于按键，或在超时后被调用方误记为已同步。改用不消费共享序列号游标的完整读取，
-    /// 既能在并发轮询下拿到当前内容，也不会因超时丢弃读取而污染后续轮询。
+    /// Design: the local dedup state of `poll_changed()` must not be reused here. When the
+    /// background 250ms poll has already observed the same new clipboard through `read()`,
+    /// incremental dedup would wrongly judge the pre-sync as "unchanged" and return nothing; if the
+    /// background task only sends afterwards,
+    /// it lands after the keypress, or after a timeout the caller wrongly records it as synced.
+    /// Using a full read that does not consume the shared sequence cursor
+    /// gets the current content even under concurrent polling, and a read dropped on timeout does
+    /// not pollute later polls.
     pub async fn sync_before_paste(
         &self,
         last_seen: Option<u64>,
@@ -242,7 +277,7 @@ impl SystemClipboardPort {
             Ok(joined) => joined
                 .map_err(|err| {
                     AppError::from(InfraError::TaskJoin {
-                        reason: format!("读取粘贴前剪贴板：{err}"),
+                        reason: format!("Reading the clipboard before paste: {err}"),
                     })
                 })?
                 .map_err(AppError::from),
@@ -250,8 +285,9 @@ impl SystemClipboardPort {
         }
     }
 
-    /// 面向定时轮询的增量读取：序列号自上次轮询/写入以来未变化时 O(1) 返回 `Ok(None)`，
-    /// 避免 250ms 周期反复唤醒 `spawn_blocking`、`arboard` 与 PNG 编解码。
+    /// Incremental read for timed polling: when the sequence number has not changed since the last
+    /// poll/write it returns `Ok(None)` in O(1),
+    /// avoiding waking `spawn_blocking`, `arboard` and PNG coding repeatedly on the 250ms period.
     pub async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
         if let Some(seq) = self.backend.change_sequence()
             && self
@@ -266,17 +302,23 @@ impl SystemClipboardPort {
         task::spawn_blocking(move || port.read_inner(true))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("轮询剪贴板变化：{err}"),
+                reason: format!("Polling clipboard changes: {err}"),
             })?
             .map_err(AppError::from)
     }
 
-    /// 读取剪贴板中的本地文件列表（独立序列号快路径 + 虚拟文件源标记跳过 + 隐私豁免 + 防回环 + 独立文件槽去重）。
+    /// Reads the local file list in the clipboard (separate sequence number fast path + skipping
+    /// virtual file source markers + privacy exemption + anti-loopback + separate file slot dedup).
     ///
-    /// 设计原因：文件通道与文本/图像通道各自维护序列号游标与去重槽，同一轮询周期内交替调用
-    /// `poll_changed_files()` / `poll_changed()` / `read()` 不会互相抹掉观测状态；序列号未变时不触碰系统剪贴板锁。
-    /// 锁内重取序列并在读取后确认同代，防止并发倒退游标或读取中换代；无序列号时继续按内容去重。
-    /// 读取失败（如其他进程暂时占用剪贴板）时不推进游标，保证下一拍自动重试。
+    /// Design: the file channel and the text/image channel each keep their own sequence cursor and
+    /// dedup slot, so alternating calls within the same poll period to
+    /// `poll_changed_files()` / `poll_changed()` / `read()` do not erase each other's observation
+    /// state; the system clipboard lock is not touched when the sequence is unchanged.
+    /// The sequence is reread under the lock and confirmed to be the same generation after reading,
+    /// preventing concurrent cursor regression or a generation change mid-read; without sequence
+    /// numbers it keeps deduplicating by content.
+    /// On read failure (such as another process temporarily holding the clipboard) the cursor is
+    /// not advanced, so the next beat retries automatically.
     pub fn poll_changed_files(&self) -> Result<Option<Vec<PathBuf>>, InfraError> {
         let mut cursor = self
             .last_polled_files_seq
@@ -290,11 +332,14 @@ impl SystemClipboardPort {
         Ok(files)
     }
 
-    /// 面向单消费者的文件列表增量读取：游标由调用方各自持有，Desktop 与 RemoteApp 并发轮询同一
-    /// `SystemClipboardPort` 时不会互相吞掉 Explorer 文件复制。
+    /// Incremental file list read for a single consumer: each caller holds its own cursor, so when
+    /// Desktop and RemoteApp poll the same
+    /// `SystemClipboardPort` concurrently they do not swallow each other's Explorer file copies.
     ///
-    /// 设计约束：共享单一文件游标会让先到达的会话把序列号消费掉，另一个会话再也看不到本次复制，
-    /// 而它们各自维护独立的虚拟剪贴板挂载，因此必须按消费者隔离游标。
+    /// Design constraint: a single shared file cursor would let the session that arrives first
+    /// consume the sequence number, and the other session would never see this copy,
+    /// while they each maintain their own virtual clipboard mounts, so cursors must be isolated per
+    /// consumer.
     pub fn poll_changed_files_since(
         &self,
         cursor: &mut Option<u64>,
@@ -345,7 +390,8 @@ impl SystemClipboardPort {
         if cur_seq.is_some() && previous_seq.is_some() && cur_seq != previous_seq {
             state.on_file_list_absent();
         }
-        // 有序列号且自本消费者游标以来确实换代 → 必须是新一代复制，不能被共享去重槽吞掉。
+        // A sequence number exists and the generation really changed since this consumer's cursor
+        // -> it must be a new generation copy, and must not be swallowed by the shared dedup slot.
         let sequence_changed = cur_seq.is_some() && cur_seq != previous_seq;
         match state.evaluate_file_list_read_since(digest, sequence_changed, now) {
             ClipboardReadDecision::SuppressRemoteEcho
@@ -354,7 +400,8 @@ impl SystemClipboardPort {
         }
     }
 
-    /// 将远端同步到本地的剪贴板文件路径列表写入系统剪贴板，登记防回环指纹并推进文件轮询游标。
+    /// Writes the clipboard file path list synced from the remote into the system clipboard,
+    /// registering the anti-loopback fingerprint and advancing the file poll cursor.
     pub fn write_files(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
         let digest = canonical_file_list_digest(paths)?;
         let mut state = self.lock_guard()?;
@@ -364,19 +411,20 @@ impl SystemClipboardPort {
         Ok(())
     }
 
-    /// 返回当前生效的最近一次远端写入规范 `blake3` 摘要。
+    /// Returns the canonical `blake3` digest of the most recent remote write currently in effect.
     pub fn last_suppressed_digest(&self) -> Result<Option<blake3::Hash>, InfraError> {
         Ok(self.lock_guard()?.last_suppressed_digest())
     }
 
-    /// 获取防回环状态锁；中毒时显式报错而非静默恢复，避免在不一致状态下放行回环。
+    /// Takes the anti-loopback state lock; on poisoning it reports an error explicitly instead of
+    /// recovering silently, so loopback is not allowed through in an inconsistent state.
     fn lock_guard(&self) -> Result<MutexGuard<'_, ClipboardLoopSuppressor>, InfraError> {
         self.guard.lock().map_err(|_| InfraError::Clipboard {
-            reason: "剪贴板防回环状态锁已中毒".to_owned(),
+            reason: "The clipboard anti-loop state lock is poisoned".to_owned(),
         })
     }
 
-    /// 记录本轮已消费的 OS 序列号游标。
+    /// Records the OS sequence number cursor consumed this round.
     fn mark_polled(&self, seq: Option<u64>) {
         if let Some(seq) = seq
             && let Ok(mut last) = self.last_polled_seq.lock()
@@ -385,7 +433,8 @@ impl SystemClipboardPort {
         }
     }
 
-    /// 记录文件列表通道本轮已消费的 OS 序列号游标（与文本/图像游标互不干扰）。
+    /// Records the OS sequence number cursor the file list channel consumed this round (independent
+    /// of the text/image cursor).
     fn mark_files_polled(&self, seq: Option<u64>) {
         if let Some(seq) = seq
             && let Ok(mut last) = self.last_polled_files_seq.lock()
@@ -394,7 +443,8 @@ impl SystemClipboardPort {
         }
     }
 
-    /// 读取核心：序列号快路径 → 隐私探测 → 读取 → 再次隐私探测（夹逼竞态）→ 多指纹防回环判定。
+    /// Read core: sequence number fast path -> privacy probe -> read -> second privacy probe
+    /// (squeezing the race) -> multi-fingerprint anti-loopback decision.
     fn read_inner(&self, deduplicate_local: bool) -> Result<Option<ClipboardPayload>, InfraError> {
         let mut state = self.lock_guard()?;
         let seq_before = if deduplicate_local {
@@ -434,7 +484,8 @@ impl SystemClipboardPort {
             self.mark_polled(seq_before);
             return Ok(None);
         };
-        // 读取与首次探测之间若密码管理器恰好写入机密内容，第二次探测兜底拦截，宁可丢一次也不外泄。
+        // If a password manager happens to write secret content between the read and the first
+        // probe, the second probe catches it; better to drop once than to leak.
         if self.backend.is_virtual_clipboard_origin()
             || seq_before.is_some_and(is_own_virtual_clipboard_sequence)
             || state.is_virtual_offer_sequence(seq_before)
@@ -457,7 +508,9 @@ impl SystemClipboardPort {
         }
     }
 
-    /// 写入核心：先校验并计算多指纹（损坏 PNG 在写入前即被拦截），写入成功后登记环形池并推进序列号游标。
+    /// Write core: validates and computes the multiple fingerprints first (a corrupt PNG is caught
+    /// before writing), and after a successful write registers it in the ring and advances the
+    /// sequence cursor.
     fn write_inner(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
         let normalized = normalize_clipboard_payload(payload.clone());
         let fingerprints = clipboard_fingerprints(&normalized)?;
@@ -468,9 +521,11 @@ impl SystemClipboardPort {
         Ok(())
     }
 
-    /// 在指定写盘令牌栅栏下写入：真正触碰 OS 剪贴板前复核令牌，已退役会话的迟到阻塞写直接放弃。
+    /// Writes under the given write token fence: the token is rechecked right before touching the
+    /// OS clipboard, and late blocking writes of a retired session give up directly.
     ///
-    /// 返回 `false` 表示本次写入因会话已退役而跳过，调用方可据此区分「被取代」与写入失败。
+    /// Returning `false` means this write was skipped because the session retired, letting the
+    /// caller tell "superseded" apart from a write failure.
     pub async fn write_fenced(
         &self,
         payload: &ClipboardPayload,
@@ -487,7 +542,7 @@ impl SystemClipboardPort {
         .await
         .map_err(|err| {
             AppError::from(InfraError::TaskJoin {
-                reason: format!("写入系统剪贴板：{err}"),
+                reason: format!("Writing the system clipboard: {err}"),
             })
         })?
         .map_err(AppError::from)
@@ -496,40 +551,42 @@ impl SystemClipboardPort {
 
 #[async_trait::async_trait]
 impl ClipboardPort for SystemClipboardPort {
-    /// 非阻塞查询当前系统剪贴板变更序列号。
+    /// Non-blocking query of the current system clipboard change sequence number.
     fn change_sequence(&self) -> Option<u64> {
         self.backend.change_sequence()
     }
 
-    /// 异步执行一次完整的防回环/隐私豁免系统剪贴板读取。
+    /// Runs one full anti-loopback/privacy exempt system clipboard read asynchronously.
     async fn read(&self) -> Result<Option<ClipboardPayload>, AppError> {
         let port = self.clone();
         task::spawn_blocking(move || port.read_inner(false))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("读取系统剪贴板：{err}"),
+                reason: format!("Reading the system clipboard: {err}"),
             })?
             .map_err(AppError::from)
     }
 
-    /// 异步执行面向定时轮询的增量剪贴板读取。
+    /// Runs one incremental clipboard read for timed polling asynchronously.
     async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
         Self::poll_changed(self).await
     }
 
-    /// 异步将远端剪贴板载荷写入本地系统剪贴板并登记防回环多指纹池。
+    /// Asynchronously writes the remote clipboard payload into the local system clipboard and
+    /// registers it in the anti-loopback multi-fingerprint pool.
     async fn write(&self, payload: &ClipboardPayload) -> Result<(), AppError> {
         let port = self.clone();
         let payload = payload.clone();
         task::spawn_blocking(move || port.write_inner(&payload))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("写入系统剪贴板：{err}"),
+                reason: format!("Writing the system clipboard: {err}"),
             })?
             .map_err(AppError::from)
     }
 
-    /// 启用写盘令牌栅栏的写入：已退役会话的阻塞写不会覆盖新会话剪贴板。
+    /// Write with the write token fence enabled: blocking writes of a retired session do not
+    /// overwrite a new session's clipboard.
     async fn write_fenced(&self, payload: &ClipboardPayload, token: u64) -> Result<bool, AppError> {
         Self::write_fenced(self, payload, token).await
     }

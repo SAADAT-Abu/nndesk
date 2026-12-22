@@ -1,7 +1,7 @@
-//! 热更新与线缆候选预算的回归。@author kongweiguang
+//! Regression of hot updates and wire candidate budgets. @author kongweiguang
 use super::*;
 
-/// 同一个轮次读取器必须反映端点维护器及中继端口的热更新。
+/// The same round reader must reflect hot updates of the endpoint maintainer and relay port.
 #[tokio::test]
 async fn rounds_read_current_endpoint_state() {
     let endpoint = crate::IrohTransportEndpoint::bind(crate::EndpointConfig::loopback())
@@ -35,7 +35,8 @@ async fn rounds_read_current_endpoint_state() {
     assert_eq!(after.cached.port_stride, Some(7));
 }
 
-/// 填满 IPv4 预测槽位后仍应通告两条具有真实绑定端口的 IPv6 候选。
+/// After the IPv4 prediction slots are full, two IPv6 candidates with really bound ports should
+/// still be announced.
 #[test]
 fn full_ipv4_predictions_reserve_ipv6() {
     let limit = nndesk_protocol::MAX_P2P_UPGRADE_CANDIDATES;
@@ -57,7 +58,8 @@ fn full_ipv4_predictions_reserve_ipv6() {
     );
 }
 
-/// 旧协议（无 V2 计划）只能排单套接字猜测，不得再预绑生日池的 127 条套接字（审计 P1-05）。
+/// The old protocol (no V2 plan) can only schedule single-socket guesses, and must not prebind the
+/// 127 sockets of the birthday pool any more (audit P1-05).
 #[test]
 fn legacy_and_planned_socket_budgets_match_actual_scheduling() {
     assert_eq!(

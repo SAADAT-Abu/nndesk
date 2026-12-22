@@ -1,11 +1,15 @@
-//! 挑战响应鉴权证明摘要纯函数（自 `nndesk-application` 下沉，供桌面、移动端与浏览器 WASM 主控端共享）。
+//! Pure function computing the challenge-response authentication proof digest (moved down from
+//! `nndesk-application` so desktop, mobile and browser WASM viewers share it).
 //!
 //! @author kongweiguang
 
-/// 计算挑战响应 BLAKE3 证明摘要，确保 PIN 或无人值守凭据不以明文形式在线缆上传输。
+/// Computes the challenge-response BLAKE3 proof digest, so the PIN or unattended credential never
+/// crosses the wire in plaintext.
 ///
-/// 设计原因：下沉到协议层后，不依赖 `tokio` 的浏览器/移动端也能复用同一算法，杜绝多端各写一份导致鉴权漂移；
-/// 约束：域分隔前缀 `nndesk-auth-v1:` 与字段顺序属于线缆契约，严禁修改。
+/// Design: living in the protocol layer lets browser/mobile builds without `tokio` reuse the same
+/// algorithm, so no platform writes its own copy and authentication cannot drift;
+/// Constraint: the domain separation prefix `nndesk-auth-v1:` and the field order are part of the
+/// wire contract and must never change.
 pub fn compute_auth_proof_digest(
     server_nonce: &[u8; 32],
     client_nonce: &[u8; 16],

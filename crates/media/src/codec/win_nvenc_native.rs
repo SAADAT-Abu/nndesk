@@ -1,7 +1,9 @@
-//! Windows 原生 NVIDIA NVENC DirectX 11 超低延迟零拷贝视频编码器：
-//! 通过运行时动态加载 `nvEncodeAPI64.dll` 直接绑定 `ID3D11Texture2D`，配置低延迟零 B 帧模式，
-//! 解锁 **YUV 4:4:4（AYUV + HLSL 着色器）** 与 **10-bit HDR（P010）** 硬件编码；
-//! 热重建时严格遵循「先彻底销毁旧 NVENC 会话与已注册资源，再在同一 `ID3D11Device` 上开新会话」生命周期顺序。
+//! Windows native NVIDIA NVENC DirectX 11 ultra-low-latency zero-copy video encoder:
+//! binds `ID3D11Texture2D` directly by loading `nvEncodeAPI64.dll` dynamically at runtime,
+//! configuring the low-latency zero B-frame mode,
+//! unlocking **YUV 4:4:4 (AYUV + HLSL shader)** and **10-bit HDR (P010)** hardware encoding;
+//! hot rebuilds strictly follow the lifetime order "fully destroy the old NVENC session and
+//! registered resources first, then open a new session on the same `ID3D11Device`".
 //!
 //! @author kongweiguang
 
@@ -61,12 +63,13 @@ pub use crate::codec::win_nvenc_config::{
 
 static NVENC_TEARDOWN_BEFORE_REBUILD_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// 返回进程启动以来原生 NVENC 热重建执行「先拆旧会话、后建新会话」的累计完成次数（供生命周期测试核验）。
+/// Returns the total number of times since process start native NVENC hot rebuilds completed "tear
+/// down the old session first, then build the new one" (for lifetime tests to check).
 pub fn nvenc_teardown_before_rebuild_count() -> u64 {
     NVENC_TEARDOWN_BEFORE_REBUILD_COUNT.load(Ordering::Acquire)
 }
 
-/// Windows 原生 NVIDIA NVENC DirectX 11 超低延迟硬件编码器。
+/// Windows native NVIDIA NVENC DirectX 11 ultra-low-latency hardware encoder.
 pub struct NvencNativeEncoder {
     pub(crate) handle: NvencSessionHandle,
     pub(crate) ayuv_shader: Option<D3d11Yuv444ShaderConverter>,
@@ -96,16 +99,18 @@ pub struct NvencNativeEncoder {
     pub(crate) fallback_pool: FrameBufferPool,
 }
 
-// SAFETY: `NvencNativeEncoder` 仅由单一编码线程独占访问，底层 D3D11 设备已启用多线程保护。
+// SAFETY: `NvencNativeEncoder` is accessed exclusively by a single encode thread, and the
+// underlying D3D11 device has multithread protection enabled.
 unsafe impl Send for NvencNativeEncoder {}
 
 impl NvencNativeEncoder {
-    /// 在本机 NVIDIA GPU 上初始化原生 NVENC DirectX 11 编码器（支持 NV12 / P010 / 真 4:4:4 AYUV）。
+    /// Initializes the native NVENC DirectX 11 encoder on the local NVIDIA GPU (supporting NV12 /
+    /// P010 / real 4:4:4 AYUV).
     pub fn new(codec: VideoCodecKind, config: EncoderConfig) -> Result<Self, AppError> {
         Self::new_with_profile_hint(codec, config, H264ProfileHint::High)
     }
 
-    /// 以指定 `H264ProfileHint` 初始化原生 NVENC DirectX 11 编码器。
+    /// Initializes the native NVENC DirectX 11 encoder with the given `H264ProfileHint`.
     pub fn new_with_profile_hint(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -116,27 +121,28 @@ impl NvencNativeEncoder {
         Self::new_with_device(api, codec, config, h264_profile_hint, device, context)
     }
 
-    /// 返回当前生效的 H.264 编码档次提示。
+    /// Returns the H.264 profile hint currently in effect.
     pub fn h264_profile_hint(&self) -> H264ProfileHint {
         self.h264_profile_hint
     }
 
-    /// 返回绑定到当前原生 NVENC 会话的 NVIDIA `ID3D11Device`。
+    /// Returns the NVIDIA `ID3D11Device` bound to the current native NVENC session.
     pub fn d3d11_device(&self) -> &ID3D11Device {
         &self.device
     }
 
-    /// 返回固定后端标识 `CodecBackendKind::NvencNative`。
+    /// Returns the fixed backend identifier `CodecBackendKind::NvencNative`.
     pub fn backend(&self) -> CodecBackendKind {
         CodecBackendKind::NvencNative
     }
 
-    /// 返回当前编码器最终协商落地的输入表面格式、色深与色度元信息。
+    /// Returns the input surface format, bit depth and chroma metadata the current encoder finally
+    /// negotiated.
     pub fn negotiated_format(&self) -> NegotiatedInputFormat {
         self.negotiated
     }
 
-    /// 返回当前编码器友好名称。
+    /// Returns the current encoder's friendly name.
     pub fn friendly_name(&self) -> &'static str {
         match self.codec {
             VideoCodecKind::H264 => "NVIDIA Native NVENC H.264 (D3D11)",
@@ -145,7 +151,8 @@ impl NvencNativeEncoder {
         }
     }
 
-    /// 先彻底反注册并销毁当前旧 NVENC 会话及关联着色器/VideoProcessor 视图，冲刷 D3D11 上下文引用。
+    /// Fully unregisters and destroys the current old NVENC session and its associated
+    /// shader/VideoProcessor views first, flushing D3D11 context references.
     fn teardown_active_session_before_rebuild(&mut self) {
         self.ayuv_shader = None;
         self.vp_converter = None;
@@ -159,7 +166,8 @@ impl NvencNativeEncoder {
         );
         let had_live_session = !old_handle.session.is_null();
         drop(old_handle);
-        // SAFETY: 清理即时上下文绑定的残留视图并刷空命令队列，确保旧会话显存表面立即解绑。
+        // SAFETY: clears leftover views bound to the immediate context and flushes the command
+        // queue, ensuring the old session's VRAM surfaces are unbound immediately.
         unsafe {
             self.context.ClearState();
             self.context.Flush();
@@ -169,7 +177,7 @@ impl NvencNativeEncoder {
         }
     }
 
-    /// 确保存在用于 CPU `CapturedFrame` 上传的同尺寸默认 BGRA8 显存纹理。
+    /// Ensures a same-size default BGRA8 VRAM texture exists for uploading CPU `CapturedFrame`s.
     pub(crate) fn ensure_upload_bgra_texture(&mut self) -> Result<ID3D11Texture2D, AppError> {
         if let Some(tex) = &self.upload_bgra_tex {
             return Ok(tex.clone());
@@ -179,7 +187,8 @@ impl NvencNativeEncoder {
         Ok(tex)
     }
 
-    /// 在已有 NVIDIA D3D11 设备上打开 NVENC 会话、协商格式、配置超低延迟参数并注册显存表面。
+    /// Opens the NVENC session on the existing NVIDIA D3D11 device, negotiates the format,
+    /// configures ultra-low-latency parameters and registers VRAM surfaces.
     pub(crate) fn new_with_device(
         api: &'static NvEncodeApi,
         codec: VideoCodecKind,
@@ -193,7 +202,7 @@ impl NvencNativeEncoder {
             VideoCodecKind::Hevc => NV_ENC_CODEC_HEVC_GUID,
             VideoCodecKind::Av1 => {
                 return Err(AppError::Media(
-                    "原生 NVENC 当前聚焦 H.264 / HEVC".to_owned(),
+                    "Native NVENC currently focuses on H.264 / HEVC".to_owned(),
                 ));
             }
         };
@@ -203,7 +212,7 @@ impl NvencNativeEncoder {
             || !config.height.is_multiple_of(2)
         {
             return Err(AppError::Media(format!(
-                "原生 NVENC 要求正偶数分辨率，实际 {}x{}",
+                "Native NVENC requires a positive even resolution, actual {}x{}",
                 config.width, config.height
             )));
         }
@@ -212,7 +221,7 @@ impl NvencNativeEncoder {
         let mut handle = NvencSessionHandle::new(api, session);
         if !session_supports_codec_guid(api, session, encode_guid)? {
             return Err(AppError::Media(format!(
-                "当前 NVIDIA GPU 不支持 {codec:?} 原生编码"
+                "This NVIDIA GPU does not support native {codec:?} encoding"
             )));
         }
 
@@ -223,7 +232,7 @@ impl NvencNativeEncoder {
         );
         if (max_w > 0 && config.width > max_w) || (max_h > 0 && config.height > max_h) {
             return Err(AppError::Media(format!(
-                "请求分辨率 {}x{} 超出 NVENC 上限 {max_w}x{max_h}",
+                "The requested resolution {}x{} exceeds the NVENC limit {max_w}x{max_h}",
                 config.width, config.height
             )));
         }
@@ -249,7 +258,8 @@ impl NvencNativeEncoder {
         let (mut enc_cfg, mut init_params) = build_nvenc_configs(api, session, &spec)?;
         init_params.write_ptr(88, enc_cfg.as_ptr());
 
-        // SAFETY: `init_params` 与 `enc_cfg` 版本、尺寸与对齐严格符合 NVENC v12.0 ABI。
+        // SAFETY: the version, size and alignment of `init_params` and `enc_cfg` strictly follow
+        // the NVENC v12.0 ABI.
         let mut init_status =
             unsafe { (api.initialize_encoder)(session, init_params.as_mut_ptr()) };
         if init_status != NV_ENC_SUCCESS {
@@ -273,7 +283,7 @@ impl NvencNativeEncoder {
         }
 
         let mut bs_req = NvEncBuf::<776>::with_version(NV_ENC_CREATE_BITSTREAM_BUFFER_VER);
-        // SAFETY: 调用 `nvEncCreateBitstreamBuffer` 分配 GPU 编码输出缓冲。
+        // SAFETY: calls `nvEncCreateBitstreamBuffer` to allocate the GPU encode output buffer.
         let bs_status = unsafe { (api.create_bitstream_buffer)(session, bs_req.as_mut_ptr()) };
         if bs_status != NV_ENC_SUCCESS {
             return Err(nvenc_err(
@@ -298,7 +308,8 @@ impl NvencNativeEncoder {
         reg.write_ptr(24, registered_tex.as_raw());
         reg.write_u32(40, nv_buffer_format);
         reg.write_u32(44, NV_ENC_INPUT_IMAGE);
-        // SAFETY: 注册同设备 D3D11 纹理至 NVENC 会话，由 `NvencSessionHandle::drop` 保证反注册。
+        // SAFETY: registers a same-device D3D11 texture with the NVENC session, with
+        // `NvencSessionHandle::drop` guaranteeing it is unregistered.
         let reg_status = unsafe { (api.register_resource)(session, reg.as_mut_ptr()) };
         if reg_status != NV_ENC_SUCCESS {
             return Err(nvenc_err(api, session, "nvEncRegisterResource", reg_status));
@@ -340,7 +351,8 @@ impl NvencNativeEncoder {
         })
     }
 
-    /// 连续编码异常或 GPU 设备丢失后，先彻底销毁旧 NVENC 会话再重建全新 D3D11 上下文与会话。
+    /// After consecutive encode errors or a GPU device loss, fully destroys the old NVENC session
+    /// first, then rebuilds a brand-new D3D11 context and session.
     pub(crate) fn reset_hardware_session(&mut self) -> Result<(), AppError> {
         let preserved_index = self.frame_index;
         let next_cfg = self.config.clone();
@@ -353,7 +365,8 @@ impl NvencNativeEncoder {
         Ok(())
     }
 
-    /// 先销毁当前旧 NVENC 会话释放槽位与设备引用，再在复用的同一 `ID3D11Device` 上打开新会话。
+    /// Destroys the current old NVENC session first to release its slot and device references, then
+    /// opens a new session on the same reused `ID3D11Device`.
     fn rebuild_on_reused_device(
         &mut self,
         next_cfg: EncoderConfig,
@@ -395,12 +408,12 @@ impl NvencNativeEncoder {
 }
 
 impl VideoEncoder for NvencNativeEncoder {
-    /// 返回当前原生 NVENC 编码器对应的视频编码协议类型。
+    /// Returns the video codec protocol type of the current native NVENC encoder.
     fn kind(&self) -> VideoCodecKind {
         self.codec
     }
 
-    /// 标识原生 NVENC 编码器为硬件加速实现。
+    /// Marks the native NVENC encoder as a hardware accelerated implementation.
     fn is_hardware(&self) -> bool {
         self.negotiated_format().is_hardware()
     }
@@ -412,7 +425,9 @@ impl VideoEncoder for NvencNativeEncoder {
         Some(cfg)
     }
 
-    /// 仅变更码率/帧率时原地热调速率控制，分辨率或色度变化时先销毁旧会话再在复用设备上重建。
+    /// When only the bitrate/frame rate changes it hot adjusts rate control in place; when the
+    /// resolution or chroma changes it destroys the old session first and rebuilds on the reused
+    /// device.
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height
@@ -436,7 +451,8 @@ impl VideoEncoder for NvencNativeEncoder {
         self.rebuild_on_reused_device(aligned, self.h264_profile_hint)
     }
 
-    /// 更新 H.264 档次提示；对 H.264 会话立即在复用设备上重建以生效。
+    /// Updates the H.264 profile hint; for H.264 sessions it rebuilds immediately on the reused
+    /// device to take effect.
     fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
         if self.h264_profile_hint == hint {
             return;
@@ -450,12 +466,13 @@ impl VideoEncoder for NvencNativeEncoder {
         }
     }
 
-    /// 标记下一帧强制输出 IDR 关键帧与内联参数集。
+    /// Marks the next frame to force output of an IDR keyframe with inline parameter sets.
     fn request_keyframe(&mut self) {
         self.force_next_keyframe = true;
     }
 
-    /// 将 CPU 内存采集帧上传至 D3D11 表面并经原生 NVENC 硬编输出。
+    /// Uploads a CPU memory capture frame into a D3D11 surface and outputs it through native NVENC
+    /// hardware encoding.
     fn encode(
         &mut self,
         frame: &CapturedFrame,

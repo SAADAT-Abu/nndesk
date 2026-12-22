@@ -1,6 +1,8 @@
-//! 被控端专用高优先级媒体管线线程（`HostMediaRunner`）：
-//! 驱动 `ScreenCapturer` → `VideoEncoder` → 有界 `crossbeam-channel` 零阻塞桥接异步发送层，
-//! 支持动转静 30fps 画质收敛、1~2fps 超低体积静态保活 P 帧、首帧静止快照保底 IDR、即时强制 IDR 与优雅退出。
+//! Dedicated high priority host media pipeline thread (`HostMediaRunner`):
+//! drives `ScreenCapturer` -> `VideoEncoder` -> a bounded `crossbeam-channel` bridging to the async
+//! send layer without blocking,
+//! supporting 30fps quality convergence on motion-to-still, 1~2fps ultra-small static keepalive P
+//! frames, a first-frame still snapshot fallback IDR, immediate forced IDRs and graceful exit.
 //!
 //! @author kongweiguang
 
@@ -38,18 +40,23 @@ pub(crate) use crate::pipeline::still_keepalive::{
     target_frame_interval, track_captured_dimensions,
 };
 
-/// 进程内单调递增的 runner 实例 ID，热替换后可为切屏重试建立独立预算。
+/// In-process monotonically increasing runner instance ID, letting display switch retries after a
+/// hot swap get their own budget.
 static NEXT_HOST_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 光标模式控制命令的确认等待上限；采集线程卡死时控制面有界返回而非永久阻塞。
+/// Cap on waiting for confirmation of cursor mode control commands; if the capture thread hangs,
+/// the control plane returns boundedly instead of blocking forever.
 pub(crate) const CURSOR_MODE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2000);
-/// 确认切屏与光标命令使用相同的有界控制面预算，Obj-C 内层等待另行收敛到 1500ms。
+/// Confirmed display switches and cursor commands use the same bounded control plane budget, while
+/// the inner Obj-C wait converges separately to 1500ms.
 pub(crate) const DISPLAY_SWITCH_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2000);
 
-/// 按 gate 标识分片的短锁，避免公开构造字面量增加字段，同时界定暂停与提交的原子临界区。
+/// Short locks sharded by gate identity, avoiding adding fields to the public construction literal
+/// while bounding the atomic critical section of pause and commit.
 static BUDGET_TRANSITION_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 
-/// 跨媒体线程与发送 bridge 共享的预算代次门控；序号水位用于隔离快速暂停/恢复前的旧帧。
+/// Budget generation gate shared across the media thread and the send bridge; the sequence
+/// watermark isolates old frames from before rapid pause/resume.
 #[derive(Clone)]
 pub struct HostBudgetGate {
     pub paused: Arc<AtomicBool>,
@@ -58,24 +65,28 @@ pub struct HostBudgetGate {
 }
 
 impl HostBudgetGate {
-    /// 读取当前是否暂停，供编码提交前做最后一道失败关闭检查。
+    /// Reads whether it is currently paused, as the last fail-closed check before an encode submit.
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
     }
 
-    /// 读取当前预算代次，供编码前后比较是否跨越暂停/恢复边界。
+    /// Reads the current budget generation, for comparing before and after encoding whether a
+    /// pause/resume boundary was crossed.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// 按 paused Arc 的稳定标识选择短锁；同一 runner 的控制面与编码面必然落到同一分片。
+    /// Picks the short lock by the stable identity of the paused Arc; the control plane and encode
+    /// plane of the same runner always land on the same shard.
     fn transition_lock(&self) -> &'static Mutex<()> {
         let identity = Arc::as_ptr(&self.paused) as usize;
         &BUDGET_TRANSITION_LOCKS[(identity >> 4) % BUDGET_TRANSITION_LOCKS.len()]
     }
 
-    /// 在短锁内验证代次并执行非阻塞提交，暂停转换无法穿插进序号预留和 try_send 之间。
-    /// Payload 克隆与编码准备必须由调用方放在闭包外；此方法公开以便集成回归直接验证返回值。
+    /// Verifies the generation and runs a non-blocking submit inside the short lock, so a pause
+    /// transition cannot slip between the sequence reservation and try_send.
+    /// Payload cloning and encode preparation must be placed outside the closure by the caller;
+    /// this method is public so integration regressions can verify the return value directly.
     pub fn commit_if_generation<R>(
         &self,
         expected_generation: u64,
@@ -91,7 +102,8 @@ impl HostBudgetGate {
         Some(dispatch())
     }
 
-    /// 在转换短锁内更新暂停、代次和序号水位；序号读取及恢复 IDR 回调也处于同一临界区。
+    /// Updates the pause, generation and sequence watermark inside the transition short lock; the
+    /// sequence read and the resume IDR callback are also in the same critical section.
     pub fn set_paused(
         &self,
         paused: bool,
@@ -117,7 +129,8 @@ impl HostBudgetGate {
         }
     }
 
-    /// 双读代次与序号水位，避免 bridge 在暂停/恢复写入之间取得撕裂快照而漏放恢复 IDR。
+    /// Double-reads the generation and sequence watermark, so the bridge cannot get a torn snapshot
+    /// between pause/resume writes and miss the resume IDR.
     pub fn snapshot(&self) -> (bool, u64, u64) {
         loop {
             let generation_before = self.generation.load(Ordering::Acquire);
@@ -132,14 +145,16 @@ impl HostBudgetGate {
     }
 }
 
-/// 单个发送 bridge 的预算代次游标；恢复后必须等序号达标的 IDR 才允许重新分流。
+/// Budget generation cursor of a single send bridge; after resume it must wait for an IDR whose
+/// sequence meets the bar before routing again.
 pub struct HostBudgetGateCursor {
     last_seen_gen: u64,
     awaiting_resume_idr: bool,
 }
 
 impl HostBudgetGateCursor {
-    /// 新 bridge 从首帧 IDR 开始放行，避免启动队列中的旧 P 帧先进入 WebRTC/Iroh。
+    /// A new bridge lets frames through starting from the first IDR, so old P frames in the startup
+    /// queue cannot enter WebRTC/Iroh first.
     pub fn new(gate: &HostBudgetGate) -> Self {
         Self {
             last_seen_gen: gate.generation.load(Ordering::Acquire),
@@ -147,7 +162,8 @@ impl HostBudgetGateCursor {
         }
     }
 
-    /// 暂停帧、旧代次序号和恢复前非 IDR 全部消费丢弃；只有新代次 IDR 能打开分流。
+    /// Paused frames, old generation sequences and non-IDR frames before resume are all consumed
+    /// and dropped; only a new generation IDR can open routing.
     pub fn should_forward(
         &mut self,
         gate: &HostBudgetGate,
@@ -175,8 +191,10 @@ impl HostBudgetGateCursor {
     }
 }
 
-/// `HostMediaRunner` 构造部件包：避免多参数构造函数触发 clippy 参数上限，
-/// 同时把通道、原子状态与线程句柄的归属一次性封口为可审计结构体。
+/// Construction parts bundle of `HostMediaRunner`: avoids a many-parameter constructor hitting the
+/// clippy argument limit,
+/// while sealing the ownership of channels, atomic state and thread handles into one auditable
+/// struct.
 pub(crate) struct HostRunnerParts {
     pub(crate) cmd_tx: Sender<HostPipelineCommand>,
     pub(crate) encoded_rx: Receiver<EncodedFrame>,
@@ -185,11 +203,13 @@ pub(crate) struct HostRunnerParts {
     pub(crate) cursor_mode: Arc<CursorModeControl>,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) pending_idr: Arc<AtomicBool>,
-    /// 与运行器共享的极低预算暂停标志；采集线程无锁读取，控制线程可在队列拥塞时仍可靠切换。
+    /// Very low budget pause flag shared with the runner; the capture thread reads it lock-free,
+    /// and the control thread can still toggle it reliably when the queue is congested.
     pub(crate) budget_paused: Arc<AtomicBool>,
     pub(crate) budget_generation: Arc<AtomicU64>,
     pub(crate) min_active_seq: Arc<AtomicU64>,
-    /// 采集线程根据确认切屏和真实帧发布的实际显示器 ID，供主屏白名单确认使用。
+    /// Actual display ID published by the capture thread from confirmed display switches and real
+    /// frames, for primary display allowlist confirmation.
     pub(crate) active_display_id: Arc<AtomicU16>,
     pub(crate) counters: Arc<SharedHostCounters>,
     pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
@@ -198,9 +218,11 @@ pub(crate) struct HostRunnerParts {
     pub(crate) join_handle: JoinHandle<()>,
 }
 
-/// 被控端媒体线程不可恢复退出时发送的可读原因接收端；正常关闭与热重建时线程直接退出而不写入原因。
+/// Receiver of the readable reason sent when the host media thread exits unrecoverably; on normal
+/// shutdown and hot rebuilds the thread exits directly without writing a reason.
 pub type HostFatalExitReceiver = watch::Receiver<Option<String>>;
-/// 运行期持续编码失败时的可恢复通知接收端；组合根据此更换编码候选而不是断开会话。
+/// Receiver of recoverable notifications on persistent runtime encode failures; the composition
+/// root uses it to switch encode candidates instead of disconnecting the session.
 pub type HostEncoderRecoveryReceiver = watch::Receiver<Option<HostEncoderFailure>>;
 pub use crate::pipeline::{HostMediaConfig, HostPipelineCommand, still_keepalive::HostMediaStats};
 use crate::{
@@ -217,8 +239,10 @@ use crate::{
     },
 };
 
-/// 可复制的宿主光标命令句柄：只持有共享通道、命令序号与控制态，不借用运行器或宿主互斥锁。
-/// 宿主对账可在短锁内复制句柄，释放锁后再执行最长 2000ms 的阻塞模式确认。
+/// Copyable host cursor command handle: holds only the shared channel, command sequence and control
+/// state, borrowing neither the runner nor the host mutex.
+/// Host reconciliation can copy the handle inside a short lock, then run the up-to-2000ms blocking
+/// mode confirmation after releasing the lock.
 #[derive(Clone)]
 pub struct HostCursorCommandHandle {
     runner_id: u64,
@@ -228,18 +252,21 @@ pub struct HostCursorCommandHandle {
 }
 
 impl HostCursorCommandHandle {
-    /// 返回创建句柄时所属运行器的全局唯一单调 ID。
+    /// Returns the globally unique monotonic ID of the runner the handle was created for.
     pub fn runner_id(&self) -> u64 {
         self.runner_id
     }
 
-    /// 读取采集线程已经确认应用的光标配置 `(revision, mode)`，不等待新帧编码。
+    /// Reads the cursor config `(revision, mode)` the capture thread has already confirmed and
+    /// applied, without waiting for a new frame to encode.
     pub fn applied_cursor_capture_state(&self) -> (u64, CursorCaptureMode) {
         self.cursor_mode.applied_state()
     }
 
-    /// 在采集线程内热切换光标形态，复用与运行器相同的 2000ms 期限和独立命令 ID 回复。
-    /// 即使枚举相同也进入采集线程，确保 SCK 不确定隔离态仍可执行显式恢复。
+    /// Hot switches the cursor mode on the capture thread, reusing the runner's 2000ms deadline
+    /// with replies keyed by separate command IDs.
+    /// Enters the capture thread even when the enum is the same, so the SCK indeterminate isolation
+    /// state can still run an explicit recovery.
     pub fn set_cursor_capture_mode(
         &self,
         mode: CursorCaptureMode,
@@ -256,12 +283,16 @@ impl HostCursorCommandHandle {
                 },
                 deadline.saturating_duration_since(Instant::now()),
             )
-            .map_err(|err| AppError::Media(format!("下发光标采集形态指令失败：{err}")))?;
-        wait_for_command_reply(reply_rx, command_id, deadline, "光标采集形态")
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to send the cursor capture mode command: {err}"
+                ))
+            })?;
+        wait_for_command_reply(reply_rx, command_id, deadline, "cursor capture mode")
     }
 }
 
-/// 被控端独立 OS 线程媒体管线运行器。
+/// Host media pipeline runner on a dedicated OS thread.
 pub struct HostMediaRunner {
     runner_id: u64,
     cmd_tx: Sender<HostPipelineCommand>,
@@ -271,24 +302,29 @@ pub struct HostMediaRunner {
     cursor_mode: Arc<CursorModeControl>,
     next_command_id: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
-    /// 无锁合并的待发 IDR 标志：命令通道满或被阻塞时仍保证 100% 送达下一轮采集/编码迭代。
+    /// Lock-free coalesced pending IDR flag: guarantees 100% delivery to the next capture/encode
+    /// iteration even when the command channel is full or blocked.
     pending_idr: Arc<AtomicBool>,
     budget_paused: Arc<AtomicBool>,
     budget_generation: Arc<AtomicU64>,
     min_active_seq: Arc<AtomicU64>,
-    /// 采集线程根据确认切屏和真实帧更新的实际显示器 ID。
+    /// Actual display ID the capture thread updates from confirmed display switches and real
+    /// frames.
     active_display_id: Arc<AtomicU16>,
     counters: Arc<SharedHostCounters>,
-    /// 采集线程与 `HostMediaRunner` 共享的后端标签槽，运行期 DXGI 降级 GDI 后必须同步更新。
+    /// Backend label slot shared between the capture thread and `HostMediaRunner`, which must be
+    /// updated in sync after a runtime DXGI degradation to GDI.
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
-    /// 不可恢复采集错误原因接收端，供宿主会话层立即向主控端发送 `SessionClosing`。
+    /// Receiver of unrecoverable capture error reasons, for the host session layer to send
+    /// `SessionClosing` to the controller immediately.
     fatal_exit_rx: HostFatalExitReceiver,
     encoder_recovery_rx: HostEncoderRecoveryReceiver,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl HostMediaRunner {
-    /// 启动专用高优先级采集+编码 OS 线程，可选传入共享 `FrameBufferPool` 回收采集帧缓冲。
+    /// Starts the dedicated high priority capture+encode OS thread, optionally passing a shared
+    /// `FrameBufferPool` to recycle capture frame buffers.
     pub fn spawn(
         capturer: Box<dyn ScreenCapturer>,
         encoder: Box<dyn VideoEncoder>,
@@ -298,7 +334,8 @@ impl HostMediaRunner {
         Self::spawn_with_capturer_builder(move || Ok(capturer), encoder, config, recycle_pool)
     }
 
-    /// 启动并等待首个可独立解码随机访问 AU 后才返回，供热替换/恢复提交使用。
+    /// Starts and only returns after the first independently decodable random access AU, for hot
+    /// swap/recovery commits.
     pub fn spawn_validated(
         capturer: Box<dyn ScreenCapturer>,
         encoder: Box<dyn VideoEncoder>,
@@ -308,7 +345,8 @@ impl HostMediaRunner {
         Self::spawn_internal(move || Ok(capturer), encoder, config, recycle_pool, true)
     }
 
-    /// 启动并等待首个可独立解码随机访问 AU 后才返回，供组合根发布新编码器世代。
+    /// Starts and only returns after the first independently decodable random access AU, for the
+    /// composition root to publish a new encoder generation.
     pub fn spawn_validated_with_capturer_builder<F>(
         capturer_builder: F,
         encoder: Box<dyn VideoEncoder>,
@@ -321,9 +359,12 @@ impl HostMediaRunner {
         Self::spawn_internal(capturer_builder, encoder, config, recycle_pool, true)
     }
 
-    /// 启动专用高优先级采集+编码 OS 线程，并在该专用线程内亲自执行 `capturer_builder` 创建采集器：
-    /// 确保 Windows 非 VRAM 回退路径的 DXGI 初始化与抓取同样落于同一零窗口干净 OS 线程，
-    /// 使 `SetThreadDesktop` 桌面自跟随全路径一致生效。
+    /// Starts the dedicated high priority capture+encode OS thread, running `capturer_builder` to
+    /// create the capturer inside that dedicated thread itself:
+    /// ensuring DXGI initialization and grabbing on the Windows non-VRAM fallback path also happen
+    /// on the same clean windowless OS thread,
+    /// so `SetThreadDesktop` desktop self-following takes effect consistently across the whole
+    /// path.
     pub fn spawn_with_capturer_builder<F>(
         capturer_builder: F,
         encoder: Box<dyn VideoEncoder>,
@@ -336,9 +377,12 @@ impl HostMediaRunner {
         Self::spawn_internal(capturer_builder, encoder, config, recycle_pool, false)
     }
 
-    /// 在专用 OS 线程内隔离采集、编码及 Windows 桌面状态，避免阻塞 UI 或异步运行时线程。
-    /// 停止、IDR、预算暂停与实际采集显示器 ID 由调用方和线程共享，命令队列只负责唤醒。
-    /// `wait_validated_output` 只决定是否等待首帧启动验证，不改变上述线程与原子状态的所有权边界。
+    /// Isolates capture, encoding and Windows desktop state on a dedicated OS thread, avoiding
+    /// blocking the UI or async runtime threads.
+    /// Stop, IDR, budget pause and the actual capture display ID are shared between the caller and
+    /// the thread, with the command queue only waking it.
+    /// `wait_validated_output` only decides whether to wait for first-frame startup validation,
+    /// without changing the ownership boundaries of the thread and atomic state above.
     fn spawn_internal<F>(
         capturer_builder: F,
         encoder: Box<dyn VideoEncoder>,
@@ -438,7 +482,9 @@ impl HostMediaRunner {
                     min_active_seq: min_active_seq_for_thread,
                     active_display_id: active_display_id_for_thread,
                     counters: counters_for_thread,
-                    // 仅 Windows 运行期 DXGI→GDI 降级需要回写共享标签；非 Windows 初始标签仍由启动分支写入。
+                    // Only the Windows runtime DXGI->GDI degradation needs to write back the shared
+                    // label; on non-Windows the initial label is still written by the startup
+                    // branch.
                     #[cfg(windows)]
                     capture_backend_label: capture_backend_label_for_thread,
                     fatal_exit: fatal_exit_for_thread,
@@ -448,7 +494,9 @@ impl HostMediaRunner {
                 };
                 run_host_loop(ctx);
             })
-            .map_err(|err| AppError::Media(format!("启动被控端媒体线程失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!("Failed to start the host media thread: {err}"))
+            })?;
 
         match ready_rx.recv() {
             Ok(Ok(_)) => Ok(Self::from_parts(HostRunnerParts {
@@ -476,14 +524,16 @@ impl HostMediaRunner {
             Err(_) => {
                 let _ = join_handle.join();
                 Err(AppError::Media(
-                    "被控端媒体采集线程在初始化完成前意外退出".to_owned(),
+                    "The host media capture thread exited unexpectedly before initialization finished".to_owned(),
                 ))
             }
         }
     }
 
-    /// 将同一次启动产生的通道、原子标志和线程句柄组装为运行器，统一后续停止与 Drop 路径。
-    /// 调用方必须保证各字段来自同一 `spawn_internal` 实例，避免控制标志或实际显示器 ID 跨实例错配。
+    /// Assembles the channels, atomic flags and thread handle from the same startup into a runner,
+    /// unifying the later stop and Drop paths.
+    /// The caller must guarantee every field comes from the same `spawn_internal` instance, so
+    /// control flags or the actual display ID are not mismatched across instances.
     pub(crate) fn from_parts(parts: HostRunnerParts) -> Self {
         Self {
             runner_id: NEXT_HOST_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
@@ -507,8 +557,10 @@ impl HostMediaRunner {
         }
     }
 
-    /// 返回采集线程当前实际生效的屏幕采集后端短标签（如 `"DXGI"` / `"GDI"`），
-    /// 运行期透明降级重建 GDI 后仍能诚实反映新后端。
+    /// Returns the short label of the screen capture backend actually in effect on the capture
+    /// thread (such as `"DXGI"` / `"GDI"`),
+    /// still reflecting the new backend honestly after a transparent runtime degradation rebuilds
+    /// GDI.
     pub fn capture_backend_label(&self) -> Option<&'static str> {
         *self
             .capture_backend_label
@@ -516,71 +568,86 @@ impl HostMediaRunner {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// 返回媒体线程因不可恢复采集错误退出时写入可读原因的通知接收端；
-    /// 宿主会话层据此向主控端发送 `SessionClosing` 并回收传输，避免静默等待。
+    /// Returns the notification receiver the media thread writes a readable reason to when it exits
+    /// on an unrecoverable capture error;
+    /// the host session layer uses it to send `SessionClosing` to the controller and reclaim the
+    /// transport, avoiding a silent wait.
     pub fn fatal_exit_receiver(&self) -> HostFatalExitReceiver {
         self.fatal_exit_rx.clone()
     }
 
-    /// 返回运行期持续编码失败时的可恢复通知接收端；组合根应据此更换候选并保留会话。
+    /// Returns the receiver of recoverable notifications on persistent runtime encode failures; the
+    /// composition root should switch candidates from it and keep the session.
     pub fn encoder_recovery_receiver(&self) -> HostEncoderRecoveryReceiver {
         self.encoder_recovery_rx.clone()
     }
 
-    /// 返回零阻塞读取编码帧的 `crossbeam-channel` 接收端。
+    /// Returns the `crossbeam-channel` receiver for reading encoded frames without blocking.
     pub fn encoded_receiver(&self) -> &Receiver<EncodedFrame> {
         &self.encoded_rx
     }
 
-    /// 返回去重后的光标增量事件接收端。
+    /// Returns the receiver of deduplicated cursor delta events.
     pub fn cursor_receiver(&self) -> &Receiver<CursorInfo> {
         &self.cursor_rx
     }
 
-    /// 克隆无损最新状态邮箱；新宿主泵应优先使用它替代有界兼容通道。
+    /// Clones the lossless latest state mailbox; new host pumps should prefer it over the bounded
+    /// compatibility channel.
     pub fn cursor_mailbox(&self) -> Arc<CursorMailbox> {
         Arc::clone(&self.cursor_mailbox)
     }
 
-    /// 返回采集线程最近确认的真实光标采集形态，而非仅记录控制面请求值。
+    /// Returns the real cursor capture mode the capture thread most recently confirmed, rather than
+    /// just the control plane request.
     pub fn cursor_capture_mode(&self) -> CursorCaptureMode {
         self.cursor_mode.mode()
     }
 
-    /// 返回同步无损边界 FIFO；视频桥收到帧后可立即按帧序号排空，不依赖异步 watcher。
+    /// Returns the synchronous lossless boundary FIFO; the video bridge can drain it by frame
+    /// sequence right after receiving a frame, without relying on an async watcher.
     pub fn cursor_boundary_feed(&self) -> CursorBoundaryFeed {
         self.cursor_mode.boundary_feed()
     }
 
-    /// 订阅真实编码投递确认的光标表示边界；初始值为 revision 0、帧序号 1。
+    /// Subscribes to the cursor representation boundaries confirmed by real encode delivery; the
+    /// initial value is revision 0 with frame sequence 1.
     pub fn cursor_capture_boundary_rx(&self) -> watch::Receiver<CursorCaptureBoundary> {
         self.cursor_mode.boundary_receiver()
     }
 
-    /// 兼容 Worker 3 过渡期的 watch 接收器别名；新代码应优先使用无损 `cursor_boundary_feed`。
+    /// Watch receiver alias for the Worker 3 transition period; new code should prefer the lossless
+    /// `cursor_boundary_feed`.
     pub fn cursor_boundary_receiver(&self) -> watch::Receiver<CursorCaptureBoundary> {
         self.cursor_capture_boundary_rx()
     }
 
-    /// 返回采集线程已经应用的平台配置 `(revision, mode)`，不等待首个迁移帧编码。
-    /// 它与 `CursorBoundaryFeed::latest` 表示的“已呈现边界”故意保持分离。
+    /// Returns the platform config `(revision, mode)` the capture thread has already applied,
+    /// without waiting for the first migration frame to encode.
+    /// It is deliberately kept separate from the "presented boundary" `CursorBoundaryFeed::latest`
+    /// represents.
     pub fn applied_cursor_capture_state(&self) -> (u64, CursorCaptureMode) {
         self.cursor_mode.applied_state()
     }
 
-    /// 兼容旧宿主迁移的预编码暂存序号；新呈现逻辑必须使用 `cursor_boundary_feed` 的真实投递边界。
+    /// Pre-encode staging sequence for old host migrations; new presentation logic must use the
+    /// real delivery boundaries of `cursor_boundary_feed`.
     pub fn cursor_capture_mode_effective_frame_seq(&self) -> u64 {
         self.cursor_mode.effective_frame_seq()
     }
 
-    /// 返回模式确认修订号，重连或运行器替换时可据此丢弃旧确认。
+    /// Returns the mode confirmation revision, from which old confirmations can be dropped on
+    /// reconnect or runner replacement.
     pub fn cursor_capture_mode_revision(&self) -> u64 {
         self.cursor_mode.revision()
     }
 
-    /// 在采集线程内热切换光标形态，整个下发与确认过程最长等待 2000ms。
-    /// 每个命令拥有独立 ID 和有界回复通道，慢命令的迟到完成不会污染后续调用。
-    /// macOS SCK 原生确认超时会返回独立的不确定态 `InvalidState`；后台恢复确认前不得视为已应用。
+    /// Hot switches the cursor mode on the capture thread, with the whole dispatch and confirmation
+    /// waiting at most 2000ms.
+    /// Each command has its own ID and bounded reply channel, so the late completion of a slow
+    /// command cannot pollute later calls.
+    /// A macOS SCK native confirmation timeout returns a separate indeterminate `InvalidState`; it
+    /// must not be treated as applied before the background recovery confirms.
     pub fn set_cursor_capture_mode(
         &self,
         mode: CursorCaptureMode,
@@ -588,7 +655,8 @@ impl HostMediaRunner {
         self.cursor_command_handle().set_cursor_capture_mode(mode)
     }
 
-    /// 返回可克隆的光标命令句柄；宿主可在短锁内复制后释放所有运行器/映射锁再执行阻塞确认。
+    /// Returns a cloneable cursor command handle; the host can copy it inside a short lock and
+    /// release every runner/mapping lock before the blocking confirmation.
     pub fn cursor_command_handle(&self) -> HostCursorCommandHandle {
         HostCursorCommandHandle {
             runner_id: self.runner_id,
@@ -598,35 +666,44 @@ impl HostMediaRunner {
         }
     }
 
-    /// 非阻塞请求下一帧立即输出带内联参数集的 IDR 关键帧。
+    /// Non-blocking request for the next frame to output an IDR keyframe with inline parameter sets
+    /// immediately.
     ///
-    /// 根因约束：不依赖可能已满的 `cmd_tx` 送达指令，先以 `AtomicBool` 合并置位待发 IDR，
-    /// 再由采集/编码循环每轮 `swap(false, AcqRel)` 消费并强制关键帧；命令通道仅作唤醒提示。
+    /// Root-cause constraint: it does not rely on a possibly full `cmd_tx` to deliver the
+    /// instruction, but first sets the pending IDR coalesced in an `AtomicBool`,
+    /// which the capture/encode loop consumes each round with `swap(false, AcqRel)` to force a
+    /// keyframe; the command channel only serves as a wakeup hint.
     pub fn request_idr(&self) {
         self.pending_idr.store(true, Ordering::Release);
         let _ = self.cmd_tx.try_send(HostPipelineCommand::RequestIdr);
     }
 
-    /// 以短锁串行化暂停或恢复预算内采集编码；每个暂停边界推进代次并抬高旧帧序号水位。
+    /// Serializes pausing or resuming in-budget capture and encoding with a short lock; each pause
+    /// boundary advances the generation and raises the old frame sequence watermark.
     ///
-    /// 约束：转换与 commit_if_generation 共用同一分片锁，恢复 IDR 在边界内请求，队列满也不阻塞。
+    /// Constraint: the transition shares the same shard lock with commit_if_generation, and the
+    /// resume IDR is requested within the boundary, never blocking even when the queue is full.
     pub fn set_budget_paused(&self, paused: bool) {
         let gate = self.budget_gate();
         gate.set_paused(paused, || self.next_frame_seq(), || self.request_idr());
     }
 
-    /// 返回当前是否因连接预算不足而暂停采集编码，供空闲聚合忽略无保活输出的 paused 副屏。
+    /// Returns whether capture and encoding are currently paused for lack of connection budget, so
+    /// idle aggregation can ignore paused secondary displays with no keepalive output.
     pub fn is_budget_paused(&self) -> bool {
         self.budget_paused.load(Ordering::Acquire)
     }
 
-    /// 克隆共享暂停标志，供副屏 bridge 在 WebRTC/Iroh 分流前丢弃残留帧。
-    /// 使用同一个原子避免桥接线程与采集线程对暂停状态出现两份真值。
+    /// Clones the shared pause flag, for the secondary display bridge to drop leftover frames
+    /// before routing to WebRTC/Iroh.
+    /// Using the same atomic prevents the bridge thread and capture thread from having two sources
+    /// of truth for the pause state.
     pub fn budget_paused_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.budget_paused)
     }
 
-    /// 克隆完整预算门控，供副屏 bridge 按代次、序号水位和恢复 IDR 隔离残留帧。
+    /// Clones the complete budget gate, for the secondary display bridge to isolate leftover frames
+    /// by generation, sequence watermark and resume IDR.
     pub fn budget_gate(&self) -> HostBudgetGate {
         HostBudgetGate {
             paused: Arc::clone(&self.budget_paused),
@@ -635,45 +712,59 @@ impl HostMediaRunner {
         }
     }
 
-    /// 非阻塞热重配编码器码率、帧率或分辨率。
+    /// Non-blocking hot reconfiguration of the encoder's bitrate, frame rate or resolution.
     pub fn reconfigure(&self, cfg: EncoderConfig) -> Result<(), AppError> {
         self.cmd_tx
             .try_send(HostPipelineCommand::Reconfigure(cfg))
-            .map_err(|err| AppError::Media(format!("下发编码器重配指令失败：{err}")))
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to send the encoder reconfiguration command: {err}"
+                ))
+            })
     }
 
-    /// 返回从 1 开始分配的全局单调 runner ID；该值不依赖对象地址，移动后保持不变。
+    /// Returns the global monotonic runner ID allocated starting from 1; the value does not depend
+    /// on the object's address and stays the same after moves.
     pub fn runner_id(&self) -> u64 {
         self.runner_id
     }
 
-    /// 兼容旧调用方的 ID别名，语义与 `runner_id` 完全一致。
+    /// ID alias for old callers, with exactly the same semantics as `runner_id`.
     pub fn instance_id(&self) -> u64 {
         self.runner_id()
     }
 
-    /// 返回采集线程最近真实帧确认的显示器 ID；切屏候选和 `select_display` 成功都不会提前发布。
+    /// Returns the display ID most recently confirmed by a real frame on the capture thread;
+    /// neither display switch candidates nor a successful `select_display` publish it early.
     ///
-    /// 使用 `Acquire` 与真实 `CaptureOutcome::Frame` 的 `Release` 配对，供 ABR 白名单读取实际拓扑。
+    /// Uses `Acquire` paired with the `Release` of a real `CaptureOutcome::Frame`, so the ABR
+    /// allowlist reads the actual topology.
     pub fn active_display_id(&self) -> u16 {
         self.active_display_id.load(Ordering::Acquire)
     }
 
-    /// 非阻塞切换目标采集显示器，并自动触发下一帧 IDR 同步。
+    /// Non-blocking switch of the target capture display, automatically triggering an IDR sync on
+    /// the next frame.
     pub fn switch_display(&self, display_id: u16) -> Result<(), AppError> {
         self.cmd_tx
             .try_send(HostPipelineCommand::SwitchDisplay(display_id))
-            .map_err(|err| AppError::Media(format!("下发切屏指令失败：{err}")))
+            .map_err(|err| {
+                AppError::Media(format!("Failed to send the display switch command: {err}"))
+            })
     }
 
-    /// 等待首个真实采集帧确认切屏、复位旧光标状态，并返回该帧的实际显示器 ID（最长 2000ms）。
-    /// 保留旧 `switch_display` 给迁移期调用方，新调用方不应再依赖共享确认原子。
+    /// Waits for the first real capture frame to confirm the display switch, resets the old cursor
+    /// state and returns that frame's actual display ID (at most 2000ms).
+    /// Keeps the old `switch_display` for callers during migration; new callers should no longer
+    /// rely on the shared confirmation atomic.
     pub fn switch_display_confirmed(&self, display_id: u16) -> Result<u16, AppError> {
         self.switch_display_confirmed_with_timeout(display_id, DISPLAY_SWITCH_CONFIRM_TIMEOUT)
     }
 
-    /// 在调用方指定期限内确认切屏；超时或提前返回会取消媒体侧等待并回滚到上次确认显示器。
-    /// 该可配置入口也供确定性回归测试使用，成功回复前媒体侧已经提交真实帧 ID。
+    /// Confirms the display switch within the caller's deadline; a timeout or early return cancels
+    /// the media side wait and rolls back to the last confirmed display.
+    /// This configurable entry is also used by deterministic regression tests, and the media side
+    /// has committed the real frame ID before replying success.
     pub fn switch_display_confirmed_with_timeout(
         &self,
         display_id: u16,
@@ -695,31 +786,43 @@ impl HostMediaRunner {
                 },
                 deadline.saturating_duration_since(Instant::now()),
             )
-            .map_err(|err| AppError::Media(format!("下发确认切屏指令失败：{err}")))?;
-        let result = wait_for_command_reply(reply_rx, command_id, deadline, "切换采集显示器");
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to send the display switch confirmation command: {err}"
+                ))
+            })?;
+        let result = wait_for_command_reply(
+            reply_rx,
+            command_id,
+            deadline,
+            "switching the capture display",
+        );
         if result.is_ok() {
             cancellation.disarm();
         }
         result
     }
 
-    /// 返回当前管线最近真实采集帧的 `(display_id, width, height)`，供宿主机检测显示分辨率静默漂移。
+    /// Returns `(display_id, width, height)` of the pipeline's most recent real capture frame, for
+    /// the host to detect silent display resolution drift.
     pub fn captured_display_dimensions(&self) -> Option<(u16, u32, u32)> {
         self.counters.captured_dimensions()
     }
 
-    /// 返回当前管线统计快照。
+    /// Returns the current pipeline statistics snapshot.
     pub fn stats(&self) -> HostMediaStats {
         self.counters.snapshot()
     }
 
-    /// 返回当前管线是否处于画面静止收敛后的 1~2fps 保活脉冲阶段。
+    /// Returns whether the pipeline is currently in the 1~2fps keepalive pulse phase after the
+    /// picture converged to still.
     pub fn is_in_keepalive(&self) -> bool {
         self.counters.in_keepalive.load(Ordering::Acquire)
     }
 
-    /// 返回当前采集是否连续处于 `AccessLost` 延迟恢复等待（如锁屏/安全桌面/显示器休眠），
-    /// 供被控端 ABR 循环在过渡态暂停码率采样。
+    /// Returns whether capture is continuously in the `AccessLost` delayed recovery wait (such as
+    /// lock screen/secure desktop/display sleep),
+    /// so the host ABR loop can pause bitrate sampling during the transitional state.
     pub fn is_in_deferred_recovery(&self) -> bool {
         self.counters
             .consecutive_access_lost_polls
@@ -727,12 +830,14 @@ impl HostMediaRunner {
             > 0
     }
 
-    /// 返回下一次待分配的单调递增帧序号，供运行器热重建时无断层续接帧序号。
+    /// Returns the next monotonically increasing frame sequence to allocate, so frame sequences
+    /// continue without gaps when the runner is hot rebuilt.
     pub fn next_frame_seq(&self) -> u64 {
         self.counters.next_frame_seq.load(Ordering::Acquire).max(1)
     }
 
-    /// 在给定 `ShutdownDeadline` 内优雅停止采集与编码线程并回收全部硬件资源。
+    /// Gracefully stops the capture and encode threads within the given `ShutdownDeadline`,
+    /// reclaiming every hardware resource.
     pub fn shutdown(&mut self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         self.stop_runner(deadline)
     }
@@ -774,24 +879,28 @@ pub(crate) struct HostLoopContext {
     pub(crate) min_active_seq: Arc<AtomicU64>,
     pub(crate) active_display_id: Arc<AtomicU16>,
     pub(crate) counters: Arc<SharedHostCounters>,
-    /// 运行期 DXGI→GDI 降级时需同步更新共享后端标签，因此只在 Windows 主循环中持有。
+    /// The runtime DXGI->GDI degradation must update the shared backend label in sync, so it is
+    /// only held in the Windows main loop.
     #[cfg(windows)]
     pub(crate) capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     pub(crate) fatal_exit: watch::Sender<Option<String>>,
     pub(crate) encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
-    /// DXGI→GDI 回落等后端迁移必须等待新 epoch 的真实采集帧，禁止合成或旧静帧补位。
+    /// Backend migrations such as the DXGI->GDI fallback must wait for real capture frames of the
+    /// new epoch, forbidding synthesized or old still frames as filler.
     pub(crate) require_fresh_cursor_frame: bool,
     pub(crate) pending_display_switch: Option<PendingDisplaySwitch>,
 }
 
-/// 在调用方放弃确认等待时置位共享取消标志，防止晚到帧把未确认显示器提交给路由层。
+/// Sets the shared cancel flag when the caller gives up waiting for confirmation, so a late frame
+/// cannot commit an unconfirmed display to the routing layer.
 struct DisplaySwitchCancellationGuard {
     cancelled: Arc<AtomicBool>,
     armed: bool,
 }
 
 impl DisplaySwitchCancellationGuard {
-    /// 创建默认武装的取消守卫；成功确认后必须显式解除。
+    /// Creates a cancel guard armed by default; it must be explicitly disarmed after a successful
+    /// confirmation.
     fn new(cancelled: Arc<AtomicBool>) -> Self {
         Self {
             cancelled,
@@ -799,14 +908,16 @@ impl DisplaySwitchCancellationGuard {
         }
     }
 
-    /// 确认成功后解除守卫，避免回复接收器正常析构触发回滚。
+    /// Disarms the guard after a successful confirmation, so the reply receiver's normal drop does
+    /// not trigger a rollback.
     fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
 impl Drop for DisplaySwitchCancellationGuard {
-    /// 超时、错误或 panic 离开时保留终态取消信号，供媒体线程回滚。
+    /// Leaving on timeout, error or panic keeps the terminal cancel signal, for the media thread to
+    /// roll back.
     fn drop(&mut self) {
         if self.armed {
             self.cancelled.store(true, Ordering::Release);
@@ -814,7 +925,8 @@ impl Drop for DisplaySwitchCancellationGuard {
     }
 }
 
-/// 在单个命令的绝对截止时间内接收并核对回复 ID，超时或通道关闭均转化为明确的应用错误。
+/// Receives and checks the reply ID within a single command's absolute deadline, turning timeouts
+/// or channel closure into explicit application errors.
 fn wait_for_command_reply<T>(
     reply_rx: Receiver<(u64, Result<T, AppError>)>,
     command_id: u64,
@@ -824,25 +936,27 @@ fn wait_for_command_reply<T>(
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(AppError::Timeout(format!(
-            "等待{operation}确认超时（2000ms）"
+            "Timed out waiting for {operation} confirmation (2000ms)"
         )));
     }
     match reply_rx.recv_timeout(remaining) {
         Ok((reply_id, result)) if reply_id == command_id => result,
         Ok((reply_id, _)) => Err(AppError::Internal(format!(
-            "{operation}回复命令 ID 不匹配：期待 {command_id}，实际 {reply_id}"
+            "{operation} reply command ID mismatch: expected {command_id}, actual {reply_id}"
         ))),
         Err(crossbeam_channel::RecvTimeoutError::Timeout) => Err(AppError::Timeout(format!(
-            "等待{operation}确认超时（2000ms）"
+            "Timed out waiting for {operation} confirmation (2000ms)"
         ))),
         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err(AppError::Cancelled(
-            format!("媒体线程已停止，无法确认{operation}"),
+            format!("The media thread has stopped, so {operation} cannot be confirmed"),
         )),
     }
 }
 
-/// 判定 Windows 采集错误是否属于可透明降级为 GDI 的确定性 DXGI/D3D11 失败；
-/// 瞬态锁屏/安全桌面访问错误与不存在显示器绝不放行降级，避免掩盖权限与配置根因。
+/// Decides whether a Windows capture error is a deterministic DXGI/D3D11 failure that can degrade
+/// transparently to GDI;
+/// transient lock screen/secure desktop access errors and nonexistent displays never allow
+/// degradation, so permission and configuration root causes are not masked.
 #[cfg(windows)]
 pub(crate) fn is_degradable_dxgi_capture_failure(err: &AppError) -> bool {
     let lower = err.to_string().to_ascii_lowercase();
@@ -853,8 +967,10 @@ pub(crate) fn is_degradable_dxgi_capture_failure(err: &AppError) -> bool {
     is_dxgi_failure && crate::capture::should_fallback_windows_dxgi_to_gdi(err)
 }
 
-/// 检查 `select_display` 成功后的目标是否仍存在于采集器拓扑中。
-/// 空列表无法反证目标，按既有语义放行；查询失败则返回错误，由调用方 fail-closed 保留旧 ID。
+/// Checks whether the target after a successful `select_display` still exists in the capturer
+/// topology.
+/// An empty list cannot disprove the target, so it is allowed per the existing semantics; a query
+/// failure returns an error, letting the caller fail closed and keep the old ID.
 pub(crate) fn capturer_display_confirmed(
     capturer: &dyn ScreenCapturer,
     display_id: u16,
@@ -871,7 +987,8 @@ struct HostLoopState {
     recycle_pool: Option<FrameBufferPool>,
     encoded_tx: Sender<EncodedFrame>,
     counters: Arc<SharedHostCounters>,
-    /// 仅 Windows 运行期 GDI 降级需要写入共享后端标签，避免非 Windows 死字段。
+    /// Only the Windows runtime GDI degradation needs to write the shared backend label, avoiding a
+    /// dead field on non-Windows.
     #[cfg(windows)]
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     active_display_id: u16,
@@ -900,15 +1017,18 @@ struct HostLoopState {
 }
 
 impl HostLoopState {
-    /// 统一武装下一帧关键帧编码：请求编码器输出 IDR 并置位静帧缓存回补标志，
-    /// 供启动首帧、控制指令、尺寸变化与采集恢复复用，避免各分支遗漏重置重试计数。
+    /// Uniformly arms keyframe encoding for the next frame: requests the encoder to output an IDR
+    /// and sets the still cache backfill flag,
+    /// reused by the first startup frame, control instructions, size changes and capture recovery,
+    /// so no branch forgets to reset the retry count.
     fn arm_idr_reencode(&mut self) {
         self.encoder.request_keyframe();
         self.pending_idr_reencode = true;
         self.idr_reencode_non_keyframe_attempts = 0;
     }
 
-    /// 回收旧静帧并复位细化/保活节拍；epoch 游标随缓存一并失效，防止跨迁移重用。
+    /// Reclaims the old still frame and resets the refine/keepalive pacing; the epoch cursor is
+    /// invalidated with the cache, preventing reuse across migrations.
     fn clear_still_frame(&mut self) {
         if let Some(prev) = self.still_frame.take()
             && let Some(pool) = &self.recycle_pool
@@ -920,7 +1040,8 @@ impl HostLoopState {
         self.counters.in_keepalive.store(false, Ordering::Release);
     }
 
-    /// 切换到新 epoch 后清空旧采样并禁止一切静帧合成，直到捕获线程取得真实新帧。
+    /// After switching to a new epoch the old samples are cleared and every still frame synthesis
+    /// forbidden, until the capture thread gets a real new frame.
     fn begin_cursor_epoch(&mut self, cursor_capture_epoch: u64) {
         self.cursor_capture_epoch = cursor_capture_epoch;
         self.awaiting_cursor_epoch_frame = true;
@@ -928,7 +1049,8 @@ impl HostLoopState {
         self.arm_idr_reencode();
     }
 
-    /// 复位切屏涉及的旧尺寸、静帧、光标与 IDR 状态，供确认、完成和回滚共同复用。
+    /// Resets the old size, still frame, cursor and IDR state involved in a display switch, shared
+    /// by confirmation, completion and rollback.
     fn reset_display_switch_state(&mut self) {
         self.captured_dimensions = None;
         self.counters.clear_captured_dimensions();
@@ -938,13 +1060,15 @@ impl HostLoopState {
         self.arm_idr_reencode();
     }
 
-    /// 在采集器确认目标拓扑后复位旧显示器状态，并返回此次确认的实际 ID。
-    /// 共享 ID 仍仅由真实捕获帧发布，保留旧 `active_display_id` 的强确认语义。
+    /// Resets the old display state after the capturer confirms the target topology, returning the
+    /// actual ID of this confirmation.
+    /// The shared ID is still published only by real captured frames, keeping the strong
+    /// confirmation semantics of the old `active_display_id`.
     fn confirm_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         self.capturer.select_display(display_id)?;
         if !capturer_display_confirmed(self.capturer.as_ref(), display_id)? {
             return Err(AppError::InvalidState(format!(
-                "采集器未确认显示器 #{display_id}，保留原实际采集 ID"
+                "The capturer did not confirm display #{display_id}; keeping the original actual capture ID"
             )));
         }
         self.active_display_id = display_id;
@@ -952,15 +1076,18 @@ impl HostLoopState {
         Ok(self.active_display_id)
     }
 
-    /// 受确认切屏只负责选择并复位旧状态；拓扑枚举可能滞后，实际 ID 必须由首个真实帧确认。
-    /// 返回的请求 ID 仅表示 `select_display` 已接受，不会更新局部或共享的实际显示器 ID。
+    /// A confirmed display switch only selects and resets old state; topology enumeration may lag,
+    /// so the actual ID must be confirmed by the first real frame.
+    /// The returned request ID only means `select_display` was accepted, and does not update the
+    /// local or shared actual display ID.
     fn prepare_confirmed_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         self.capturer.select_display(display_id)?;
         self.reset_display_switch_state();
         Ok(display_id)
     }
 
-    /// 放弃未确认切换并恢复上次真实确认的显示器；回复失败本身也会触发同一回滚。
+    /// Abandons an unconfirmed switch and restores the last really confirmed display; a reply
+    /// failure itself triggers the same rollback.
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
         let previous_display_id = pending.previous_display_id;
         if let Err(err) = self.capturer.select_display(previous_display_id) {
@@ -978,13 +1105,14 @@ impl HostLoopState {
             let _ = pending.reply.try_send((
                 pending.command_id,
                 Err(AppError::Timeout(format!(
-                    "确认切屏超时，已恢复显示器 #{previous_display_id}"
+                    "Confirming the display switch timed out; restored display #{previous_display_id}"
                 ))),
             ));
         }
     }
 
-    /// 每轮迭代检查终态取消或期限，过期时立即恢复旧显示器并跳过本轮采集。
+    /// Each iteration checks the terminal cancel or deadline, restoring the old display immediately
+    /// and skipping this round's capture when it has expired.
     fn rollback_expired_display_switch(&mut self) -> bool {
         let Some(pending) = self.pending_display_switch.take() else {
             return false;
@@ -997,7 +1125,8 @@ impl HostLoopState {
         true
     }
 
-    /// 在提交真实帧前再次检查期限；回复成功才允许编码，失败则回滚并跳过该晚到帧。
+    /// Checks the deadline again before committing a real frame; encoding is allowed only after a
+    /// successful reply, and on failure it rolls back and skips that late frame.
     fn complete_confirmed_display_switch(&mut self, actual_display_id: u16) -> bool {
         let Some(pending) = self.pending_display_switch.take() else {
             return true;
@@ -1021,8 +1150,10 @@ impl HostLoopState {
         true
     }
 
-    /// 编码前记录代次，再由 commit_if_generation 原子完成检查、序号预留和 try_send。
-    /// 旧 epoch 采样在编码入口直接丢弃；payload 在短锁外准备，跨暂停边界重新武装 IDR。
+    /// Records the generation before encoding, then commit_if_generation completes the check,
+    /// sequence reservation and try_send atomically.
+    /// Old epoch samples are dropped directly at the encode entry; the payload is prepared outside
+    /// the short lock, and crossing a pause boundary re-arms the IDR.
     fn encode_and_dispatch(
         &mut self,
         frame: &CapturedFrame,
@@ -1052,7 +1183,7 @@ impl HostLoopState {
                         if self.startup_failures >= 3 {
                             if let Some(gate) = self.startup_gate.take() {
                                 let _ = gate.ready_tx.send(Err(AppError::Media(
-                                    "新编码器首个访问单元缺少完整参数集或 IDR，未通过独立解码验证"
+                                    "The new encoder's first access unit is missing complete parameter sets or an IDR and did not pass independent decoding verification"
                                         .to_owned(),
                                 )));
                             }
@@ -1116,7 +1247,8 @@ impl HostLoopState {
                 }
             }
             Ok(_) => {
-                // MF 异步输出超时可能持续返回 Ok 空包；以接受输入后的有界耗时识别静默饥饿。
+                // An MF async output timeout may keep returning an empty Ok packet; silent
+                // starvation is recognized by the bounded time elapsed after input was accepted.
                 self.accepted_without_output = self.accepted_without_output.saturating_add(1);
                 let started = *self.output_starved_since.get_or_insert_with(Instant::now);
                 if self.accepted_without_output >= 3
@@ -1146,7 +1278,7 @@ impl HostLoopState {
                     if self.startup_failures >= 3 {
                         if let Some(gate) = self.startup_gate.take() {
                             let _ = gate.ready_tx.send(Err(AppError::Media(format!(
-                                "新编码器在产生首个可解码访问单元前连续失败：{err}"
+                                "The new encoder failed repeatedly before producing its first decodable access unit: {err}"
                             ))));
                         }
                         return true;
@@ -1173,7 +1305,8 @@ impl HostLoopState {
         }
     }
 
-    /// 静止轮询在等待新 epoch 真实帧时完全空转，禁止初始快照、缓存补编和保活旁路该门禁。
+    /// Still polling spins idle while waiting for real frames of the new epoch, forbidding initial
+    /// snapshots, cached re-encodes and keepalive from bypassing that gate.
     fn handle_unchanged_tick(&mut self) -> bool {
         if self.awaiting_cursor_epoch_frame {
             return false;
@@ -1233,7 +1366,8 @@ impl HostLoopState {
         disconnected
     }
 
-    /// 只重编与当前 epoch 相同的真实静帧；发现旧缓存时回收并重新等待新采集帧。
+    /// Only real still frames of the current epoch are re-encoded; when an old cache is found it is
+    /// reclaimed and a new capture frame awaited again.
     fn reencode_cached_frame(&mut self, force_idr: bool, is_keepalive: bool) -> bool {
         let Some(mut cached) = self.still_frame.take() else {
             return false;
@@ -1272,8 +1406,10 @@ impl HostLoopState {
         disc
     }
 
-    /// 采集运行期遇到不可恢复的 DXGI/D3D11 失败时，在 Windows 上透明重建 GDI 采集器并保留当前编码线程；
-    /// 非 DXGI 致命错误、已降级 GDI 后再次失败或 GDI 重建失败返回 `false` 交由循环终止并报清晰错误。
+    /// When capture hits an unrecoverable DXGI/D3D11 failure at runtime, on Windows it
+    /// transparently rebuilds a GDI capturer while keeping the current encode thread;
+    /// non-DXGI fatal errors, a repeated failure after already degrading to GDI, or a failed GDI
+    /// rebuild return `false`, letting the loop end and report a clear error.
     #[cfg(windows)]
     fn recover_capture_failure_to_gdi(&mut self, err: &AppError) -> bool {
         if self.capturer.backend_label() == Some("GDI") {
@@ -1321,8 +1457,10 @@ impl HostLoopState {
         false
     }
 
-    /// 排空控制命令；切屏成功只更新局部采集意图，共享实际 ID 留待真实采集帧确认。
-    /// 色彩/位深变化保留兼容的真实 BGRA 静帧，只有捕获尺寸变化才回收原像素缓存。
+    /// Drains control commands; a successful display switch only updates the local capture intent,
+    /// leaving the shared actual ID to be confirmed by a real capture frame.
+    /// Color/bit depth changes keep a compatible real BGRA still frame, and only a capture size
+    /// change reclaims the original pixel cache.
     fn drain_commands(&mut self, cmd_rx: &Receiver<HostPipelineCommand>) -> bool {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -1439,8 +1577,10 @@ impl HostLoopState {
     }
 }
 
-/// 运行通用采集编码主循环；预算暂停时仍排空命令但跳过采集、静帧补编与保活，恢复后强制 IDR。
-/// 暂停保留最后一张真实桌面静帧；只有实际切屏、访问丢失或捕获尺寸变化才清缓存，色彩变化仍重编原像素。
+/// Runs the generic capture/encode main loop; while paused by budget it still drains commands but
+/// skips capture, still frame re-encodes and keepalive, forcing an IDR after resume.
+/// A pause keeps the last real desktop still frame; only an actual display switch, access loss or
+/// capture size change clears the cache, and a color change still re-encodes the original pixels.
 pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     let mut state = HostLoopState {
         startup_gate: ctx.startup_gate,
@@ -1480,7 +1620,8 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         output_starved_since: None,
         accepted_without_output: 0,
     };
-    // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
+    // The first frame of a new session must be an IDR, even if the external startup resend request
+    // is lost before scheduling or the first frame happens to be still.
     state.arm_idr_reencode();
     let mut was_budget_paused = false;
 
@@ -1493,7 +1634,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         {
             if let Some(gate) = state.startup_gate.take() {
                 let _ = gate.ready_tx.send(Err(AppError::Media(
-                    "新编码器在有限启动预算内未产生可独立解码的首个访问单元".to_owned(),
+                    "The new encoder did not produce an independently decodable first access unit within the limited startup budget".to_owned(),
                 )));
             }
             break;
@@ -1569,7 +1710,8 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                     }
                     continue;
                 }
-                // 同一采集线程先处理完迁移命令再进入本次捕获，因此该帧必然属于当前 epoch。
+                // The same capture thread finishes migration commands before this capture, so the
+                // frame necessarily belongs to the current epoch.
                 state.awaiting_cursor_epoch_frame = false;
                 let frame_epoch = state.cursor_capture_epoch;
                 let display_changed = state.active_display_id != frame.display_id;
@@ -1607,7 +1749,9 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                         state.cursor_mode.mode(),
                     );
                 }
-                // 先清除静态保活标志再派发运动帧，确保下游收到运动帧的瞬间即可观测到已退出 keepalive。
+                // The static keepalive flag is cleared before dispatching the motion frame, so
+                // downstream can observe that keepalive has ended the instant it receives the
+                // motion frame.
                 state.counters.in_keepalive.store(false, Ordering::Release);
                 let disconnected = state.encode_and_dispatch(&frame, false, frame_epoch);
                 state.clear_still_frame();
@@ -1637,7 +1781,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 }
                 error!(error = %err, "被控端屏幕采集发生不可恢复错误，终止媒体线程");
                 let _ = ctx.fatal_exit.send(Some(
-                    "被控端屏幕采集发生不可恢复错误，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
+                    "The host screen capture hit an unrecoverable error and cannot keep sharing the screen. Please reconnect; if the problem persists, check the graphics driver or system display state"
                         .to_owned(),
                 ));
                 break;
@@ -1646,7 +1790,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     }
     if let Some(gate) = state.startup_gate.take() {
         let _ = gate.ready_tx.send(Err(AppError::Cancelled(
-            "新编码器启动验证已取消".to_owned(),
+            "The new encoder startup verification was cancelled".to_owned(),
         )));
     }
     state.clear_still_frame();

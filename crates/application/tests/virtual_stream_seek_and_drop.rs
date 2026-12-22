@@ -1,5 +1,6 @@
-//! Wave 4 复审回归：`WindowedVirtualStreamReader` 跨偏移重定位、同 `offer_id` 二次从 `0` 重读，
-//! 以及读取器提前 `Drop` 时对未完结窗口补发 `Cancel`。
+//! Wave 4 re-review regression: `WindowedVirtualStreamReader` repositioning across offsets, a
+//! second reread of the same `offer_id` from `0`,
+//! and sending `Cancel` for unfinished windows when the reader is dropped early.
 //!
 //! @author kongweiguang
 
@@ -22,20 +23,21 @@ use nndesk_protocol::FileTransferFrame;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use uuid::Uuid;
 
-/// 测试窗口大小（256 KiB），用小窗口在几百 KiB 内覆盖多窗口切换。
+/// Test window size (256 KiB); small windows cover multi-window switching within a few hundred KiB.
 const WINDOW: u64 = 256 * 1024;
 
-/// 每次开窗后服务端任务的结束结果，按开窗顺序追加。
+/// End result of the server task after each window open, appended in window open order.
 type ServeOutcomes = Arc<StdMutex<Vec<Result<u64, AppError>>>>;
 
-/// 单方向容量受限的内存 `BulkStream`：消费端停读后服务端必然阻塞在写出 `Chunk`。
+/// One-direction capacity-limited in-memory `BulkStream`: once the consumer stops reading, the
+/// server is bound to block writing a `Chunk`.
 struct BackpressuredBulkStream {
     tx: mpsc::Sender<BulkFrame>,
     rx: AsyncMutex<mpsc::Receiver<BulkFrame>>,
 }
 
 impl BackpressuredBulkStream {
-    /// 构造一对互联的背压流（客户端半部, 服务端半部）。
+    /// Builds a pair of connected backpressure streams (client half, server half).
     fn pair(capacity: usize) -> (Arc<Self>, Arc<Self>) {
         let (a_tx, b_rx) = mpsc::channel(capacity);
         let (b_tx, a_rx) = mpsc::channel(capacity);
@@ -53,7 +55,7 @@ impl BackpressuredBulkStream {
 
 #[async_trait::async_trait]
 impl BulkStream for BackpressuredBulkStream {
-    /// 发送一帧，对端已释放时返回传输错误。
+    /// Sends a frame, returning a transport error when the peer has been released.
     async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError> {
         self.tx
             .send(frame.clone())
@@ -61,18 +63,19 @@ impl BulkStream for BackpressuredBulkStream {
             .map_err(|_| AppError::Transport("背压测试流对端已释放".to_owned()))
     }
 
-    /// 接收一帧，对端全部发送端释放后返回 `None`。
+    /// Receives a frame, returning `None` once every sender on the peer side has been released.
     async fn recv_frame(&self) -> Result<Option<BulkFrame>, AppError> {
         Ok(self.rx.lock().await.recv().await)
     }
 
-    /// 内存流无需显式半关闭。
+    /// In-memory streams need no explicit half close.
     async fn close(&self) -> Result<(), AppError> {
         Ok(())
     }
 }
 
-/// 测试夹具：临时源文件、已授权货架、计数开窗器与服务端结果收集器。
+/// Test fixture: temporary source file, authorized shelf, counting window opener and server result
+/// collector.
 struct Fixture {
     dir: PathBuf,
     path: PathBuf,
@@ -83,13 +86,14 @@ struct Fixture {
 }
 
 impl Drop for Fixture {
-    /// 测试结束递归清理临时目录。
+    /// Recursively cleans up the temporary directory at the end of the test.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
-/// 构造长度为 `len` 的源文件，并返回每次开窗都经真实 `serve_shelf_stream_range_request` 服务的夹具。
+/// Builds a source file of length `len` and returns a fixture where every window open is served by
+/// the real `serve_shelf_stream_range_request`.
 fn fixture(tag: &str, len: usize) -> Fixture {
     let dir = std::env::temp_dir().join(format!("nndesk-vseek-{tag}-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -146,7 +150,7 @@ fn fixture(tag: &str, len: usize) -> Fixture {
     }
 }
 
-/// 基于夹具构造窗口读取器。
+/// Builds a window reader from the fixture.
 fn reader_for(fx: &Fixture) -> WindowedVirtualStreamReader {
     WindowedVirtualStreamReader::new(
         Arc::clone(&fx.opener),
@@ -158,7 +162,8 @@ fn reader_for(fx: &Fixture) -> WindowedVirtualStreamReader {
     .0
 }
 
-/// 在 3s 内取出最早一条服务端结束结果；超时说明服务端仍在空推流，未收到消费端取消。
+/// Takes the earliest server end result within 3s; a timeout means the server is still pushing for
+/// nothing and never received the consumer's cancel.
 async fn wait_first_outcome(outcomes: &ServeOutcomes) -> Result<u64, AppError> {
     for _ in 0..300 {
         {
@@ -172,10 +177,11 @@ async fn wait_first_outcome(outcomes: &ServeOutcomes) -> Result<u64, AppError> {
     panic!("服务端 3s 内未退出：未收到消费端取消");
 }
 
-/// 断言服务端结果为消费端主动发送的 `Cancel`（而非仅因流释放被动退出）。
+/// Asserts the server result is a `Cancel` sent actively by the consumer (rather than a passive
+/// exit just because the stream was released).
 fn assert_consumer_cancel(outcome: &Result<u64, AppError>) {
     assert!(
-        matches!(outcome, Err(AppError::Cancelled(reason)) if reason.contains("消费端取消")),
+        matches!(outcome, Err(AppError::Cancelled(reason)) if reason.contains("consumer cancelled")),
         "服务端必须收到消费端显式 Cancel：{outcome:?}"
     );
 }
@@ -185,14 +191,16 @@ async fn seek_cancels_unfinished_window_rereads_from_zero_and_jumps_across_offse
     let fx = fixture("seek", (WINDOW as usize) * 3 + 777);
     let mut reader = reader_for(&fx);
 
-    // 首次粘贴只读约 96 KiB 便放弃，窗口 1 仍未完结且服务端阻塞在写出
+    // The first paste gives up after reading about 96 KiB; window 1 is still unfinished and the
+    // server is blocked writing
     let mut head = Vec::new();
     while head.len() < 96 * 1024 {
         head.extend(reader.read_chunk(32 * 1024).await.expect("head chunk"));
     }
     assert_eq!(head[..], fx.expected[..head.len()]);
 
-    // 同 offer 二次粘贴从 0 重读：旧窗口必须立即收到 Cancel 退出
+    // A second paste of the same offer rereads from 0: the old window must receive Cancel and exit
+    // immediately
     reader.seek_to(0).await.expect("seek to zero");
     assert_eq!(reader.position(), 0);
     assert_consumer_cancel(&wait_first_outcome(&fx.outcomes).await);
@@ -210,7 +218,8 @@ async fn seek_cancels_unfinished_window_rereads_from_zero_and_jumps_across_offse
     }
     assert_eq!(full, fx.expected);
 
-    // 跨偏移跳读：按新偏移开窗且数据与源文件对应位置一致
+    // Skip-read across offsets: a window opens at the new offset and the data matches the
+    // corresponding position in the source file
     let jump = WINDOW * 2 + 5;
     let piece = reader.read_chunk_at(jump, 1000).await.expect("jump read");
     assert!(!piece.is_empty());
@@ -223,7 +232,7 @@ async fn seek_cancels_unfinished_window_rereads_from_zero_and_jumps_across_offse
         reader.seek_to(eof + 1).await,
         Err(AppError::InvalidState(_))
     ));
-    // 1 个被放弃窗口 + 4 个完整重读窗口 + 1 个跳读窗口
+    // 1 abandoned window + 4 full reread windows + 1 skip-read window
     assert_eq!(fx.opens.load(Ordering::Acquire), 6);
 }
 
@@ -239,7 +248,8 @@ async fn dropping_reader_mid_window_sends_cancel_so_server_stops_immediately() {
     assert_eq!(fx.opens.load(Ordering::Acquire), 1);
 }
 
-/// 按请求偏移返回两字节文件的剩余内容；可关闭服务端读半部以精确注入末块 Ack 写失败。
+/// Returns the rest of a two-byte file from the requested offset; the server read half can be
+/// closed to precisely inject a failed final-chunk Ack write.
 async fn serve_tiny_window(server: &BackpressuredBulkStream, fail_ack: bool) -> u64 {
     let Some(BulkFrame::FileTransfer(FileTransferFrame::StreamRangeRequest {
         transfer_id,
@@ -281,7 +291,8 @@ async fn serve_tiny_window(server: &BackpressuredBulkStream, fail_ack: bool) -> 
     offset
 }
 
-/// 每次开窗交付独立子流，使旧窗口的背压或故障不影响重试窗口。
+/// Each window open delivers an independent substream, so an old window's backpressure or failure
+/// does not affect the retry window.
 fn tiny_reader(clients: Vec<Arc<BackpressuredBulkStream>>) -> WindowedVirtualStreamReader {
     let clients = StdMutex::new(clients.into_iter());
     let opener: VirtualStreamOpener = Arc::new(move || {
@@ -291,7 +302,8 @@ fn tiny_reader(clients: Vec<Arc<BackpressuredBulkStream>>) -> WindowedVirtualStr
     WindowedVirtualStreamReader::new(opener, "tiny".into(), 2, WINDOW, None).0
 }
 
-/// 第一字节已经交付，尾块 Ack 写失败后必须从第二字节重新发起请求。
+/// The first byte was already delivered; after the final chunk Ack write fails, the request must
+/// restart from the second byte.
 #[tokio::test]
 async fn failed_final_ack_retries_from_last_delivered_offset() {
     let (first, failed_peer) = BackpressuredBulkStream::pair(3);
@@ -308,7 +320,8 @@ async fn failed_final_ack_retries_from_last_delivered_offset() {
     assert_eq!((tail.unwrap(), offset, reader.position()), (vec![8], 1, 2));
 }
 
-/// 旧窗口的反向流完全写满时，重定位仍可完成，随后恢复流量时旧请求收到取消。
+/// When the old window's reverse stream is completely full, repositioning can still complete, and
+/// once traffic resumes the old request receives a cancel.
 #[tokio::test]
 async fn seek_is_independent_of_old_window_write_capacity() {
     let (client, peer) = BackpressuredBulkStream::pair(3);

@@ -216,7 +216,7 @@ pub fn run_native_windows(
                 preferred_display_id: Some(0),
             };
             if let Err(err) = rt_for_loopback.launch_viewer_session(req) {
-                warn!("验收回环会话自动启动失败：{err}");
+                warn!("Acceptance loopback session failed to start automatically: {err}");
             }
         }
     });
@@ -287,7 +287,7 @@ fn open_console_window(
             true
         }
         Err(err) => {
-            warn!("打开 nnDesk 主控制台窗口失败：{err}");
+            warn!("Failed to open the nnDesk main console window: {err}");
             false
         }
     }
@@ -373,7 +373,7 @@ fn handle_window_command(
                     crate::win_window_ops::focus_session(window)
                 })
             {
-                warn!(%err, "会话窗口聚焦失败");
+                warn!(%err, "Failed to focus the session window");
             }
         }
         WindowCommand::CloseSessionWindow { session_id } => {
@@ -420,14 +420,14 @@ fn handle_window_command(
                 && let Err(err) = handle.update(cx, |_, window, cx| {
                     drop(window.prompt(
                         gpui_kit::PromptLevel::Critical,
-                        "保存应用失败",
+                        "Failed to save the app",
                         Some(&detail),
-                        &["确定"],
+                        &["OK"],
                         cx,
                     ));
                 })
             {
-                warn!("显示应用保存错误失败：{err}");
+                warn!("Failed to show the app save error: {err}");
             }
         }
         WindowCommand::ConfigSyncResult { revision, result } => {

@@ -129,11 +129,11 @@ where
                 set_exclusive_tag(&mut mode_tag, PendingModeTag::SetupSteamAudio)?;
             }
             "--driver-dir" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--driver-dir` 缺少目录路径值".to_owned())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "The `--driver-dir` argument is missing a directory path value".to_owned()
+                })?;
                 if raw.trim().is_empty() {
-                    return Err("参数 `--driver-dir` 的目录路径不能为空".to_owned());
+                    return Err("The `--driver-dir` directory path cannot be empty".to_owned());
                 }
                 driver_dir = Some(PathBuf::from(raw));
             }
@@ -144,75 +144,77 @@ where
                 disable_hw_codec = true;
             }
             "--config-root" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--config-root` 缺少目录路径值".to_owned())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "The `--config-root` argument is missing a directory path value".to_owned()
+                })?;
                 if raw.trim().is_empty() {
-                    return Err("参数 `--config-root` 的目录路径不能为空".to_owned());
+                    return Err("The `--config-root` directory path cannot be empty".to_owned());
                 }
                 config_root = Some(PathBuf::from(raw));
             }
             "--service-name" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--service-name` 缺少服务名称值".to_owned())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "The `--service-name` argument is missing a service name value".to_owned()
+                })?;
                 nndesk_infrastructure::validate_service_name(&raw)
-                    .map_err(|err| format!("服务名称无效：{err}"))?;
+                    .map_err(|err| format!("Invalid service name: {err}"))?;
                 service_name = raw;
             }
             "--session-id" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--session-id` 缺少会话编号".to_owned())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "The `--session-id` argument is missing a session number".to_owned()
+                })?;
                 let parsed = raw
                     .parse::<u32>()
-                    .map_err(|_| format!("`--session-id` 必须为非负整数：{raw}"))?;
+                    .map_err(|_| format!("`--session-id` must be a non-negative integer: {raw}"))?;
                 session_id = Some(parsed);
             }
             "--desktop" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--desktop` 缺少桌面名称".to_owned())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "The `--desktop` argument is missing a desktop name".to_owned()
+                })?;
                 if raw.trim().is_empty() {
-                    return Err("参数 `--desktop` 不能为空".to_owned());
+                    return Err("The `--desktop` argument cannot be empty".to_owned());
                 }
                 worker_desktop = Some(raw);
             }
             "--terminal-pipe" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--terminal-pipe` 缺少命名管道路径".to_owned())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "The `--terminal-pipe` argument is missing a named pipe path".to_owned()
+                })?;
                 if raw.trim().is_empty() {
-                    return Err("参数 `--terminal-pipe` 不能为空".to_owned());
+                    return Err("The `--terminal-pipe` argument cannot be empty".to_owned());
                 }
                 terminal_pipe = Some(raw);
             }
             "--user-sid" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--user-sid` 缺少交互登录用户 SID".to_owned())?;
+                let raw = iter.next().ok_or_else(|| {
+                    "The `--user-sid` argument is missing the interactive logon user SID".to_owned()
+                })?;
                 if !is_non_system_interactive_user_sid(&raw) {
                     return Err(format!(
-                        "拒绝非法的或特权系统 `--user-sid`（严禁 SYSTEM 提权）：{raw}"
+                        "Rejecting an illegal or privileged system `--user-sid` (SYSTEM elevation is strictly forbidden): {raw}"
                     ));
                 }
                 helper_user_sid = Some(raw);
             }
             other => {
-                return Err(format!("未知命令行参数：{other}（使用 `--help` 查看用法）"));
+                return Err(format!(
+                    "Unknown command line argument: {other} (use `--help` to see usage)"
+                ));
             }
         }
     }
 
     let selected_tag = mode_tag.unwrap_or(PendingModeTag::RunConsole);
     if driver_dir.is_some() && selected_tag != PendingModeTag::SetupVdd {
-        return Err("`--driver-dir` 仅可配合 `--setup-vdd` 使用".to_owned());
+        return Err("`--driver-dir` can only be used with `--setup-vdd`".to_owned());
     }
 
     let resolved_mode = match selected_tag {
         PendingModeTag::RunWorker => {
             if helper_user_sid.is_some() {
-                return Err("`--user-sid` 仅可配合 `--terminal-helper` 使用".to_owned());
+                return Err("`--user-sid` can only be used with `--terminal-helper`".to_owned());
             }
             HostRunMode::RunWorker {
                 session_id,
@@ -221,15 +223,15 @@ where
         }
         PendingModeTag::RunTerminalHelper => {
             if worker_desktop.is_some() {
-                return Err("`--desktop` 仅可配合 `--worker` 使用".to_owned());
+                return Err("`--desktop` can only be used with `--worker`".to_owned());
             }
             let sid = session_id
-                .ok_or_else(|| "`--terminal-helper` 必须同时指定 `--session-id`".to_owned())?;
-            let pipe = terminal_pipe
-                .take()
-                .ok_or_else(|| "`--terminal-helper` 必须同时指定 `--terminal-pipe`".to_owned())?;
+                .ok_or_else(|| "`--terminal-helper` requires `--session-id` as well".to_owned())?;
+            let pipe = terminal_pipe.take().ok_or_else(|| {
+                "`--terminal-helper` requires `--terminal-pipe` as well".to_owned()
+            })?;
             let user_sid = helper_user_sid.ok_or_else(|| {
-                "`--terminal-helper` 必须同时指定非 SYSTEM `--user-sid`".to_owned()
+                "`--terminal-helper` requires a non-SYSTEM `--user-sid` as well".to_owned()
             })?;
             HostRunMode::RunTerminalHelper {
                 session_id: sid,
@@ -244,7 +246,7 @@ where
                 || terminal_pipe.is_some()
             {
                 return Err(
-                    "`--session-id`、`--desktop`、`--terminal-pipe` 与 `--user-sid` 仅可配合 `--worker` 或 `--terminal-helper` 使用".to_owned(),
+                    "`--session-id`, `--desktop`, `--terminal-pipe` and `--user-sid` can only be used with `--worker` or `--terminal-helper`".to_owned(),
                 );
             }
             match other {
@@ -271,10 +273,10 @@ where
     })
 }
 
-/// 生成供 `--help` 输出的简洁中文使用说明。
+/// Builds the concise English usage text printed by `--help`.
 pub fn format_usage() -> &'static str {
-    "NNDesk 无头被控端与系统服务（nndesk-host）\n\
-用法：\n\
+    "NNDesk headless host and system service (nndesk-host)\n\
+Usage:\n\
   nndesk-host --run-console [--config-root <DIR>] [--loopback-only] [--disable-hw-codec]\n\
   nndesk-host --run-service [--service-name <NAME>] [--config-root <DIR>] [--disable-hw-codec]\n\
   nndesk-host --worker [--session-id <ID>] [--desktop <NAME>] [--terminal-pipe <PIPE>] [--config-root <DIR>] [--disable-hw-codec]\n\
@@ -285,8 +287,8 @@ pub fn format_usage() -> &'static str {
   nndesk-host --uninstall-vdd\n\
   nndesk-host --setup-steam-audio\n\
 \n\
-环境变量：\n\
-  NNDESK_DISABLE_HW_CODEC=1    禁用全部硬件编解码探测与创建，强制使用 OpenH264 软件编解码\n"
+Environment variables:\n\
+  NNDESK_DISABLE_HW_CODEC=1    Disable all hardware codec probing and creation and force OpenH264 software encoding\n"
 }
 
 fn set_exclusive_tag(
@@ -295,7 +297,7 @@ fn set_exclusive_tag(
 ) -> Result<(), String> {
     if let Some(existing) = slot {
         return Err(format!(
-            "检测到互斥的运行模式参数：已指定 {existing:?}，无法同时指定 {next:?}"
+            "Mutually exclusive run mode arguments detected: {existing:?} was already given, so {next:?} cannot be given too"
         ));
     }
     *slot = Some(next);

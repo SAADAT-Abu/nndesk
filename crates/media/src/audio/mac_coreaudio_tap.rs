@@ -1,16 +1,19 @@
-//! macOS 14.2+ CoreAudio Process Tap 系统级音频采集器：
-//! 通过 `CATapDescription` + `AudioHardwareCreateProcessTap` + 私有聚合设备 + 实时 IOProc 回调
-//! 捕获全系统输出音频；IOProc 严格零锁、零堆分配、零 ObjC 调用，经单生产单消费（SPSC）
-//! 无锁环形缓冲与 C `dispatch_semaphore` 向采集线程低延迟交付；低于 macOS 14.2 时诚实返回不可用。
+//! macOS 14.2+ CoreAudio Process Tap system-wide audio capturer:
+//! captures system-wide output audio through `CATapDescription` + `AudioHardwareCreateProcessTap` +
+//! a private aggregate device + a real-time IOProc callback;
+//! the IOProc is strictly lock-free, heap-allocation-free and ObjC-call-free, delivering with low
+//! latency to the capture thread through a single-producer single-consumer (SPSC)
+//! lock-free ring buffer and a C `dispatch_semaphore`; below macOS 14.2 it honestly returns
+//! unavailable.
 //!
 //! @author kongweiguang
 
 pub use crate::audio::ring_buffer::{LockFreeAudioRingBuffer, SpscConsumer, SpscProducer};
 
-/// CoreAudio Process Tap 最低系统版本要求（macOS 14.2）。
+/// Minimum system version required by CoreAudio Process Tap (macOS 14.2).
 pub const COREAUDIO_TAP_MIN_VERSION: (u32, u32) = (14, 2);
 
-/// 解析 `kern.osproductversion` 字符串（如 `"14.2.1"`、`"15.3"`）为 `(major, minor)`。
+/// Parses the `kern.osproductversion` string (such as `"14.2.1"`, `"15.3"`) into `(major, minor)`.
 pub fn parse_macos_product_version(version_str: &str) -> Option<(u32, u32)> {
     let trimmed = version_str.trim();
     if trimmed.is_empty() {
@@ -25,24 +28,26 @@ pub fn parse_macos_product_version(version_str: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// 判断给定 macOS `(major, minor)` 版本是否满足 CoreAudio Process Tap（14.2+）要求。
+/// Returns whether a given macOS `(major, minor)` version meets the CoreAudio Process Tap (14.2+)
+/// requirement.
 pub const fn supports_coreaudio_process_tap(major: u32, minor: u32) -> bool {
     major > COREAUDIO_TAP_MIN_VERSION.0
         || (major == COREAUDIO_TAP_MIN_VERSION.0 && minor >= COREAUDIO_TAP_MIN_VERSION.1)
 }
 
-/// CoreAudio LinearPCM 格式标识 `'lpcm'`。
+/// CoreAudio LinearPCM format identifier `'lpcm'`.
 pub const MAC_LINEAR_PCM_FORMAT_ID: u32 = u32::from_be_bytes(*b"lpcm");
-/// `kAudioFormatFlagIsFloat`。
+/// `kAudioFormatFlagIsFloat`.
 pub const MAC_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
-/// `kAudioFormatFlagIsBigEndian`。
+/// `kAudioFormatFlagIsBigEndian`.
 pub const MAC_FORMAT_FLAG_IS_BIG_ENDIAN: u32 = 1 << 1;
-/// `kAudioFormatFlagIsNonInterleaved`。
+/// `kAudioFormatFlagIsNonInterleaved`.
 pub const MAC_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
-/// 单个 Process Tap 允许的最大声道数（覆盖 7.1）。
+/// Maximum channel count allowed for a single Process Tap (covering 7.1).
 pub const MAC_MAX_TAP_CHANNELS: usize = 8;
 
-/// CoreAudio `AudioStreamBasicDescription` 的跨平台纯数据镜像（用于全平台确定性校验测试）。
+/// Cross-platform plain data mirror of CoreAudio `AudioStreamBasicDescription` (for deterministic
+/// validation tests on every platform).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MacCoreAudioStreamFormat {
     pub sample_rate: f64,
@@ -55,33 +60,39 @@ pub struct MacCoreAudioStreamFormat {
     pub bits_per_channel: u32,
 }
 
-/// 严格校验 CoreAudio ASBD：必须为小端 Float32 LinearPCM、采样率与声道数合法、
-/// 且每帧字节数与声道布局一致；返回 `(采样率, 声道数)`。
+/// Strictly validates the CoreAudio ASBD: it must be little-endian Float32 LinearPCM with valid
+/// sample rate and channel count,
+/// and bytes per frame consistent with the channel layout; returns `(sample rate, channel count)`.
 pub fn validate_coreaudio_stream_format(
     fmt: &MacCoreAudioStreamFormat,
 ) -> Result<(u32, usize), String> {
     if fmt.format_id != MAC_LINEAR_PCM_FORMAT_ID {
         return Err(format!(
-            "CoreAudio 流格式非 LinearPCM（format_id=0x{:08x}）",
+            "The CoreAudio stream format is not LinearPCM (format_id=0x{:08x})",
             fmt.format_id
         ));
     }
     if fmt.format_flags & MAC_FORMAT_FLAG_IS_FLOAT == 0 {
-        return Err("CoreAudio 流格式非 Float32（缺少 IsFloat 标志）".to_owned());
+        return Err(
+            "The CoreAudio stream format is not Float32 (missing the IsFloat flag)".to_owned(),
+        );
     }
     if fmt.format_flags & MAC_FORMAT_FLAG_IS_BIG_ENDIAN != 0 {
-        return Err("CoreAudio 流格式为大端浮点，当前采集端仅支持小端 Float32".to_owned());
+        return Err("The CoreAudio stream format is big-endian float; the capturer only supports little-endian Float32".to_owned());
     }
     if !fmt.sample_rate.is_finite() || !(8_000.0..=384_000.0).contains(&fmt.sample_rate) {
-        return Err(format!("CoreAudio 采样率非法：{}", fmt.sample_rate));
+        return Err(format!(
+            "Invalid CoreAudio sample rate: {}",
+            fmt.sample_rate
+        ));
     }
     let channels = fmt.channels_per_frame as usize;
     if channels == 0 || channels > MAC_MAX_TAP_CHANNELS {
-        return Err(format!("CoreAudio 声道数非法：{channels}"));
+        return Err(format!("Invalid CoreAudio channel count: {channels}"));
     }
     if fmt.bits_per_channel != 32 {
         return Err(format!(
-            "CoreAudio 位深必须为 32-bit Float，实际 {} bit",
+            "CoreAudio bit depth must be 32-bit Float, actual {} bit",
             fmt.bits_per_channel
         ));
     }
@@ -93,7 +104,7 @@ pub fn validate_coreaudio_stream_format(
     };
     if fmt.bytes_per_frame != expected_bytes_per_frame {
         return Err(format!(
-            "CoreAudio bytes_per_frame={} 与 {} 声道布局不匹配（期望 {}）",
+            "CoreAudio bytes_per_frame={} does not match the {} channel layout (expected {})",
             fmt.bytes_per_frame, channels, expected_bytes_per_frame
         ));
     }
@@ -102,14 +113,15 @@ pub fn validate_coreaudio_stream_format(
         && fmt.bytes_per_packet != fmt.frames_per_packet * fmt.bytes_per_frame
     {
         return Err(format!(
-            "CoreAudio bytes_per_packet={} 与 frames_per_packet={} × bytes_per_frame={} 不一致",
+            "CoreAudio bytes_per_packet={} does not equal frames_per_packet={} × bytes_per_frame={}",
             fmt.bytes_per_packet, fmt.frames_per_packet, fmt.bytes_per_frame
         ));
     }
     Ok((fmt.sample_rate.round() as u32, channels))
 }
 
-/// CoreAudio `AudioBuffer` 描述符的纯数据镜像（用于跨平台校验测试与回调期栈上校验）。
+/// Plain data mirror of the CoreAudio `AudioBuffer` descriptor (for cross-platform validation tests
+/// and on-stack validation during callbacks).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacAudioBufferDescriptor {
     pub number_channels: u32,
@@ -117,14 +129,16 @@ pub struct MacAudioBufferDescriptor {
     pub is_null: bool,
 }
 
-/// 经校验的 `AudioBufferList` 布局：单缓冲交错或多缓冲平面，均携带完整帧数。
+/// Validated `AudioBufferList` layout: a single interleaved buffer or multiple planar buffers, both
+/// carrying the full frame count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacAudioBufferLayout {
     Interleaved { frames: usize },
     Planar { frames: usize },
 }
 
-/// CoreAudio 缓冲校验错误。所有变体均为紧凑 `Copy`，实时 IOProc 拒绝畸形缓冲时不分配 String。
+/// CoreAudio buffer validation errors. Every variant is a compact `Copy`, so the real-time IOProc
+/// does not allocate a String when refusing malformed buffers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacAudioBufferError {
     EmptyList,
@@ -167,38 +181,43 @@ pub enum MacAudioBufferError {
 impl std::fmt::Display for MacAudioBufferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmptyList => write!(f, "AudioBufferList 不含任何缓冲"),
-            Self::InvalidExpectedChannels(ch) => write!(f, "期望声道数非法：{ch}"),
-            Self::NullInterleaved => write!(f, "交错 AudioBuffer 数据指针为空"),
+            Self::EmptyList => write!(f, "The AudioBufferList contains no buffers"),
+            Self::InvalidExpectedChannels(ch) => write!(f, "Invalid expected channel count: {ch}"),
+            Self::NullInterleaved => write!(f, "The interleaved AudioBuffer data pointer is null"),
             Self::InterleavedChannelMismatch { actual, expected } => write!(
                 f,
-                "交错 AudioBuffer 声道数 {actual} 与期望 {expected} 不一致"
+                "The interleaved AudioBuffer channel count {actual} does not match the expected {expected}"
             ),
             Self::InterleavedPartialFrame { bytes, frame_bytes } => write!(
                 f,
-                "交错 AudioBuffer 字节数 {bytes} 不是完整帧（{frame_bytes} B）整数倍"
+                "The interleaved AudioBuffer byte count {bytes} is not a whole multiple of a frame ({frame_bytes} B)"
             ),
-            Self::EmptyInterleaved => write!(f, "交错 AudioBuffer 为空缓冲"),
+            Self::EmptyInterleaved => write!(f, "The interleaved AudioBuffer is empty"),
             Self::PlaneCountMismatch { actual, expected } => write!(
                 f,
-                "平面 AudioBuffer 数量 {actual} 与期望声道数 {expected} 不一致，禁止压缩拼接缺失声道"
+                "The planar AudioBuffer count {actual} does not match the expected channel count {expected}; refusing to compress and splice missing channels"
             ),
-            Self::NullPlane { index } => write!(f, "平面 AudioBuffer[{index}] 数据指针为空"),
+            Self::NullPlane { index } => {
+                write!(f, "The planar AudioBuffer[{index}] data pointer is null")
+            }
             Self::PlaneChannelMismatch { index, actual } => {
-                write!(f, "平面 AudioBuffer[{index}] 声道数必须为 1，实际 {actual}")
+                write!(
+                    f,
+                    "The planar AudioBuffer[{index}] channel count must be 1, actual {actual}"
+                )
             }
             Self::PlanePartialFrame { index, bytes } => write!(
                 f,
-                "平面 AudioBuffer[{index}] 字节数 {bytes} 不是 f32 整数倍"
+                "The planar AudioBuffer[{index}] byte count {bytes} is not a multiple of f32"
             ),
-            Self::EmptyPlane { index } => write!(f, "平面 AudioBuffer[{index}] 为空缓冲"),
+            Self::EmptyPlane { index } => write!(f, "The planar AudioBuffer[{index}] is empty"),
             Self::PlaneFrameMismatch {
                 index,
                 actual,
                 expected,
             } => write!(
                 f,
-                "平面 AudioBuffer[{index}] 帧数 {actual} 与其它声道帧数 {expected} 不一致"
+                "The planar AudioBuffer[{index}] frame count {actual} does not match the other channels' frame count {expected}"
             ),
         }
     }
@@ -206,9 +225,11 @@ impl std::fmt::Display for MacAudioBufferError {
 
 impl std::error::Error for MacAudioBufferError {}
 
-/// 严格校验 `AudioBufferList` 中每个缓冲的声道数与字节大小：
-/// 任何缺声道、空指针、非完整帧字节或平面帧数不一致都直接拒绝，绝不静默压缩掉缺失声道。
-/// 错误值不持有堆内存，因此同一校验可安全用于实时 IOProc。
+/// Strictly validates the channel count and byte size of each buffer in an `AudioBufferList`:
+/// any missing channel, null pointer, bytes that are not whole frames or inconsistent planar frame
+/// counts are refused directly, never silently squashing away missing channels.
+/// Error values hold no heap memory, so the same validation can be used safely in the real-time
+/// IOProc.
 pub fn validate_audio_buffer_list(
     buffers: &[MacAudioBufferDescriptor],
     expected_channels: usize,
@@ -290,7 +311,8 @@ pub fn validate_audio_buffer_list(
     })
 }
 
-/// 单调采样时钟时间戳发生器：按已发射采样帧数线性推进，彻底消除网络/调度唤醒抖动导致的突发墙钟时间戳。
+/// Monotonic sample clock timestamp generator: advances linearly by the number of sample frames
+/// emitted, fully removing burst wall clock timestamps caused by network/scheduling wakeup jitter.
 #[derive(Clone, Copy, Debug)]
 pub struct SampleClockTimestamp {
     epoch_us: u64,
@@ -300,7 +322,7 @@ pub struct SampleClockTimestamp {
 }
 
 impl SampleClockTimestamp {
-    /// 创建指定起始 epoch 与采样率的单调采样时钟。
+    /// Creates a monotonic sample clock with the given start epoch and sample rate.
     pub fn new(epoch_us: u64, sample_rate: u32) -> Self {
         Self {
             epoch_us,
@@ -310,7 +332,8 @@ impl SampleClockTimestamp {
         }
     }
 
-    /// 计算并推进下一段 `frames` 每声道帧对应的时间戳（微秒），保证严格单调不回退。
+    /// Computes and advances the timestamp (microseconds) of the next `frames` per-channel frames,
+    /// guaranteed strictly monotonic and never going backwards.
     pub fn next_timestamp(&mut self, frames: u64) -> u64 {
         let delta_us = self.emitted_frames.saturating_mul(1_000_000) / u64::from(self.sample_rate);
         let timestamp = self
@@ -322,7 +345,8 @@ impl SampleClockTimestamp {
         timestamp
     }
 
-    /// 不连续/重启后以当前墙钟重新锚定 epoch，同时保证新时间戳严格大于此前最后时间戳。
+    /// After a discontinuity/restart, re-anchors the epoch at the current wall clock, while
+    /// guaranteeing the new timestamp is strictly greater than the last one.
     pub fn resync(&mut self, now_us: u64) {
         let epoch = now_us.max(self.last_timestamp_us.saturating_add(1));
         self.epoch_us = epoch;
@@ -330,20 +354,23 @@ impl SampleClockTimestamp {
         self.last_timestamp_us = epoch;
     }
 
-    /// 返回当前单调时钟 epoch（微秒）。
+    /// Returns the current monotonic clock epoch (microseconds).
     pub const fn epoch_us(&self) -> u64 {
         self.epoch_us
     }
 
-    /// 返回已发射的每声道采样帧数。
+    /// Returns the per-channel sample frames emitted.
     pub const fn emitted_frames(&self) -> u64 {
         self.emitted_frames
     }
 }
 
-/// 将多路非交错（Planar）浮点声道切片零堆分配地交织写入无锁 SPSC 环形缓冲：
-/// 用于 CoreAudio Process Tap 聚合设备返回 `number_buffers >= 2` 平面缓冲时避免丢右声道或变调；
-/// 仅按完整帧原子提交，环形缓冲空间不足时立即停止并返回实际写入样本数（调用方据此标记不连续）。
+/// Interleaves multiple non-interleaved (planar) float channel slices into the lock-free SPSC ring
+/// buffer with zero heap allocation:
+/// used when the CoreAudio Process Tap aggregate device returns `number_buffers >= 2` planar
+/// buffers, to avoid losing the right channel or shifting pitch;
+/// commits atomically in whole frames only, stopping immediately when the ring buffer runs out of
+/// space and returning the samples actually written (the caller marks a discontinuity from that).
 pub fn push_planar_audio_to_ring(ring: &mut SpscProducer, planes: &[&[f32]]) -> usize {
     let channel_count = planes.len();
     if channel_count == 0 {
@@ -375,7 +402,8 @@ pub fn push_planar_audio_to_ring(ring: &mut SpscProducer, planes: &[&[f32]]) -> 
         let written = ring.push_slice_frames(&stack_buf[..cursor], channel_count);
         written_total += written;
         if written < cursor {
-            // 环形缓冲已满：保留已提交的完整帧，立即停止避免写入半帧/错位声道。
+            // The ring buffer is full: keep the whole frames already committed and stop immediately
+            // to avoid writing half frames/misaligned channels.
             break;
         }
         frame_offset += batch_frames;
@@ -435,7 +463,8 @@ mod platform {
     const NSEC_PER_MSEC: i64 = 1_000_000;
     const DISPATCH_TIME_NOW: u64 = 0;
 
-    /// 全局递增计数器，保证同一进程内多个聚合设备拥有唯一 UID。
+    /// Global increasing counter, guaranteeing multiple aggregate devices in the same process have
+    /// unique UIDs.
     static TAP_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[repr(C)]
@@ -603,24 +632,28 @@ mod platform {
         fn dispatch_release(object: *mut c_void);
     }
 
-    /// 动态解析 macOS 14.2+ `AudioHardwareCreateProcessTap` / `DestroyProcessTap` 函数指针。
+    /// Dynamically resolves the macOS 14.2+ `AudioHardwareCreateProcessTap` / `DestroyProcessTap`
+    /// function pointers.
     struct ProcessTapApi {
         create: FnCreateProcessTap,
         destroy: FnDestroyProcessTap,
     }
 
-    /// 实时 IOProc 回调共享上下文：仅包含无锁环形缓冲、期望声道数、不连续标记、合并唤醒标志与 C 信号量，
-    /// 严禁互斥锁与堆分配。
+    /// Shared context of the real-time IOProc callback: holds only the lock-free ring buffer,
+    /// expected channel count, discontinuity marker, coalesced wakeup flag and C semaphore,
+    /// with mutexes and heap allocation strictly forbidden.
     struct TapCallbackContext {
         producer: SpscProducer,
         semaphore: DispatchSemaphore,
         expected_channels: usize,
         discontinuity: AtomicBool,
-        /// 信号量合并门控：确保每次挂起仅最多累积 1 次 `dispatch_semaphore_signal`，杜绝信号量漂移导致忙等自旋。
+        /// Semaphore coalescing gate: ensures at most 1 `dispatch_semaphore_signal` accumulates per
+        /// suspension, preventing semaphore drift from causing busy spinning.
         wakeup_signaled: AtomicBool,
     }
 
-    /// 检测当前 macOS 版本（>= 14.2）与 CoreAudio Process Tap 运行时符号是否齐备。
+    /// Detects whether the current macOS version (>= 14.2) and the CoreAudio Process Tap runtime
+    /// symbols are all present.
     pub fn is_coreaudio_tap_available() -> bool {
         let Some((major, minor)) = query_macos_product_version() else {
             return false;
@@ -632,13 +665,14 @@ mod platform {
             && !unsafe { objc_get_class(c"CATapDescription".as_ptr()) }.is_null()
     }
 
-    /// macOS 14.2+ CoreAudio Process Tap 系统音频采集器。
+    /// macOS 14.2+ CoreAudio Process Tap system audio capturer.
     pub struct MacCoreAudioTapCapturer {
         tap_api: ProcessTapApi,
         tap_object_id: AudioObjectId,
         aggregate_device_id: AudioObjectId,
         io_proc_id: AudioDeviceIoProcId,
-        /// 字段声明顺序保证 `Drop` 中显式停止销毁 IOProc 后才释放本堆上下文。
+        /// The field declaration order guarantees that `Drop` explicitly stops and destroys the
+        /// IOProc before releasing this heap context.
         callback_ctx: Box<TapCallbackContext>,
         ring_consumer: SpscConsumer,
         resampler: StatefulResampler,
@@ -652,31 +686,33 @@ mod platform {
         payload_scratch: Vec<u8>,
     }
 
-    // SAFETY: 实时写入端仅通过无锁 SPSC 环形缓冲与 GCD 信号量交互，`MacCoreAudioTapCapturer` 由单一采集线程独占。
+    // SAFETY: the real-time writer only interacts through the lock-free SPSC ring buffer and a GCD
+    // semaphore, and `MacCoreAudioTapCapturer` is owned exclusively by a single capture thread.
     unsafe impl Send for MacCoreAudioTapCapturer {}
 
     impl MacCoreAudioTapCapturer {
-        /// 初始化并启动 CoreAudio Process Tap 实时系统环回音频采集；
-        /// 低于 macOS 14.2 或缺少音频录制权限时诚实返回明确错误。
+        /// Initializes and starts CoreAudio Process Tap real-time system loopback audio capture;
+        /// honestly returns an explicit error below macOS 14.2 or without audio recording
+        /// permission.
         pub fn new_system_loopback() -> Result<Self, AppError> {
             let version = query_macos_product_version();
             match version {
                 Some((major, minor)) if supports_coreaudio_process_tap(major, minor) => {}
                 Some((major, minor)) => {
                     return Err(AppError::Media(format!(
-                        "macOS {major}.{minor} 不支持 CoreAudio Process Tap（需 macOS 14.2 及以上）"
+                        "macOS {major}.{minor} does not support CoreAudio Process Tap (macOS 14.2 or later required)"
                     )));
                 }
                 None => {
                     return Err(AppError::Media(
-                        "无法读取 macOS 系统版本，拒绝启用 CoreAudio Process Tap".to_owned(),
+                        "Cannot read the macOS system version; refusing to enable CoreAudio Process Tap".to_owned(),
                     ));
                 }
             }
 
             let tap_api = resolve_process_tap_api().ok_or_else(|| {
                 AppError::Media(
-                    "运行时未找到 AudioHardwareCreateProcessTap 符号（需 macOS 14.2+）".to_owned(),
+                    "The AudioHardwareCreateProcessTap symbol was not found at runtime (macOS 14.2+ required)".to_owned(),
                 )
             })?;
 
@@ -684,7 +720,7 @@ mod platform {
             let aggregate_device_id = match create_tap_aggregate_device(tap_uid_cf) {
                 Ok(dev) => dev,
                 Err(err) => {
-                    // SAFETY: 清理已创建的 Process Tap 与 UID 字符串。
+                    // SAFETY: cleans up the created Process Tap and UID string.
                     unsafe {
                         cf_release(tap_uid_cf);
                         let _ = (tap_api.destroy)(tap_object_id);
@@ -692,12 +728,15 @@ mod platform {
                     return Err(err);
                 }
             };
-            // SAFETY: 聚合设备创建完成后即可释放临时 UID 字符串。
+            // SAFETY: the temporary UID string can be released once the aggregate device is
+            // created.
             unsafe { cf_release(tap_uid_cf) };
 
             configure_aggregate_device(aggregate_device_id);
-            // 在创建/启动 IOProc 之前完成全部可失败资源初始化（ASBD 校验、Opus 编码器、重采样器与 scratch），
-            // 避免编码器初始化失败时留下已激活的 IOProc 回调上下文或泄漏聚合设备资源。
+            // All fallible resource initialization (ASBD validation, Opus encoder, resampler and
+            // scratch) finishes before the IOProc is created/started,
+            // so an encoder initialization failure cannot leave an activated IOProc callback
+            // context or leak aggregate device resources.
             let (device_sample_rate, device_channels) =
                 match query_aggregate_device_format(aggregate_device_id) {
                     Ok(fmt) => fmt,
@@ -735,7 +774,8 @@ mod platform {
             let pending = Vec::with_capacity(frame_samples * 8);
             let payload_scratch = Vec::with_capacity(256);
 
-            // 预分配 16384 个 f32 样本（约 170ms @ 48kHz 双声道）无锁环形缓冲。
+            // Preallocates a lock-free ring buffer of 16384 f32 samples (about 170ms @ 48kHz
+            // stereo).
             let semaphore = unsafe { dispatch_semaphore_create(0) };
             if semaphore.is_null() {
                 unsafe {
@@ -743,7 +783,7 @@ mod platform {
                     let _ = (tap_api.destroy)(tap_object_id);
                 }
                 return Err(AppError::Media(
-                    "创建音频回调 dispatch_semaphore 失败".to_owned(),
+                    "Failed to create the audio callback dispatch_semaphore".to_owned(),
                 ));
             }
 
@@ -759,7 +799,8 @@ mod platform {
             let ctx_ptr = (&raw mut *callback_ctx).cast::<c_void>();
 
             let mut io_proc_id: AudioDeviceIoProcId = ptr::null_mut();
-            // SAFETY: `ctx_ptr` 指向堆稳定的 `TapCallbackContext`，析构时先 Stop+Destroy 再释放。
+            // SAFETY: `ctx_ptr` points to a heap-stable `TapCallbackContext`, and on drop it is
+            // Stopped+Destroyed before being released.
             let create_io_st = unsafe {
                 audio_device_create_io_proc_id(
                     aggregate_device_id,
@@ -775,7 +816,7 @@ mod platform {
                     let _ = (tap_api.destroy)(tap_object_id);
                 }
                 return Err(AppError::Media(format!(
-                    "AudioDeviceCreateIOProcID 失败：OSStatus={create_io_st}"
+                    "AudioDeviceCreateIOProcID failed: OSStatus={create_io_st}"
                 )));
             }
 
@@ -788,7 +829,7 @@ mod platform {
                     let _ = (tap_api.destroy)(tap_object_id);
                 }
                 return Err(AppError::PermissionDenied(format!(
-                    "启动 CoreAudio Process Tap 失败（OSStatus={start_st}），请检查系统音频录制权限"
+                    "Failed to start the CoreAudio Process Tap (OSStatus={start_st}). Check the system audio recording permission"
                 )));
             }
 
@@ -822,13 +863,16 @@ mod platform {
             })
         }
 
-        /// 返回采集期间检测到的环形缓冲溢出/缓冲格式不连续事件计数。
+        /// Returns the count of ring buffer overflow/buffer format discontinuity events detected
+        /// during capture.
         pub const fn discontinuity_events(&self) -> u64 {
             self.discontinuity_events
         }
 
-        /// 将无锁环形缓冲中可用样本批量取出并有状态重采样至 48kHz 双声道暂存队列；
-        /// 检测到溢出或非法缓冲导致的不连续时重置重采样器与暂存队列并重新锚定单调采样时钟，绝不拼接破碎音频。
+        /// Takes the available samples out of the lock-free ring buffer in batches and resamples
+        /// them statefully into the 48kHz stereo staging queue;
+        /// on a discontinuity caused by overflow or illegal buffers, it resets the resampler and
+        /// staging queue and re-anchors the monotonic sample clock, never splicing broken audio.
         fn drain_ring_into_pending(&mut self) {
             let callback_discontinuity = self
                 .callback_ctx
@@ -842,8 +886,10 @@ mod platform {
                 self.sample_clock.resync(now_unix_micros());
             }
             self.drain_scratch.clear();
-            // 按完整交错帧批量出队：避免多声道下 4096 样本切分产生半帧，
-            // 导致重采样器在 chunk 边界丢尾或声道错位。
+            // Dequeues in batches of whole interleaved frames: avoids 4096-sample splits producing
+            // half frames with multiple channels,
+            // which would make the resampler lose the tail or misalign channels at chunk
+            // boundaries.
             let channels = self.callback_ctx.expected_channels.max(1);
             let max_samples = (4096 / channels * channels).max(channels);
             let popped = self
@@ -860,7 +906,8 @@ mod platform {
 
     impl Drop for MacCoreAudioTapCapturer {
         fn drop(&mut self) {
-            // 严格按创建逆序销毁，确保 IOProc 完全停止后再释放 `callback_ctx`。
+            // Destroys strictly in reverse creation order, ensuring the IOProc has fully stopped
+            // before `callback_ctx` is released.
             unsafe {
                 if !self.io_proc_id.is_null() && self.aggregate_device_id != K_AUDIO_OBJECT_UNKNOWN
                 {
@@ -904,13 +951,15 @@ mod platform {
 
             self.drain_ring_into_pending();
             if self.pending.len() < frame_samples && timeout_ms > 0 {
-                // 先复位唤醒合并标志再复查环形缓冲，消除“检查空 -> 生产者写入并忽略发信号 -> 消费者挂起”的丢唤醒竞态。
+                // Resets the wakeup coalescing flag before rechecking the ring buffer, removing the
+                // lost wakeup race "check empty -> producer writes and skips the signal -> consumer
+                // suspends".
                 self.callback_ctx
                     .wakeup_signaled
                     .store(false, Ordering::Release);
                 self.drain_ring_into_pending();
                 if self.pending.len() < frame_samples {
-                    // SAFETY: 信号量在 `MacCoreAudioTapCapturer` 存活期间有效。
+                    // SAFETY: the semaphore is valid while `MacCoreAudioTapCapturer` is alive.
                     unsafe {
                         let deadline = dispatch_time(
                             DISPATCH_TIME_NOW,
@@ -946,8 +995,9 @@ mod platform {
         }
     }
 
-    /// CoreAudio 实时 IOProc 回调：零锁、零堆分配、零 ObjC 调用；
-    /// 同时兼容交错单缓冲（`number_buffers == 1`）与非交错多缓冲（`number_buffers >= 2`）平面浮点 PCM。
+    /// CoreAudio real-time IOProc callback: lock-free, heap-allocation-free and ObjC-call-free;
+    /// compatible with both an interleaved single buffer (`number_buffers == 1`) and
+    /// non-interleaved multiple planar float PCM buffers (`number_buffers >= 2`).
     unsafe extern "C" fn coreaudio_tap_io_proc(
         _device: AudioObjectId,
         _now: *const c_void,
@@ -960,18 +1010,23 @@ mod platform {
         if client_data.is_null() {
             return 0;
         }
-        // SAFETY: `client_data` 指向 `TapCallbackContext`，生命周期严格长于 IOProc 运行期。
+        // SAFETY: `client_data` points to `TapCallbackContext`, whose lifetime is strictly longer
+        // than the IOProc's running period.
         let ctx = unsafe { &mut *client_data.cast::<TapCallbackContext>() };
         if !input_data.is_null() {
-            // 直接从原始分配指针读取头部，并用同一起始指针加字段偏移取得柔性数组成员，
-            // 不经过 `&list.buffers[0]`，避免严格 provenance 下越界引用。
+            // Reads the header directly from the original allocation pointer and takes the flexible
+            // array member from that same start pointer plus the field offset,
+            // without going through `&list.buffers[0]`, avoiding an out-of-bounds reference under
+            // strict provenance.
             let num_buffers =
                 unsafe { std::ptr::addr_of!((*input_data).number_buffers).read() } as usize;
             if num_buffers == 0 || num_buffers > MAC_MAX_TAP_CHANNELS {
                 ctx.discontinuity.store(true, Ordering::Release);
             } else {
-                // 先在栈上提取每个 AudioBuffer 的声道数与字节大小并严格校验：
-                // 缺声道、空指针、半帧字节或平面帧数不一致都拒绝，绝不静默压缩声道或截断。
+                // First extracts each AudioBuffer's channel count and byte size on the stack and
+                // validates them strictly:
+                // missing channels, null pointers, half-frame bytes or inconsistent planar frame
+                // counts are all refused, never silently squashing channels or truncating.
                 let mut descs = [MacAudioBufferDescriptor {
                     number_channels: 0,
                     data_byte_size: 0,
@@ -997,7 +1052,8 @@ mod platform {
                 match validate_audio_buffer_list(&descs[..num_buffers], ctx.expected_channels) {
                     Ok(MacAudioBufferLayout::Interleaved { frames }) => {
                         let count = frames * ctx.expected_channels;
-                        // SAFETY: 校验已确认指针非空且 data_byte_size 精确覆盖 frames × channels × 4 字节。
+                        // SAFETY: validation has confirmed the pointer is non-null and
+                        // data_byte_size exactly covers frames x channels x 4 bytes.
                         let slice = unsafe { std::slice::from_raw_parts(ptrs[0], count) };
                         let written = ctx.producer.push_slice_frames(slice, ctx.expected_channels);
                         if written != count {
@@ -1008,7 +1064,8 @@ mod platform {
                         let mut planes: [&[f32]; MAC_MAX_TAP_CHANNELS] =
                             [&[]; MAC_MAX_TAP_CHANNELS];
                         for idx in 0..num_buffers {
-                            // SAFETY: 校验已确认每个平面缓冲均为单声道、非空且帧数一致。
+                            // SAFETY: validation has confirmed each planar buffer is mono, non-null
+                            // and has a consistent frame count.
                             planes[idx] = unsafe { std::slice::from_raw_parts(ptrs[idx], frames) };
                         }
                         let written =
@@ -1037,11 +1094,12 @@ mod platform {
         0
     }
 
-    /// 通过 `sysctlbyname("kern.osproductversion")` 纯 C 读取当前 macOS 版本号，避开 ObjC 结构体返回值 ABI 差异。
+    /// Reads the current macOS version in pure C through `sysctlbyname("kern.osproductversion")`,
+    /// avoiding ABI differences in ObjC struct return values.
     fn query_macos_product_version() -> Option<(u32, u32)> {
         let mut buf = [0u8; 64];
         let mut len = buf.len();
-        // SAFETY: `buf` 有效且 `len` 准确给出缓冲上限。
+        // SAFETY: `buf` is valid and `len` gives the buffer limit accurately.
         let rc = unsafe {
             sysctlbyname(
                 c"kern.osproductversion".as_ptr(),
@@ -1062,9 +1120,11 @@ mod platform {
         parse_macos_product_version(text)
     }
 
-    /// 通过 `dlsym` 动态查找 macOS 14.2+ Process Tap 导出符号，避免在低版本 macOS 启动期 dyld 报错。
+    /// Looks up the macOS 14.2+ Process Tap exported symbols dynamically through `dlsym`, avoiding
+    /// dyld errors at startup on older macOS.
     fn resolve_process_tap_api() -> Option<ProcessTapApi> {
-        // SAFETY: `dlsym(RTLD_DEFAULT, ...)` 为标准 POSIX 符号查询；符号类型与 Apple CoreAudio 头文件精确匹配。
+        // SAFETY: `dlsym(RTLD_DEFAULT, ...)` is a standard POSIX symbol lookup; the symbol types
+        // match the Apple CoreAudio headers exactly.
         unsafe {
             let create_sym = dlsym(RTLD_DEFAULT, c"AudioHardwareCreateProcessTap".as_ptr());
             let destroy_sym = dlsym(RTLD_DEFAULT, c"AudioHardwareDestroyProcessTap".as_ptr());
@@ -1078,7 +1138,8 @@ mod platform {
         }
     }
 
-    /// 查询当前进程在 CoreAudio HAL 中的 `AudioObjectID`，用于从全局系统声音 Tap 排除自身进程防双向语音回声。
+    /// Queries the current process's `AudioObjectID` in the CoreAudio HAL, used to exclude this
+    /// process from the global system sound tap and prevent two-way voice echo.
     fn lookup_current_process_audio_object() -> Option<AudioObjectId> {
         let pid = std::process::id() as i32;
         let addr = AudioObjectPropertyAddress {
@@ -1088,7 +1149,8 @@ mod platform {
         };
         let mut proc_obj: AudioObjectId = K_AUDIO_OBJECT_UNKNOWN;
         let mut size = mem::size_of::<AudioObjectId>() as u32;
-        // SAFETY: `pid` 与 `proc_obj` 均为栈上有效标量，符合 CoreAudio `id2p` 属性查询契约。
+        // SAFETY: `pid` and `proc_obj` are both valid scalars on the stack, meeting the CoreAudio
+        // `id2p` property query contract.
         let status = unsafe {
             audio_object_get_property_data(
                 K_AUDIO_OBJECT_SYSTEM_OBJECT,
@@ -1106,12 +1168,15 @@ mod platform {
         }
     }
 
-    /// 通过 ObjC 运行时 FFI 创建全局立体声 `CATapDescription`（自动排除自身进程防回声）并调用 `AudioHardwareCreateProcessTap`，
-    /// 返回 `(tap_object_id, owned_tap_uid_cfstring)`；外层包裹显式 autorelease pool 防止后台线程对象泄漏。
+    /// Creates a global stereo `CATapDescription` through ObjC runtime FFI (excluding this process
+    /// automatically against echo) and calls `AudioHardwareCreateProcessTap`,
+    /// returning `(tap_object_id, owned_tap_uid_cfstring)`; wrapped in an explicit autorelease pool
+    /// so background thread objects do not leak.
     fn create_global_stereo_process_tap(
         api: &ProcessTapApi,
     ) -> Result<(AudioObjectId, CfStringRef), AppError> {
-        // SAFETY: 所有 selector 签名均仅涉及指针与标量整数参数/返回值，在 arm64 与 x86_64 上均统一走 `objc_msgSend`。
+        // SAFETY: every selector signature involves only pointer and scalar integer
+        // arguments/return values, going uniformly through `objc_msgSend` on both arm64 and x86_64.
         unsafe {
             let pool = objc_autorelease_pool_push();
             let result = create_global_stereo_process_tap_inner(api);
@@ -1120,11 +1185,13 @@ mod platform {
         }
     }
 
-    /// 在已建立的 autorelease pool 内装配 `CATapDescription` 并创建 Process Tap。
+    /// Assembles `CATapDescription` and creates the Process Tap inside the established autorelease
+    /// pool.
     unsafe fn create_global_stereo_process_tap_inner(
         api: &ProcessTapApi,
     ) -> Result<(AudioObjectId, CfStringRef), AppError> {
-        // SAFETY: 所有 selector 签名均仅涉及指针与标量整数参数/返回值，在 arm64 与 x86_64 上均统一走 `objc_msgSend`。
+        // SAFETY: every selector signature involves only pointer and scalar integer
+        // arguments/return values, going uniformly through `objc_msgSend` on both arm64 and x86_64.
         unsafe {
             type Msg0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
             type Msg1Ptr =
@@ -1150,7 +1217,7 @@ mod platform {
             let cls_tap_desc = objc_get_class(c"CATapDescription".as_ptr());
             if cls_ns_array.is_null() || cls_ns_uuid.is_null() || cls_tap_desc.is_null() {
                 return Err(AppError::Media(
-                    "未找到 CoreAudio CATapDescription ObjC 类（需 macOS 14.2+）".to_owned(),
+                    "The CoreAudio CATapDescription ObjC class was not found (macOS 14.2+ required)".to_owned(),
                 ));
             }
 
@@ -1183,19 +1250,22 @@ mod platform {
             let tap_alloc = msg_0(cls_tap_desc, sel_alloc);
             let tap_desc = msg_1_ptr(tap_alloc, sel_init_global, exclude_array);
             if tap_desc.is_null() {
-                return Err(AppError::Media("初始化 CATapDescription 失败".to_owned()));
+                return Err(AppError::Media(
+                    "Failed to initialize CATapDescription".to_owned(),
+                ));
             }
 
             let uuid_alloc = msg_0(cls_ns_uuid, sel_alloc);
             let uuid = msg_0(uuid_alloc, sel_init);
             if uuid.is_null() {
                 msg_release(tap_desc, sel_release);
-                return Err(AppError::Media("创建 NSUUID 失败".to_owned()));
+                return Err(AppError::Media("Failed to create NSUUID".to_owned()));
             }
 
             msg_1_void_ptr(tap_desc, sel_set_uuid, uuid);
             msg_1_bool(tap_desc, sel_set_private, 1);
-            // `CATapUnmuted = 0`：保持本机扬声器正常发声同时镜像采集系统音频。
+            // `CATapUnmuted = 0`: keeps the local speakers playing normally while mirroring system
+            // audio for capture.
             msg_1_isize(tap_desc, sel_set_mute, 0);
 
             let uid_ns = msg_0(uuid, sel_uuid_string);
@@ -1216,14 +1286,15 @@ mod platform {
                     cf_release(owned_uid);
                 }
                 return Err(AppError::PermissionDenied(format!(
-                    "AudioHardwareCreateProcessTap 失败（OSStatus={status}），请检查系统音频录制权限"
+                    "AudioHardwareCreateProcessTap failed (OSStatus={status}). Check the system audio recording permission"
                 )));
             }
             Ok((tap_id, owned_uid))
         }
     }
 
-    /// 将 Process Tap 挂载至私有 CoreAudio 聚合设备并开启时钟漂移补偿。
+    /// Attaches the Process Tap to a private CoreAudio aggregate device and enables clock drift
+    /// compensation.
     fn create_tap_aggregate_device(tap_uid: CfStringRef) -> Result<AudioObjectId, AppError> {
         let seq = TAP_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -1237,7 +1308,8 @@ mod platform {
         let k_tap_autostart = make_cf_string("tapautostart")?;
         let k_private = make_cf_string("private")?;
 
-        // SAFETY: 所有 CoreFoundation 字典/数组/字符串在返回前严格配对 `CFRelease`。
+        // SAFETY: every CoreFoundation dictionary/array/string is paired strictly with `CFRelease`
+        // before returning.
         unsafe {
             let sub_tap = cf_dictionary_create_mutable(
                 K_CF_ALLOCATOR_DEFAULT,
@@ -1268,7 +1340,9 @@ mod platform {
                     k_tap_autostart,
                     k_private,
                 ]);
-                return Err(AppError::Media("创建聚合设备属性字典失败".to_owned()));
+                return Err(AppError::Media(
+                    "Failed to create the aggregate device property dictionary".to_owned(),
+                ));
             }
 
             cf_dictionary_set_value(sub_tap, k_uid, tap_uid);
@@ -1294,13 +1368,16 @@ mod platform {
                     k_tap_autostart,
                     k_private,
                 ]);
-                return Err(AppError::Media("创建聚合设备 tap 列表失败".to_owned()));
+                return Err(AppError::Media(
+                    "Failed to create the aggregate device tap list".to_owned(),
+                ));
             }
 
             cf_dictionary_set_value(agg_props, k_name, agg_name);
             cf_dictionary_set_value(agg_props, k_uid, agg_uid);
             cf_dictionary_set_value(agg_props, k_taps, tap_list);
-            // `kAudioAggregateDeviceTapAutoStartKey = true`：确保 `AudioDeviceStart` 自动拉起关联 Process Tap，避免静默全零帧。
+            // `kAudioAggregateDeviceTapAutoStartKey = true`: ensures `AudioDeviceStart`
+            // automatically starts the associated Process Tap, avoiding silent all-zero frames.
             cf_dictionary_set_value(agg_props, k_tap_autostart, K_CF_BOOLEAN_TRUE);
             cf_dictionary_set_value(agg_props, k_private, K_CF_BOOLEAN_TRUE);
 
@@ -1326,16 +1403,17 @@ mod platform {
 
             if status != 0 || device_id == K_AUDIO_OBJECT_UNKNOWN {
                 return Err(AppError::Media(format!(
-                    "AudioHardwareCreateAggregateDevice 失败：OSStatus={status}"
+                    "AudioHardwareCreateAggregateDevice failed: OSStatus={status}"
                 )));
             }
             Ok(device_id)
         }
     }
 
-    /// 尝试将聚合设备采样率配置为 48kHz、缓冲帧长配置为 240 帧（5ms），不强求失败即中止。
+    /// Tries to configure the aggregate device to a 48kHz sample rate and a 240-frame (5ms) buffer
+    /// length, without aborting on failure.
     fn configure_aggregate_device(device_id: AudioObjectId) {
-        // SAFETY: 标准 CoreAudio 属性写入调用。
+        // SAFETY: standard CoreAudio property write call.
         unsafe {
             let sr_addr = AudioObjectPropertyAddress {
                 selector: K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
@@ -1381,8 +1459,10 @@ mod platform {
         }
     }
 
-    /// 读取并严格校验聚合设备输入 `AudioStreamBasicDescription`（`'sfmt'`）：
-    /// 必须为小端 Float32 LinearPCM、采样率与声道数合法且帧布局一致，非法格式直接报错拒绝启用。
+    /// Reads and strictly validates the aggregate device input `AudioStreamBasicDescription`
+    /// (`'sfmt'`):
+    /// it must be little-endian Float32 LinearPCM with valid sample rate and channel count and a
+    /// consistent frame layout; illegal formats error out and are refused.
     fn query_aggregate_device_format(device_id: AudioObjectId) -> Result<(u32, usize), AppError> {
         let fmt_addr = AudioObjectPropertyAddress {
             selector: K_AUDIO_DEVICE_PROPERTY_STREAM_FORMAT,
@@ -1391,7 +1471,8 @@ mod platform {
         };
         let mut asbd: AudioStreamBasicDescription = unsafe { mem::zeroed() };
         let mut size = mem::size_of::<AudioStreamBasicDescription>() as u32;
-        // SAFETY: `asbd` 为栈上定长 ASBD，`size` 精确给出输出缓冲字节数。
+        // SAFETY: `asbd` is a fixed-length ASBD on the stack, and `size` gives the output buffer
+        // byte count exactly.
         let status = unsafe {
             audio_object_get_property_data(
                 device_id,
@@ -1404,7 +1485,7 @@ mod platform {
         };
         if status != 0 || (size as usize) < mem::size_of::<AudioStreamBasicDescription>() {
             return Err(AppError::Media(format!(
-                "读取聚合设备输入 AudioStreamBasicDescription 失败：OSStatus={status}, size={size}"
+                "Failed to read the aggregate device input AudioStreamBasicDescription: OSStatus={status}, size={size}"
             )));
         }
         let fmt = MacCoreAudioStreamFormat {
@@ -1417,15 +1498,20 @@ mod platform {
             channels_per_frame: asbd.channels_per_frame,
             bits_per_channel: asbd.bits_per_channel,
         };
-        validate_coreaudio_stream_format(&fmt)
-            .map_err(|msg| AppError::Media(format!("聚合设备输入音频格式非法：{msg}")))
+        validate_coreaudio_stream_format(&fmt).map_err(|msg| {
+            AppError::Media(format!(
+                "Invalid aggregate device input audio format: {msg}"
+            ))
+        })
     }
 
-    /// 由 Rust 字符串创建托管 `CFStringRef`（调用方需配对 `cf_release`）。
+    /// Creates a managed `CFStringRef` from a Rust string (the caller must pair it with
+    /// `cf_release`).
     fn make_cf_string(text: &str) -> Result<CfStringRef, AppError> {
-        let cstr = CString::new(text)
-            .map_err(|_| AppError::Media("CFString 文本包含非法 NUL 字节".to_owned()))?;
-        // SAFETY: `cstr` 以 NUL 结尾且为合法 UTF-8。
+        let cstr = CString::new(text).map_err(|_| {
+            AppError::Media("The CFString text contains an illegal NUL byte".to_owned())
+        })?;
+        // SAFETY: `cstr` is NUL-terminated and valid UTF-8.
         let cf = unsafe {
             cf_string_create_with_c_string(
                 K_CF_ALLOCATOR_DEFAULT,
@@ -1434,22 +1520,25 @@ mod platform {
             )
         };
         if cf.is_null() {
-            return Err(AppError::Media("CFStringCreateWithCString 失败".to_owned()));
+            return Err(AppError::Media(
+                "CFStringCreateWithCString failed".to_owned(),
+            ));
         }
         Ok(cf)
     }
 
-    /// 批量释放一组非空 `CFStringRef`。
+    /// Releases a set of non-null `CFStringRef`s in bulk.
     unsafe fn release_cf_strings(items: &[CfStringRef]) {
         for &item in items {
             if !item.is_null() {
-                // SAFETY: 由调用方保证每项均为本模块创建的有效 `CFStringRef`。
+                // SAFETY: the caller guarantees each item is a valid `CFStringRef` created by this
+                // module.
                 unsafe { cf_release(item) };
             }
         }
     }
 
-    /// 返回当前 UNIX 微秒时间戳。
+    /// Returns the current UNIX timestamp in microseconds.
     fn now_unix_micros() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

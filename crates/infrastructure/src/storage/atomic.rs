@@ -35,13 +35,16 @@ pub fn ensure_regular_or_missing(path: &Path) -> Result<(), InfraError> {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(InfraError::invalid_input(
                     "path",
-                    "目标路径不是普通文件（拒绝写入目录或符号链接）",
+                    "The target path is not a regular file (refusing to write to a directory or symbolic link)",
                 ));
             }
             Ok(())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(InfraError::storage_io("检查目标文件元数据", error)),
+        Err(error) => Err(InfraError::storage_io(
+            "Checking the target file metadata",
+            error,
+        )),
     }
 }
 
@@ -54,9 +57,12 @@ fn atomic_write_inner(
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .ok_or_else(|| InfraError::invalid_input("target", "目标文件路径缺少父目录"))?;
+        .ok_or_else(|| {
+            InfraError::invalid_input("target", "The target file path has no parent directory")
+        })?;
 
-    fs::create_dir_all(parent).map_err(|err| InfraError::storage_io("创建目标父目录", err))?;
+    fs::create_dir_all(parent)
+        .map_err(|err| InfraError::storage_io("Creating the target parent directory", err))?;
     ensure_regular_or_missing(target)?;
 
     let staging_path = build_staging_path(parent, target);
@@ -68,7 +74,10 @@ fn atomic_write_inner(
 
     if let Err(err) = rename_with_platform_retry(&staging_path, target) {
         cleanup_staging(&staging_path);
-        return Err(InfraError::storage_io("原子替换目标文件", err));
+        return Err(InfraError::storage_io(
+            "Atomically replacing the target file",
+            err,
+        ));
     }
 
     sync_parent_dir(parent);
@@ -105,11 +114,11 @@ fn write_and_sync_staging(
 
     let mut file = options
         .open(staging_path)
-        .map_err(|err| InfraError::storage_io("创建临时暂存文件", err))?;
+        .map_err(|err| InfraError::storage_io("Creating the temporary staging file", err))?;
     file.write_all(content)
-        .map_err(|err| InfraError::storage_io("写入临时暂存文件", err))?;
+        .map_err(|err| InfraError::storage_io("Writing the temporary staging file", err))?;
     file.sync_all()
-        .map_err(|err| InfraError::storage_io("同步临时暂存文件到磁盘", err))?;
+        .map_err(|err| InfraError::storage_io("Syncing the temporary staging file to disk", err))?;
     Ok(())
 }
 

@@ -200,7 +200,9 @@ fn unattended_password_persists_across_desktop_runtime_restart_and_authenticates
         if snap.phase == SessionPhase::Failed {
             let err = snap.last_error.clone().unwrap_or_default();
             assert!(
-                !err.contains("鉴权") && !err.contains("AuthFailed") && !err.contains("密码"),
+                !err.contains("Authentication")
+                    && !err.contains("AuthFailed")
+                    && !err.contains("Password"),
                 "重启后无人值守密码必须通过真实握手鉴权，实际报错：{err}"
             );
             break;

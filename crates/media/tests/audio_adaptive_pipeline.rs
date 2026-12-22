@@ -1,10 +1,15 @@
-//! Issue #35 音频管线根因回归测试（可在任意桌面平台确定性运行）：
-//! 1. 30ms 突发到达 + 512/1024 帧声卡回调：预缓冲后 0 提前 PLC / 0 有效包被丢弃；
-//! 2. 超限裁剪精确净裁目标帧数，无额外 5ms fade 过裁；
-//! 3. ±100/±500 ppm 时钟漂移在数分钟模拟内保持环形缓冲有界、零欠载、零裁剪；
-//! 4. 极迟到旧包不重置健康流；真流重启干净重置重排表/解码器历史/PCM 队列；
-//! 5. 无锁渲染器与解码工作线程在真实欠载时平滑淡出、恢复时平滑淡入且不阻塞回调；
-//! 6. macOS ASBD / AudioBufferList 校验与单调采样时钟时间戳（跨平台运行）。
+//! Issue #35 audio pipeline root-cause regression tests (deterministic on any desktop platform):
+//! 1. 30ms burst arrival + 512/1024 frame sound card callbacks: after prebuffering, 0 early PLC / 0
+//!    valid packets dropped;
+//! 2. over-limit trimming trims exactly to the target frame count, with no extra 5ms fade overtrim;
+//! 3. +/-100/+/-500 ppm clock drift keeps the ring buffer bounded with zero underruns and zero
+//!    trimming over several simulated minutes;
+//! 4. very late old packets do not reset a healthy stream; a real stream restart cleanly resets the
+//!    reorder table/decoder history/PCM queue;
+//! 5. the lock-free renderer and decode worker thread fade out smoothly on real underruns and fade
+//!    in smoothly on recovery without blocking the callback;
+//! 6. macOS ASBD / AudioBufferList validation and monotonic sample clock timestamps (runs
+//!    cross-platform).
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -25,7 +30,8 @@ use nndesk_media::audio::{
     },
 };
 
-/// 确定性测试解码器：每包载荷为单个 f32 值，解码为固定 10ms（480 samples/ch）常量帧；PLC 使用独立常量。
+/// Deterministic test decoder: each packet payload is a single f32 value, decoded into a fixed 10ms
+/// (480 samples/ch) constant frame; PLC uses a separate constant.
 struct ConstantDecoder {
     channels: usize,
     plc_value: f32,
@@ -81,8 +87,10 @@ fn constant_payload(value: f32) -> [u8; 4] {
     value.to_le_bytes()
 }
 
-/// 验证 30ms 突发到达（每 30ms 到达 3 个 10ms 包）在 512 帧与 1024 帧回调下：
-/// 预缓冲后 0 提前 PLC、0 有效包被丢弃、每次回调都能产出完整回调帧。
+/// Verifies that 30ms burst arrival (3 10ms packets arriving every 30ms) under 512 and 1024 frame
+/// callbacks gives:
+/// 0 early PLC after prebuffering, 0 valid packets dropped, and a complete callback frame produced
+/// on every callback.
 #[test]
 fn adaptive_jitter_buffer_bursty_30ms_zero_premature_plc_for_512_and_1024_callbacks() {
     for &callback_frames in &[512usize, 1024usize] {
@@ -157,15 +165,18 @@ fn adaptive_jitter_buffer_bursty_30ms_zero_premature_plc_for_512_and_1024_callba
     }
 }
 
-/// 验证旧版 `pop_samples` 的虚拟播放时钟在空回调期间也按整个回调时长推进：
-/// 否则移动端在起播前/欠载时会永远停在同一个 `now_us`，无法到达截止时间并恢复。
+/// Verifies that the old `pop_samples` virtual playout clock advances by the whole callback
+/// duration even during empty callbacks:
+/// otherwise mobile would stay at the same `now_us` forever before playout/during underruns, never
+/// reaching the deadline and recovering.
 #[test]
 fn legacy_pop_samples_clock_advances_through_empty_callbacks() {
     let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
     let mut decoder = ConstantDecoder::new(1, 0.25);
     let mut dst = vec![0.0_f32; 480];
 
-    // 无流时连续 6 个 10ms 空回调，虚拟时钟应从 0 推进到 60ms。
+    // With 6 consecutive 10ms empty callbacks and no stream, the virtual clock should advance from
+    // 0 to 60ms.
     for _ in 0..6 {
         jb.pop_samples(&mut dst, &mut decoder)
             .expect("空回调推进虚拟时钟");
@@ -182,7 +193,8 @@ fn legacy_pop_samples_clock_advances_through_empty_callbacks() {
         .expect("推入起播包");
     }
 
-    // 锚点起播时间为 90ms；前三次仍等待，第四次必须真正产出非零音频。
+    // The anchor playout time is 90ms; the first three still wait, and the fourth must really
+    // produce non-zero audio.
     let mut recovered = false;
     for _ in 0..4 {
         dst.fill(0.0);
@@ -199,7 +211,8 @@ fn legacy_pop_samples_clock_advances_through_empty_callbacks() {
     );
 }
 
-/// 畸形 `frame_ms` 只计入解码错误并丢弃，不能建立流锚点或撑大 PLC 缓冲。
+/// A malformed `frame_ms` only counts as a decode error and is dropped, never establishing a stream
+/// anchor or bloating the PLC buffer.
 #[test]
 fn malformed_frame_duration_is_counted_without_poisoning_stream() {
     let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
@@ -222,15 +235,17 @@ fn malformed_frame_duration_is_counted_without_poisoning_stream() {
     assert!(jb.buffered_pcm_frames() > 0);
 }
 
-/// 验证超限积压仅在超过自适应上限 max(target + 60ms, 120ms) 时裁剪，且精确净裁到目标帧数，
-/// 不再额外多裁 5ms fade 窗口。
+/// Verifies over-limit backlog is only trimmed when it exceeds the adaptive cap max(target + 60ms,
+/// 120ms), and trimmed exactly to the target frame count,
+/// without trimming an extra 5ms fade window.
 #[test]
 fn overflow_trim_removes_exact_target_frames_without_fade_overtrim() {
     let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
     let mut decoder = ConstantDecoder::new(1, 0.25);
     let payload = constant_payload(0.75);
 
-    // 12 包 = 120ms = 5760 帧，恰好等于初始上限 max(40+60, 120)=120ms：不得裁剪。
+    // 12 packets = 120ms = 5760 frames, exactly equal to the initial cap max(40+60, 120)=120ms:
+    // must not trim.
     for seq in 0..12u32 {
         jb.push_packet_at(seq, 10, &payload, u64::from(seq) * 10_000, &mut decoder)
             .expect("推入 120ms 音频");
@@ -239,8 +254,10 @@ fn overflow_trim_removes_exact_target_frames_without_fade_overtrim() {
     assert_eq!(jb.buffered_pcm_frames(), 5760);
     assert_eq!(jb.target_delay_frames(), 1920);
 
-    // 第 13 包达到 130ms > 120ms：触发裁剪，应精确净裁掉 130ms - 40ms = 90ms（4320 帧），
-    // 最终队列严格等于目标 40ms（1920 帧），而不是旧实现额外多裁 5ms。
+    // The 13th packet reaches 130ms > 120ms: trimming triggers and should trim exactly 130ms - 40ms
+    // = 90ms (4320 frames),
+    // leaving the final queue at exactly the 40ms target (1920 frames), rather than the old
+    // implementation's extra 5ms trim.
     jb.push_packet_at(12, 10, &payload, 120_000, &mut decoder)
         .expect("推入超限包");
     assert_eq!(jb.stats().overrun_trim_events, 1);
@@ -252,8 +269,10 @@ fn overflow_trim_removes_exact_target_frames_without_fade_overtrim() {
     assert_eq!(jb.buffered_pcm_frames(), jb.target_delay_frames());
 }
 
-/// 验证 `StatefulResampler` 在 48kHz -> 48kHz 标称同采样率下支持 ±100/±500 ppm 动态比率：
-/// 连续 60 秒输出总帧数精确反映漂移差异，且钳位上限为 ±500/±1000 ppm。
+/// Verifies `StatefulResampler` supports +/-100/+/-500 ppm dynamic ratios at the nominal same
+/// sample rate 48kHz -> 48kHz:
+/// the total output frames over 60 continuous seconds reflect the drift difference exactly, with
+/// the clamp cap at +/-500/+/-1000 ppm.
 #[test]
 fn stateful_resampler_drift_ppm_tracks_up_to_500ppm_over_minutes() {
     for &drift_ppm in &[500.0_f64, -500.0_f64, 100.0_f64, -100.0_f64] {
@@ -282,8 +301,10 @@ fn stateful_resampler_drift_ppm_tracks_up_to_500ppm_over_minutes() {
     assert_eq!(resampler.drift_ppm(), 1_000.0);
 }
 
-/// 验证 ±100/±500 ppm 时钟漂移下，过滤型漂移控制器 + 有状态重采样器在 5 分钟模拟中保持
-/// 环形缓冲占用有界、零欠载、零超限裁剪，并收敛到真实晶振漂移 ppm。
+/// Verifies that under +/-100/+/-500 ppm clock drift the filtering drift controller + stateful
+/// resampler keep, over a 5 minute simulation,
+/// ring buffer occupancy bounded with zero underruns and zero over-limit trims, converging to the
+/// real crystal drift ppm.
 #[test]
 fn clock_drift_up_to_500ppm_stays_bounded_without_underrun_or_trim_over_minutes() {
     for &sender_drift_ppm in &[500.0_f64, -500.0_f64, 100.0_f64, -100.0_f64] {
@@ -332,10 +353,11 @@ fn clock_drift_up_to_500ppm_stays_bounded_without_underrun_or_trim_over_minutes(
     }
 }
 
-/// 验证极迟到旧包不重置健康流；真流重启经确认后干净重置重排表、解码器历史与 PCM 队列，不混入旧音频。
+/// Verifies very late old packets do not reset a healthy stream; a confirmed real stream restart
+/// cleanly resets the reorder table, decoder history and PCM queue without mixing in old audio.
 #[test]
 fn late_packet_does_not_reset_healthy_stream_and_true_restart_resets_cleanly() {
-    // 1. 健康流收到极迟到旧包：仅计数迟到，不重置。
+    // 1. A healthy stream receives a very late old packet: it only counts as late, with no reset.
     let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
     let mut decoder = ConstantDecoder::new(1, 0.25);
     let old_payload = constant_payload(0.5);
@@ -355,13 +377,14 @@ fn late_packet_does_not_reset_healthy_stream_and_true_restart_resets_cleanly() {
         .expect("起播读取");
     assert_eq!(produced, 480);
 
-    // 极迟到旧包 seq=1（距当前锚点超过 SEQ_RESET_THRESHOLD）。
+    // Very late old packet seq=1 (farther than SEQ_RESET_THRESHOLD from the current anchor).
     jb.push_packet_at(1, 10, &old_payload, 115_000, &mut decoder)
         .expect("推入极迟到旧包");
     assert_eq!(jb.stats().sequence_resets, 0);
     assert_eq!(decoder.reset_count, 0);
 
-    // 随后的正常包到来：旧的迟到候选被明确计入迟到丢弃，健康流继续。
+    // A normal packet then arrives: the old late candidate is explicitly counted as a late drop,
+    // and the healthy stream continues.
     let new_payload = constant_payload(0.9);
     jb.push_packet_at(1012, 10, &new_payload, 120_000, &mut decoder)
         .expect("推入正常后续包");
@@ -370,7 +393,9 @@ fn late_packet_does_not_reset_healthy_stream_and_true_restart_resets_cleanly() {
     assert_eq!(decoder.reset_count, 0);
     assert_eq!(jb.stats().plc_concealed_frames, 0);
 
-    // 2. 真流重启（发送端序号回到 1,2,3...）：首包作为候选不立即重置，第二连续序号确认后重置。
+    // 2. Real stream restart (the sender's sequence returns to 1,2,3...): the first packet is only
+    //    a candidate without an immediate reset, and the reset happens after the second consecutive
+    //    sequence confirms it.
     let mut jb_restart = AdaptiveJitterBuffer::new(48_000, 1);
     let mut decoder_restart = ConstantDecoder::new(1, 0.25);
     for idx in 0..12u32 {
@@ -428,11 +453,14 @@ fn late_packet_does_not_reset_healthy_stream_and_true_restart_resets_cleanly() {
     );
 }
 
-/// 验证无锁实时渲染器在真实环形缓冲欠载时 5ms 平滑淡出归零、恢复时 5ms 平滑淡入，
-/// 以及独立解码工作线程泵入环形缓冲后在停流欠载与恢复场景下全程无爆音阶跃。
+/// Verifies the lock-free realtime renderer fades out smoothly to zero over 5ms on a real ring
+/// buffer underrun and fades in smoothly over 5ms on recovery,
+/// and that the separate decode worker thread pumping the ring buffer has no pop steps at all
+/// across stream stop underruns and recovery.
 #[test]
 fn lockfree_renderer_and_decode_worker_fade_on_underrun_and_recover_smoothly() {
-    // 1. 直接验证无锁渲染器：欠载淡出到 0 与恢复淡入均平滑无阶跃。
+    // 1. Directly verifies the lock-free renderer: the underrun fade-out to 0 and the recovery
+    //    fade-in are both smooth without steps.
     let shared = Arc::new(PlaybackSharedState::new(48_000, 2, false, 1.0, None));
     let mut renderer = RealtimeAudioRenderer::new(Arc::clone(&shared));
     let mut producer = shared.take_ring_producer().expect("测试独占播放生产者");
@@ -500,7 +528,8 @@ fn lockfree_renderer_and_decode_worker_fade_on_underrun_and_recover_smoothly() {
         &recovered[max_recovery_idx.saturating_sub(2)..(max_recovery_idx + 3).min(recovered.len())]
     );
 
-    // 2. 端到端：解码工作线程泵入无锁环形缓冲，停流 250ms 后恢复，全程无爆音阶跃。
+    // 2. End to end: the decode worker thread pumps the lock-free ring buffer, stops the stream for
+    //    250ms then recovers, with no pop steps throughout.
     let shared2 = Arc::new(PlaybackSharedState::new(48_000, 2, false, 1.0, None));
     let mut renderer2 = RealtimeAudioRenderer::new(Arc::clone(&shared2));
     let mut producer2 = shared2.take_ring_producer().expect("测试独占解码生产者");
@@ -583,7 +612,8 @@ fn lockfree_renderer_and_decode_worker_fade_on_underrun_and_recover_smoothly() {
     assert!(shared2.consumed_frames() > 0);
 }
 
-/// 显式 generation 区分健康流迟到包与短序号重启；同一 generation 的 `100 -> 1` 不得误重置。
+/// An explicit generation tells late packets of a healthy stream apart from short sequence
+/// restarts; `100 -> 1` within the same generation must not reset by mistake.
 #[test]
 fn explicit_generation_handles_short_restart_without_accepting_late_old_audio() {
     let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
@@ -607,7 +637,8 @@ fn explicit_generation_handles_short_restart_without_accepting_late_old_audio() 
         480
     );
 
-    // 同 generation 的短回跳仍只是不可确认的迟到候选，连续旧包也不得重置健康流。
+    // A short jump back within the same generation is still only an unconfirmable late candidate,
+    // and consecutive old packets must not reset a healthy stream either.
     for (seq, arrived_us) in [(1u32, 110_000u64), (2u32, 120_000u64)] {
         jb.push_packet_with_generation_at(seq, 10, &old_payload, arrived_us, 7, &mut decoder)
             .expect("迟到旧包只计数");
@@ -619,7 +650,8 @@ fn explicit_generation_handles_short_restart_without_accepting_late_old_audio() 
     assert_eq!(jb.stats().sequence_resets, 0);
     assert!(jb.stats().late_dropped_packets >= 2);
 
-    // 新 generation 是权威边界：首包即可确认 100 -> 1，且旧 PCM/解码历史一起清除。
+    // A new generation is an authoritative boundary: the first packet can confirm 100 -> 1, and old
+    // PCM/decode history is cleared with it.
     let new_payload = constant_payload(-0.5);
     for (seq, arrived_us) in [(1u32, 140_000u64), (2, 150_000), (3, 160_000), (4, 170_000)] {
         jb.push_packet_with_generation_at(seq, 10, &new_payload, arrived_us, 8, &mut decoder)
@@ -639,7 +671,8 @@ fn explicit_generation_handles_short_restart_without_accepting_late_old_audio() 
     );
 }
 
-/// `u32` 序号正常回绕是连续前跳，不是流重启或迟到包。
+/// Normal `u32` sequence wraparound is a consecutive forward jump, not a stream restart or late
+/// packet.
 #[test]
 fn sequence_wraparound_preserves_healthy_new_audio() {
     let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
@@ -670,7 +703,8 @@ fn sequence_wraparound_preserves_healthy_new_audio() {
     assert_eq!(stats.plc_concealed_frames, 0);
 }
 
-/// 真 Opus TOC 与线缆 `frame_ms` 不一致时，在修改序号/时间轴前拒绝并计数。
+/// When the real Opus TOC disagrees with the wire `frame_ms`, it is rejected and counted before
+/// changing the sequence/timeline.
 #[test]
 fn opus_toc_metadata_mismatch_is_rejected_before_timing_state_changes() {
     let mut encoder = OpusAudioEncoder::new_microphone_mono().expect("mono Opus encoder");
@@ -698,7 +732,8 @@ fn opus_toc_metadata_mismatch_is_rejected_before_timing_state_changes() {
     assert_eq!(jb.buffered_pcm_frames(), 1_920);
 }
 
-/// 六声道 4608 样本（768 帧）推送/弹出必须保持完整帧，尾部不足一帧的输出空间不得被改写。
+/// Pushing/popping 4608 six-channel samples (768 frames) must keep whole frames, and trailing
+/// output space smaller than one frame must not be overwritten.
 #[test]
 fn six_channel_4608_sample_ring_io_is_frame_aligned() {
     let (mut producer, mut consumer) =
@@ -713,8 +748,9 @@ fn six_channel_4608_sample_ring_io_is_frame_aligned() {
     assert!(output[4_608..].iter().all(|&sample| sample == -99.0));
 }
 
-/// 真实 Opus decode/pump + jitter + SPSC ring 路径：30ms relay burst 保留每包 ingress，
-/// 且以 consumed-frame + ring lag 时钟驱动截止时间，512/1024 回调均不得提前 PLC 或丢有效包。
+/// Real Opus decode/pump + jitter + SPSC ring path: a 30ms relay burst keeps each packet's ingress,
+/// and drives the deadline with a consumed-frame + ring lag clock, so neither 512 nor 1024
+/// callbacks may PLC early or drop valid packets.
 #[test]
 fn real_decode_pump_relay_bursts_have_zero_premature_plc_and_discards() {
     for callback_frames in [512usize, 1024usize] {
@@ -754,8 +790,10 @@ fn real_decode_pump_relay_bursts_have_zero_premature_plc_and_discards() {
         let mut rendered_frames = 0usize;
         for step in 0..=1_500u64 {
             let now_us = step * 2_000;
-            // worker 只在 relay 边界排空/泵送；硬件 callback 仍由下面的独立循环持续消费。
-            // 这样不会在“已 ingress 但尚未被 worker 排空”的人工窗口内重复泵送并制造假 PLC。
+            // The worker only drains/pumps at relay boundaries, while the hardware callback is
+            // still consumed continuously by the separate loop below.
+            // This way there is no repeated pumping creating fake PLC in the artificial window of
+            // "ingressed but not yet drained by the worker".
             if now_us % 30_000 == 0 {
                 while next_burst * 3 < 300 && u64::from((next_burst + 1) * 30_000) <= now_us {
                     let burst_start_us = u64::from(next_burst) * 30_000;
@@ -837,7 +875,8 @@ fn real_decode_pump_relay_bursts_have_zero_premature_plc_and_discards() {
     }
 }
 
-/// CPAL 错误分类只读取 kind/借用 message，DeviceNotAvailable 与 StreamInvalidated 均可触发重绑。
+/// CPAL error classification only reads the kind/borrows the message, and both DeviceNotAvailable
+/// and StreamInvalidated can trigger a rebind.
 #[test]
 fn cpal_error_classification_accepts_borrowed_messages_without_string_conversion() {
     assert!(is_stream_device_invalidated(&cpal::Error::new(
@@ -859,8 +898,10 @@ fn cpal_error_classification_accepts_borrowed_messages_without_string_conversion
     )));
 }
 
-/// 验证 macOS CoreAudio ASBD 与多缓冲 AudioBufferList 校验在任意 OS 上可确定性运行：
-/// 拒绝非 Float32、错误 bytes_per_frame、缺声道/多声道不匹配、半帧字节与平面帧数不一致。
+/// Verifies macOS CoreAudio ASBD and multi-buffer AudioBufferList validation run deterministically
+/// on any OS:
+/// rejecting non-Float32, a wrong bytes_per_frame, missing channels/mismatched channel counts,
+/// half-frame bytes and inconsistent planar frame counts.
 #[test]
 fn mac_coreaudio_asbd_buffer_validation_and_monotonic_sample_clock() {
     let valid_format = MacCoreAudioStreamFormat {
@@ -921,9 +962,9 @@ fn mac_coreaudio_asbd_buffer_validation_and_monotonic_sample_clock() {
         Ok(MacAudioBufferLayout::Planar { frames: 480 })
     );
 
-    // 平面缓冲缺少一个声道：必须拒绝，绝不压缩拼接。
+    // A planar buffer missing a channel: must be rejected, never compacted and concatenated.
     assert!(validate_audio_buffer_list(&planar[..1], 2).is_err());
-    // 平面缓冲声道数错误。
+    // Planar buffer with the wrong channel count.
     let wrong_planar_channels = [
         MacAudioBufferDescriptor {
             number_channels: 2,
@@ -937,7 +978,7 @@ fn mac_coreaudio_asbd_buffer_validation_and_monotonic_sample_clock() {
         },
     ];
     assert!(validate_audio_buffer_list(&wrong_planar_channels, 2).is_err());
-    // 平面缓冲各声道帧数不一致。
+    // Planar buffer channels with inconsistent frame counts.
     let mismatched_planar = [
         MacAudioBufferDescriptor {
             number_channels: 1,
@@ -951,7 +992,8 @@ fn mac_coreaudio_asbd_buffer_validation_and_monotonic_sample_clock() {
         },
     ];
     assert!(validate_audio_buffer_list(&mismatched_planar, 2).is_err());
-    // 交错缓冲声道数不匹配 / 字节数非完整帧整数倍 / 空指针。
+    // Interleaved buffer channel count mismatch / byte count not a whole multiple of frames / null
+    // pointer.
     let wrong_interleaved_channels = [MacAudioBufferDescriptor {
         number_channels: 1,
         data_byte_size: 480 * 2 * 4,
@@ -971,7 +1013,8 @@ fn mac_coreaudio_asbd_buffer_validation_and_monotonic_sample_clock() {
     }];
     assert!(validate_audio_buffer_list(&null_pointer, 2).is_err());
 
-    // 单调采样时钟：480 帧 @ 48kHz 严格每 10ms 推进，resync 后仍保持严格单调递增。
+    // Monotonic sample clock: 480 frames @ 48kHz advances strictly every 10ms, staying strictly
+    // monotonically increasing after a resync.
     let mut clock = SampleClockTimestamp::new(1_000_000, 48_000);
     assert_eq!(clock.next_timestamp(480), 1_000_000);
     assert_eq!(clock.next_timestamp(480), 1_010_000);

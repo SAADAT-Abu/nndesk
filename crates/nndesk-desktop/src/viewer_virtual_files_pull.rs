@@ -197,7 +197,7 @@ pub(super) async fn open_pull_cursor_at(
             cancel_slot.retire_stream_epoch(stream_epoch);
             return Err(VirtualFileError::RemoteIo {
                 file_index,
-                reason: format!("下载握手期望 Offer，收到 {other:?}"),
+                reason: format!("The download handshake expected an Offer, got {other:?}"),
             });
         }
     };
@@ -211,14 +211,14 @@ pub(super) async fn open_pull_cursor_at(
         let _ = stream
             .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
                 transfer_id: offer_id,
-                reason: "远端文件大小在复制后发生变化".to_owned(),
+                reason: "The remote file size changed after copying".to_owned(),
             }))
             .await;
         let _ = stream.close().await;
         return Err(VirtualFileError::RemoteIo {
             file_index,
             reason: format!(
-                "远端文件大小在复制后发生变化（声明 {expected_size_bytes} 字节，当前 {declared_total_bytes} 字节），已中止以保证完整性校验"
+                "The remote file size changed after copying (declared {expected_size_bytes} bytes, now {declared_total_bytes} bytes); aborted to keep the integrity check valid"
             ),
         });
     }
@@ -265,7 +265,7 @@ async fn verify_complete_frame(
         return Err(VirtualFileError::RemoteIo {
             file_index,
             reason: format!(
-                "远端文件字节数不完整（期望 {}，实际 {}）",
+                "Incomplete remote file bytes (expected {}, got {})",
                 cursor.declared_total_bytes, cursor.received_end_offset
             ),
         });
@@ -273,7 +273,7 @@ async fn verify_complete_frame(
     if let Some(ref hasher) = cursor.inline_hasher {
         let actual_hash = *hasher.finalize().as_bytes();
         if actual_hash != blake3_hash {
-            let reason = "远端虚拟文件 BLAKE3 完整性校验不匹配，已拒绝落盘".to_owned();
+            let reason = "The BLAKE3 integrity check of the remote virtual file did not match; refused to write it to disk".to_owned();
             let _ = cursor
                 .stream
                 .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
@@ -328,7 +328,7 @@ async fn consume_expected_complete(
             cancel_slot.retire_stream_epoch(cursor.stream_epoch);
             Err(VirtualFileError::Disconnected {
                 file_index,
-                reason: "远端在尾包校验前断开了文件传输子流".to_owned(),
+                reason: "The remote disconnected the file transfer substream before the final chunk check".to_owned(),
             })
         }
         other => {
@@ -336,7 +336,7 @@ async fn consume_expected_complete(
             let _ = cursor.stream.close().await;
             Err(VirtualFileError::RemoteIo {
                 file_index,
-                reason: format!("下载尾包期望 Complete，收到 {other:?}"),
+                reason: format!("The final download chunk expected Complete, got {other:?}"),
             })
         }
     }
@@ -371,7 +371,7 @@ pub(super) async fn pull_from_cursor(
                     return Err(VirtualFileError::RemoteIo {
                         file_index,
                         reason: format!(
-                            "收到非连续下载分块（期望偏移 {}，实际 {}）",
+                            "Received a non-contiguous download chunk (expected offset {}, got {})",
                             cursor.next_offset, offset
                         ),
                     });
@@ -379,7 +379,7 @@ pub(super) async fn pull_from_cursor(
                 let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
                     VirtualFileError::RemoteIo {
                         file_index,
-                        reason: "下载分块字节偏移溢出".to_owned(),
+                        reason: "Download chunk byte offset overflowed".to_owned(),
                     }
                 })?;
                 if end > cursor.declared_total_bytes {
@@ -388,7 +388,7 @@ pub(super) async fn pull_from_cursor(
                     return Err(VirtualFileError::RemoteIo {
                         file_index,
                         reason: format!(
-                            "下载分块超出声明总长度（声明 {}，收到 {}）",
+                            "The download chunk exceeds the declared total length (declared {}, received {})",
                             cursor.declared_total_bytes, end
                         ),
                     });
@@ -423,7 +423,8 @@ pub(super) async fn pull_from_cursor(
                 cancel_slot.retire_stream_epoch(cursor.stream_epoch);
                 return Err(VirtualFileError::Disconnected {
                     file_index,
-                    reason: "远端在发送 Complete 前关闭了文件传输子流".to_owned(),
+                    reason: "The remote closed the file transfer substream before sending Complete"
+                        .to_owned(),
                 });
             }
             other => {
@@ -431,7 +432,9 @@ pub(super) async fn pull_from_cursor(
                 let _ = cursor.stream.close().await;
                 return Err(VirtualFileError::RemoteIo {
                     file_index,
-                    reason: format!("下载流收到非预期协议帧：{other:?}"),
+                    reason: format!(
+                        "The download stream received an unexpected protocol frame: {other:?}"
+                    ),
                 });
             }
         }

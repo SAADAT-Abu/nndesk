@@ -45,7 +45,7 @@ impl AcceptanceDesktopCapturer {
     pub fn display_info(width: u32, height: u32) -> DisplayInfo {
         DisplayInfo {
             id: 0,
-            name: "显示器 1".to_owned(),
+            name: "Display 1".to_owned(),
             model_name: Some("NNDesk Acceptance Display".to_owned()),
             width,
             height,

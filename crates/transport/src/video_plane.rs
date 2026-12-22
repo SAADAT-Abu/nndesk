@@ -1,4 +1,5 @@
-//! Plane 2 视频 GoP 保序发送与接收平面聚合门面（具体实现按职责拆分至 `video_sender` 与 `video_receiver`）。
+//! Aggregating facade of the Plane 2 video GoP order-preserving send and receive planes
+//! (implementations split by responsibility into `video_sender` and `video_receiver`).
 //!
 //! @author kongweiguang
 

@@ -1,4 +1,5 @@
-//! `MfHardwareEncoder` 的 `VideoEncoder` 端口实现、纯显存（VRAM）纹理输入与 `ID3D11VideoProcessor` 缩放/色彩转换子模块。
+//! Submodule with the `VideoEncoder` port implementation of `MfHardwareEncoder`, pure VRAM texture
+//! input and `ID3D11VideoProcessor` scaling/color conversion.
 //!
 //! @author kongweiguang
 
@@ -76,7 +77,8 @@ impl VramEncoderBackend {
         }
     }
 
-    /// 连续编码异常或 GPU 设备重置后重建全新硬件编码会话（含 D3D11 上下文），恢复推流。
+    /// After consecutive encode errors or a GPU device reset, rebuilds a brand-new hardware encode
+    /// session (including the D3D11 context) to resume streaming.
     pub(crate) fn reset_session(&mut self) -> Result<(), AppError> {
         match self {
             Self::Mf(e) => e.reset_hardware_session(),
@@ -97,9 +99,12 @@ impl VramEncoderBackend {
     }
 }
 
-/// 显存零拷贝编码后端统一实现 CPU 帧编码入口，使 VRAM 运行期降级 GDI 采集后可直接复用同一硬件编码会话。
+/// The VRAM zero-copy encode backends uniformly implement the CPU frame encode entry, so after the
+/// VRAM path degrades to GDI capture at runtime the same hardware encode session can be reused
+/// directly.
 impl VideoEncoder for VramEncoderBackend {
-    /// 转发底层 MF/NVENC 编码标准，供降级后的通用管线完整派发编码包。
+    /// Forwards the underlying MF/NVENC codec, so the degraded generic pipeline can dispatch
+    /// encoded packets completely.
     fn kind(&self) -> VideoCodecKind {
         match self {
             Self::Mf(e) => VideoEncoder::kind(e.as_ref()),
@@ -107,12 +112,13 @@ impl VideoEncoder for VramEncoderBackend {
         }
     }
 
-    /// 两种显存编码后端均运行于硬件编码器。
+    /// Both VRAM encode backends run on hardware encoders.
     fn is_hardware(&self) -> bool {
         true
     }
 
-    /// 将热重配委托给底层硬件编码会话，保持降级前后码率/分辨率参数一致。
+    /// Delegates hot reconfiguration to the underlying hardware encode session, keeping the
+    /// bitrate/resolution parameters consistent before and after degradation.
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         match self {
             Self::Mf(e) => VideoEncoder::reconfigure(e.as_mut(), cfg),
@@ -120,7 +126,7 @@ impl VideoEncoder for VramEncoderBackend {
         }
     }
 
-    /// 同步 H.264 档次提示到当前底层编码器。
+    /// Syncs the H.264 profile hint to the current underlying encoder.
     fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
         match self {
             Self::Mf(e) => VideoEncoder::set_h264_profile_hint(e.as_mut(), hint),
@@ -128,7 +134,8 @@ impl VideoEncoder for VramEncoderBackend {
         }
     }
 
-    /// 转发关键帧请求，保证 GDI 降级后的首帧携带完整参数集。
+    /// Forwards keyframe requests, ensuring the first frame after GDI degradation carries complete
+    /// parameter sets.
     fn request_keyframe(&mut self) {
         match self {
             Self::Mf(e) => VideoEncoder::request_keyframe(e.as_mut()),
@@ -136,7 +143,8 @@ impl VideoEncoder for VramEncoderBackend {
         }
     }
 
-    /// 经底层 CPU 输入路径编码 GDI 采集帧，使降级无需重建硬件编码器或关闭会话。
+    /// Encodes GDI capture frames through the underlying CPU input path, so degradation needs
+    /// neither rebuilding the hardware encoder nor closing the session.
     fn encode(
         &mut self,
         frame: &CapturedFrame,
@@ -150,8 +158,10 @@ impl VideoEncoder for VramEncoderBackend {
 }
 
 impl MfHardwareEncoder {
-    /// 直接接收 GPU `ID3D11Texture2D`（BGRA8 / NV12 / P010）执行纯 VRAM 零 CPU 拷贝编码；
-    /// 采集分辨率变化（如 1080P -> 2K / 4K）时自动按 4K 硬件上限平滑热重建编码器（复用同一 D3D11Device）。
+    /// Takes a GPU `ID3D11Texture2D` (BGRA8 / NV12 / P010) directly for pure VRAM encoding with
+    /// zero CPU copies;
+    /// when the capture resolution changes (such as 1080P -> 2K / 4K) it hot rebuilds the encoder
+    /// smoothly at the 4K hardware cap (reusing the same D3D11Device).
     pub fn encode_d3d11_texture(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -160,7 +170,7 @@ impl MfHardwareEncoder {
     ) -> Result<EncodedPacketMeta, AppError> {
         let started = Instant::now();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `texture` 为有效 COM 接口引用。
+        // SAFETY: `texture` is a valid COM interface reference.
         unsafe { texture.GetDesc(&mut desc) };
 
         let (cap_w, cap_h) = self.effective_resolution_cap(desc.Width, desc.Height);
@@ -226,7 +236,8 @@ impl MfHardwareEncoder {
         res
     }
 
-    /// 在同设备 VRAM 内准备与编码器协商分辨率和格式一致的 GPU 纹理；超限时经 `D3D11VideoProcessor` 硬件缩降。
+    /// Prepares a GPU texture in same-device VRAM matching the encoder's negotiated resolution and
+    /// format; when over the cap it is scaled down in hardware through `D3D11VideoProcessor`.
     pub(crate) fn try_prepare_vram_surface(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -264,20 +275,18 @@ impl MfHardwareEncoder {
                 None => true,
             };
             if needs_rebuild {
-                let d3d = self
-                    .d3d11
-                    .as_ref()
-                    .ok_or_else(|| AppError::Media("缺少编码器 D3D11 上下文".to_owned()))?;
+                let d3d = self.d3d11.as_ref().ok_or_else(|| {
+                    AppError::Media("Missing the encoder D3D11 context".to_owned())
+                })?;
                 self.vp_scaler = Some(D3d11VideoScalingConverter::new(
                     d3d.device.clone(),
                     &d3d.context,
                     scale_spec,
                 )?);
             }
-            let scaler = self
-                .vp_scaler
-                .as_mut()
-                .ok_or_else(|| AppError::Media("VideoProcessor 缩放器初始化异常".to_owned()))?;
+            let scaler = self.vp_scaler.as_mut().ok_or_else(|| {
+                AppError::Media("VideoProcessor scaler initialization failed".to_owned())
+            })?;
             let scaled_tex = scaler.scale_and_convert(texture)?;
             return Ok(Some(scaled_tex));
         }
@@ -293,7 +302,7 @@ impl MfHardwareEncoder {
             let d3d = self
                 .d3d11
                 .as_ref()
-                .ok_or_else(|| AppError::Media("缺少编码器 D3D11 上下文".to_owned()))?;
+                .ok_or_else(|| AppError::Media("Missing the encoder D3D11 context".to_owned()))?;
             self.vp_converter = Some(D3d11VideoColorConverter::new(
                 d3d.device.clone(),
                 &d3d.context,
@@ -302,22 +311,23 @@ impl MfHardwareEncoder {
                 target_fmt,
             )?);
         }
-        let vp = self
-            .vp_converter
-            .as_mut()
-            .ok_or_else(|| AppError::Media("VideoProcessor 初始化状态异常".to_owned()))?;
+        let vp = self.vp_converter.as_mut().ok_or_else(|| {
+            AppError::Media("Abnormal VideoProcessor initialization state".to_owned())
+        })?;
         let yuv_tex = vp.convert_bgra_to_yuv(texture)?;
         Ok(Some(yuv_tex))
     }
 
-    /// 预览下一帧单调递增时间戳与当前目标帧率对应的帧时长（100ns 单位）。
+    /// Previews the next frame's monotonically increasing timestamp and the frame duration for the
+    /// current target frame rate (in 100ns units).
     pub(crate) fn peek_next_sample_timing(&self) -> (i64, i64) {
         let fps = u64::from(self.config.target_fps.max(1));
         let duration_100ns = (10_000_000 / fps) as i64;
         (self.next_sample_time_100ns, duration_100ns)
     }
 
-    /// 若挂起强制 IDR 请求，在投喂前通过 `CODECAPI_AVEncVideoForceKeyFrame` 下发并清零标记。
+    /// If a forced IDR request is pending, it is sent through `CODECAPI_AVEncVideoForceKeyFrame`
+    /// before feeding and the flag cleared.
     pub(crate) fn apply_pending_keyframe_request(&mut self) {
         if self.force_next_keyframe {
             if let Some(api) = &self.codec_api {
@@ -327,7 +337,8 @@ impl MfHardwareEncoder {
         }
     }
 
-    /// 拉取硬件输出比特流、补全 IDR 内联参数集并封装 `EncodedPacketMeta`。
+    /// Pulls the hardware output bitstream, fills in IDR inline parameter sets and wraps an
+    /// `EncodedPacketMeta`.
     pub(crate) fn finish_encoded_frame(
         &mut self,
         started: Instant,
@@ -369,10 +380,13 @@ impl VideoEncoder for MfHardwareEncoder {
         Some(cfg)
     }
 
-    /// 热重配同分辨率/格式会话码率：仅在 `codec_api` 存在且 MeanBitRate 原地更新成功时提交新配置。
+    /// Hot reconfigures the bitrate of a same-resolution/format session: the new config is
+    /// committed only when `codec_api` exists and MeanBitRate updates successfully in place.
     ///
-    /// 根因约束：驱动拒绝原地更新时必须警告并重建会话，绝不能忽略错误后仍更新 `self.config`，
-    /// 否则上层会误以为 64 kbps／16 KiB 生产预算已生效；MaxBitRate/VBV 失败同样走重建恢复路径。
+    /// Root-cause constraint: when the driver refuses the in-place update it must warn and rebuild
+    /// the session, never ignoring the error and still updating `self.config`,
+    /// otherwise the upper layer would wrongly believe the 64 kbps / 16 KiB production budget took
+    /// effect; MaxBitRate/VBV failures take the same rebuild recovery path.
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height

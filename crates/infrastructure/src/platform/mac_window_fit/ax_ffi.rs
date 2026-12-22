@@ -1,10 +1,14 @@
-//! macOS `ApplicationServices` (`AXUIElement`) 与 `CoreFoundation` / `CoreGraphics` 底层 FFI 封装。
+//! Low-level FFI wrappers of macOS `ApplicationServices` (`AXUIElement`) and `CoreFoundation` /
+//! `CoreGraphics`.
 //!
-//! 设计约束：
-//! - 所有对外调用前必须先经 [`ensure_accessibility_trusted`] 检查 `AXIsProcessTrusted()`；
-//! - 所有构造或拷贝得到的 `AXUIElement` 必须立即设置 `0.15s`（`AXUIElementSetMessagingTimeout`）超时，
-//!   防止无响应目标应用拖死宿主线程；
-//! - 全部 `+1` 持有权的 CoreFoundation 对象由 [`CfOwned`] RAII 托管，杜绝错误路径泄漏。
+//! Design constraints:
+//! - before any external call, `AXIsProcessTrusted()` must be checked through
+//!   [`ensure_accessibility_trusted`];
+//! - every constructed or copied `AXUIElement` must have a `0.15s` timeout
+//!   (`AXUIElementSetMessagingTimeout`) set immediately,
+//!   so unresponsive target apps cannot hang the host thread;
+//! - every CoreFoundation object with `+1` ownership is managed by the [`CfOwned`] RAII, ruling out
+//!   leaks on error paths.
 //!
 //! @author kongweiguang
 
@@ -111,26 +115,29 @@ unsafe extern "C" {
 
 type GetWindowFn = unsafe extern "C" fn(AXUIElementRef, *mut u32) -> AXError;
 
-/// CoreFoundation `+1` 持有权 RAII 包装，离开作用域时自动 `CFRelease`。
+/// RAII wrapper of CoreFoundation `+1` ownership, calling `CFRelease` automatically on leaving
+/// scope.
 pub(super) struct CfOwned(CFTypeRef);
 
 impl CfOwned {
-    /// 接管一个已由 Create/Copy API 分配且拥有 `+1` 引用计数的指针。
+    /// Takes over a pointer allocated by a Create/Copy API that owns a `+1` reference count.
     fn from_owned(raw: CFTypeRef) -> Option<Self> {
         if raw.is_null() { None } else { Some(Self(raw)) }
     }
 
-    /// 对借用指针增加一次引用计数后转为独占托管。
+    /// Increments the reference count of a borrowed pointer once and turns it into exclusive
+    /// management.
     fn retain(raw: CFTypeRef) -> Option<Self> {
         if raw.is_null() {
             return None;
         }
-        // SAFETY: `raw` 已确认非空且来源于有效 CoreFoundation 容器，调用 `CFRetain` 符合 CF 引用计数规则。
+        // SAFETY: `raw` is confirmed non-null and comes from a valid CoreFoundation container, and
+        // calling `CFRetain` follows the CF reference counting rules.
         let retained = unsafe { CFRetain(raw) };
         Self::from_owned(retained)
     }
 
-    /// 返回底层只读指针，不转移所有权。
+    /// Returns the underlying read-only pointer without transferring ownership.
     pub(super) fn as_ptr(&self) -> CFTypeRef {
         self.0
     }
@@ -138,35 +145,41 @@ impl CfOwned {
 
 impl Drop for CfOwned {
     fn drop(&mut self) {
-        // SAFETY: `self.0` 恒为非空且由本实例独占一次 `+1` CoreFoundation 引用计数。
+        // SAFETY: `self.0` is always non-null and this instance exclusively owns one `+1`
+        // CoreFoundation reference count.
         unsafe { CFRelease(self.0) };
     }
 }
 
-/// 校验当前进程已获 macOS 辅助功能（Accessibility）授权；未授权时直接拒绝所有 AX 操作。
+/// Checks the current process has been granted macOS Accessibility authorization; refuses every AX
+/// operation directly when not.
 pub(super) fn ensure_accessibility_trusted() -> Result<(), InfraError> {
-    // SAFETY: `AXIsProcessTrusted` 为无参数系统权限只读查询。
+    // SAFETY: `AXIsProcessTrusted` is a parameterless read-only system permission query.
     let trusted = unsafe { AXIsProcessTrusted() };
     if !trusted {
         return Err(InfraError::PermissionDenied {
             action: "mac_window_fit",
-            reason: "缺少 macOS 辅助功能（Accessibility）权限，拒绝调用 AXUIElement".to_owned(),
+            reason: "The macOS Accessibility permission is missing; refusing to call AXUIElement"
+                .to_owned(),
         });
     }
     Ok(())
 }
 
-/// 为任意 `AXUIElement` 应用统一的 0.15s IPC 消息超时，防止卡死的目标进程阻塞宿主。
+/// Applies a unified 0.15s IPC message timeout to any `AXUIElement`, so a hung target process
+/// cannot block the host.
 fn apply_messaging_timeout(element: AXUIElementRef) {
-    // SAFETY: `element` 为非空有效 `AXUIElementRef`，超时值为有限正浮点数 0.15s。
+    // SAFETY: `element` is a non-null valid `AXUIElementRef`, and the timeout value is the finite
+    // positive float 0.15s.
     let _ = unsafe { AXUIElementSetMessagingTimeout(element, MAC_AX_MESSAGING_TIMEOUT_SECS) };
 }
 
-/// 构造 UTF-8 `CFStringRef` 包装，用于传递 AX 属性名与动作名。
+/// Builds a UTF-8 `CFStringRef` wrapper for passing AX attribute names and action names.
 fn cf_string(text: &str) -> Result<CfOwned, InfraError> {
     let len = CFIndex::try_from(text.len())
-        .map_err(|_| InfraError::invalid_input("ax_attr", "CFString 长度溢出"))?;
-    // SAFETY: `text.as_ptr()` 在 `len` 字节范围内有效，`alloc` 传空使用默认分配器。
+        .map_err(|_| InfraError::invalid_input("ax_attr", "CFString length overflowed"))?;
+    // SAFETY: `text.as_ptr()` is valid within `len` bytes, and passing null for `alloc` uses the
+    // default allocator.
     let raw = unsafe {
         CFStringCreateWithBytes(
             ptr::null(),
@@ -178,35 +191,38 @@ fn cf_string(text: &str) -> Result<CfOwned, InfraError> {
     };
     CfOwned::from_owned(raw).ok_or_else(|| InfraError::SystemControl {
         action: "mac_cf_string",
-        reason: format!("创建 CFString 失败：{text}"),
+        reason: format!("Failed to create CFString: {text}"),
     })
 }
 
-/// 动态解析私有但长期稳定的 `_AXUIElementGetWindow`，实现 `AXUIElement` 与 `CGWindowID` 精确一一映射。
+/// Dynamically resolves the private but long-stable `_AXUIElementGetWindow`, for an exact
+/// one-to-one mapping between `AXUIElement` and `CGWindowID`.
 fn get_window_id_of(element: AXUIElementRef) -> Option<u32> {
     static RESOLVER: OnceLock<Option<GetWindowFn>> = OnceLock::new();
     let func = (*RESOLVER.get_or_init(|| {
-        // SAFETY: `RTLD_DEFAULT` 查表仅读取已链接的 `ApplicationServices` 符号地址，不执行代码。
+        // SAFETY: the `RTLD_DEFAULT` lookup only reads symbol addresses of the linked
+        // `ApplicationServices`, running no code.
         let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr()) };
         if sym.is_null() {
             None
         } else {
-            // SAFETY: `_AXUIElementGetWindow` 在 macOS ApplicationServices 中遵循
-            // `AXError (*)(AXUIElementRef, CGWindowID *)` C ABI。
+            // SAFETY: `_AXUIElementGetWindow` in macOS ApplicationServices follows the
+            // `AXError (*)(AXUIElementRef, CGWindowID *)` C ABI.
             Some(unsafe { std::mem::transmute::<*mut c_void, GetWindowFn>(sym) })
         }
     }))?;
     let mut wid = 0u32;
-    // SAFETY: `element` 为有效 `AXUIElementRef`，`wid` 为栈上可写 `u32`。
+    // SAFETY: `element` is a valid `AXUIElementRef`, and `wid` is a writable `u32` on the stack.
     let status = unsafe { func(element, &mut wid) };
     (status == K_AX_ERROR_SUCCESS && wid != 0).then_some(wid)
 }
 
-/// 读取 `AXUIElement` 的指定属性并返回 `+1` 托管对象；不存在或超时返回 `None`。
+/// Reads the given attribute of an `AXUIElement` and returns a managed `+1` object; returns `None`
+/// when missing or timed out.
 fn copy_attr(element: AXUIElementRef, attr: &str) -> Option<CfOwned> {
     let key = cf_string(attr).ok()?;
     let mut value: CFTypeRef = ptr::null();
-    // SAFETY: `element`、`key` 有效，`value` 为接收输出的栈上指针。
+    // SAFETY: `element` and `key` are valid, and `value` is a stack pointer receiving the output.
     let status = unsafe { AXUIElementCopyAttributeValue(element, key.as_ptr(), &mut value) };
     if status != K_AX_ERROR_SUCCESS {
         return None;
@@ -214,9 +230,11 @@ fn copy_attr(element: AXUIElementRef, attr: &str) -> Option<CfOwned> {
     CfOwned::from_owned(value)
 }
 
-/// 校验一个 `CfOwned` 是否确实是 `AXUIElement`，并在确认后立即挂载 0.15s 消息超时。
+/// Checks that a `CfOwned` really is an `AXUIElement`, mounting the 0.15s message timeout
+/// immediately after confirming.
 fn into_ax_element(obj: CfOwned) -> Option<CfOwned> {
-    // SAFETY: `obj.as_ptr()` 非空，调用 CF/AX 类型 ID 比较函数无副作用。
+    // SAFETY: `obj.as_ptr()` is non-null, and calling the CF/AX type ID comparison functions has no
+    // side effects.
     let is_ax = unsafe { CFGetTypeID(obj.as_ptr()) == AXUIElementGetTypeID() };
     if !is_ax {
         return None;
@@ -225,10 +243,10 @@ fn into_ax_element(obj: CfOwned) -> Option<CfOwned> {
     Some(obj)
 }
 
-/// 读取当前前台应用的焦点窗口，返回 `(pid, cg_window_id)`。
+/// Reads the focused window of the current foreground app, returning `(pid, cg_window_id)`.
 pub(super) fn foreground_window_pid_and_id() -> Result<Option<(i32, u32)>, InfraError> {
     ensure_accessibility_trusted()?;
-    // SAFETY: `AXUIElementCreateSystemWide` 返回 `+1` 系统级 AX 句柄。
+    // SAFETY: `AXUIElementCreateSystemWide` returns a `+1` system-wide AX handle.
     let Some(sys) = CfOwned::from_owned(unsafe { AXUIElementCreateSystemWide() }) else {
         return Ok(None);
     };
@@ -239,7 +257,7 @@ pub(super) fn foreground_window_pid_and_id() -> Result<Option<(i32, u32)>, Infra
         return Ok(None);
     };
     let mut pid: libc::pid_t = 0;
-    // SAFETY: `app` 为有效 `AXUIElementRef`，`pid` 为栈上可写指针。
+    // SAFETY: `app` is a valid `AXUIElementRef`, and `pid` is a writable stack pointer.
     if unsafe { AXUIElementGetPid(app.as_ptr(), &mut pid) } != K_AX_ERROR_SUCCESS || pid <= 0 {
         return Ok(None);
     }
@@ -252,29 +270,34 @@ pub(super) fn foreground_window_pid_and_id() -> Result<Option<(i32, u32)>, Infra
     Ok(get_window_id_of(window.as_ptr()).map(|wid| (pid, wid)))
 }
 
-/// 创建应用级 `AXUIElement` 并立即设置 0.15s 超时。
+/// Creates an app-level `AXUIElement` and sets the 0.15s timeout immediately.
 fn create_app_element(pid: i32) -> Option<CfOwned> {
     if pid <= 0 {
         return None;
     }
-    // SAFETY: `pid > 0` 为合法 POSIX 进程号，返回 `+1` 持有权的 `AXUIElementRef`。
+    // SAFETY: `pid > 0` is a legal POSIX process ID, returning an `AXUIElementRef` with `+1`
+    // ownership.
     let app = CfOwned::from_owned(unsafe { AXUIElementCreateApplication(pid) })?;
     apply_messaging_timeout(app.as_ptr());
     Some(app)
 }
 
-/// 在目标进程的全部 AX 窗口（`AXWindows` + `AXFocusedWindow` + `AXMainWindow`）中按精确 `CGWindowID` 查找。
+/// Looks up the exact `CGWindowID` among all AX windows of the target process (`AXWindows` +
+/// `AXFocusedWindow` + `AXMainWindow`).
 ///
-/// 设计取舍：绝不退化为 `windows[0]`，防止多窗口应用误操作错误窗口。
+/// Design trade-off: it never degrades to `windows[0]`, so the wrong window of a multi-window app
+/// is not operated on by mistake.
 pub(super) fn find_window_element(pid: i32, target_wid: u32) -> Option<(CfOwned, CfOwned)> {
     let app = create_app_element(pid)?;
     if let Some(array) = copy_attr(app.as_ptr(), "AXWindows") {
-        // SAFETY: `array.as_ptr()` 非空，校验其确实为 `CFArray` 后遍历元素。
+        // SAFETY: `array.as_ptr()` is non-null, and it is confirmed to really be a `CFArray` before
+        // iterating elements.
         if unsafe { CFGetTypeID(array.as_ptr()) == CFArrayGetTypeID() } {
-            // SAFETY: 已确认 `array` 为 `CFArrayRef`。
+            // SAFETY: `array` has been confirmed to be a `CFArrayRef`.
             let count = unsafe { CFArrayGetCount(array.as_ptr()) };
             for idx in 0..count {
-                // SAFETY: `0 <= idx < count`，返回数组内的借用元素指针。
+                // SAFETY: `0 <= idx < count`, returning a borrowed element pointer within the
+                // array.
                 let raw = unsafe { CFArrayGetValueAtIndex(array.as_ptr(), idx) };
                 if let Some(elem) = CfOwned::retain(raw).and_then(into_ax_element)
                     && get_window_id_of(elem.as_ptr()) == Some(target_wid)
@@ -294,11 +317,12 @@ pub(super) fn find_window_element(pid: i32, target_wid: u32) -> Option<(CfOwned,
     None
 }
 
-/// 读取窗口的全局点坐标矩形（`AXPosition` + `AXSize`）。
+/// Reads a window's global point coordinate rect (`AXPosition` + `AXSize`).
 pub(super) fn read_window_rect(window: AXUIElementRef) -> Option<WindowRect> {
     let pos_val = copy_attr(window, "AXPosition")?;
     let size_val = copy_attr(window, "AXSize")?;
-    // SAFETY: 检查两个返回值均为 `AXValueRef` 后再解包为 `CGPoint`/`CGSize`。
+    // SAFETY: both returned values are checked to be `AXValueRef` before unpacking them into
+    // `CGPoint`/`CGSize`.
     let types_ok = unsafe {
         CFGetTypeID(pos_val.as_ptr()) == AXValueGetTypeID()
             && CFGetTypeID(size_val.as_ptr()) == AXValueGetTypeID()
@@ -308,7 +332,8 @@ pub(super) fn read_window_rect(window: AXUIElementRef) -> Option<WindowRect> {
     }
     let mut point = CGPoint::default();
     let mut size = CGSize::default();
-    // SAFETY: 指针类型与 `K_AX_VALUE_TYPE_CGPOINT` / `K_AX_VALUE_TYPE_CGSIZE` 严格匹配。
+    // SAFETY: the pointer types strictly match `K_AX_VALUE_TYPE_CGPOINT` /
+    // `K_AX_VALUE_TYPE_CGSIZE`.
     let ok = unsafe {
         AXValueGetValue(
             pos_val.as_ptr(),
@@ -332,18 +357,20 @@ pub(super) fn read_window_rect(window: AXUIElementRef) -> Option<WindowRect> {
     ))
 }
 
-/// 读取布尔类 AX 属性（如 `AXMinimized`、`AXFullScreen`）；属性缺失时返回 `false`。
+/// Reads boolean AX attributes (such as `AXMinimized`, `AXFullScreen`); returns `false` when the
+/// attribute is missing.
 pub(super) fn read_bool_attr(window: AXUIElementRef, attr: &str) -> bool {
     let Some(val) = copy_attr(window, attr) else {
         return false;
     };
-    // SAFETY: 先检查 `CFBooleanGetTypeID()` 再解包，避免把非布尔对象传给 `CFBooleanGetValue`。
+    // SAFETY: `CFBooleanGetTypeID()` is checked before unpacking, so a non-boolean object is never
+    // passed to `CFBooleanGetValue`.
     unsafe {
         CFGetTypeID(val.as_ptr()) == CFBooleanGetTypeID() && CFBooleanGetValue(val.as_ptr()) != 0
     }
 }
 
-/// 写入布尔类 AX 属性。
+/// Writes boolean AX attributes.
 pub(super) fn set_bool_attr(
     element: AXUIElementRef,
     attr: &str,
@@ -351,7 +378,8 @@ pub(super) fn set_bool_attr(
     action: &'static str,
 ) -> Result<(), InfraError> {
     let key = cf_string(attr)?;
-    // SAFETY: `kCFBooleanTrue`/`kCFBooleanFalse` 为 CoreFoundation 进程级只读静态常量。
+    // SAFETY: `kCFBooleanTrue`/`kCFBooleanFalse` are process-wide read-only static CoreFoundation
+    // constants.
     let cf_bool = unsafe {
         if value {
             kCFBooleanTrue
@@ -359,18 +387,19 @@ pub(super) fn set_bool_attr(
             kCFBooleanFalse
         }
     };
-    // SAFETY: `element`、`key`、`cf_bool` 均合法且有效。
+    // SAFETY: `element`, `key` and `cf_bool` are all legal and valid.
     let status = unsafe { AXUIElementSetAttributeValue(element, key.as_ptr(), cf_bool) };
     if status != K_AX_ERROR_SUCCESS {
         return Err(InfraError::SystemControl {
             action,
-            reason: format!("设置 AX 属性 {attr} 失败（AXError={status}）"),
+            reason: format!("Failed to set AX attribute {attr} (AXError={status})"),
         });
     }
     Ok(())
 }
 
-/// 通过 `AXSize` → `AXPosition` → `AXSize` 三步设置窗口矩形，规避 macOS 跨屏时单次设尺寸被旧屏幕钳制的问题。
+/// Sets the window rect in three steps `AXSize` -> `AXPosition` -> `AXSize`, avoiding the macOS
+/// problem of a single size set being clamped by the old screen across screens.
 pub(super) fn set_window_rect(window: AXUIElementRef, rect: WindowRect) -> Result<(), InfraError> {
     let size = CGSize {
         width: f64::from(rect.width.max(1)),
@@ -380,41 +409,45 @@ pub(super) fn set_window_rect(window: AXUIElementRef, rect: WindowRect) -> Resul
         x: f64::from(rect.x),
         y: f64::from(rect.y),
     };
-    // SAFETY: 传入指向栈上 `CGSize`/`CGPoint` 的有效指针，`AXValueCreate` 拷贝值并返回 `+1` 对象。
+    // SAFETY: passes valid pointers to `CGSize`/`CGPoint` on the stack, and `AXValueCreate` copies
+    // the value and returns a `+1` object.
     let size_val = CfOwned::from_owned(unsafe {
         AXValueCreate(K_AX_VALUE_TYPE_CGSIZE, (&raw const size).cast::<c_void>())
     })
     .ok_or_else(|| InfraError::SystemControl {
         action: "mac_set_rect",
-        reason: "创建 AXSize AXValue 失败".to_owned(),
+        reason: "Failed to create the AXSize AXValue".to_owned(),
     })?;
-    // SAFETY: 同上。
+    // SAFETY: as above.
     let pos_val = CfOwned::from_owned(unsafe {
         AXValueCreate(K_AX_VALUE_TYPE_CGPOINT, (&raw const point).cast::<c_void>())
     })
     .ok_or_else(|| InfraError::SystemControl {
         action: "mac_set_rect",
-        reason: "创建 AXPosition AXValue 失败".to_owned(),
+        reason: "Failed to create the AXPosition AXValue".to_owned(),
     })?;
 
     let size_key = cf_string("AXSize")?;
     let pos_key = cf_string("AXPosition")?;
-    // SAFETY: 所有指针均有效且处于本函数生命周期内；三步顺序（size→pos→size）与参考实现一致。
+    // SAFETY: every pointer is valid and within this function's lifetime; the three-step order
+    // (size->pos->size) matches the reference implementation.
     let s1 = unsafe { AXUIElementSetAttributeValue(window, size_key.as_ptr(), size_val.as_ptr()) };
-    // SAFETY: 同上。
+    // SAFETY: as above.
     let s2 = unsafe { AXUIElementSetAttributeValue(window, pos_key.as_ptr(), pos_val.as_ptr()) };
-    // SAFETY: 同上。
+    // SAFETY: as above.
     let s3 = unsafe { AXUIElementSetAttributeValue(window, size_key.as_ptr(), size_val.as_ptr()) };
     if s2 != K_AX_ERROR_SUCCESS || (s1 != K_AX_ERROR_SUCCESS && s3 != K_AX_ERROR_SUCCESS) {
         return Err(InfraError::SystemControl {
             action: "mac_set_rect",
-            reason: format!("设置 AX 窗口位置/尺寸失败（s1={s1}, s2={s2}, s3={s3}）"),
+            reason: format!(
+                "Failed to set the AX window position/size (s1={s1}, s2={s2}, s3={s3})"
+            ),
         });
     }
     Ok(())
 }
 
-/// 激活并前置窗口后发送 `Cmd+=` / `Cmd+-` 字号调节事件。
+/// Activates and raises the window, then sends `Cmd+=` / `Cmd+-` font size events.
 pub(super) fn send_cmd_zoom_steps(
     app: AXUIElementRef,
     window: AXUIElementRef,
@@ -428,17 +461,18 @@ pub(super) fn send_cmd_zoom_steps(
     let _ = set_bool_attr(window, "AXMain", true, "mac_send_zoom_steps");
     let _ = set_bool_attr(window, "AXFocused", true, "mac_send_zoom_steps");
     if let Ok(raise) = cf_string("AXRaise") {
-        // SAFETY: `window` 与 `raise` 均有效，`AXRaise` 动作失败不引发内存问题。
+        // SAFETY: `window` and `raise` are both valid, and a failed `AXRaise` action causes no
+        // memory issues.
         let _ = unsafe { AXUIElementPerformAction(window, raise.as_ptr()) };
     }
 
-    // SAFETY: 创建系统 HID 事件源，返回 `+1` CoreFoundation 对象。
+    // SAFETY: creates the system HID event source, returning a `+1` CoreFoundation object.
     let source = CfOwned::from_owned(unsafe {
         CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE)
     })
     .ok_or_else(|| InfraError::SystemControl {
         action: "mac_send_zoom_steps",
-        reason: "创建 CGEventSource 失败".to_owned(),
+        reason: "Failed to create CGEventSource".to_owned(),
     })?;
     let keycode = if steps > 0 {
         K_VK_ANSI_EQUAL
@@ -448,23 +482,25 @@ pub(super) fn send_cmd_zoom_steps(
     let count = steps.unsigned_abs().min(MAX_ZOOM_KEY_REPEAT);
 
     for _ in 0..count {
-        // SAFETY: `source` 为有效 `CGEventSourceRef`，返回的键盘事件由 `CfOwned` 释放。
+        // SAFETY: `source` is a valid `CGEventSourceRef`, and the returned keyboard event is
+        // released by `CfOwned`.
         let down = CfOwned::from_owned(unsafe {
             CGEventCreateKeyboardEvent(source.as_ptr(), keycode, true)
         })
         .ok_or_else(|| InfraError::SystemControl {
             action: "mac_send_zoom_steps",
-            reason: "创建 CGEvent 按下事件失败".to_owned(),
+            reason: "Failed to create the CGEvent key-down event".to_owned(),
         })?;
-        // SAFETY: 同上。
+        // SAFETY: as above.
         let up = CfOwned::from_owned(unsafe {
             CGEventCreateKeyboardEvent(source.as_ptr(), keycode, false)
         })
         .ok_or_else(|| InfraError::SystemControl {
             action: "mac_send_zoom_steps",
-            reason: "创建 CGEvent 抬起事件失败".to_owned(),
+            reason: "Failed to create the CGEvent key-up event".to_owned(),
         })?;
-        // SAFETY: `down`/`up` 为刚创建的有效 `CGEventRef`，附加 Command 修饰符后投递至 HID 事件流。
+        // SAFETY: `down`/`up` are valid `CGEventRef`s just created, posted to the HID event stream
+        // after attaching the Command modifier.
         unsafe {
             CGEventSetFlags(down.as_ptr(), K_CG_EVENT_FLAG_MASK_COMMAND);
             CGEventSetFlags(up.as_ptr(), K_CG_EVENT_FLAG_MASK_COMMAND);

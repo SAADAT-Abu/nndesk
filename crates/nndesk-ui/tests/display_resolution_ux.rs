@@ -217,7 +217,14 @@ fn baseline_display_resolution_locks_original_physical_size_across_switches_and_
     );
 
     // 3. 切入 3840 × 2160 独占虚拟屏（物理屏暂时隐藏）：虚拟屏不污染基线表，展示仍回退 2240 × 1400
-    let super_screen = vec![make_display(3, "独占虚拟屏", 3840, 2160, true, true)];
+    let super_screen = vec![make_display(
+        3,
+        "Dedicated virtual display",
+        3840,
+        2160,
+        true,
+        true,
+    )];
     assert!(!sync(&mut baselines, &super_screen, false));
     assert!(!baselines.contains_key(&3));
     assert_eq!(
@@ -289,13 +296,16 @@ fn uipi_elevation_bridge_default_and_active_vs_passive_ack_feedback_work() {
     let default_err = stub
         .request_input_elevation()
         .expect_err("default implementation must return honest error");
-    assert_eq!(default_err, "当前平台暂不支持请求远程服务提权");
+    assert_eq!(
+        default_err,
+        "This platform does not support requesting remote service elevation"
+    );
 
     assert_eq!(
         UIPI_WARNING_BANNER_COPY,
-        "远端当前为高权限窗口（如任务管理器），需启用被控端系统服务方可操控"
+        "The remote is showing an elevated window (such as Task Manager); enable the host system service to control it"
     );
-    assert_eq!(UIPI_ELEVATION_ACTION_LABEL, "启用高权限控制");
+    assert_eq!(UIPI_ELEVATION_ACTION_LABEL, "Enable elevated control");
 
     let mut tracker = SystemControlAckTracker::default();
 
@@ -326,7 +336,7 @@ fn uipi_elevation_bridge_default_and_active_vs_passive_ack_feedback_work() {
         true,
     );
     assert_eq!(active_cancel.tone, BannerTone::Error);
-    assert!(active_cancel.message.contains("后台系统服务"));
+    assert!(active_cancel.message.contains("Background system service"));
 }
 
 /// 回归测试：虚拟超级屏新 `display_id` 自动推导为 `FollowLocal` / `Custom`（绝不错勾物理基线 `FollowRemote`），
@@ -452,7 +462,11 @@ fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s(
     assert!(!is_passive_uipi_block_probe(&cancel_ack));
     let cancel_out = tracker.consume_ack(&cancel_ack);
     assert_eq!(cancel_out.tone, BannerTone::Error);
-    assert!(cancel_out.message.contains("系统服务"));
+    assert!(
+        cancel_out.message.contains("系统服务"),
+        "{}",
+        cancel_out.message
+    );
     assert!(!tracker.is_pending());
 
     // 再次点击发起第 2 轮请求：旧代次 g1 定时器不误清，超时前 1s 不提前复位，到达 95s 自动复位按钮
@@ -477,7 +491,7 @@ fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s(
             t0 + Duration::from_secs(5) + INPUT_ELEVATION_REQUEST_TIMEOUT,
         )
         .expect("must auto-reset at aligned timeout");
-    assert!(!tracker.is_pending() && expired.message.contains("超时"));
+    assert!(!tracker.is_pending() && expired.message.contains("Timed out"));
 }
 
 /// 回归测试：多屏「切换显示器」子菜单命名与顶栏页签 1:1 一致（扩展虚拟屏展示为 `虚拟屏 1` 而非 `超级屏`），
@@ -495,9 +509,9 @@ fn multi_display_switcher_labels_and_super_screen_footer_actions_are_consistent(
     assert_eq!(
         labels,
         vec![
-            (0, "显示屏 1 (PHL 279P1)（3840 × 2160）".to_owned()),
-            (1, "显示屏 2 (PHL 279P1)（3840 × 2160）".to_owned()),
-            (2, "虚拟屏 1（1920 × 1080）".to_owned()),
+            (0, "Display 1 (PHL 279P1) (3840 × 2160)".to_owned()),
+            (1, "Display 2 (PHL 279P1) (3840 × 2160)".to_owned()),
+            (2, "Virtual display 1 (1920 × 1080)".to_owned()),
         ]
     );
     let footer = |d: &[DisplayDescriptor]| {
@@ -513,7 +527,7 @@ fn multi_display_switcher_labels_and_super_screen_footer_actions_are_consistent(
     let only_super = vec![make_display(0, r"\\.\DISPLAY4", 3840, 2160, true, true)];
     assert_eq!(
         build_display_switcher_labels(&only_super),
-        vec![(0, "独占虚拟屏（3840 × 2160）".to_owned())]
+        vec![(0, "Dedicated virtual display (3840 × 2160)".to_owned())]
     );
     assert_eq!(footer(&only_super), (true, false));
 
@@ -589,11 +603,11 @@ fn virtual_slot_anti_collision_unified_physical_ordinals_and_restore_fallback_wo
     let trailing_phys = make_display(20, "Dell U2723QE", 3840, 2160, true, false);
     let mixed = vec![leading_virt, trailing_phys];
     let resolved = resolve_display_labels(&mixed);
-    assert_eq!(resolved[0].title, "虚拟屏 1");
-    assert_eq!(resolved[1].title, "显示屏 1 (Dell U2723QE)");
+    assert_eq!(resolved[0].title, "Virtual display 1");
+    assert_eq!(resolved[1].title, "Display 1 (Dell U2723QE)");
     assert_eq!(resolved[1].physical_ordinal, Some(1));
     let switcher = build_display_switcher_labels(&mixed);
-    assert_eq!(switcher[1].1, "显示屏 1 (Dell U2723QE)（3840 × 2160）");
+    assert_eq!(switcher[1].1, "Display 1 (Dell U2723QE) (3840 × 2160)");
 
     // 3. 降级兜底恢复物理屏：能力探测异常(false)但仍有虚拟屏(true)时放行恢复
     assert!(can_restore_physical_displays(false, true));
@@ -619,8 +633,8 @@ fn headless_virtual_tabs_are_distinct_and_allow_single_display_detach() {
         make_display(8, r"\\.\DISPLAY2", 1920, 1080, false, true),
     ];
     let labels = nndesk_ui::session::resolve_display_labels(&displays);
-    assert_eq!(labels[0].title, "虚拟屏 1");
-    assert_eq!(labels[1].title, "虚拟屏 2");
+    assert_eq!(labels[0].title, "Virtual display 1");
+    assert_eq!(labels[1].title, "Virtual display 2");
     assert!(!labels[1].is_exclusive_virtual);
     let footer = resolve_virtual_display_footer_actions(&displays);
     assert!(!footer.in_super_screen);

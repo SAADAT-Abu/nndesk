@@ -84,8 +84,10 @@ fn lan_enter_subscription_has_ime_guard_and_accurate_credential_help() {
     let connect_source = include_str!("../src/console/quick_assist_lan_connect.rs");
     assert!(connect_source.contains("InputEvent::PressEnter"));
     assert!(connect_source.contains("!crate::is_ime_composing(input, window, cx)"));
-    assert!(LAN_CONNECT_CREDENTIAL_HELP.contains("输入 6 位数字按临时验证码验证"));
-    assert!(LAN_CONNECT_CREDENTIAL_HELP.contains("其他文本按无人值守密码验证"));
+    assert!(LAN_CONNECT_CREDENTIAL_HELP.contains("6 digits are verified as a temporary PIN"));
+    assert!(
+        LAN_CONNECT_CREDENTIAL_HELP.contains("other text is verified as the unattended password")
+    );
 }
 
 /// 在真实 GPUI 测试窗口中验证行点击不直连、Tab 围栏、Enter 提交、焦点归还及成功/Escape 清密。

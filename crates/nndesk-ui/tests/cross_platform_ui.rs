@@ -703,7 +703,7 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
         supports_display_scale_switch: false,
         supports_quick_launch: false,
         supports_remote_terminal: false,
-        missing_permissions: vec!["屏幕录制".to_owned()],
+        missing_permissions: vec!["Screen recording".to_owned()],
     };
 
     let privacy = evaluate_feature_capability(
@@ -714,7 +714,7 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
     assert!(!privacy.enabled);
     let reason = privacy.disabled_reason.expect("应提供可读中文禁用原因");
     assert!(reason.contains("macOS"));
-    assert!(reason.contains("屏幕录制"));
+    assert!(reason.contains("Screen recording"));
 
     let cad = evaluate_feature_capability(
         SessionFeature::CtrlAltDel,
@@ -795,13 +795,13 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
         screen_capture: PermissionStatus::Denied,
         input_injection: PermissionStatus::Denied,
         audio_capture: PermissionStatus::Granted,
-        missing_permissions: vec!["屏幕录制".to_owned(), "辅助功能".to_owned()],
+        missing_permissions: vec!["Screen recording".to_owned(), "Accessibility".to_owned()],
         guidance: None,
     };
     let (summary, primary) = permission_banner_summary(&missing).expect("缺权限时应生成引导条");
-    assert!(summary.contains("屏幕录制"));
-    assert!(summary.contains("辅助功能"));
-    assert_eq!(primary, "屏幕录制");
+    assert!(summary.contains("Screen recording"));
+    assert!(summary.contains("Accessibility"));
+    assert_eq!(primary, "Screen recording");
 
     let ready = PlatformPermissionState {
         screen_capture: PermissionStatus::Granted,
@@ -819,9 +819,12 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
     bridge.set_permission_state(missing);
     assert!(!bridge.platform_permission_state().is_ready_for_host());
     bridge
-        .open_permission_settings("屏幕录制")
+        .open_permission_settings("Screen recording")
         .expect("open permission settings");
-    assert_eq!(bridge.opened_permission_settings(), vec!["屏幕录制"]);
+    assert_eq!(
+        bridge.opened_permission_settings(),
+        vec!["Screen recording"]
+    );
 }
 
 /// 轻量测试用 `SessionCommandBridge`：可按需控制 `supports_local_cursor_hiding` 与实时 `MacKeyMapping`。

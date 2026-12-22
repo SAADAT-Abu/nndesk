@@ -1,4 +1,4 @@
-//! 编解码探测结果的延迟发布包装与统一全局提交。
+//! Delayed publishing wrapper and unified global commit for codec probe results.
 //!
 //! @author kongweiguang
 
@@ -10,19 +10,21 @@ use super::{
     probe_isolated::IsolatedCodecProbeOutcome,
 };
 
-/// 尚未产生全局运行态副作用的探测结果；成功清除旧熔断也延后到显式发布。
+/// A probe result that has not yet had global runtime side effects; successfully clearing an old
+/// circuit breaker is also deferred until explicit publishing.
 pub struct DeferredCodecProbeOutcome {
     outcome: IsolatedCodecProbeOutcome,
     clear_fault_record: Option<PathBuf>,
 }
 
 impl DeferredCodecProbeOutcome {
-    /// 包装测试注入或其他已产生的纯结果，不附带磁盘动作。
+    /// Wraps a pure result injected by tests or otherwise already produced, with no disk action
+    /// attached.
     pub fn new(outcome: IsolatedCodecProbeOutcome) -> Self {
         Self::with_clear_on_publish(outcome, None)
     }
 
-    /// 构造可附带“发布时清除旧熔断”动作的结果。
+    /// Builds a result that can carry a "clear the old circuit breaker on publish" action.
     pub(crate) fn with_clear_on_publish(
         outcome: IsolatedCodecProbeOutcome,
         clear_fault_record: Option<PathBuf>,
@@ -34,7 +36,8 @@ impl DeferredCodecProbeOutcome {
     }
 }
 
-/// 显式发布延迟结果；过期调用方只需丢弃该值，不会修改 NVENC、护盾或成功清除的旧熔断。
+/// Publishes the delayed result explicitly; a stale caller only needs to drop the value, and it
+/// will not modify NVENC, the shield, or the successfully cleared old circuit breaker.
 pub fn publish_deferred_codec_probe_outcome(
     deferred: DeferredCodecProbeOutcome,
 ) -> IsolatedCodecProbeOutcome {

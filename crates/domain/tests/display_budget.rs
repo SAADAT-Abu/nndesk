@@ -5,7 +5,8 @@ use nndesk_domain::stream::{
     display_bitrate_kbps, plan_display_budgets,
 };
 
-/// 扩缩容始终从连接总量重算，不能重复折半或向每屏广播全额。
+/// Scaling always recomputes from the connection total, never halving repeatedly or broadcasting
+/// the full amount to every display.
 #[test]
 fn shared_link_budget_and_idle_consensus() {
     assert_eq!(display_bitrate_kbps(0, 2), 0);
@@ -19,10 +20,12 @@ fn shared_link_budget_and_idle_consensus() {
     assert!(all_displays_idle(true, std::iter::empty()));
 }
 
-/// 低总预算下必须按比例均分且总额不突破连接预算，不得逐屏抬高到 256 kbps。
+/// Under a low total budget the split must be proportional and never exceed the connection budget,
+/// never raising each display to 256 kbps.
 #[test]
 fn low_shared_budget_stays_within_total_across_displays() {
-    // 中继极端低预算：320 kbps 分给 2/3/5 屏必须严格收敛在 320 kbps 内。
+    // Extreme low relay budget: 320 kbps split across 2/3/5 displays must stay strictly within 320
+    // kbps.
     for count in [1usize, 2, 3, 5] {
         let rate = display_bitrate_kbps(320, count);
         assert!(rate >= 1);
@@ -33,16 +36,19 @@ fn low_shared_budget_stays_within_total_across_displays() {
     assert_eq!(display_bitrate_kbps(512, 5), 102);
     assert!((display_bitrate_kbps(512, 5) as usize) * 5 <= 512);
 
-    // 总预算足够容纳每屏 256 kbps 时，均分结果自然不低于编码下限。
+    // When the total can give each display 256 kbps, the even split naturally stays at or above the
+    // encoder floor.
     let rate = display_bitrate_kbps(MIN_STREAM_BITRATE_KBPS * 3, 3);
     assert_eq!(rate, MIN_STREAM_BITRATE_KBPS);
 
-    // 正预算低到不足每屏 1 kbps 时保留正数地板，避免 0 被解释为未设置预算。
+    // When a positive budget is below 1 kbps per display, a positive floor is kept so 0 is not read
+    // as an unset budget.
     assert_eq!(display_bitrate_kbps(2, 5), 1);
     assert_eq!(display_bitrate_kbps(1, 5), 1);
 }
 
-/// 统一多屏预算模型覆盖零预算、单屏、均分及活跃流数量边界。
+/// The unified multi-display budget model covers zero budget, a single display, even splits and
+/// active stream count bounds.
 #[test]
 fn display_budget_plan_covers_unset_single_and_uniform_branches() {
     assert_eq!(MIN_ENCODER_BITRATE_KBPS, 64);
@@ -89,7 +95,8 @@ fn display_budget_plan_covers_unset_single_and_uniform_branches() {
     }
 }
 
-/// 权威分配快照必须主屏置首、活跃副屏与 paused 副屏分别升序，且两类列表不重叠。
+/// The authoritative allocation snapshot must put the primary first, sort active and paused
+/// secondaries ascending, and never overlap the two lists.
 #[test]
 fn display_budget_assignment_preserves_primary_and_sorted_display_ids() {
     let assignment = DisplayBudgetAssignment {
@@ -122,7 +129,8 @@ fn display_budget_assignment_preserves_primary_and_sorted_display_ids() {
     );
 }
 
-/// 极端低预算只激活能分到 64 kbps 的流， paused 副屏不得再被编码器下限反向抬高。
+/// An extreme low budget only activates streams that can get 64 kbps; paused secondaries must not
+/// be raised back by the encoder floor.
 #[test]
 fn display_budget_plan_pauses_secondary_streams_on_extreme_low_budget() {
     let four_active = plan_display_budgets(256, 5, 60);

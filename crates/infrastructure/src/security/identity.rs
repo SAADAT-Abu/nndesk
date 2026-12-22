@@ -60,7 +60,7 @@ impl Argon2Params {
         {
             return Err(InfraError::invalid_input(
                 "argon2_params",
-                "Argon2id 代价参数超出安全运行上限",
+                "The Argon2id cost parameters exceed the safe runtime limit",
             ));
         }
         Params::new(
@@ -70,7 +70,10 @@ impl Argon2Params {
             Some(ARGON2_OUTPUT_BYTES),
         )
         .map_err(|err| {
-            InfraError::invalid_input("argon2_params", format!("Argon2id 参数无效：{err}"))
+            InfraError::invalid_input(
+                "argon2_params",
+                format!("Invalid Argon2id parameters: {err}"),
+            )
         })?;
         Ok(Self {
             memory_kib,
@@ -95,7 +98,7 @@ pub fn hash_password_argon2id(
     let validated = Argon2Params::new(params.memory_kib, params.iterations, params.parallelism)?;
     let mut salt = [0u8; ARGON2_SALT_BYTES];
     getrandom::fill(&mut salt).map_err(|err| InfraError::Crypto {
-        reason: format!("生成密码盐值失败：{err}"),
+        reason: format!("Failed to generate the password salt: {err}"),
     })?;
 
     let derived = compute_argon2id(password.as_bytes(), &salt, validated)?;
@@ -166,7 +169,7 @@ impl NodeIdentityStore {
         let seed: [u8; ED25519_SEED_BYTES] = raw.as_slice().try_into().map_err(|_| {
             AppError::from(InfraError::VaultCorrupt {
                 reason: format!(
-                    "节点 Ed25519 种子长度无效：期望 {ED25519_SEED_BYTES} 字节，实际 {} 字节",
+                    "Invalid node Ed25519 seed length: expected {ED25519_SEED_BYTES} bytes, actual {} bytes",
                     raw.len()
                 ),
             })
@@ -217,7 +220,7 @@ impl UnattendedPasswordStore {
         let phc = task::spawn_blocking(move || hash_password_argon2id(&password, params))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("计算无人值守密码 Argon2id 哈希：{err}"),
+                reason: format!("Computing the unattended password Argon2id hash: {err}"),
             })?
             .map_err(AppError::from)?;
         self.vault
@@ -234,7 +237,7 @@ impl UnattendedPasswordStore {
         let phc = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw_hash)).map_err(
             |_| {
                 AppError::from(InfraError::VaultCorrupt {
-                    reason: "无人值守密码哈希不是有效的 UTF-8 PHC 文本".to_owned(),
+                    reason: "The unattended password hash is not valid UTF-8 PHC text".to_owned(),
                 })
             },
         )?);
@@ -242,7 +245,7 @@ impl UnattendedPasswordStore {
         task::spawn_blocking(move || verify_password_argon2id(&candidate, &phc))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("校验无人值守密码 Argon2id 哈希：{err}"),
+                reason: format!("Verifying the unattended password Argon2id hash: {err}"),
             })?
             .map_err(AppError::from)
     }
@@ -274,13 +277,15 @@ fn validate_password_input(password: &str) -> Result<(), InfraError> {
     if password.is_empty() {
         return Err(InfraError::invalid_input(
             "password",
-            "无人值守访问密码不能为空",
+            "The unattended access password cannot be empty",
         ));
     }
     if password.len() > MAX_PASSWORD_BYTES {
         return Err(InfraError::invalid_input(
             "password",
-            format!("无人值守访问密码长度不能超过 {MAX_PASSWORD_BYTES} 字节"),
+            format!(
+                "The unattended access password cannot be longer than {MAX_PASSWORD_BYTES} bytes"
+            ),
         ));
     }
     Ok(())
@@ -299,14 +304,14 @@ fn compute_argon2id(
         Some(ARGON2_OUTPUT_BYTES),
     )
     .map_err(|err| InfraError::Crypto {
-        reason: format!("构造 Argon2id 参数失败：{err}"),
+        reason: format!("Failed to build the Argon2id parameters: {err}"),
     })?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut output = Zeroizing::new([0u8; ARGON2_OUTPUT_BYTES]);
     argon2
         .hash_password_into(password, salt, output.as_mut_slice())
         .map_err(|err| InfraError::Crypto {
-            reason: format!("执行 Argon2id 计算失败：{err}"),
+            reason: format!("Failed to compute Argon2id: {err}"),
         })?;
     Ok(output)
 }
@@ -316,7 +321,8 @@ fn parse_phc_argon2id(phc: &str) -> Result<ParsedPhc, InfraError> {
     let parts: Vec<&str> = phc.split('$').collect();
     if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "argon2id" || parts[2] != "v=19" {
         return Err(InfraError::VaultCorrupt {
-            reason: "无人值守密码哈希格式无效（必须为 Argon2id v=19 PHC 字符串）".to_owned(),
+            reason: "Invalid unattended password hash format (must be an Argon2id v=19 PHC string)"
+                .to_owned(),
         });
     }
 
@@ -326,11 +332,11 @@ fn parse_phc_argon2id(phc: &str) -> Result<ParsedPhc, InfraError> {
     for pair in parts[3].split(',') {
         let Some((key, value)) = pair.split_once('=') else {
             return Err(InfraError::VaultCorrupt {
-                reason: "Argon2id PHC 参数段语法无效".to_owned(),
+                reason: "Invalid Argon2id PHC parameter segment syntax".to_owned(),
             });
         };
         let parsed_value = value.parse::<u32>().map_err(|_| InfraError::VaultCorrupt {
-            reason: "Argon2id PHC 参数包含非法整数".to_owned(),
+            reason: "The Argon2id PHC parameters contain an invalid integer".to_owned(),
         })?;
         match key {
             "m" => memory_kib = Some(parsed_value),
@@ -338,7 +344,7 @@ fn parse_phc_argon2id(phc: &str) -> Result<ParsedPhc, InfraError> {
             "p" => parallelism = Some(parsed_value),
             _ => {
                 return Err(InfraError::VaultCorrupt {
-                    reason: format!("Argon2id PHC 包含未知参数：{key}"),
+                    reason: format!("The Argon2id PHC contains an unknown parameter: {key}"),
                 });
             }
         }
@@ -346,24 +352,24 @@ fn parse_phc_argon2id(phc: &str) -> Result<ParsedPhc, InfraError> {
 
     let params = Argon2Params::new(
         memory_kib.ok_or_else(|| InfraError::VaultCorrupt {
-            reason: "Argon2id PHC 缺少 m 参数".to_owned(),
+            reason: "The Argon2id PHC is missing the m parameter".to_owned(),
         })?,
         iterations.ok_or_else(|| InfraError::VaultCorrupt {
-            reason: "Argon2id PHC 缺少 t 参数".to_owned(),
+            reason: "The Argon2id PHC is missing the t parameter".to_owned(),
         })?,
         parallelism.ok_or_else(|| InfraError::VaultCorrupt {
-            reason: "Argon2id PHC 缺少 p 参数".to_owned(),
+            reason: "The Argon2id PHC is missing the p parameter".to_owned(),
         })?,
     )?;
 
     let salt = STANDARD_NO_PAD
         .decode(parts[4])
         .map_err(|_| InfraError::VaultCorrupt {
-            reason: "Argon2id PHC 盐值 Base64 无效".to_owned(),
+            reason: "Invalid Argon2id PHC salt Base64".to_owned(),
         })?;
     if salt.len() < 8 {
         return Err(InfraError::VaultCorrupt {
-            reason: "Argon2id PHC 盐值长度不足 8 字节".to_owned(),
+            reason: "The Argon2id PHC salt is shorter than 8 bytes".to_owned(),
         });
     }
     let expected_hash =
@@ -371,13 +377,13 @@ fn parse_phc_argon2id(phc: &str) -> Result<ParsedPhc, InfraError> {
             STANDARD_NO_PAD
                 .decode(parts[5])
                 .map_err(|_| InfraError::VaultCorrupt {
-                    reason: "Argon2id PHC 摘要 Base64 无效".to_owned(),
+                    reason: "Invalid Argon2id PHC digest Base64".to_owned(),
                 })?,
         );
     if expected_hash.len() != ARGON2_OUTPUT_BYTES {
         return Err(InfraError::VaultCorrupt {
             reason: format!(
-                "Argon2id PHC 摘要长度无效：期望 {ARGON2_OUTPUT_BYTES} 字节，实际 {} 字节",
+                "Invalid Argon2id PHC digest length: expected {ARGON2_OUTPUT_BYTES} bytes, actual {} bytes",
                 expected_hash.len()
             ),
         });
@@ -394,7 +400,7 @@ fn parse_phc_argon2id(phc: &str) -> Result<ParsedPhc, InfraError> {
 fn generate_random_seed() -> Result<Zeroizing<[u8; ED25519_SEED_BYTES]>, InfraError> {
     let mut seed = Zeroizing::new([0u8; ED25519_SEED_BYTES]);
     getrandom::fill(seed.as_mut_slice()).map_err(|err| InfraError::Crypto {
-        reason: format!("生成 Ed25519 随机种子失败：{err}"),
+        reason: format!("Failed to generate the Ed25519 random seed: {err}"),
     })?;
     Ok(seed)
 }

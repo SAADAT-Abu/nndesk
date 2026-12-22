@@ -65,7 +65,11 @@ async fn check_capability(
             .find_viewer_session_for_effective_device(device)
             .map(|session| session.catalog.capabilities.subscribe())
     }
-    .ok_or_else(|| ConnectError::Failure(AppError::Transport("能力查询连接已关闭".into())))?;
+    .ok_or_else(|| {
+        ConnectError::Failure(AppError::Transport(
+            "Capability query connection closed".into(),
+        ))
+    })?;
     if receiver.borrow().is_none() {
         let _ = tokio::time::timeout(Duration::from_millis(750), receiver.changed()).await;
     }
@@ -74,7 +78,7 @@ async fn check_capability(
         super::policy::Capability::Supported => Ok(()),
         super::policy::Capability::UpgradeRequired => Err(ConnectError::UpgradeRequired),
         super::policy::Capability::Unknown => Err(ConnectError::Failure(AppError::Transport(
-            "无法确认远端单应用能力，请检查连接后重试".into(),
+            "Cannot confirm the remote single app capability. Please check the connection and retry".into(),
         ))),
     }
 }
@@ -88,12 +92,12 @@ pub(crate) async fn connect(
     profile: nndesk_domain::StreamProfile,
 ) -> Result<Connected, ConnectError> {
     check_capability(runtime, device_id).await?;
-    let device = runtime
-        .resolve_device_record(device_id)
-        .ok_or_else(|| ConnectError::Failure(AppError::InvalidState("设备不存在".into())))?;
+    let device = runtime.resolve_device_record(device_id).ok_or_else(|| {
+        ConnectError::Failure(AppError::InvalidState("Device does not exist".into()))
+    })?;
     if runtime.is_local_self_endpoint(&device.endpoint_id) {
         return Err(ConnectError::Failure(AppError::InvalidState(
-            "不能向本机打开独立远程应用".into(),
+            "Cannot open a separate remote app on this computer".into(),
         )));
     }
     let mut address = PeerAddress::from_endpoint(device.endpoint_id.clone());
@@ -141,7 +145,7 @@ pub(crate) async fn connect(
     let outcome = async {
         if execute_viewer_auth(&transport, &request, deadline).await? != AccessMode::FullControl {
             return Err(AppError::PermissionDenied(
-                "独立应用需要完全控制权限".into(),
+                "Separate apps require full control permission".into(),
             ));
         }
         send_control_with_deadline(

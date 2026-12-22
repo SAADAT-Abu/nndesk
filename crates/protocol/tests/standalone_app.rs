@@ -1,8 +1,9 @@
-//! 独立应用控制线缆回归。@author kongweiguang
+//! Standalone app control wire regression. @author kongweiguang
 
 use nndesk_protocol::*;
 
-/// 锁住完整窗口元数据、消息编号及特性位，视频帧仍只引用原有显示槽位。
+/// Locks the full window metadata, message numbers and feature bit; video frames still only
+/// reference existing display slots.
 #[test]
 fn standalone_messages_round_trip() {
     let window = RemoteAppWindowDescriptor {
@@ -118,7 +119,7 @@ fn standalone_messages_round_trip() {
     );
 }
 
-/// 新增 epoch 输入只追加线缆标签，既有消息编号与字段保持不变。
+/// The new epoch input only appends wire tags; existing message numbers and fields stay unchanged.
 #[test]
 fn standalone_input_epoch_round_trips_as_append_only_extension() {
     let message = ControlMessage::AppWindowInputEpoch {
@@ -134,7 +135,8 @@ fn standalone_input_epoch_round_trips_as_append_only_extension() {
     assert_eq!(decode_control_frame(&wire).unwrap(), message);
 }
 
-/// 独立目录追加协议标签，确保请求和空结果不会改变既有线缆布局。
+/// The standalone catalog appends protocol tags, ensuring requests and empty results never change
+/// the existing wire layout.
 #[test]
 fn standalone_catalog_messages_round_trip() {
     assert_eq!(FEAT_STANDALONE_APP_CATALOG, 512);
@@ -156,7 +158,8 @@ fn standalone_catalog_messages_round_trip() {
     }
 }
 
-/// 直接构造越界 postcard 载荷，确保恶意对端不能绕过发送侧预算。
+/// Builds an out-of-range postcard payload directly, ensuring a malicious peer cannot bypass the
+/// sender-side budget.
 #[test]
 fn icon_limits_apply_in_both_directions() {
     for message in [

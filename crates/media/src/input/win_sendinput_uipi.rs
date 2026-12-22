@@ -1,12 +1,16 @@
-//! Windows UIPI（用户界面特权隔离）静默丢包探测器：
-//! 解决默认桌面（`winsta0\default`）下低/中完整性级别被控端向高完整性级别（如管理员任务管理器）
-//! 或 `uiAccess=true` 窗口调用 `SendInput` 时仍返回 `sent > 0` 但内核静默丢弃输入的根因盲区。
+//! Windows UIPI (User Interface Privilege Isolation) silent drop detector:
+//! solves the root blind spot where, on the default desktop (`winsta0\default`), a low/medium
+//! integrity host calling `SendInput` toward a high integrity level window (such as an admin Task
+//! Manager)
+//! or a `uiAccess=true` window still gets `sent > 0` while the kernel silently drops the input.
 //!
-//! 性能与健壮性约束：
-//! - 当前进程自身完整性级别与 `uiAccess` 标志进程级 `OnceLock` 缓存一次；若本进程已运行于 `SYSTEM` 级，
-//!   探测路径零 Win32 系统调用直通；
-//! - 目标进程 PID 判定结果按 5 秒 TTL、最多 64 项有界缓存，确保 240Hz 鼠标移动热路径仅需微秒级查询；
-//! - 所有内核句柄通过 `OwnedHandle` RAII 守卫配对关闭，绝不泄漏。
+//! Performance and robustness constraints:
+//! - the current process's own integrity level and `uiAccess` flag are cached once process-wide in
+//!   a `OnceLock`; if this process already runs at `SYSTEM` level,
+//!   the probe path passes straight through with zero Win32 system calls;
+//! - target process PID verdicts are cached with a 5 second TTL and at most 64 entries, so the
+//!   240Hz mouse move hot path only needs microsecond-level lookups;
+//! - every kernel handle is closed in a pair through the `OwnedHandle` RAII guard, never leaking.
 //!
 //! @author kongweiguang
 
@@ -33,7 +37,7 @@ use windows::Win32::{
 
 use crate::input::win_sendinput_worker::UIPI_PERMISSION_DENIED_MSG;
 
-/// Windows 安全完整性级别 RID 常量（对齐 `winnt.h`）。
+/// Windows security integrity level RID constants (aligned with `winnt.h`).
 pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000;
 pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
 pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
@@ -47,29 +51,36 @@ const PID_PRIVILEGE_CACHE_TTL: Duration = Duration::from_secs(5);
 const UNAVAILABLE_PRIVILEGE_CACHE_TTL: Duration = Duration::from_millis(500);
 const MAX_PID_PRIVILEGE_CACHE_ENTRIES: usize = 64;
 
-/// 单个 Windows 进程令牌的 UIPI 判定属性（完整性级别 RID 与 `uiAccess` 标志）。
+/// UIPI decision attributes of a single Windows process token (the integrity level RID and the
+/// `uiAccess` flag).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WinProcessPrivilege {
     pub integrity_rid: u32,
     pub ui_access: bool,
 }
 
-/// 目标窗口所属进程令牌的探测结果。
+/// Probe result of the token of the process owning the target window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetPrivilegeProbe {
-    /// 成功读取目标进程完整性级别与 `uiAccess`。
+    /// Successfully read the target process's integrity level and `uiAccess`.
     Resolved(WinProcessPrivilege),
-    /// 以最小只读权限打开目标进程或令牌时被系统拒绝（`ERROR_ACCESS_DENIED`），说明目标权限更高或受 PPL 保护。
+    /// The system refused opening the target process or token with minimal read-only rights
+    /// (`ERROR_ACCESS_DENIED`), meaning the target has higher privileges or PPL protection.
     AccessDenied,
-    /// 目标窗口为空、已退出或查询暂不可用，不误报 UIPI 拦截。
+    /// The target window is empty, has exited or the query is temporarily unavailable, so no UIPI
+    /// block is falsely reported.
     Unavailable,
 }
 
-/// 纯函数判定当前进程向目标窗口注入输入是否会被 Windows UIPI 静默拦截：
-/// - 本进程运行在 `SYSTEM` 及以上完整性级别，或携带受签名 `uiAccess=true` 时不受默认桌面 UIPI 拦截；
-/// - 目标完整性级别严格高于本进程时必然被拦截；
-/// - 目标与本进程同完整性级别但目标携带 `uiAccess=true` 且本进程无 `uiAccess` 时也会被拦截；
-/// - 本进程低于 `SYSTEM`（且无 `uiAccess`）且最小权限探测目标进程返回 `AccessDenied` 时按被拦截处理。
+/// Pure function deciding whether injecting input from the current process into the target window
+/// would be silently blocked by Windows UIPI:
+/// - this process running at `SYSTEM` or higher integrity, or carrying a signed `uiAccess=true`, is
+///   not blocked by default desktop UIPI;
+/// - a target integrity level strictly higher than this process is always blocked;
+/// - a target at the same integrity level carrying `uiAccess=true` while this process has no
+///   `uiAccess` is also blocked;
+/// - when this process is below `SYSTEM` (without `uiAccess`) and the minimal rights probe of the
+///   target process returns `AccessDenied`, it is treated as blocked.
 pub const fn is_uipi_target_blocked(
     self_priv: WinProcessPrivilege,
     target: TargetPrivilegeProbe,
@@ -89,10 +100,14 @@ pub const fn is_uipi_target_blocked(
     }
 }
 
-/// 纯函数判定双路（光标命中窗口 + 当前前台焦点窗口）是否触发 Windows UIPI 拦截：
-/// - 本进程已具备 `SYSTEM` 及以上完整性级别或携带 `uiAccess=true` 时，双路均不拦截（返回 `false`）；
-/// - 否则只要光标命中窗口（`point_target`）或当前前台焦点窗口（`foreground_target`）任一被 UIPI 拦截，
-///   即返回 `true`，彻底根治前台仍为高权限窗口（如任务管理器）而鼠标滑出窗口 1px 到桌面时警告条闪烁的问题。
+/// Pure function deciding whether either path (the window under the cursor + the current foreground
+/// focus window) triggers a Windows UIPI block:
+/// - when this process already has `SYSTEM` or higher integrity or carries `uiAccess=true`, neither
+///   path is blocked (returns `false`);
+/// - otherwise, if either the window under the cursor (`point_target`) or the current foreground
+///   focus window (`foreground_target`) is blocked by UIPI,
+///   it returns `true`, fully fixing the warning bar flicker when the foreground is still a high
+///   privilege window (such as Task Manager) and the mouse slides 1px off it onto the desktop.
 pub const fn is_dual_uipi_blocked(
     self_priv: WinProcessPrivilege,
     point_target: TargetPrivilegeProbe,
@@ -102,7 +117,8 @@ pub const fn is_dual_uipi_blocked(
         || is_uipi_target_blocked(self_priv, foreground_target)
 }
 
-/// 纯函数封装双路（光标命中窗口 + 前台焦点窗口）UIPI 校验结果：任一路受阻即返回 `AppError::PermissionDenied`。
+/// Pure function wrapping the two-path (window under the cursor + foreground focus window) UIPI
+/// check result: either path being blocked returns `AppError::PermissionDenied`.
 pub fn check_dual_uipi_targets(
     self_priv: WinProcessPrivilege,
     point_target: TargetPrivilegeProbe,
@@ -117,21 +133,25 @@ pub fn check_dual_uipi_targets(
     }
 }
 
-/// 带进程级自身特权缓存与有界 PID 缓存的 Windows UIPI 目标窗口与前台焦点双路探测器。
+/// Windows UIPI two-path detector for the target window and foreground focus, with a process-wide
+/// own privilege cache and a bounded PID cache.
 #[derive(Default)]
 pub struct UipiTargetProbe {
     pid_cache: HashMap<u32, (bool, Instant)>,
 }
 
 impl UipiTargetProbe {
-    /// 创建空白 UIPI 探测器。
+    /// Creates a blank UIPI detector.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 检测指定虚拟桌面像素坐标下的命中窗口以及当前前台焦点窗口是否触发 UIPI 拦截：
-    /// 命中点窗口校验 `Ok(())` 后继续校验 `self.check_foreground()`，双路任一被拦截均返回 `PermissionDenied`；
-    /// 当本进程已是 `SYSTEM` 或 `uiAccess=true` 时保持零 Win32 系统调用直通 `Ok(())`。
+    /// Detects whether the window hit at the given virtual desktop pixel coordinate and the current
+    /// foreground focus window trigger a UIPI block:
+    /// after the hit window check returns `Ok(())` it goes on to check `self.check_foreground()`,
+    /// returning `PermissionDenied` if either path is blocked;
+    /// when this process is already `SYSTEM` or `uiAccess=true` it passes straight through to
+    /// `Ok(())` with zero Win32 system calls.
     pub(crate) fn check_point(&mut self, screen_x: i32, screen_y: i32) -> Result<(), AppError> {
         let Some((self_pid, self_priv)) = current_process_privilege() else {
             return Ok(());
@@ -139,7 +159,7 @@ impl UipiTargetProbe {
         if self_priv.integrity_rid >= SECURITY_MANDATORY_SYSTEM_RID || self_priv.ui_access {
             return Ok(());
         }
-        // SAFETY: `WindowFromPoint` 与 `GetAncestor` 均为只读 user32 查询。
+        // SAFETY: `WindowFromPoint` and `GetAncestor` are both read-only user32 queries.
         let hwnd = unsafe {
             let raw = WindowFromPoint(POINT {
                 x: screen_x,
@@ -158,7 +178,9 @@ impl UipiTargetProbe {
         self.check_foreground()
     }
 
-    /// 检测当前系统物理光标坐标下的命中窗口与前台焦点窗口是否触发 UIPI 拦截（用于滚轮及无显式坐标按键事件）。
+    /// Detects whether the window hit at the current system physical cursor coordinate and the
+    /// foreground focus window trigger a UIPI block (for scrolling and button events without
+    /// explicit coordinates).
     pub(crate) fn check_cursor_point(&mut self) -> Result<(), AppError> {
         let Some((_, self_priv)) = current_process_privilege() else {
             return Ok(());
@@ -167,7 +189,7 @@ impl UipiTargetProbe {
             return Ok(());
         }
         let mut pt = POINT::default();
-        // SAFETY: `GetCursorPos` 写入栈上有效 `POINT`。
+        // SAFETY: `GetCursorPos` writes into a valid `POINT` on the stack.
         let ok = unsafe { GetCursorPos(&mut pt) }.is_ok();
         if !ok {
             return self.check_foreground();
@@ -175,7 +197,8 @@ impl UipiTargetProbe {
         self.check_point(pt.x, pt.y)
     }
 
-    /// 检测当前前台焦点窗口是否触发 UIPI 拦截（用于键盘、Unicode 文本、相对鼠标输入及 `check_point` 第二路校验）。
+    /// Detects whether the current foreground focus window triggers a UIPI block (for keyboard,
+    /// Unicode text, relative mouse input and the second path check of `check_point`).
     pub(crate) fn check_foreground(&mut self) -> Result<(), AppError> {
         let Some((self_pid, self_priv)) = current_process_privilege() else {
             return Ok(());
@@ -183,7 +206,7 @@ impl UipiTargetProbe {
         if self_priv.integrity_rid >= SECURITY_MANDATORY_SYSTEM_RID || self_priv.ui_access {
             return Ok(());
         }
-        // SAFETY: `GetForegroundWindow` 为只读 user32 查询。
+        // SAFETY: `GetForegroundWindow` is a read-only user32 query.
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.0.is_null() {
             return Ok(());
@@ -191,8 +214,11 @@ impl UipiTargetProbe {
         self.check_hwnd(hwnd, self_pid, self_priv)
     }
 
-    /// 使用可注入的 PID 权限探针对「命中点窗口 PID + 前台焦点窗口 PID」执行双路缓存校验：
-    /// 供生产路径与外置回归测试共同验证双路防闪烁逻辑、PID TTL 缓存命中以及 `SYSTEM`/`uiAccess` 零探针直通。
+    /// Runs the two-path cached check on "hit window PID + foreground focus window PID" with an
+    /// injectable PID privilege probe:
+    /// shared by the production path and external regression tests to verify the two-path
+    /// anti-flicker logic, PID TTL cache hits and the zero-probe passthrough for
+    /// `SYSTEM`/`uiAccess`.
     pub fn check_dual_pids_with<F>(
         &mut self,
         self_pid: u32,
@@ -223,7 +249,8 @@ impl UipiTargetProbe {
         self_priv: WinProcessPrivilege,
     ) -> Result<(), AppError> {
         let mut target_pid = 0u32;
-        // SAFETY: `hwnd` 已校验非空，`target_pid` 指向有效栈变量。
+        // SAFETY: `hwnd` has been checked to be non-null, and `target_pid` points at a valid stack
+        // variable.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
         }
@@ -281,11 +308,13 @@ impl UipiTargetProbe {
     }
 }
 
-/// 缓存并读取当前宿主进程的 `(pid, WinProcessPrivilege)`；进程生命周期内自身完整性级别不变。
+/// Caches and reads the current host process's `(pid, WinProcessPrivilege)`; its own integrity
+/// level does not change during the process lifetime.
 pub fn current_process_privilege() -> Option<(u32, WinProcessPrivilege)> {
     static SELF_PRIV: OnceLock<Option<(u32, WinProcessPrivilege)>> = OnceLock::new();
     *SELF_PRIV.get_or_init(|| {
-        // SAFETY: 读取当前进程伪句柄与 PID 并只读查询自身令牌。
+        // SAFETY: reads the current process pseudo handle and PID and queries its own token
+        // read-only.
         let pid = unsafe { GetCurrentProcessId() };
         let proc_handle = unsafe { GetCurrentProcess() };
         match query_token_privilege(proc_handle) {
@@ -295,13 +324,15 @@ pub fn current_process_privilege() -> Option<(u32, WinProcessPrivilege)> {
     })
 }
 
-/// 内核句柄 RAII 守卫：离开作用域自动 `CloseHandle`，保证零句柄泄漏。
+/// Kernel handle RAII guard: `CloseHandle` runs automatically when leaving scope, guaranteeing zero
+/// handle leaks.
 struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: 仅关闭由 `OpenProcess` / `OpenProcessToken` 获得的独占有效句柄。
+            // SAFETY: only closes exclusive valid handles obtained from `OpenProcess` /
+            // `OpenProcessToken`.
             let _ = unsafe { CloseHandle(self.0) };
         }
     }
@@ -331,9 +362,10 @@ unsafe extern "system" {
     fn GetSidSubAuthority(p_sid: *mut c_void, n_sub_authority: u32) -> *mut u32;
 }
 
-/// 以最小只读权限探测指定 `pid` 的完整性级别与 `uiAccess` 标志。
+/// Probes the integrity level and `uiAccess` flag of the given `pid` with minimal read-only rights.
 fn probe_process_privilege(pid: u32) -> TargetPrivilegeProbe {
-    // SAFETY: 仅请求 `PROCESS_QUERY_LIMITED_INFORMATION` 只读句柄，并用 `OwnedHandle` 自动释放。
+    // SAFETY: only requests a read-only `PROCESS_QUERY_LIMITED_INFORMATION` handle, released
+    // automatically by `OwnedHandle`.
     let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(h) => OwnedHandle(h),
         Err(err) => {
@@ -347,13 +379,14 @@ fn probe_process_privilege(pid: u32) -> TargetPrivilegeProbe {
     query_token_privilege(proc_handle.0)
 }
 
-/// 从已打开的进程句柄查询 `TokenIntegrityLevel` 与 `TokenUIAccess`。
+/// Queries `TokenIntegrityLevel` and `TokenUIAccess` from an opened process handle.
 fn query_token_privilege(process_handle: HANDLE) -> TargetPrivilegeProbe {
     let mut raw_token: *mut c_void = ptr::null_mut();
-    // SAFETY: `process_handle` 有效，`raw_token` 在成功后由 `OwnedHandle` 接管释放。
+    // SAFETY: `process_handle` is valid, and `raw_token` is taken over and released by
+    // `OwnedHandle` after success.
     let opened = unsafe { OpenProcessToken(process_handle.0, TOKEN_QUERY_ACCESS, &mut raw_token) };
     if opened == 0 {
-        // SAFETY: 仅在 `OpenProcessToken` 显式返回失败时读取 `GetLastError`。
+        // SAFETY: `GetLastError` is only read when `OpenProcessToken` explicitly returns failure.
         let last_err = unsafe { GetLastError() };
         return if last_err == ERROR_ACCESS_DENIED {
             TargetPrivilegeProbe::AccessDenied
@@ -366,12 +399,13 @@ fn query_token_privilege(process_handle: HANDLE) -> TargetPrivilegeProbe {
     }
     let token = OwnedHandle(HANDLE(raw_token));
 
-    // 栈上 256 字节 `[u64; 32]` 零堆分配快路径，满足 `TOKEN_MANDATORY_LABEL` 8 字节对齐要求；
-    // 仅在罕见超长 SID 场景按需退回 `Vec<u64>` 扩容重试。
+    // A 256-byte `[u64; 32]` zero heap allocation fast path on the stack, meeting the 8-byte
+    // alignment requirement of `TOKEN_MANDATORY_LABEL`;
+    // it only falls back to growing a `Vec<u64>` and retrying in rare cases of very long SIDs.
     let mut stack_buf = [0u64; 32];
     let mut heap_buf: Vec<u64> = Vec::new();
     let mut ret_len = 0u32;
-    // SAFETY: `stack_buf` 字节长度与实际容量严格一致。
+    // SAFETY: the byte length of `stack_buf` strictly matches its actual capacity.
     let mut ok = unsafe {
         GetTokenInformation(
             token.0.0,
@@ -402,7 +436,8 @@ fn query_token_privilege(process_handle: HANDLE) -> TargetPrivilegeProbe {
         return TargetPrivilegeProbe::Unavailable;
     }
 
-    // SAFETY: `GetTokenInformation(TokenIntegrityLevel)` 成功后首部为有效 `TokenMandatoryLabel`。
+    // SAFETY: after `GetTokenInformation(TokenIntegrityLevel)` succeeds the header is a valid
+    // `TokenMandatoryLabel`.
     let integrity_rid = unsafe {
         let label = &*label_ptr.cast::<TokenMandatoryLabel>();
         if label.sid.is_null() {
@@ -421,7 +456,7 @@ fn query_token_privilege(process_handle: HANDLE) -> TargetPrivilegeProbe {
 
     let mut ui_access_raw = 0u32;
     let mut ui_ret_len = 0u32;
-    // SAFETY: `TokenUIAccess` 返回单个 `DWORD (u32)`。
+    // SAFETY: `TokenUIAccess` returns a single `DWORD (u32)`.
     let ui_ok = unsafe {
         GetTokenInformation(
             token.0.0,

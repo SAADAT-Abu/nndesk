@@ -66,9 +66,9 @@ fn extract_socket_or_ip_literal(raw: &str) -> Option<IpAddr> {
 async fn execute_session_diagnostics(
     session: Arc<LiveViewerSession>,
 ) -> Result<LinkDiagReport, String> {
-    let transport = session
-        .active_transport()
-        .ok_or_else(|| "当前会话尚未建立活跃传输连接，请稍后重试".to_owned())?;
+    let transport = session.active_transport().ok_or_else(|| {
+        "The current session has no active transport connection yet. Please retry later".to_owned()
+    })?;
     let peer_direct_addrs = session
         .request
         .lock()
@@ -82,7 +82,7 @@ async fn execute_session_diagnostics(
     };
     run_live_session_diagnostics(transport.as_ref(), &session.diag_router, cfg)
         .await
-        .map_err(|err| format!("无感链路诊断失败：{err}"))
+        .map_err(|err| format!("Seamless link diagnostics failed: {err}"))
 }
 
 impl DesktopSessionBridge {

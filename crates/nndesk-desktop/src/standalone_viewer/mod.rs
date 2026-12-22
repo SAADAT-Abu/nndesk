@@ -131,7 +131,7 @@ impl WindowState {
         if expired {
             self.candidates.clear();
             self.snapshot.status = Status::LaunchFailed {
-                message: "选窗已过期，请重试".into(),
+                message: "The window selection expired. Please retry".into(),
             };
         }
         expired
@@ -147,7 +147,7 @@ impl WindowState {
         }
         let reattach = self.request_reattach;
         self.snapshot.status = Status::Connecting {
-            stage: "正在连接设备".into(),
+            stage: "Connecting to device".into(),
         };
         Some(reattach)
     }
@@ -272,11 +272,13 @@ impl Session {
     /// 调用方持有设备会话注册表锁，和关闭入口串行决定请求归属。
     pub(crate) fn launch(&self, app: QuickLaunchApp) -> Result<(), String> {
         if !self.accepting.load(Ordering::Acquire) {
-            return Err("应用会话正在关闭，请稍后从设备列表重新打开".into());
+            return Err(
+                "The app session is closing. Please reopen it from the device list later".into(),
+            );
         }
         self.sender
             .send(Intent::Launch(app))
-            .map_err(|_| "应用会话已关闭，请重试".into())
+            .map_err(|_| "The app session is closed. Please retry".into())
     }
 }
 
@@ -438,7 +440,9 @@ impl Actor {
                     let shell = self.add(app);
                     if let Some(state) = self.windows.get_mut(&shell) {
                         state.snapshot.status = Status::SessionEnded {
-                            message: "应用会话正在关闭，请从设备列表重新打开".into(),
+                            message:
+                                "The app session is closing. Please reopen it from the device list"
+                                    .into(),
                         };
                     }
                     self.publish(shell);
@@ -465,7 +469,7 @@ impl Actor {
         self.revoke_bindings();
         for state in self.windows.values_mut() {
             state.snapshot.status = Status::SessionEnded {
-                message: format!("{message}。如需重新连接，请从设备列表重新打开应用"),
+                message: format!("{message}. To reconnect, reopen the app from the device list"),
             };
         }
         for shell in self.windows.keys().copied().collect::<Vec<_>>() {
@@ -544,7 +548,7 @@ impl Actor {
             app_name: app.name.clone(),
             device_name: self.runtime.resolve_device_display_name(self.device),
             status: Status::Connecting {
-                stage: "正在连接设备".into(),
+                stage: "Connecting to device".into(),
             },
             clipboard_enabled: self.profile.clipboard_sync,
             quality_preset,
@@ -718,7 +722,7 @@ impl Actor {
                     };
                 } else {
                     state.snapshot.status = Status::LaunchFailed {
-                        message: "远端窗口绑定冲突".into(),
+                        message: "Remote window binding conflict".into(),
                     };
                 }
             }
@@ -727,7 +731,9 @@ impl Actor {
             }
             _ => {
                 state.snapshot.status = Status::LaunchFailed {
-                    message: message.unwrap_or_else(|| "远端应用无法打开或已取消".into()),
+                    message: message.unwrap_or_else(|| {
+                        "The remote app could not be opened or was cancelled".into()
+                    }),
                 }
             }
         }

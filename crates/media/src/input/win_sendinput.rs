@@ -1,7 +1,10 @@
-//! Windows 原生 `SendInput` 键鼠注入器：
-//! 支持 USB HID 0x07 优先映射（`Pause/Break` / `PrintScreen` / `ScrollLock` 走虚拟键避免混淆或截屏钩子失效）、
-//! `MapVirtualKeyW` 扫描码与虚拟键双填充、UTF-16 代理对不断帧 Unicode 注入、120×120 滚轮微步契约、
-//! 多屏虚拟桌面坐标热更新、防弹出开始菜单修饰键全释放，以及专用零窗口线程与双路 UIPI 探测。
+//! Windows native `SendInput` keyboard/mouse injector:
+//! supports USB HID 0x07 preferred mapping (`Pause/Break` / `PrintScreen` / `ScrollLock` use
+//! virtual keys to avoid confusion or a broken screenshot hook),
+//! dual scancode and virtual key filling through `MapVirtualKeyW`, unbroken Unicode injection of
+//! UTF-16 surrogate pairs, the 120x120 scroll microstep contract,
+//! hot updates of multi-display virtual desktop coordinates, full modifier release that does not
+//! pop up the Start menu, and a dedicated windowless thread with two-path UIPI probing.
 //!
 //! @author kongweiguang
 
@@ -55,29 +58,37 @@ pub use uipi::{
     is_dual_uipi_blocked, is_uipi_target_blocked,
 };
 
-/// Win32 `VK_PAUSE` 虚拟键码：替代三字节 Set-1 扫描码的 `Pause/Break`，避免被误判为 `NumLock (0x45)`。
+/// Win32 `VK_PAUSE` virtual keycode: replaces the three-byte Set-1 scancode of `Pause/Break`, so it
+/// is not mistaken for `NumLock (0x45)`.
 pub const VK_PAUSE_CODE: u16 = 0x13;
-/// Win32 `VK_SNAPSHOT` 虚拟键码：`PrintScreen` 必须以虚拟键注入才能可靠触发系统截屏与 Snipping Tool 钩子。
+/// Win32 `VK_SNAPSHOT` virtual keycode: `PrintScreen` must be injected as a virtual key to reliably
+/// trigger the system screenshot and Snipping Tool hooks.
 pub const VK_SNAPSHOT_CODE: u16 = 0x2C;
-/// Win32 `VK_SCROLL` 虚拟键码：`ScrollLock` 走虚拟键切换锁定指示态，避免与 `Ctrl+Break` 扫描码冲突。
+/// Win32 `VK_SCROLL` virtual keycode: `ScrollLock` uses a virtual key to toggle the lock indicator
+/// state, avoiding a conflict with the `Ctrl+Break` scancode.
 pub const VK_SCROLL_CODE: u16 = 0x91;
-/// Win32 `VK_LWIN` / `VK_RWIN` 虚拟键码。
+/// Win32 `VK_LWIN` / `VK_RWIN` virtual keycodes.
 const VK_LWIN_CODE: u16 = 0x5B;
 const VK_RWIN_CODE: u16 = 0x5C;
-/// Win32 未分配无害虚拟键码（`0xFF`），用于在释放 Win 键前轻击以抑制 Windows 开始菜单弹出。
+/// Win32 unassigned harmless virtual keycode (`0xFF`), tapped before releasing the Win key to
+/// suppress the Windows Start menu popping up.
 pub const VK_START_MENU_SUPPRESS_MASK: u16 = 0xFF;
 
-/// 解析后的 Windows 物理键注入目标：常规键走硬件扫描码（同步填充 `wVk`），系统特殊键走虚拟键码。
+/// Resolved Windows physical key injection target: ordinary keys use the hardware scancode (filling
+/// `wVk` in sync), while special system keys use the virtual keycode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ResolvedWinKey {
-    /// PS/2 Set-1 硬件扫描码（`KEYEVENTF_SCANCODE`，按需附加 `KEYEVENTF_EXTENDEDKEY` 并填充 `wVk`）。
+    /// PS/2 Set-1 hardware scancode (`KEYEVENTF_SCANCODE`, adding `KEYEVENTF_EXTENDEDKEY` as needed
+    /// and filling `wVk`).
     Scancode { code: u16, extended: bool },
-    /// Win32 虚拟键码（不置 `KEYEVENTF_SCANCODE`，用于 `Pause` / `PrintScreen` / `ScrollLock` 等特殊键）。
+    /// Win32 virtual keycode (without `KEYEVENTF_SCANCODE`, for special keys such as `Pause` /
+    /// `PrintScreen` / `ScrollLock`).
     VirtualKey { vk: u16, extended: bool },
 }
 
 impl ResolvedWinKey {
-    /// 判断该键是否为左右 Windows 徽标键（用于 `release_all_modifiers` 决定是否注入开始菜单抑制掩码）。
+    /// Returns whether the key is the left/right Windows logo key (for `release_all_modifiers` to
+    /// decide whether to inject the Start menu suppression mask).
     pub const fn is_win_key(self) -> bool {
         matches!(
             self,
@@ -92,19 +103,22 @@ impl ResolvedWinKey {
     }
 }
 
-/// 单条待下发至 `SendInput` 的键盘动作描述（便于外部回归测试直接校验释放顺序、双键码与掩码注入）。
+/// Description of a single keyboard action to send to `SendInput` (letting external regression
+/// tests check the release order, dual keycodes and mask injection directly).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WinKeyAction {
     pub key: ResolvedWinKey,
     pub pressed: bool,
 }
 
-/// 构造编译期硬件扫描码键位常量，供标准修饰键全释放表复用。
+/// Builds a compile-time hardware scancode key constant, reused by the standard modifier full
+/// release table.
 const fn sc_key(code: u16, extended: bool) -> ResolvedWinKey {
     ResolvedWinKey::Scancode { code, extended }
 }
 
-/// 全部标准 Windows 修饰键集合（LShift / RShift / LCtrl / RCtrl / LAlt / RAlt / LWin / RWin）。
+/// Set of all standard Windows modifier keys (LShift / RShift / LCtrl / RCtrl / LAlt / RAlt / LWin
+/// / RWin).
 const ALL_MODIFIER_KEYS: [ResolvedWinKey; 8] = [
     sc_key(0x2A, false),
     sc_key(0x36, false),
@@ -116,9 +130,12 @@ const ALL_MODIFIER_KEYS: [ResolvedWinKey; 8] = [
     sc_key(0x5C, true),
 ];
 
-/// 按滚轮协议契约计算 Win32 `MOUSEINPUT.mouseData` 有符号滚动量：
-/// - `high_resolution == false`：`delta` 为离散滚轮格数（`±1`），乘以标准 `WHEEL_DELTA (120)`；
-/// - `high_resolution == true`：`delta` 已为 `1/120` 精细微步值，直接透传，根治 120×120 倍率错误。
+/// Computes the signed scroll amount of Win32 `MOUSEINPUT.mouseData` per the scroll protocol
+/// contract:
+/// - `high_resolution == false`: `delta` is the number of discrete scroll notches (`+/-1`),
+///   multiplied by the standard `WHEEL_DELTA (120)`;
+/// - `high_resolution == true`: `delta` is already a `1/120` fine microstep value and is passed
+///   through directly, fixing the 120x120 multiplier error at the root.
 pub fn compute_wheel_mouse_data(delta: i16, high_resolution: bool) -> i32 {
     let scale = if high_resolution {
         1i32
@@ -128,12 +145,16 @@ pub fn compute_wheel_mouse_data(delta: i16, high_resolution: bool) -> i32 {
     i32::from(delta).saturating_mul(scale)
 }
 
-/// 优先经 `nndesk_protocol::hid::hid_to_win_scancode` 解析 Windows 注入键位，缺失或未收录时回退到 `scancode`。
+/// Resolves the Windows injection key through `nndesk_protocol::hid::hid_to_win_scancode` first,
+/// falling back to `scancode` when missing or not listed.
 ///
-/// 设计原因与特殊键约束：
-/// - `PAUSE (0x48)` -> `VirtualKey { vk: VK_PAUSE (0x13), extended: false }`，避免单字节 `0x45` 误触 `NumLock`；
-/// - `PRINT_SCREEN (0x46)` -> `VirtualKey { vk: VK_SNAPSHOT (0x2C), extended: true }`，因纯 `KEYEVENTF_SCANCODE` 无法触发系统截屏钩子；
-/// - `SCROLL_LOCK (0x47)` -> `VirtualKey { vk: VK_SCROLL (0x91), extended: false }`，保证系统滚动锁定状态可靠切换。
+/// Design and special key constraints:
+/// - `PAUSE (0x48)` -> `VirtualKey { vk: VK_PAUSE (0x13), extended: false }`, so the single byte
+///   `0x45` does not trigger `NumLock` by mistake;
+/// - `PRINT_SCREEN (0x46)` -> `VirtualKey { vk: VK_SNAPSHOT (0x2C), extended: true }`, since a pure
+///   `KEYEVENTF_SCANCODE` cannot trigger the system screenshot hook;
+/// - `SCROLL_LOCK (0x47)` -> `VirtualKey { vk: VK_SCROLL (0x91), extended: false }`, ensuring the
+///   system scroll lock state toggles reliably.
 pub fn resolve_win_key(scancode: u32, hid_usage_opt: Option<u16>) -> Option<ResolvedWinKey> {
     if let Some(hid) = hid_usage_opt.filter(|usage| *usage != 0)
         && let Some(win_sc) = hid_to_win_scancode(hid)
@@ -179,10 +200,13 @@ pub fn resolve_win_key(scancode: u32, hid_usage_opt: Option<u16>) -> Option<Reso
     None
 }
 
-/// 规划 UTF-8 文本对应的 Win32 `KEYEVENTF_UNICODE` 码元与按下/抬起序列 `(utf16_unit, pressed)`：
-/// - 单码元 BMP 字符输出 `[(u0, true), (u0, false)]`；
-/// - 双码元 UTF-16 代理对（如 Emoji `🚀` 或扩展汉字）连续输出 `[(high, true), (low, true), (low, false), (high, false)]`，
-///   严禁在高低代理之间插入 `KEYUP`，防止破坏 Win32 `TranslateMessage` / `WM_CHAR` 代理对重组。
+/// Plans the Win32 `KEYEVENTF_UNICODE` code units and press/release sequence
+/// `(utf16_unit, pressed)` for UTF-8 text:
+/// - a single code unit BMP character outputs `[(u0, true), (u0, false)]`;
+/// - a two code unit UTF-16 surrogate pair (such as the Emoji `🚀` or extended CJK characters)
+///   outputs `[(high, true), (low, true), (low, false), (high, false)]` in a row,
+///   strictly forbidding a `KEYUP` between the high and low surrogates, which would break the Win32
+///   `TranslateMessage` / `WM_CHAR` surrogate pair reassembly.
 pub fn plan_unicode_text_inputs(text: &str) -> Vec<(u16, bool)> {
     if text.is_empty() {
         return Vec::new();
@@ -207,10 +231,12 @@ pub fn plan_unicode_text_inputs(text: &str) -> Vec<(u16, bool)> {
     plan
 }
 
-/// 生成 `release_all_modifiers` 的确定性键位释放计划：
-/// 1. 若检测到 `LWin` / `RWin` 处于按下态，先注入无害 `VK=0xFF`（Down + Up）抑制开始菜单弹出；
-/// 2. 先释放所有已按下的非修饰普通键，防止快捷键状态残留；
-/// 3. 最后统一释放全部 8 个标准左右修饰键，彻底杜绝卡键。
+/// Generates the deterministic key release plan of `release_all_modifiers`:
+/// 1. if `LWin` / `RWin` is detected as pressed, it first injects the harmless `VK=0xFF` (Down +
+///    Up) to suppress the Start menu popping up;
+/// 2. it then releases every pressed ordinary non-modifier key, preventing leftover shortcut state;
+/// 3. finally it releases all 8 standard left/right modifier keys uniformly, fully preventing stuck
+///    keys.
 pub fn plan_release_all_modifiers(held: &[ResolvedWinKey]) -> Vec<WinKeyAction> {
     let has_win = held.iter().any(|key| key.is_win_key());
     let mut plan = Vec::with_capacity(held.len() + ALL_MODIFIER_KEYS.len() + 2);
@@ -240,9 +266,11 @@ pub fn plan_release_all_modifiers(held: &[ResolvedWinKey]) -> Vec<WinKeyAction> 
     plan
 }
 
-/// 将单条 `WinKeyAction` 编码为 Win32 `INPUT` 结构体：
-/// 扫描码路径调用 `MapVirtualKeyW(..., MAPVK_VSC_TO_VK_EX)` 同步填充 `wVk`，同时保留 `wScan` 与 `KEYEVENTF_SCANCODE`，
-/// 兼顾 DirectX 游戏硬件扫描码读取与 Win32 / UWP / 任务管理器 / 输入法对 `wVk` 的依赖。
+/// Encodes a single `WinKeyAction` as a Win32 `INPUT` struct:
+/// the scancode path calls `MapVirtualKeyW(..., MAPVK_VSC_TO_VK_EX)` to fill `wVk` in sync while
+/// keeping `wScan` and `KEYEVENTF_SCANCODE`,
+/// covering both DirectX games reading hardware scancodes and Win32 / UWP / Task Manager / input
+/// methods relying on `wVk`.
 pub fn win_key_action_to_input(action: WinKeyAction) -> INPUT {
     match action.key {
         ResolvedWinKey::Scancode { code, extended } => {
@@ -273,7 +301,8 @@ pub fn win_key_action_to_input(action: WinKeyAction) -> INPUT {
 mod pointer;
 pub use pointer::{PointerIntent, PointerPlan};
 
-/// Windows `SendInput` 键鼠注入器（底层绑定 `WinSendInputWorker` 纯净零窗口桌面跟随线程）。
+/// Windows `SendInput` keyboard/mouse injector (bound underneath to the `WinSendInputWorker` clean
+/// windowless desktop-following thread).
 pub struct WinSendInputInjector {
     topology: super::DisplayInputTopologyCache,
     last_probe: Option<pointer::PointerProbe>,
@@ -285,7 +314,8 @@ pub struct WinSendInputInjector {
 }
 
 impl Drop for WinSendInputInjector {
-    /// 仅在仍持有当前归属时释放其持键；RemoteApp 前台时关闭桌面不影响其输入。
+    /// Its held keys are only released while it still holds current ownership; closing the desktop
+    /// while a RemoteApp is in the foreground does not affect the RemoteApp's input.
     fn drop(&mut self) {
         super::win_window_input::release_desktop_input(
             &self.owner,
@@ -295,8 +325,10 @@ impl Drop for WinSendInputInjector {
     }
 }
 
-/// 桌面注入事件是否允许申请输入归属：抬起、空文本、空滚轮与 `ReleaseAllModifiers` 一律不得
-/// 驱逐 RemoteApp 归属，避免延迟到达的尾部事件抢走前台会话的持键。
+/// Whether a desktop injection event may claim input ownership: releases, empty text, empty scrolls
+/// and `ReleaseAllModifiers` must never
+/// evict RemoteApp ownership, so late trailing events cannot steal the held keys of the foreground
+/// session.
 pub(super) fn desktop_event_claims_ownership(event: &ReliableInputEvent) -> bool {
     match event {
         ReliableInputEvent::Key { state, .. } | ReliableInputEvent::MouseButton { state, .. } => {
@@ -311,18 +343,21 @@ pub(super) fn desktop_event_claims_ownership(event: &ReliableInputEvent) -> bool
 }
 
 impl WinSendInputInjector {
-    /// 会话独立持有编号历史，重连后从新握手拓扑重新建立绑定，不继承旧会话的冲突；
-    /// 默认绑定进程级共享输入线程，确保 SendInput 与 BlockInput 同线程。
+    /// Each session holds its own number history, and after reconnect bindings are rebuilt from the
+    /// new handshake topology without inheriting the old session's conflicts;
+    /// by default it binds the process-wide shared input thread, ensuring SendInput and BlockInput
+    /// run on the same thread.
     pub fn new(displays: Vec<DisplayInfo>) -> Self {
         Self::with_shared_worker(displays)
     }
 
-    /// 使用进程级共享 WinSendInputWorker 构造生产注入器。
+    /// Builds the production injector with the process-wide shared WinSendInputWorker.
     pub fn with_shared_worker(displays: Vec<DisplayInfo>) -> Self {
         Self::with_worker(displays, shared_win_sendinput_worker())
     }
 
-    /// 显式注入指定输入线程工作器（供组合根与隔离测试共享同一 OS 线程）。
+    /// Explicitly injects the given input thread worker (for the composition root and isolated
+    /// tests to share the same OS thread).
     pub fn with_worker(displays: Vec<DisplayInfo>, worker: Arc<WinSendInputWorker>) -> Self {
         let mut injector = Self {
             topology: super::DisplayInputTopologyCache::default(),
@@ -337,7 +372,8 @@ impl WinSendInputInjector {
         injector
     }
 
-    /// 单次桌面注入在协调器锁内完成归属确认、执行与账本同步，绝不在会话寿命期间占锁。
+    /// A single desktop injection completes ownership confirmation, execution and ledger sync
+    /// inside the coordinator lock, never holding the lock for the session lifetime.
     fn with_owner<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, AppError>,
@@ -352,10 +388,13 @@ impl WinSendInputInjector {
         result
     }
 
-    /// 按事件语义决定是否申请归属：抬键/抬鼠标/空移动/空滚轮绝不驱逐 RemoteApp 归属。
+    /// Decides by event semantics whether to claim ownership: key up/mouse up/empty moves/empty
+    /// scrolls never evict RemoteApp ownership.
     ///
-    /// 根因：桌面注入器原来对每条事件都调用 `with_owner`，于是 RemoteApp 前台时一条迟到的
-    /// key-up 或 `(0,0)` 相对移动就能把归属抢回来并释放 RemoteApp 按住的键。
+    /// Root cause: the desktop injector used to call `with_owner` for every event, so while a
+    /// RemoteApp was in the foreground a single late
+    /// key-up or `(0,0)` relative move could grab ownership back and release the keys the RemoteApp
+    /// was holding.
     fn run_as_owner(
         &mut self,
         acquire: bool,
@@ -379,33 +418,39 @@ impl WinSendInputInjector {
         result
     }
 
-    /// 返回关联的专用零窗口工作线程控制器引用（供外置测试探测线程隔离与生命周期）。
+    /// Returns a reference to the associated dedicated windowless worker thread controller (for
+    /// external tests to probe thread isolation and lifecycle).
     pub fn worker(&self) -> &WinSendInputWorker {
         self.worker.as_ref()
     }
 
-    /// 热更新显示器拓扑（切屏、DPI 变更或虚拟屏增删后即时生效）。
+    /// Hot updates the display topology (taking effect immediately after display switches, DPI
+    /// changes or virtual displays being added/removed).
     pub fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
         self.apply_display_topology(displays);
     }
 
-    /// 查询已缓存的指定显示器矩形，供单测验证 `InputInjector::update_displays` 拓扑热更新生效。
+    /// Looks up the cached rect of the given display, for unit tests to verify the
+    /// `InputInjector::update_displays` hot topology update took effect.
     pub fn display_rect(&self, display_id: u16) -> Option<DesktopRect> {
         self.topology.display_rect(display_id)
     }
 
-    /// 返回当前解析出的主显示器编号。
+    /// Returns the currently resolved primary display number.
     pub fn primary_display_id(&self) -> Option<u16> {
         self.topology.primary_display_id()
     }
 
-    /// 广播快照会替换几何，不能继续复用上次验证旧矩形时的冷却窗口。
+    /// A broadcast snapshot replaces geometry, so the cooldown window from the last verification of
+    /// an old rect cannot be reused.
     fn apply_display_topology(&mut self, displays: Vec<DisplayInfo>) {
         self.last_probe = None;
         self.topology.update_displays(displays);
     }
 
-    /// 解析目标显示器桌面矩形，未命中或与实时虚拟桌面失配时自动对齐/钳制以杜绝比例漂移（保留供只读诊断与旧测试复用）。
+    /// Resolves the target display's desktop rect, aligning/clamping automatically on a miss or a
+    /// mismatch with the live virtual desktop to prevent ratio drift (kept for read-only
+    /// diagnostics and old tests).
     pub fn resolve_display_rect(
         &self,
         display_id: u16,
@@ -420,13 +465,14 @@ impl WinSendInputInjector {
         )
     }
 
-    /// 将单键事件交由专用零窗口线程执行 `SendInput`。
+    /// Hands a single key event to the dedicated windowless thread to run `SendInput`.
     fn send_resolved_key(&self, key: ResolvedWinKey, pressed: bool) -> Result<(), AppError> {
         let input = win_key_action_to_input(WinKeyAction { key, pressed });
         self.worker.dispatch_inputs(vec![input])
     }
 
-    /// 通过 `KEYEVENTF_UNICODE` 注入任意 UTF-8 字符串（经 `plan_unicode_text_inputs` 保持代理对连续按下）。
+    /// Injects any UTF-8 string through `KEYEVENTF_UNICODE` (keeping surrogate pairs pressed
+    /// consecutively through `plan_unicode_text_inputs`).
     fn send_unicode_text(&self, text: &str) -> Result<(), AppError> {
         let plan = plan_unicode_text_inputs(text);
         if plan.is_empty() {
@@ -441,7 +487,8 @@ impl WinSendInputInjector {
 pub(super) mod held;
 
 impl InputInjector for WinSendInputInjector {
-    /// 鼠标先核验设备，再成批投递移动和按键；仅成功投递且通过完整性校验的事件改变账本。
+    /// The mouse verifies the device first, then posts moves and buttons in a batch; only events
+    /// delivered successfully and passing the integrity check change the ledger.
     fn inject_reliable(&mut self, event: &ReliableInputEvent) -> Result<(), AppError> {
         if matches!(event, ReliableInputEvent::ReleaseAllModifiers) {
             return self.release_all_modifiers();
@@ -532,7 +579,8 @@ impl InputInjector for WinSendInputInjector {
         })
     }
 
-    /// 普通移动与按住按钮的拖动都走目标设备实时核验，避免冷却期内首条拖动落到替换屏。
+    /// Ordinary moves and drags with a held button both go through live target device verification,
+    /// so the first drag within the cooldown cannot land on a replacement display.
     fn inject_mouse_move(
         &mut self,
         display_id: u16,
@@ -552,7 +600,8 @@ impl InputInjector for WinSendInputInjector {
         })
     }
 
-    /// 相对鼠标与可靠消息共享输入代次，避免绕过窗口交接。
+    /// Relative mouse and reliable messages share the input generation, so window handoff cannot be
+    /// bypassed.
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError> {
         self.run_as_owner(dx != 0 || dy != 0, |this| {
             if dx == 0 && dy == 0 {
@@ -572,7 +621,8 @@ impl InputInjector for WinSendInputInjector {
         self.topology.take_needs_resync()
     }
 
-    /// 注入器创建后立即绑定真实会话身份，避免所有桌面连接共享占位归属。
+    /// The injector binds the real session identity right after creation, so all desktop
+    /// connections do not share a placeholder ownership.
     fn set_input_owner_session(&mut self, session_id: SessionId, generation: u64) {
         self.owner = super::win_window_input::InputOwner::Desktop {
             session_id,
@@ -580,7 +630,9 @@ impl InputInjector for WinSendInputInjector {
         };
     }
 
-    /// 批量释放与前台检查共同成功才清空快照，失败时仍能补发；非当前归属只清旧本地账本，不抢 RemoteApp 输入。
+    /// The snapshot is cleared only when both the batch release and the foreground check succeed,
+    /// so it can still be resent on failure; without current ownership only the old local ledger is
+    /// cleared, without grabbing RemoteApp input.
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
         let Some(mut guard) = super::win_window_input::enter_desktop_input_if_owner(&self.owner)
         else {
@@ -603,7 +655,8 @@ impl InputInjector for WinSendInputInjector {
     }
 }
 
-/// 按缓存矩形的左上像素查询实际挂载的监视器。禁用最近屏回退，并同时核对设备名与完整矩形。
+/// Queries the actually mounted monitor by the top-left pixel of the cached rect. The
+/// nearest-display fallback is disabled, and both the device name and the full rect are checked.
 fn live_target_matches(device_name: &str, rect: DesktopRect) -> bool {
     use windows::Win32::{
         Foundation::POINT,

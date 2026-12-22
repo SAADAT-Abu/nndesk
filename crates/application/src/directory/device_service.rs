@@ -1,4 +1,5 @@
-//! 设备簿用例服务：CRUD、局域网 mDNS 合并视图、快速启动预设管理、WoL 唤醒与 `nnd1:` 分享票据编解码。
+//! Device book use case service: CRUD, merged LAN mDNS view, quick-launch preset management, WoL
+//! wake-up and `nnd1:` share ticket encoding.
 //!
 //! @author kongweiguang
 
@@ -22,10 +23,11 @@ use crate::{
     },
 };
 
-/// NNDesk 去中心化协助分享票据文本前缀。
+/// Text prefix of NNDesk decentralized assistance share tickets.
 pub const SHARE_TICKET_PREFIX: &str = "nnd1:";
 
-/// 可复制粘贴的去中心化远程协助票据，包含节点地址、可选设备名与操作系统提示。
+/// Copy-pasteable decentralized remote assistance ticket, containing the node address plus optional
+/// device name and OS hint.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShareTicket {
     pub address: PeerAddress,
@@ -34,36 +36,42 @@ pub struct ShareTicket {
 }
 
 impl ShareTicket {
-    /// 将分享票据编码为紧凑 URL-safe `nnd1:<payload>` 字符串，供远程协助页一键复制。
+    /// Encodes a share ticket as a compact URL-safe `nnd1:<payload>` string, for one-click copy on
+    /// the remote assistance page.
     pub fn encode(&self) -> Result<String, AppError> {
-        let json = serde_json::to_vec(self)
-            .map_err(|err| AppError::Internal(format!("序列化分享票据失败：{err}")))?;
+        let json = serde_json::to_vec(self).map_err(|err| {
+            AppError::Internal(format!("Failed to serialize the share ticket: {err}"))
+        })?;
         Ok(format!(
             "{SHARE_TICKET_PREFIX}{}",
             URL_SAFE_NO_PAD.encode(json)
         ))
     }
 
-    /// 解析 `nnd1:<payload>` 分享票据，并严格校验内嵌 `EndpointIdentity` 合法性。
+    /// Parses an `nnd1:<payload>` share ticket and strictly validates the embedded
+    /// `EndpointIdentity`.
     pub fn decode(raw: &str) -> Result<Self, AppError> {
         let trimmed = raw.trim();
         let Some(encoded) = trimmed.strip_prefix(SHARE_TICKET_PREFIX) else {
             return Err(AppError::InvalidState(
-                "分享票据必须以 nnd1: 开头".to_owned(),
+                "Share tickets must start with nnd1:".to_owned(),
             ));
         };
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|err| AppError::InvalidState(format!("分享票据 Base64 格式错误：{err}")))?;
-        let ticket: Self = serde_json::from_slice(&bytes)
-            .map_err(|err| AppError::InvalidState(format!("分享票据内容无效：{err}")))?;
-        // 再次验证节点标识格式，确保反序列化输入始终满足领域不变量。
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|err| {
+            AppError::InvalidState(format!("Invalid share ticket Base64 format: {err}"))
+        })?;
+        let ticket: Self = serde_json::from_slice(&bytes).map_err(|err| {
+            AppError::InvalidState(format!("Invalid share ticket content: {err}"))
+        })?;
+        // Re-validates the node identity format, so deserialized input always satisfies domain
+        // invariants.
         EndpointIdentity::parse(ticket.address.endpoint_id.as_str())?;
         Ok(ticket)
     }
 }
 
-/// 设备目录编排服务：统一协调持久化设备簿、实时 mDNS 局域网发现与 Wake-on-LAN 唤醒。
+/// Device directory orchestration service: coordinates the persisted device book, live mDNS LAN
+/// discovery and Wake-on-LAN.
 pub struct DeviceDirectoryService {
     repository: Arc<dyn DeviceRepository>,
     lan_discovery: Option<Arc<dyn LanDiscovery>>,
@@ -71,7 +79,7 @@ pub struct DeviceDirectoryService {
 }
 
 impl DeviceDirectoryService {
-    /// 构造设备目录服务，支持注入可选的局域网发现与 WoL 端口。
+    /// Builds the device directory service, with optional LAN discovery and WoL ports injected.
     pub fn new(
         repository: Arc<dyn DeviceRepository>,
         lan_discovery: Option<Arc<dyn LanDiscovery>>,
@@ -84,8 +92,9 @@ impl DeviceDirectoryService {
         }
     }
 
-    /// 返回持久化设备簿与实时 mDNS 局域网设备的合并视图：
-    /// 相同 `EndpointIdentity` 自动去重，已保存设备同步更新为在线并附带局域网直连地址。
+    /// Returns the merged view of the persisted device book and live mDNS LAN devices:
+    /// the same `EndpointIdentity` is deduplicated automatically, and saved devices are updated to
+    /// online with their LAN direct addresses.
     pub async fn list_merged_devices(&self) -> Result<Vec<Device>, AppError> {
         let saved = self.repository.list_devices().await?;
         let mut by_endpoint: BTreeMap<EndpointIdentity, Device> = BTreeMap::new();
@@ -119,7 +128,7 @@ impl DeviceDirectoryService {
                         *identity
                             .as_bytes()
                             .first_chunk()
-                            .expect("BLAKE3 固定 32 字节"),
+                            .expect("BLAKE3 is fixed at 32 bytes"),
                     ));
                     discovered.discovery_source = DeviceDiscoverySource::LanMdns;
                     discovered.status = DeviceStatus::Online;
@@ -142,7 +151,8 @@ impl DeviceDirectoryService {
         Ok(merged)
     }
 
-    /// 添加新设备到设备簿；若已存在相同 `EndpointIdentity` 则返回 `AppError::Conflict` 防止重复条目。
+    /// Adds a new device to the device book; returns `AppError::Conflict` if the same
+    /// `EndpointIdentity` already exists, preventing duplicates.
     pub async fn add_device(
         &self,
         name: impl Into<String>,
@@ -156,7 +166,7 @@ impl DeviceDirectoryService {
             .is_some()
         {
             return Err(AppError::Conflict(format!(
-                "节点 {} 已存在于设备簿中",
+                "Node {} already exists in the device list",
                 endpoint_id.short_label()
             )));
         }
@@ -165,7 +175,7 @@ impl DeviceDirectoryService {
         Ok(device)
     }
 
-    /// 重命名指定设备并持久化更新。
+    /// Renames a device and persists the update.
     pub async fn rename_device(
         &self,
         device_id: DeviceId,
@@ -177,7 +187,7 @@ impl DeviceDirectoryService {
         Ok(device)
     }
 
-    /// 切换设备收藏标记并持久化。
+    /// Toggles a device's favourite flag and persists it.
     pub async fn set_favorite(
         &self,
         device_id: DeviceId,
@@ -190,7 +200,7 @@ impl DeviceDirectoryService {
         Ok(device)
     }
 
-    /// 配置或移除设备的局域网唤醒（WoL）参数。
+    /// Configures or removes a device's Wake-on-LAN parameters.
     pub async fn configure_wol(
         &self,
         device_id: DeviceId,
@@ -202,7 +212,7 @@ impl DeviceDirectoryService {
         Ok(device)
     }
 
-    /// 新增或覆盖更新设备的快速启动画质预设。
+    /// Adds or overwrites a device's quick-launch quality preset.
     pub async fn upsert_quick_launch_preset(
         &self,
         device_id: DeviceId,
@@ -214,7 +224,7 @@ impl DeviceDirectoryService {
         Ok(device)
     }
 
-    /// 删除设备的指定快速启动预设。
+    /// Deletes a quick-launch preset from a device.
     pub async fn remove_quick_launch_preset(
         &self,
         device_id: DeviceId,
@@ -222,13 +232,14 @@ impl DeviceDirectoryService {
     ) -> Result<Device, AppError> {
         let mut device = self.load_required_device(device_id).await?;
         if !device.remove_preset(preset_id, Utc::now()) {
-            return Err(AppError::NotFound(format!("未找到预设 {preset_id}")));
+            return Err(AppError::NotFound(format!("Preset {preset_id} not found")));
         }
         self.repository.save_device_details(&device).await?;
         Ok(device)
     }
 
-    /// 发现记录的随机 ID 可能随刷新改变，始终以已保存节点的主键为准。
+    /// The random ID of a discovery record may change on refresh, so the saved node's primary key
+    /// always wins.
     pub async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
         if device.discovery_source != DeviceDiscoverySource::LanMdns {
             return Ok(self.load_required_device(device.id).await?.id);
@@ -238,7 +249,8 @@ impl DeviceDirectoryService {
         self.repository.ensure_device_persisted(&saved).await
     }
 
-    /// 写锁内完成查重、额度检查与插入，不再回写过期聚合。
+    /// Duplicate check, quota check and insert all happen under the write lock, never writing back
+    /// a stale aggregate.
     pub async fn upsert_quick_launch_app(
         &self,
         device_id: DeviceId,
@@ -249,7 +261,7 @@ impl DeviceDirectoryService {
             .await
     }
 
-    /// 多选添加共用一次提交，超额时整批回滚。
+    /// Multi-select add shares one commit, and the whole batch rolls back when over quota.
     pub async fn batch_add_quick_apps(
         &self,
         id: DeviceId,
@@ -258,7 +270,7 @@ impl DeviceDirectoryService {
         self.repository.batch_add_quick_apps_atomic(id, apps).await
     }
 
-    /// 将完整排序交给持锁的仓储判定是否过期。
+    /// Hands the full ordering to the repository, which decides under its lock whether it is stale.
     pub async fn reorder_quick_apps(
         &self,
         id: DeviceId,
@@ -270,7 +282,7 @@ impl DeviceDirectoryService {
             .await
     }
 
-    /// 页签是单列偏好，切换时不重新保存聚合。
+    /// The tab is a single-column preference, so switching it does not re-save the aggregate.
     pub async fn set_device_last_app_tab(
         &self,
         id: DeviceId,
@@ -281,7 +293,7 @@ impl DeviceDirectoryService {
             .await
     }
 
-    /// 由仓储按行号删除，保留另一页签及并发新增项。
+    /// The repository deletes by row number, keeping the other tab and concurrently added entries.
     pub async fn remove_quick_launch_app(
         &self,
         device_id: DeviceId,
@@ -292,26 +304,29 @@ impl DeviceDirectoryService {
             .await
     }
 
-    /// 从设备簿删除设备。
+    /// Deletes a device from the device book.
     pub async fn delete_device(&self, device_id: DeviceId) -> Result<bool, AppError> {
         self.repository.delete_device(device_id).await
     }
 
-    /// 向配置了 WoL 的离线设备发送局域网魔术包。
+    /// Sends a LAN magic packet to an offline device that has WoL configured.
     pub async fn wake_device(&self, device_id: DeviceId) -> Result<(), AppError> {
-        let wol_port = self
-            .wol
-            .as_ref()
-            .ok_or_else(|| AppError::InvalidState("当前环境未注入 Wake-on-LAN 端口".to_owned()))?;
+        let wol_port = self.wol.as_ref().ok_or_else(|| {
+            AppError::InvalidState(
+                "No Wake-on-LAN port was injected in this environment".to_owned(),
+            )
+        })?;
         let device = self.load_required_device(device_id).await?;
         let config = device.wol.as_ref().ok_or_else(|| {
-            AppError::InvalidState("该设备尚未配置 Wake-on-LAN MAC 地址".to_owned())
+            AppError::InvalidState(
+                "This device has no Wake-on-LAN MAC address configured".to_owned(),
+            )
         })?;
         config.validate()?;
         wol_port.send_magic_packet(config).await
     }
 
-    /// 构造本机或目标设备的 `nnd1:` 分享票据。
+    /// Builds the `nnd1:` share ticket for this machine or a target device.
     pub fn generate_share_ticket(
         &self,
         address: PeerAddress,
@@ -326,7 +341,7 @@ impl DeviceDirectoryService {
         .encode()
     }
 
-    /// 解析用户粘贴的 `nnd1:` 分享票据或裸 `EndpointIdentity`。
+    /// Parses an `nnd1:` share ticket or bare `EndpointIdentity` pasted by the user.
     pub fn parse_connect_target(&self, raw: &str) -> Result<ShareTicket, AppError> {
         let trimmed = raw.trim();
         if trimmed.starts_with(SHARE_TICKET_PREFIX) {
@@ -341,11 +356,12 @@ impl DeviceDirectoryService {
         }
     }
 
-    /// 读取必需存在的设备记录，缺失时返回强类型 `AppError::NotFound`。
+    /// Reads a device record that must exist, returning a strongly typed `AppError::NotFound` when
+    /// missing.
     async fn load_required_device(&self, device_id: DeviceId) -> Result<Device, AppError> {
         self.repository
             .get_device(device_id)
             .await?
-            .ok_or_else(|| AppError::NotFound(format!("未找到设备 {device_id}")))
+            .ok_or_else(|| AppError::NotFound(format!("Device {device_id} not found")))
     }
 }

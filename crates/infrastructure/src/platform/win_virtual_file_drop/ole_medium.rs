@@ -93,7 +93,7 @@ fn cache_registered_format(
 ) -> Result<u16, InfraError> {
     if id == 0 || id > u32::from(u16::MAX) {
         return Err(InfraError::Clipboard {
-            reason: format!("注册 {label} 剪贴板格式失败（返回 {id}）"),
+            reason: format!("Failed to register the {label} clipboard format (returned {id})"),
         });
     }
     let fmt = id as u16;

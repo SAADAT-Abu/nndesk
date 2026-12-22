@@ -1,6 +1,8 @@
-//! 可替换指针移动事件的按窗口绑定合并队列。
-//! 设计原因：指针移动只需最新位置，按键/点击/释放屏障不可丢弃或合并；把移动从有界可靠输入通道分离，
-//! 避免高频拖动塞满 256 槽后误取消整条单应用会话。@author kongweiguang
+//! Per-window-binding coalescing queue for replaceable pointer move events.
+//! Design: pointer moves only need the latest position, while key/click/release barriers can never
+//! be dropped or merged; separating moves from the bounded reliable input channel
+//! keeps fast drags from filling the 256 slots and cancelling the whole standalone app session by
+//! mistake. @author kongweiguang
 
 use crate::ControlMessage as Message;
 use nndesk_protocol::AppWindowInputEvent;
@@ -8,14 +10,16 @@ use std::collections::BTreeMap;
 
 type BindingKey = (u64, u16, u64, u64);
 
-/// 仅保留每个当前视频绑定最新一条指针移动，旧位置可被后续绝对坐标安全取代。
+/// Keeps only the latest pointer move per current video binding; older positions can be safely
+/// superseded by later absolute coordinates.
 #[derive(Default, Debug)]
 pub struct PointerCoalescer {
     pending: BTreeMap<BindingKey, Message>,
 }
 
 impl PointerCoalescer {
-    /// 若消息是可合并的指针移动则按绑定替换并返回 `None`；其他输入原样返回交由有序可靠通道。
+    /// If the message is a coalescible pointer move it replaces by binding and returns `None`;
+    /// other input is returned as-is for the ordered reliable channel.
     pub fn push(&mut self, message: Message) -> Option<Message> {
         let key = match &message {
             Message::AppWindowInput {
@@ -37,12 +41,13 @@ impl PointerCoalescer {
         None
     }
 
-    /// 按绑定键稳定取出全部待投递移动，保持测试可重复性。
+    /// Drains all pending moves in stable binding key order, keeping tests repeatable.
     pub fn take(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.pending).into_values().collect()
     }
 
-    /// 仅移除指定绑定的待发移动，兄弟窗口的排队指针保持不动。
+    /// Removes only the pending moves of the given binding; sibling windows' queued pointers are
+    /// untouched.
     pub fn remove_binding(&mut self, window_id: u64, stream_slot: u16, generation: u64) -> usize {
         let before = self.pending.len();
         self.pending
@@ -50,18 +55,20 @@ impl PointerCoalescer {
         before - self.pending.len()
     }
 
-    /// 待合并移动数量，供诊断与回归断言确认没有无界堆积。
+    /// Number of pending coalesced moves, for diagnostics and regression assertions that nothing
+    /// piles up without bound.
     pub fn len(&self) -> usize {
         self.pending.len()
     }
 
-    /// 当前是否没有待投递移动。
+    /// Whether there are no pending moves.
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
 }
 
-/// 判断输入消息是否精确属于指定视频绑定，供绑定级队列失效保留兄弟窗口事件。
+/// Returns whether an input message belongs exactly to the given video binding, so binding-level
+/// queue invalidation keeps sibling window events.
 pub fn input_matches_binding(
     message: &Message,
     window_id: u64,
@@ -85,7 +92,8 @@ pub fn input_matches_binding(
     }
 }
 
-/// 判断单条消息是否属于可被后续移动取代的输入，供调用方跳过普通队列背压。
+/// Returns whether a single message is input that a later move can supersede, so callers can skip
+/// ordinary queue backpressure.
 pub fn is_coalescible_pointer(message: &Message) -> bool {
     matches!(
         message,

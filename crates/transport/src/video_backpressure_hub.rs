@@ -1,8 +1,11 @@
-//! Plane 2 按 `display_id` 聚合多路并发订阅会话（或多发送槽位）编码背压状态的共享协调器。
+//! Shared coordinator aggregating the encode backpressure state of multiple concurrent subscribed
+//! sessions (or send slots) per `display_id` for Plane 2.
 //!
-//! 聚合不变量：对任意 `display_id`，当且仅当至少存在 1 个活跃订阅槽位且**全部活跃槽位**的待发滞留均严格大于
-//! `threshold`（默认 `25ms`）时，`token_for_display(display_id).is_backpressured()` 才置为 `true`，
-//! 防止单路慢速 Relay 卡死同机局域网 144fps 会话。
+//! Aggregation invariant: for any `display_id`, `token_for_display(display_id).is_backpressured()`
+//! is `true` if and only if at least one active subscription slot exists and the pending lag of
+//! **every active slot** is strictly greater than
+//! `threshold` (default `25ms`),
+//! so a single slow Relay cannot stall a same-host LAN 144fps session.
 //!
 //! @author kongweiguang
 
@@ -25,7 +28,8 @@ struct DisplayBackpressureEntry {
     active_slots: HashMap<u64, Duration>,
 }
 
-/// 按 `display_id` 聚合多路活跃发送槽位滞留水位的编码背压中心。
+/// Encode backpressure hub aggregating the lag watermarks of multiple active send slots per
+/// `display_id`.
 pub struct VideoDisplayBackpressureHub {
     threshold: Duration,
     next_slot_id: AtomicU64,
@@ -33,7 +37,7 @@ pub struct VideoDisplayBackpressureHub {
 }
 
 impl Default for VideoDisplayBackpressureHub {
-    /// 以默认 `25ms` 滞留阈值创建空的背压聚合中心。
+    /// Creates an empty backpressure aggregation hub with the default `25ms` lag threshold.
     fn default() -> Self {
         Self {
             threshold: DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD,
@@ -44,12 +48,14 @@ impl Default for VideoDisplayBackpressureHub {
 }
 
 impl VideoDisplayBackpressureHub {
-    /// 创建默认 `25ms` 阈值的共享多订阅者背压聚合中心。
+    /// Creates a shared multi-subscriber backpressure aggregation hub with the default `25ms`
+    /// threshold.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    /// 以自定义滞留阈值创建背压聚合中心（供边界与灵敏度测试注入）。
+    /// Creates a backpressure aggregation hub with a custom lag threshold (injected by boundary and
+    /// sensitivity tests).
     pub fn with_threshold(threshold: Duration) -> Arc<Self> {
         Arc::new(Self {
             threshold,
@@ -58,7 +64,8 @@ impl VideoDisplayBackpressureHub {
         })
     }
 
-    /// 获取指定屏幕 `display_id` 的跨层无锁背压采样令牌（可传给采集/编码管线跨线程高频采样）。
+    /// Gets the cross-layer lock-free backpressure sampling token of a given display `display_id`
+    /// (can be handed to the capture/encode pipeline for high-frequency cross-thread sampling).
     pub fn token_for_display(&self, display_id: u16) -> VideoSendBackpressureToken {
         let mut map = self
             .displays
@@ -67,7 +74,7 @@ impl VideoDisplayBackpressureHub {
         map.entry(display_id).or_default().token.clone()
     }
 
-    /// 返回指定屏幕当前已注册的活跃发送订阅槽位数量。
+    /// Returns the number of active send subscription slots currently registered for a display.
     pub fn active_subscriber_count(&self, display_id: u16) -> usize {
         self.displays
             .lock()
@@ -76,7 +83,8 @@ impl VideoDisplayBackpressureHub {
             .map_or(0, |entry| entry.active_slots.len())
     }
 
-    /// 为指定屏幕注册一个活跃订阅发送槽位（初始滞留 `0ms`），返回带 `Drop` 自动注销语义的槽位句柄。
+    /// Registers an active subscription send slot for a display (initial lag `0ms`), returning a
+    /// slot handle that unregisters automatically on `Drop`.
     pub fn register_subscriber(self: &Arc<Self>, display_id: u16) -> DisplaySlotBackpressureHandle {
         let slot_id = self.next_slot_id.fetch_add(1, Ordering::Relaxed);
         {
@@ -96,7 +104,8 @@ impl VideoDisplayBackpressureHub {
         }
     }
 
-    /// 更新指定屏幕下某活跃发送槽位的实时待发滞留时长，并立即重算该屏幕的多订阅者聚合背压状态。
+    /// Updates the live pending lag of an active send slot of a display, and immediately recomputes
+    /// that display's multi-subscriber aggregated backpressure state.
     pub(crate) fn update_slot_lag(&self, display_id: u16, slot_id: u64, lag: Duration) {
         let mut map = self
             .displays
@@ -111,7 +120,8 @@ impl VideoDisplayBackpressureHub {
         }
     }
 
-    /// 在槽位退役、退订或会话关闭时注销该订阅槽位，并按剩余活跃订阅者立即重算背压令牌。
+    /// Unregisters the subscription slot when it retires, unsubscribes or the session closes,
+    /// recomputing the backpressure token immediately from the remaining active subscribers.
     pub(crate) fn unregister_slot(&self, display_id: u16, slot_id: u64) {
         let mut map = self
             .displays
@@ -124,7 +134,9 @@ impl VideoDisplayBackpressureHub {
         Self::recompute_entry(entry, self.threshold);
     }
 
-    /// 按“全部活跃订阅槽位均超阈值才置位”原则重算聚合令牌：取所有活跃槽位滞留最小值与阈值比较，空槽位清零。
+    /// Recomputes the aggregated token by the rule "set only when every active subscription slot
+    /// exceeds the threshold": compares the minimum lag across active slots to the threshold, and
+    /// clears it when there are no slots.
     fn recompute_entry(entry: &DisplayBackpressureEntry, threshold: Duration) {
         if entry.active_slots.is_empty() {
             entry.token.clear();
@@ -140,7 +152,9 @@ impl VideoDisplayBackpressureHub {
     }
 }
 
-/// 单个活跃屏幕发送槽位的背压上报句柄（`Drop` 时自动从聚合中心注销并立即重算其余订阅者状态）。
+/// Backpressure reporting handle of a single active display send slot (unregisters from the
+/// aggregation hub automatically on `Drop` and immediately recomputes the other subscribers'
+/// state).
 pub struct DisplaySlotBackpressureHandle {
     hub: StdRwLock<Arc<VideoDisplayBackpressureHub>>,
     display_id: u16,
@@ -149,7 +163,8 @@ pub struct DisplaySlotBackpressureHandle {
 }
 
 impl DisplaySlotBackpressureHandle {
-    /// 上报本发送槽位当前的最新待发滞留时长，驱动所属 `display_id` 的多订阅者聚合令牌即时重算。
+    /// Reports this send slot's latest pending lag, driving an immediate recomputation of the
+    /// multi-subscriber aggregated token of its `display_id`.
     pub fn report_lag(&self, lag: Duration) {
         let lag_us = u64::try_from(lag.as_micros()).unwrap_or(u64::MAX);
         self.last_lag_us.store(lag_us, Ordering::Release);
@@ -162,7 +177,8 @@ impl DisplaySlotBackpressureHandle {
         hub.update_slot_lag(self.display_id, slot_id, lag);
     }
 
-    /// 将本槽位动态迁移绑定至新的共享 `VideoDisplayBackpressureHub`（保留当前滞留水位并在旧中心自动注销）。
+    /// Moves this slot dynamically to a new shared `VideoDisplayBackpressureHub` (keeping the
+    /// current lag watermark and unregistering from the old hub automatically).
     pub(crate) fn rebind_hub(&self, new_hub: Arc<VideoDisplayBackpressureHub>) {
         let mut guard = self
             .hub
@@ -190,7 +206,8 @@ impl DisplaySlotBackpressureHandle {
 }
 
 impl Drop for DisplaySlotBackpressureHandle {
-    /// 槽位退役或会话断开时自动注销，防止残留死槽位永久锁住聚合背压。
+    /// Unregisters automatically when the slot retires or the session disconnects, so a leftover
+    /// dead slot cannot lock the aggregated backpressure forever.
     fn drop(&mut self) {
         let hub = self
             .hub

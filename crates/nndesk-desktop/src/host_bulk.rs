@@ -76,19 +76,19 @@ pub fn sanitize_safe_file_name(file_name: &str) -> Result<String, AppError> {
         || file_name == ".."
     {
         return Err(AppError::PermissionDenied(
-            "非法或空文件名被拒绝".to_owned(),
+            "Illegal or empty file name rejected".to_owned(),
         ));
     }
     if file_name.ends_with(' ') || file_name.ends_with('.') {
         return Err(AppError::PermissionDenied(format!(
-            "文件名不得以空格或点号结尾：{file_name}"
+            "File names must not end with a space or dot: {file_name}"
         )));
     }
     if file_name.chars().any(|ch| {
         ch.is_control() || matches!(ch, ':' | '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*')
     }) {
         return Err(AppError::PermissionDenied(format!(
-            "文件名包含非法或平台保留字符：{file_name}"
+            "The file name contains illegal or platform reserved characters: {file_name}"
         )));
     }
 
@@ -97,7 +97,7 @@ pub fn sanitize_safe_file_name(file_name: &str) -> Result<String, AppError> {
         (Some(Component::Normal(normal)), None) if normal.to_str() == Some(file_name) => {}
         _ => {
             return Err(AppError::PermissionDenied(format!(
-                "文件名必须为单一普通路径组件：{file_name}"
+                "The file name must be a single plain path component: {file_name}"
             )));
         }
     }
@@ -109,7 +109,7 @@ pub fn sanitize_safe_file_name(file_name: &str) -> Result<String, AppError> {
         .to_ascii_uppercase();
     if WINDOWS_RESERVED_STEMS.contains(&stem.as_str()) {
         return Err(AppError::PermissionDenied(format!(
-            "文件名命中系统保留设备名：{file_name}"
+            "The file name is a system reserved device name: {file_name}"
         )));
     }
 
@@ -166,7 +166,12 @@ pub(crate) async fn handle_bulk_stream(
 ) {
     let _ = (&ctx.file_transfer, send_file_reject);
     if ctx.granted_mode != AccessMode::FullControl {
-        reject_unauthorized_bulk_stream(kind, &*stream, "观看模式会话禁止执行该批量通道操作").await;
+        reject_unauthorized_bulk_stream(
+            kind,
+            &*stream,
+            "View-only sessions cannot run this bulk channel operation",
+        )
+        .await;
         let _ = stream.close().await;
         return;
     }
@@ -177,7 +182,7 @@ pub(crate) async fn handle_bulk_stream(
                 reject_unauthorized_bulk_stream(
                     kind,
                     &*stream,
-                    "被控端安全设置已关闭远程协助文件传输",
+                    "The host security settings have turned off file transfer during remote assistance",
                 )
                 .await;
                 let _ = stream.close().await;
@@ -197,7 +202,7 @@ pub(crate) async fn handle_bulk_stream(
             )
             .await
             {
-                warn!("处理 Plane 3 流式文件传输失败：{err}");
+                warn!("Failed to handle the Plane 3 streaming file transfer: {err}");
             }
             let _ = stream.close().await;
         }
@@ -219,7 +224,11 @@ pub(crate) async fn handle_bulk_stream(
                 handle_persistent_terminal_stream(stream, port, ctx.cancel).await;
             }
             None => {
-                reject_remote_terminal_stream(&*stream, "当前被控端未启用持久化远程终端能力").await;
+                reject_remote_terminal_stream(
+                    &*stream,
+                    "This host has not enabled the persistent remote terminal capability",
+                )
+                .await;
                 let _ = stream.close().await;
             }
         },

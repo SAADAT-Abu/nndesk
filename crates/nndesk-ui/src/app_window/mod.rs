@@ -110,7 +110,7 @@ impl StandaloneAppWindowView {
                         if let Err(error) =
                             owner.update(app, |_, window, _| drop_images(window, images))
                         {
-                            tracing::debug!(%error, "窗口已释放，图集由平台回收");
+                            tracing::debug!(%error, "Window released; the atlas is reclaimed by the platform");
                         }
                     });
                 }
@@ -371,7 +371,7 @@ impl StandaloneAppWindowView {
 fn drop_images(window: &mut Window, images: impl IntoIterator<Item = Arc<RenderImage>>) {
     for image in images {
         if let Err(error) = window.drop_image(image) {
-            tracing::debug!(%error, "回收应用窗口纹理失败");
+            tracing::debug!(%error, "Failed to reclaim the app window texture");
         }
     }
 }

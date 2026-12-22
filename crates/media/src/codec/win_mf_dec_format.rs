@@ -1,8 +1,13 @@
-//! Windows Media Foundation 硬件解码器输入/输出媒体类型精确协商、比特流 SPS 位深/色度嗅探与表面提取辅助模块。
+//! Windows Media Foundation hardware decoder helper module for precise input/output media type
+//! negotiation, bitstream SPS bit depth/chroma sniffing and surface extraction.
 //!
-//! 设计原因：修复旧实现按驱动 `GetOutputAvailableType` 枚举顺序盲选首个子类型（常在 8-bit 4:2:0 流上误选 `P010`
-//! 导致 `try_convert_dxgi_nv12_direct_to_bgra` 零中转快路径失效）的根因缺陷。本模块先完整收集驱动候选列表，
-//! 再严格按输入流真实位深与色度子采样优先级挑选匹配子类型（8-bit 4:2:0 必优先 `NV12`）。
+//! Design: fixes the root defect where the old implementation blindly picked the first subtype in
+//! the driver's `GetOutputAvailableType` enumeration order (often wrongly picking `P010` on 8-bit
+//! 4:2:0 streams,
+//! disabling the `try_convert_dxgi_nv12_direct_to_bgra` zero-intermediate fast path). This module
+//! first collects the driver's full candidate list,
+//! then picks the matching subtype strictly by the input stream's real bit depth and chroma
+//! subsampling priority (8-bit 4:2:0 must prefer `NV12`).
 //!
 //! @author kongweiguang
 
@@ -42,7 +47,7 @@ use crate::{
     },
 };
 
-/// 硬件解码器当前协商落地的输出像素格式。
+/// The output pixel format the hardware decoder currently negotiated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecoderPixelFormat {
     Nv12,
@@ -52,7 +57,7 @@ pub enum DecoderPixelFormat {
 }
 
 impl DecoderPixelFormat {
-    /// 返回有效像素宽对应的单行字节数。
+    /// Returns the byte count of a single row for the valid pixel width.
     pub const fn row_bytes(self, width: u32) -> u32 {
         match self {
             Self::Nv12 | Self::I420 => width,
@@ -61,7 +66,7 @@ impl DecoderPixelFormat {
         }
     }
 
-    /// 构造对应的紧凑回读表面布局元数据。
+    /// Builds the matching compact readback surface layout metadata.
     pub const fn into_surface_layout(self, stride_bytes: u32) -> DecodedSurfaceLayout {
         match self {
             Self::Nv12 => DecodedSurfaceLayout::Nv12 { stride_bytes },
@@ -71,7 +76,7 @@ impl DecoderPixelFormat {
         }
     }
 
-    /// 将 Media Foundation 视频子类型 GUID 映射为受支持的解码输出格式。
+    /// Maps a Media Foundation video subtype GUID to a supported decode output format.
     pub fn from_mf_subtype(subtype: GUID) -> Option<Self> {
         if subtype == MFVideoFormat_NV12 {
             Some(Self::Nv12)
@@ -87,7 +92,8 @@ impl DecoderPixelFormat {
     }
 }
 
-/// 输入压缩视频流经 SPS 嗅探得到的真实位深与色度子采样提示（默认 8-bit 4:2:0）。
+/// Real bit depth and chroma subsampling hint obtained by SPS sniffing of the input compressed
+/// video stream (default 8-bit 4:2:0).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamFormatHint {
     pub bit_depth: u8,
@@ -95,7 +101,7 @@ pub struct StreamFormatHint {
 }
 
 impl Default for StreamFormatHint {
-    /// 返回默认 8-bit 4:2:0 主流桌面编码流格式提示。
+    /// Returns the default 8-bit 4:2:0 hint for mainstream desktop encoded streams.
     fn default() -> Self {
         Self {
             bit_depth: 8,
@@ -104,7 +110,7 @@ impl Default for StreamFormatHint {
     }
 }
 
-/// 解码回读与软件色彩空间转换共用的可复用暂存缓冲集合。
+/// Set of reusable scratch buffers shared by decode readback and software color space conversion.
 #[derive(Default)]
 pub(crate) struct DecoderScratchBuffers {
     pub(crate) surface: Vec<u8>,
@@ -112,7 +118,7 @@ pub(crate) struct DecoderScratchBuffers {
     pub(crate) p010_u16: Vec<u16>,
 }
 
-/// 解码输出表面拷贝几何参数规格。
+/// Geometry parameter spec for copying the decode output surface.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SurfaceExtractSpec {
     pub(crate) output_format: OutputFormatInfo,
@@ -121,7 +127,7 @@ pub(crate) struct SurfaceExtractSpec {
     pub(crate) coded_h: u32,
 }
 
-/// 解码输出视频几何与步长参数。
+/// Decode output video geometry and stride parameters.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutputFormatInfo {
     pub pixel_format: DecoderPixelFormat,
@@ -131,7 +137,8 @@ pub(crate) struct OutputFormatInfo {
     pub stride: u32,
 }
 
-/// 按输入流真实位深与色度给出严格的输出子类型优先序列（8-bit 4:2:0 必优先 `NV12` 以命中 GPU 快路径）。
+/// Gives the strict output subtype priority sequence by the input stream's real bit depth and
+/// chroma (8-bit 4:2:0 must prefer `NV12` to hit the GPU fast path).
 pub const fn preferred_decoder_output_order(hint: StreamFormatHint) -> [DecoderPixelFormat; 4] {
     use DecoderPixelFormat::{Ayuv, I420, Nv12, P010};
     if hint.chroma_format_idc == 3 {
@@ -143,7 +150,8 @@ pub const fn preferred_decoder_output_order(hint: StreamFormatHint) -> [DecoderP
     }
 }
 
-/// 从驱动按任意顺序枚举出的候选像素格式切片中，按 `hint` 真实位深与色度挑选最优候选下标。
+/// Picks the best candidate index by the real bit depth and chroma of `hint` from the candidate
+/// pixel format slice the driver enumerated in any order.
 pub fn choose_best_decoder_output_index(
     available: &[DecoderPixelFormat],
     hint: StreamFormatHint,
@@ -156,7 +164,8 @@ pub fn choose_best_decoder_output_index(
     None
 }
 
-/// 嗅探 Annex-B 数据包中的 H.264 / HEVC SPS，提取真实位深与 `chroma_format_idc`；未携带 SPS 时返回 `None`。
+/// Sniffs the H.264 / HEVC SPS in an Annex-B packet, extracting the real bit depth and
+/// `chroma_format_idc`; returns `None` when no SPS is carried.
 pub fn sniff_packet_stream_format(
     codec: VideoCodecKind,
     annex_b: &[u8],
@@ -180,7 +189,7 @@ pub fn sniff_packet_stream_format(
     }
 }
 
-/// 浅解析 H.264 SPS NAL 的 `chroma_format_idc` 与亮度位深提示。
+/// Shallowly parses `chroma_format_idc` and the luma bit depth hint of an H.264 SPS NAL.
 fn parse_h264_sps_hint(sps_nal: &[u8]) -> Option<StreamFormatHint> {
     let profile_idc = *sps_nal.get(1)?;
     let rb = unescape_rbsp(sps_nal.get(4..)?, 128);
@@ -204,39 +213,44 @@ fn parse_h264_sps_hint(sps_nal: &[u8]) -> Option<StreamFormatHint> {
     }
 }
 
-/// 配置硬件解码器输入压缩媒体类型（H.264 / HEVC）。
+/// Configures the hardware decoder's input compressed media type (H.264 / HEVC).
 pub(crate) fn configure_decoder_input_type(
     transform: &IMFTransform,
     codec: VideoCodecKind,
 ) -> Result<(), AppError> {
     let subtype = codec_to_mf_subtype(codec)?;
-    // SAFETY: 构造输入媒体类型并绑定到流 0，附带 1080p@60 初始占位供 HEVC MFT 启动期枚举输出类型。
+    // SAFETY: builds the input media type and binds it to stream 0, with a 1080p@60 initial
+    // placeholder so the HEVC MFT can enumerate output types during startup.
     unsafe {
         let in_type: IMFMediaType = MFCreateMediaType()
-            .map_err(|err| AppError::Media(format!("MFCreateMediaType(dec_in) 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("MFCreateMediaType(dec_in) failed: {err}")))?;
         in_type
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|err| AppError::Media(format!("设置解码输入主类型失败：{err}")))?;
-        in_type
-            .SetGUID(&MF_MT_SUBTYPE, &subtype)
-            .map_err(|err| AppError::Media(format!("设置解码输入子类型失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!("Failed to set the decode input major type: {err}"))
+            })?;
+        in_type.SetGUID(&MF_MT_SUBTYPE, &subtype).map_err(|err| {
+            AppError::Media(format!("Failed to set the decode input subtype: {err}"))
+        })?;
         let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(1920, 1080));
         let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(60, 1));
         let _ = in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
         let _ = in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
         transform
             .SetInputType(0, &in_type, 0)
-            .map_err(|err| AppError::Media(format!("硬件解码器 SetInputType 失败：{err}")))
+            .map_err(|err| AppError::Media(format!("Hardware decoder SetInputType failed: {err}")))
     }
 }
 
-/// 收集解码器全部可用输出媒体类型，严格按 `hint` 位深与色度优先级而非驱动枚举顺序设置输出格式。
+/// Collects every available decoder output media type, setting the output format strictly by the
+/// `hint` bit depth and chroma priority rather than the driver's enumeration order.
 pub(crate) fn select_decoder_output_type(
     transform: &IMFTransform,
     hint: StreamFormatHint,
 ) -> Result<OutputFormatInfo, AppError> {
     let mut candidates: Vec<(IMFMediaType, DecoderPixelFormat)> = Vec::new();
-    // SAFETY: 先无副作用完整枚举流 0 的可用输出类型，再按 `preferred_decoder_output_order` 择优绑定。
+    // SAFETY: enumerates the available output types of stream 0 fully without side effects first,
+    // then binds the best one by `preferred_decoder_output_order`.
     unsafe {
         for idx in 0..128u32 {
             let Ok(mt) = transform.GetOutputAvailableType(0, idx) else {
@@ -262,7 +276,9 @@ pub(crate) fn select_decoder_output_type(
                     .GetOutputCurrentType(0)
                     .unwrap_or_else(|_| candidate.clone());
                 let active_attrs = active.cast().map_err(|err| {
-                    AppError::Media(format!("转换输出媒体类型 IMFAttributes 失败：{err}"))
+                    AppError::Media(format!(
+                        "Failed to convert the output media type IMFAttributes: {err}"
+                    ))
                 })?;
                 let (coded_w, coded_h) =
                     get_attr_u64(&active_attrs, &MF_MT_FRAME_SIZE).map_or((0, 0), unpack_u64);
@@ -289,12 +305,13 @@ pub(crate) fn select_decoder_output_type(
             }
         }
         Err(AppError::Media(format!(
-            "硬件解码器未提供兼容的 NV12 / P010 / AYUV / IYUV 输出媒体类型（{last_error}）"
+            "The hardware decoder provides no compatible NV12 / P010 / AYUV / IYUV output media type ({last_error})"
         )))
     }
 }
 
-/// 将解码器输出缓冲（`IMFDXGIBuffer` / `IMF2DBuffer` / 线性缓冲）规范化复制到 `surface_scratch`。
+/// Normalizes and copies the decoder output buffer (`IMFDXGIBuffer` / `IMF2DBuffer` / linear
+/// buffer) into `surface_scratch`.
 pub(crate) fn extract_decoder_surface_to_scratch(
     buffer: &IMFMediaBuffer,
     d3d11: Option<&MfD3d11Context>,
@@ -320,7 +337,8 @@ pub(crate) fn extract_decoder_surface_to_scratch(
     let row_bytes = fmt.row_bytes(width) as usize;
     if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
         let (mut scan0, mut pitch) = (ptr::null_mut(), 0i32);
-        // SAFETY: 配对 `Lock2D` / `Unlock2D`，拒绝负 pitch 防止高地址越界。
+        // SAFETY: pairs `Lock2D` / `Unlock2D`, refusing negative pitch to prevent high-address
+        // overruns.
         if unsafe { buf2d.Lock2D(&mut scan0, &mut pitch) }.is_ok() {
             let res = if !scan0.is_null() && pitch > 0 && (pitch as usize) >= row_bytes {
                 unsafe {
@@ -337,7 +355,7 @@ pub(crate) fn extract_decoder_surface_to_scratch(
                 Ok(fmt.into_surface_layout(row_bytes as u32))
             } else {
                 Err(AppError::Media(format!(
-                    "Lock2D 步长非法：pitch={pitch}, min={row_bytes}"
+                    "Invalid Lock2D stride: pitch={pitch}, min={row_bytes}"
                 )))
             };
             let _ = unsafe { buf2d.Unlock2D() };
@@ -348,11 +366,12 @@ pub(crate) fn extract_decoder_surface_to_scratch(
     }
 
     let (mut raw_ptr, mut cur_len) = (ptr::null_mut(), 0u32);
-    // SAFETY: 锁定线性缓冲并验证总字节数覆盖全部平面后拷贝，随后立即 `Unlock`。
+    // SAFETY: locks the linear buffer and checks the total byte count covers every plane before
+    // copying, then `Unlock`s immediately.
     unsafe {
         buffer
             .Lock(&mut raw_ptr, None, Some(&mut cur_len))
-            .map_err(|err| AppError::Media(format!("IMFMediaBuffer::Lock 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("IMFMediaBuffer::Lock failed: {err}")))?;
     }
     let stride = (output_format.stride as usize).max(row_bytes);
     let (ch, h) = (coded_h as usize, height as usize);
@@ -381,14 +400,14 @@ pub(crate) fn extract_decoder_surface_to_scratch(
         Ok(fmt.into_surface_layout(row_bytes as u32))
     } else {
         Err(AppError::Media(format!(
-            "线性 {fmt:?} 输出长度不足：actual={cur_len}, needed={needed:?}"
+            "Linear {fmt:?} output length is insufficient: actual={cur_len}, needed={needed:?}"
         )))
     };
     let _ = unsafe { buffer.Unlock() };
     result
 }
 
-/// 将 `scratch.surface` 中已规整布局的 YUV 数据转换为 BGRA8 写入 `dst_bgra`。
+/// Converts the normalized YUV data in `scratch.surface` into BGRA8 written to `dst_bgra`.
 pub(crate) fn convert_scratch_surface_to_bgra(
     layout: DecodedSurfaceLayout,
     out: DirectBgraOutputSpec,
@@ -449,7 +468,7 @@ pub(crate) fn convert_scratch_surface_to_bgra(
     }
 }
 
-/// 按解码表面像素格式将步长对齐平面紧密拷贝至 `dst_bytes`。
+/// Copies the stride-aligned planes tightly into `dst_bytes` by the decode surface pixel format.
 unsafe fn copy_decoder_surface_bytes(
     fmt: DecoderPixelFormat,
     src_base: *const u8,
@@ -459,7 +478,8 @@ unsafe fn copy_decoder_surface_bytes(
     height: usize,
     dst_bytes: &mut Vec<u8>,
 ) {
-    // SAFETY: 调用方已验证 `src_base` 非空且缓冲区大小覆盖目标平面扫描行。
+    // SAFETY: the caller has verified that `src_base` is non-null and the buffer size covers the
+    // target plane scanlines.
     unsafe {
         match fmt {
             DecoderPixelFormat::Nv12 | DecoderPixelFormat::P010 => {

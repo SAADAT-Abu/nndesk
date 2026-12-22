@@ -151,25 +151,32 @@ fn waiting_overlay_transitions_calm_to_delayed_and_clears_on_first_frame() {
 /// 回归测试：平静态主文案与延迟引导文案分别覆盖等待提示和锁屏/息屏/后台服务排障指引。
 #[test]
 fn waiting_overlay_copy_and_recovery_labels_match_user_guidance() {
-    assert_eq!(WAITING_FIRST_FRAME_CALM_COPY, "正在等待远端画面…");
-    assert!(WAITING_FIRST_FRAME_COPY.contains("锁屏"));
-    assert!(WAITING_FIRST_FRAME_COPY.contains("解锁后会自动出画"));
-    assert!(WAITING_FIRST_FRAME_COPY.contains("后台系统服务"));
-    assert!(!WAITING_FIRST_FRAME_COPY.contains("8 秒"));
+    assert_eq!(
+        WAITING_FIRST_FRAME_CALM_COPY,
+        "Waiting for the remote video…"
+    );
+    assert!(
+        WAITING_FIRST_FRAME_COPY.contains("lock screen"),
+        "{}",
+        WAITING_FIRST_FRAME_COPY
+    );
+    assert!(WAITING_FIRST_FRAME_COPY.contains("video appears automatically after unlocking"));
+    assert!(WAITING_FIRST_FRAME_COPY.contains("Background system service"));
+    assert!(!WAITING_FIRST_FRAME_COPY.contains("8 seconds"));
     assert_eq!(WAITING_FIRST_FRAME_GUIDANCE.len(), 2);
     assert_eq!(
         WAITING_FIRST_FRAME_GUIDANCE[0],
-        "远端锁屏、息屏或处于安全桌面时，解锁后会自动出画"
+        "When the remote is locked, screen-off or on the secure desktop, video appears automatically after unlocking"
     );
     assert_eq!(
         WAITING_FIRST_FRAME_GUIDANCE[1],
-        "Windows 锁屏直控需在被控端「设置 → 常规」启用「后台系统服务」"
+        "Windows lock screen control requires enabling the “Background system service” in “Settings → General” on the host"
     );
-    assert_eq!(WAITING_REQUEST_FRAME_LABEL, "重新请求画面");
-    assert_eq!(WAITING_REQUEST_FRAME_PENDING_LABEL, "正在请求画面…");
-    assert_eq!(WAITING_RECONNECT_LABEL, "重新连接");
-    assert_eq!(WAITING_RECONNECT_PENDING_LABEL, "正在重新连接…");
-    assert_eq!(WAITING_REQUEST_ELEVATION_PENDING_LABEL, "正在请求…");
+    assert_eq!(WAITING_REQUEST_FRAME_LABEL, "Request video again");
+    assert_eq!(WAITING_REQUEST_FRAME_PENDING_LABEL, "Requesting video…");
+    assert_eq!(WAITING_RECONNECT_LABEL, "Reconnect");
+    assert_eq!(WAITING_RECONNECT_PENDING_LABEL, "Reconnecting…");
+    assert_eq!(WAITING_REQUEST_ELEVATION_PENDING_LABEL, "Requesting…");
     assert!(WAITING_REFRESH_COOLDOWN > Duration::ZERO);
     assert!(WAITING_REFRESH_COOLDOWN < WAITING_FIRST_FRAME_DELAYED_AFTER);
 

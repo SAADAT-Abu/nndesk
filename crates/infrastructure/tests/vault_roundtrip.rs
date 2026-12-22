@@ -219,7 +219,7 @@ fn passphrase_key_file_rejects_excessive_argon2_cost_and_oversized_file() -> Tes
     let err = nndesk_infrastructure::MasterKeyProvider::load_master_key(&provider)
         .err()
         .ok_or("超大 memory_kib 必须被拒绝")?;
-    assert!(err.to_string().contains("超出安全上限"));
+    assert!(err.to_string().contains("exceed the safety limit"));
 
     // 写入超过 128 KiB 上限的畸形密钥文件，必须在读取前被拦截。
     let oversized_path = dir.path().join("oversized.key");

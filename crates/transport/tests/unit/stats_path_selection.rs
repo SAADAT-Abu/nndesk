@@ -1,4 +1,5 @@
-//! 未选中候选路径不得驱动运营统计、ABR 或视频发送预算的路径选择回归。
+//! Path selection regression: unselected candidate paths must not drive operational statistics, ABR
+//! or the video send budget.
 //!
 //! @author kongweiguang
 
@@ -11,7 +12,7 @@ use crate::stats::{
     ConnectionPathSnapshot, active_path_kind_for_selection, snapshot_for_path_selection,
 };
 
-/// 构造一个看似低延迟局域网的未选中候选路径快照。
+/// Builds an unselected candidate path snapshot that looks like a low-latency LAN.
 fn unselected_lan_candidate() -> ConnectionPathSnapshot {
     ConnectionPathSnapshot {
         path_id: Some(PathId::from(7u32)),
@@ -24,8 +25,9 @@ fn unselected_lan_candidate() -> ConnectionPathSnapshot {
     }
 }
 
-/// `inspect_connection_path` / `inspect_route` 共用的投影在无选中路径时
-/// 必须丢弃候选局域网的路径类型、亚毫秒 RTT 与远端地址，避免 ABR 与视频节流被候选路径误导。
+/// When no path is selected, the projection shared by `inspect_connection_path` / `inspect_route`
+/// must discard the candidate LAN's path type, sub-millisecond RTT and remote address, so ABR and
+/// video throttling are not misled by candidate paths.
 #[test]
 fn unselected_lan_candidate_projects_to_connecting_for_route_and_stats() {
     let candidate = unselected_lan_candidate();
@@ -41,7 +43,8 @@ fn unselected_lan_candidate_projects_to_connecting_for_route_and_stats() {
     assert_eq!(projected.remote_addr, None);
     assert!(projected.path_stats.is_none());
 
-    // 一旦该路径真正被选中，候选详情才允许进入操作快照。
+    // Only once that path is really selected may the candidate details enter the operational
+    // snapshot.
     let selected_kind = active_path_kind_for_selection(true, candidate.path_kind);
     let selected = snapshot_for_path_selection(candidate, true);
     assert_eq!(selected_kind, TransportPathKind::DirectLan);

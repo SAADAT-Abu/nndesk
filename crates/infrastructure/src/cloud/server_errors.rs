@@ -1,4 +1,5 @@
-//! 自建服务器统一错误信封解析与注册稳定分类。
+//! Parsing of the self-hosted server's unified error envelope and stable registration
+//! classification.
 //!
 //! @author kongweiguang
 
@@ -18,7 +19,8 @@ pub(super) struct ApiErrorDetail {
     pub(super) retry_after_secs: Option<u64>,
 }
 
-/// HTTP 层错误在注册接口边界转换为领域错误；其他接口继续只消费 `message`。
+/// HTTP layer errors are converted into domain errors at the registration interface boundary; other
+/// interfaces keep consuming only `message`.
 #[derive(Clone, Debug)]
 pub(super) struct ServerRequestError {
     pub(super) message: String,
@@ -27,7 +29,7 @@ pub(super) struct ServerRequestError {
 }
 
 impl ServerRequestError {
-    /// 构造尚未收到 HTTP 响应的本地错误。
+    /// Builds a local error for when no HTTP response was received yet.
     pub(super) fn local(message: String) -> Self {
         Self {
             message,
@@ -37,7 +39,8 @@ impl ServerRequestError {
     }
 }
 
-/// 解析统一错误信封，保留注册稳定分类与重试时间；旧版非 JSON 403 仅在边界做一次兼容识别。
+/// Parses the unified error envelope, keeping the stable registration classification and retry
+/// time; old non-JSON 403s are recognized for compatibility only once at the boundary.
 pub(super) fn parse_server_error(status: StatusCode, body: &[u8]) -> ServerRequestError {
     if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
         let kind = classify_registration_error(&env.error.code, &env.error.message, status);
@@ -45,11 +48,11 @@ pub(super) fn parse_server_error(status: StatusCode, body: &[u8]) -> ServerReque
             env.error.message
         } else if let Some(retry) = env.error.retry_after_secs {
             format!(
-                "{}（错误码：{}，请 {} 秒后重试）",
+                "{} (error code: {}, retry in {} seconds)",
                 env.error.message, env.error.code, retry
             )
         } else {
-            format!("{}（{}）", env.error.message, env.error.code)
+            format!("{} ({})", env.error.message, env.error.code)
         };
         return ServerRequestError {
             message,
@@ -65,14 +68,18 @@ pub(super) fn parse_server_error(status: StatusCode, body: &[u8]) -> ServerReque
         message: if kind.is_some() {
             raw.into_owned()
         } else {
-            format!("自建服务器返回异常状态 HTTP {}", status.as_u16())
+            format!(
+                "The self-hosted server returned an unexpected status HTTP {}",
+                status.as_u16()
+            )
         },
         registration_kind: kind,
         retry_after_secs: None,
     }
 }
 
-/// 识别结构化注册错误码；自然语言中文仅用于无错误码的旧版 403 兼容，不向 UI 层泄漏字符串匹配。
+/// Recognizes structured registration error codes; natural-language Chinese text is only used for
+/// compatibility with old 403s without an error code, and no string matching leaks to the UI layer.
 fn classify_registration_error(
     code: &str,
     message: &str,
@@ -86,9 +93,19 @@ fn classify_registration_error(
     if status != StatusCode::FORBIDDEN || !code.trim().is_empty() {
         return None;
     }
-    if message.contains("邀请码无效") || message.contains("邀请码缺失") {
+    let lower = message.to_ascii_lowercase();
+    if message.contains("邀请码无效")
+        || message.contains("邀请码缺失")
+        || lower.contains("invalid invite code")
+        || lower.contains("invite code missing")
+        || lower.contains("missing invite code")
+    {
         Some(RegistrationErrorKind::InviteCodeInvalid)
-    } else if message.contains("注册已关闭") || message.contains("已关闭新账号注册") {
+    } else if message.contains("注册已关闭")
+        || message.contains("已关闭新账号注册")
+        || lower.contains("registration closed")
+        || lower.contains("registration is closed")
+    {
         Some(RegistrationErrorKind::RegistrationClosed)
     } else {
         None

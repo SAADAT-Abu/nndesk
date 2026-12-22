@@ -1,14 +1,23 @@
-//! 被控端画面动转静 30fps 画质收敛、1~2fps 超低体积静态保活脉冲 P 帧状态机
-//! 与首帧 `WAIT_TIMEOUT` 初始桌面快照兜底合成模块。
+//! Host state machine for 30fps quality convergence on motion-to-still and 1~2fps ultra-small
+//! static keepalive pulse P frames,
+//! plus the fallback synthesis of an initial desktop snapshot on a first-frame `WAIT_TIMEOUT`.
 //!
-//! 设计原因与约束（根治静置永久卡死）：
-//! 1. 画面由动态转入静止时，先以 `30fps`（`33ms`）重编缓存纹理完成文字锐度 QP 收敛；
-//! 2. 残差收敛后自动切入 `1~2fps`（默认 `750ms`）超低体积静态保活重复 P 帧并打上 `FrameFlags::STILL_KEEPALIVE`：
-//!    - 让硬编解码管线、QUIC 流窗口与 NAT 映射持续温热永不饿死；
-//!    - 通知 ABR 维持 `IdleHold` 冻结态，严禁在空闲期把码率盲目推满到 45~120 Mbps；
-//!    - 保活拍严禁调用 `request_keyframe()` 发大体积 IDR，防止撑爆慢速 Relay 中继；
-//! 3. 启动、切屏或 `AccessLost` 重建瞬间若首帧即返回 `Unchanged`（`WAIT_TIMEOUT`），立即合成初始快照写入静帧缓存
-//!    并 `0ms` 产出带内联 `VPS/SPS/PPS` 的首帧 IDR，确保任何静止时刻收到 `RequestIdr` 均能瞬时恢复。
+//! Design and constraints (fixing permanent freezes when idle at the root):
+//! 1. when the picture goes from motion to still, the cached texture is first re-encoded at `30fps`
+//!    (`33ms`) to complete QP convergence for text sharpness;
+//! 2. once the residual converges it automatically switches to `1~2fps` (default `750ms`)
+//!    ultra-small static keepalive repeat P frames tagged `FrameFlags::STILL_KEEPALIVE`:
+//!    - keeping the hardware codec pipeline, QUIC stream window and NAT mapping warm so they never
+//!      starve;
+//!    - telling ABR to hold the `IdleHold` frozen state, strictly forbidding blindly pushing the
+//!      bitrate up to 45~120 Mbps while idle;
+//!    - keepalive beats must never call `request_keyframe()` to send a large IDR, so slow Relay
+//!      servers are not overwhelmed;
+//! 3. if the first frame returns `Unchanged` (`WAIT_TIMEOUT`) right at startup, a display switch or
+//!    an `AccessLost` rebuild, an initial snapshot is synthesized into the still frame cache
+//!    immediately
+//!    and a first-frame IDR with inline `VPS/SPS/PPS` produced in `0ms`, so a `RequestIdr` received
+//!    at any still moment recovers instantly.
 //!
 //! @author kongweiguang
 
@@ -27,34 +36,42 @@ use tracing::{info, warn};
 
 use crate::{frame_pool::FrameBufferPool, pipeline::cursor_mailbox::CursorModeControl};
 
-/// 画面从动态转为静止后自动补编的最大细化 P 帧数量。
+/// Maximum number of refinement P frames automatically re-encoded after the picture goes from
+/// motion to still.
 pub const STILL_FRAME_REFINEMENT_COUNT: u8 = 6;
 
-/// 画面由动转静后的 30fps 文字清晰度 QP 收敛间隔（33ms）。
+/// 30fps text clarity QP convergence interval after motion-to-still (33ms).
 pub const STILL_FRAME_REFINEMENT_INTERVAL: Duration = Duration::from_millis(33);
 
-/// 静帧细化提前收敛门槛（字节）：当细化 P 帧载荷缩减至 `<= 2 KiB` 时表明编码参考帧残差已收敛。
+/// Early convergence threshold of still frame refinement (bytes): when the refinement P frame
+/// payload shrinks to `<= 2 KiB` the encode reference frame residual has converged.
 pub const STILL_REFINEMENT_CONVERGED_BYTES: usize = 2_048;
 
-/// 默认静态保活重复 P 帧发送间隔（750ms ≈ 1.33fps，处于 1~2fps 黄金区间且避开 300ms 细化排空检测窗口）。
+/// Default static keepalive repeat P frame interval (750ms ~ 1.33fps, within the 1~2fps sweet spot
+/// and clear of the 300ms refinement drain detection window).
 pub const DEFAULT_STILL_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(750);
 
-/// 采集返回 `Unchanged` 时媒体循环应执行的动作决策。
+/// Decision of the action the media loop should take when capture returns `Unchanged`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnchangedEncodeAction {
-    /// 启动、切屏或 `AccessLost` 后尚无静帧缓存，立即抓取初始桌面快照并强制编码首帧 IDR。
+    /// After startup, a display switch or `AccessLost` there is no still frame cache yet, so the
+    /// initial desktop snapshot is grabbed immediately and a first-frame IDR forced.
     BootstrapInitialSnapshotIdr,
-    /// 静止期间收到 `RequestIdr`，立即复用现有静帧缓存 `0ms` 重编 IDR 关键帧。
+    /// A `RequestIdr` was received while still, so the existing still frame cache is reused
+    /// immediately to re-encode an IDR keyframe in `0ms`.
     ImmediateIdrFromCache,
-    /// 动转静初期按 30fps 补编常规细化 P 帧（洗清运动模糊）。
+    /// Early after motion-to-still, regular refinement P frames are re-encoded at 30fps (washing
+    /// out motion blur).
     RefinementPFrame,
-    /// 细化收敛后按 1~2fps 发送带 `FrameFlags::STILL_KEEPALIVE` 的极小体积重复 P 帧（绝不请求 IDR）。
+    /// After refinement converges, very small repeat P frames tagged `FrameFlags::STILL_KEEPALIVE`
+    /// are sent at 1~2fps (never requesting an IDR).
     KeepalivePFrame,
-    /// 当前无需补编，继续低功耗休眠。
+    /// No re-encode needed right now; keep sleeping at low power.
     IdleNoop,
 }
 
-/// 跨帧维护动转静细化、静态保活节拍与单调递增微秒时间戳的状态机。
+/// State machine maintaining motion-to-still refinement, static keepalive cadence and monotonically
+/// increasing microsecond timestamps across frames.
 #[derive(Clone, Debug)]
 pub struct StillPacingTracker {
     has_emitted_initial_frame: bool,
@@ -66,7 +83,8 @@ pub struct StillPacingTracker {
 }
 
 impl StillPacingTracker {
-    /// 创建指定保活周期的静帧收敛与脉冲保活状态机。
+    /// Creates the still convergence and pulse keepalive state machine with the given keepalive
+    /// period.
     pub fn new(keepalive_interval: Duration, now: Instant) -> Self {
         Self {
             has_emitted_initial_frame: false,
@@ -78,12 +96,14 @@ impl StillPacingTracker {
         }
     }
 
-    /// 返回当前是否已收敛进入 1~2fps 静态保活脉冲阶段。
+    /// Returns whether it has converged into the 1~2fps static keepalive pulse phase.
     pub const fn is_in_keepalive(&self) -> bool {
         self.in_keepalive
     }
 
-    /// 推进并返回严格单调递增的帧微秒时间戳，防止重编静帧时相同 PTS 导致硬件 MFT 丢帧或码控异常。
+    /// Advances and returns a strictly monotonically increasing frame microsecond timestamp, so
+    /// identical PTS on re-encoded still frames cannot make the hardware MFT drop frames or
+    /// misbehave in rate control.
     pub fn next_monotonic_timestamp_us(&mut self, candidate_us: u64) -> u64 {
         let base = if candidate_us == 0 {
             now_unix_micros_fallback()
@@ -99,13 +119,14 @@ impl StillPacingTracker {
         next
     }
 
-    /// 生成用于重编缓存静帧的新鲜单调微秒时间戳。
+    /// Generates a fresh monotonic microsecond timestamp for re-encoding the cached still frame.
     pub fn fresh_reencode_timestamp_us(&mut self) -> u64 {
         let now_us = now_unix_micros_fallback();
         self.next_monotonic_timestamp_us(now_us)
     }
 
-    /// 记录成功编码了一帧真实动态桌面帧，重置 30fps 细化轮数并退出静态保活态。
+    /// Records that a real motion desktop frame was encoded successfully, resetting the 30fps
+    /// refinement rounds and leaving the static keepalive state.
     pub fn on_motion_frame(&mut self, now: Instant) {
         self.has_emitted_initial_frame = true;
         self.refinements_left = STILL_FRAME_REFINEMENT_COUNT;
@@ -113,14 +134,15 @@ impl StillPacingTracker {
         self.last_encoded_at = now;
     }
 
-    /// 在切屏、设备重建或 `AccessLost` 时重置状态，使下一拍若遇 `WAIT_TIMEOUT` 能立即触发初始快照 IDR。
+    /// Resets the state on a display switch, device rebuild or `AccessLost`, so if the next beat
+    /// hits `WAIT_TIMEOUT` it can trigger the initial snapshot IDR immediately.
     pub fn on_reset(&mut self) {
         self.has_emitted_initial_frame = false;
         self.refinements_left = 0;
         self.in_keepalive = false;
     }
 
-    /// 在采集返回 `Unchanged` 时裁决本轮应当执行的编码动作。
+    /// Decides the encode action this round should take when capture returns `Unchanged`.
     pub fn poll_unchanged_action(
         &self,
         pending_idr: bool,
@@ -149,7 +171,8 @@ impl StillPacingTracker {
         UnchangedEncodeAction::IdleNoop
     }
 
-    /// 记录完成了初始桌面快照 IDR 或静止期缓存 IDR 重编。
+    /// Records that the initial desktop snapshot IDR or a still period cached IDR re-encode
+    /// finished.
     pub fn complete_idr_dispatch(&mut self, start_refinement: bool, now: Instant) {
         self.has_emitted_initial_frame = true;
         self.last_encoded_at = now;
@@ -161,7 +184,8 @@ impl StillPacingTracker {
         }
     }
 
-    /// 记录完成了一次 30fps 静帧细化 P 帧，当体积收敛至 `<= 2 KiB` 或轮数耗尽时转入静态保活态。
+    /// Records that one 30fps still refinement P frame finished, switching to the static keepalive
+    /// state when the size converges to `<= 2 KiB` or the rounds run out.
     pub fn complete_refinement(&mut self, encoded_bytes: usize, now: Instant) {
         self.last_encoded_at = now;
         if encoded_bytes <= STILL_REFINEMENT_CONVERGED_BYTES || self.refinements_left <= 1 {
@@ -172,15 +196,17 @@ impl StillPacingTracker {
         }
     }
 
-    /// 记录完成了一次 1~2fps 静态保活重复 P 帧。
+    /// Records that one 1~2fps static keepalive repeat P frame finished.
     pub fn complete_keepalive(&mut self, now: Instant) {
         self.in_keepalive = true;
         self.last_encoded_at = now;
     }
 }
 
-/// 为通用 `ScreenCapturer` 在首帧 `Unchanged` 场景下合成与目标显示器尺寸匹配的初始兜底 BGRA8 帧
-///（Windows 平台优先尝试 GDI 桌面真实截图，非 Windows 或受限会话回退中性深灰帧）。
+/// Synthesizes, for a generic `ScreenCapturer` in the first-frame `Unchanged` case, an initial
+/// fallback BGRA8 frame matching the target display size
+/// (Windows first tries a real GDI desktop screenshot, while non-Windows or restricted sessions
+/// fall back to a neutral dark gray frame).
 pub fn synthesize_initial_bgra_snapshot(
     capturer: &dyn ScreenCapturer,
     display_id: u16,
@@ -244,14 +270,14 @@ pub fn synthesize_initial_bgra_snapshot(
     }
 }
 
-/// 获取当前系统 UNIX 微秒时间戳。
+/// Gets the current system UNIX microsecond timestamp.
 fn now_unix_micros_fallback() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |d| (d.as_micros() as u64).max(1))
 }
 
-/// 被控端媒体管线实时统计快照（供 CPU 与 VRAM 两条管线共享）。
+/// Live statistics snapshot of the host media pipeline (shared by the CPU and VRAM pipelines).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HostMediaStats {
     pub encoded_frames: u64,
@@ -274,12 +300,14 @@ pub(crate) struct SharedHostCounters {
     pub(crate) next_frame_seq: AtomicU64,
     pub(crate) in_keepalive: AtomicBool,
     pub(crate) consecutive_access_lost_polls: AtomicU64,
-    /// 原子打包最近真实采集帧的 `(display_id: u16 << 48 | width: u24 << 24 | height: u24)`，`0` 表示尚未采集。
+    /// Atomically packs `(display_id: u16 << 48 | width: u24 << 24 | height: u24)` of the most
+    /// recent real capture frame, where `0` means nothing captured yet.
     pub(crate) captured_dims_packed: AtomicU64,
 }
 
 impl SharedHostCounters {
-    /// 创建初始化完成的原子计数器集合，并记录起始帧序号供热重建续接。
+    /// Creates the initialized set of atomic counters, recording the starting frame sequence so hot
+    /// rebuilds can continue it.
     pub(crate) fn new(initial_frame_seq: u64) -> Self {
         Self {
             encoded_frames: AtomicU64::new(0),
@@ -296,8 +324,10 @@ impl SharedHostCounters {
         }
     }
 
-    /// 记录一次采集访问丢失（锁屏/安全桌面/显示器休眠过渡态）并按节流周期输出结构化告警，
-    /// 让运维与测试能够明确区分「延迟恢复等待」与「采集管线卡死」。
+    /// Records one capture access loss (lock screen/secure desktop/display sleep transition) and
+    /// prints a structured warning on a throttle period,
+    /// so operations and tests can clearly tell "delayed recovery wait" apart from "capture
+    /// pipeline hung".
     pub(crate) fn record_capture_access_lost(&self) -> u64 {
         self.access_lost_events.fetch_add(1, Ordering::Relaxed);
         let streak = self
@@ -313,7 +343,8 @@ impl SharedHostCounters {
         streak
     }
 
-    /// 记录一次正常采集轮询（真实帧或静态 Unchanged），若此前处于延迟恢复态则清零并输出恢复日志。
+    /// Records one normal capture poll (a real frame or a static Unchanged); if it was previously
+    /// in the delayed recovery state, it clears it and prints a recovery log.
     pub(crate) fn record_capture_healthy(&self) {
         let previous = self.consecutive_access_lost_polls.swap(0, Ordering::AcqRel);
         if previous > 0 {
@@ -324,7 +355,8 @@ impl SharedHostCounters {
         }
     }
 
-    /// 原子写入最近一帧真实采集的 `(display_id, width, height)`，供宿主机控制面检测静默分辨率回退。
+    /// Atomically writes `(display_id, width, height)` of the most recent real capture frame, for
+    /// the host control plane to detect silent resolution fallbacks.
     pub(crate) fn set_captured_dimensions(&self, display_id: u16, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -335,12 +367,14 @@ impl SharedHostCounters {
         self.captured_dims_packed.store(packed, Ordering::Release);
     }
 
-    /// 在切屏或 `AccessLost` 时清除最近采集尺寸记录，避免旧屏尺寸干扰新屏拓扑核验。
+    /// Clears the most recent capture size record on a display switch or `AccessLost`, so the old
+    /// display size does not interfere with the new display topology check.
     pub(crate) fn clear_captured_dimensions(&self) {
         self.captured_dims_packed.store(0, Ordering::Release);
     }
 
-    /// 无锁读取最近一帧真实采集的 `(display_id, width, height)`；尚未采集时返回 `None`。
+    /// Lock-free read of `(display_id, width, height)` of the most recent real capture frame;
+    /// returns `None` when nothing has been captured yet.
     pub(crate) fn captured_dimensions(&self) -> Option<(u16, u32, u32)> {
         let packed = self.captured_dims_packed.load(Ordering::Acquire);
         if packed == 0 {
@@ -352,7 +386,7 @@ impl SharedHostCounters {
         (width > 0 && height > 0).then_some((display_id, width, height))
     }
 
-    /// 导出当前只读统计快照。
+    /// Exports the current read-only statistics snapshot.
     pub(crate) fn snapshot(&self) -> HostMediaStats {
         HostMediaStats {
             encoded_frames: self.encoded_frames.load(Ordering::Relaxed),
@@ -366,7 +400,8 @@ impl SharedHostCounters {
     }
 }
 
-/// 编码产物投递输入上下文（消除 CPU 与 VRAM 两条被控端管线的重复帧头打标与通道投递逻辑）。
+/// Encode product delivery input context (removing the duplicated frame header tagging and channel
+/// delivery logic of the CPU and VRAM host pipelines).
 pub(crate) struct PacketDispatchInput<'a> {
     pub(crate) codec: VideoCodecKind,
     pub(crate) display_id: u16,
@@ -374,14 +409,15 @@ pub(crate) struct PacketDispatchInput<'a> {
     pub(crate) meta: EncodedPacketMeta,
     pub(crate) is_keepalive: bool,
     pub(crate) payload: Vec<u8>,
-    /// 媒体层 sidecar epoch，避免修改 application/domain 的公开采集与编码帧类型。
+    /// Media layer sidecar epoch, avoiding changes to the public capture and encoded frame types of
+    /// application/domain.
     pub(crate) cursor_capture_epoch: u64,
     pub(crate) cursor_mode: Option<&'a CursorModeControl>,
     pub(crate) encoded_tx: &'a Sender<EncodedFrame>,
     pub(crate) counters: &'a SharedHostCounters,
 }
 
-/// 编码产物投递结果。
+/// Encode product delivery result.
 pub(crate) enum PacketDispatchOutcome {
     Sent,
     StaleEpochNeedsIdr,
@@ -389,14 +425,16 @@ pub(crate) enum PacketDispatchOutcome {
     Disconnected,
 }
 
-/// 统一构建 28 字节 `VideoFrameHeader`（写入 `encode_time_us` 与 `STILL_KEEPALIVE`）、更新计数器并投递输出队列。
+/// Builds the 28-byte `VideoFrameHeader` uniformly (writing `encode_time_us` and
+/// `STILL_KEEPALIVE`), updates counters and delivers to the output queue.
 pub(crate) fn dispatch_encoded_packet(
     frame_seq: &mut u64,
     pending_idr_reencode: &mut bool,
     non_kf_attempts: &mut u8,
     input: PacketDispatchInput<'_>,
 ) -> PacketDispatchOutcome {
-    // 短锁覆盖最终 epoch 检查、序号分配、边界发布和 try_send；陈旧异步产物在计数前退出。
+    // The short lock covers the final epoch check, sequence allocation, boundary publishing and
+    // try_send; stale async products exit before counting.
     let _epoch_guard = input
         .cursor_mode
         .and_then(|control| control.lock_epoch(input.cursor_capture_epoch));
@@ -446,8 +484,10 @@ pub(crate) fn dispatch_encoded_packet(
         .encoded_frames
         .fetch_add(1, Ordering::Relaxed);
 
-    // 每条管线只有一个编码生产者，消费者只会释放槽位；先确认有容量，再紧邻 try_send 发布边界，
-    // 避免队列满时把尚未交付的帧序号错误地发布为迁移边界。
+    // Each pipeline has only one encode producer and consumers only free slots; capacity is
+    // confirmed first and the boundary published right next to try_send,
+    // so a not yet delivered frame sequence is never wrongly published as a migration boundary when
+    // the queue is full.
     let queue_has_capacity = input
         .encoded_tx
         .capacity()
@@ -488,7 +528,8 @@ pub(crate) fn dispatch_encoded_packet(
     }
 }
 
-/// 编码管线结构签名（分辨率/色度/位深）：仅当该签名变化时热重配才需刷新 IDR。
+/// Encode pipeline shape signature (resolution/chroma/bit depth): a hot reconfiguration only needs
+/// an IDR refresh when this signature changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EncoderPipelineShape {
     pub(crate) width: u32,
@@ -508,9 +549,12 @@ impl EncoderPipelineShape {
     }
 }
 
-/// 将实测采集帧尺寸对齐到正偶数，并与当前活跃采集尺寸比对：
-/// - 返回 `true` 表示流中途发生了实际分辨率/DPI 跳变（需清空静帧缓存并在首帧强制发出带新参数集的 IDR）；
-/// - 同步刷新 `last_pipeline_shape` 中的宽高，杜绝后续 ABR `Reconfigure` 携带旧初始尺寸触发编码器反复重建抖动。
+/// Aligns the measured capture frame size to positive even numbers and compares it with the current
+/// active capture size:
+/// - returns `true` when an actual mid-stream resolution/DPI jump happened (the still frame cache
+///   must be cleared and an IDR with new parameter sets forced on the first frame);
+/// - refreshes the width and height in `last_pipeline_shape` in sync, so later ABR `Reconfigure`
+///   calls carrying the old initial size cannot trigger repeated encoder rebuild jitter.
 pub(crate) fn track_captured_dimensions(
     captured_dimensions: &mut Option<(u32, u32)>,
     last_pipeline_shape: &mut Option<EncoderPipelineShape>,
@@ -527,7 +571,9 @@ pub(crate) fn track_captured_dimensions(
     mid_stream_changed
 }
 
-/// 用当前活跃采集尺寸覆盖外部 `Reconfigure` 指令中的旧协商宽高，防止 ABR 周期调码率把新分辨率打回初始尺寸。
+/// Overrides the old negotiated width and height in external `Reconfigure` instructions with the
+/// current active capture size, so periodic ABR bitrate changes cannot push the new resolution back
+/// to the initial size.
 pub(crate) fn pin_reconfigure_to_captured_dimensions(
     cfg: &mut nndesk_application::ports::media::EncoderConfig,
     captured_dimensions: Option<(u32, u32)>,
@@ -538,7 +584,8 @@ pub(crate) fn pin_reconfigure_to_captured_dimensions(
     }
 }
 
-/// 按目标帧间隔分片睡眠限速，以 4ms 短片循环同时监听 `stop_flag` 与控制指令通道。
+/// Rate limits by sleeping in slices of the target frame interval, looping in 4ms short slices
+/// while watching both `stop_flag` and the control instruction channel.
 pub(crate) fn sleep_for_frame_pacing<C>(
     tick_start: Instant,
     frame_interval: Duration,
@@ -555,7 +602,8 @@ pub(crate) fn sleep_for_frame_pacing<C>(
     }
 }
 
-/// 根据目标帧率计算期望帧间隔（限制在 1..=240 Hz 合法区间）。
+/// Computes the expected frame interval from the target frame rate (limited to the legal range
+/// 1..=240 Hz).
 pub(crate) fn target_frame_interval(target_fps: u16) -> Duration {
     let fps = u64::from(target_fps.clamp(1, 240));
     Duration::from_micros(1_000_000 / fps)

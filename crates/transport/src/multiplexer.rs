@@ -1,10 +1,15 @@
-//! 四平面 QUIC 复用器（`IrohPeerTransport`）：
-//! - Plane 0（优先级 100）：最高优可靠控制 Bi-Stream（4 字节长度前缀 + `postcard`，未知扩展变体安全跳过）；
-//! - Plane 1（QUIC Datagrams）：高频鼠标移动 / Opus 音频 / RTT 探测，不阻塞控制流；
-//! - Plane 2（优先级 50/30）：按 `display_id` 独立分槽的 GoP 保序 Uni-Stream + 零积压队列 + 按屏 IDR 自愈；
-//! - Plane 3（优先级 -10）：低优独立批量 Bi-Streams（文件传输 / 端口映射 / 远端终端）。
+//! Four-plane QUIC multiplexer (`IrohPeerTransport`):
+//! - Plane 0 (priority 100): highest-priority reliable control Bi-Stream (4-byte length prefix +
+//!   `postcard`, unknown extension variants skipped safely);
+//! - Plane 1 (QUIC datagrams): high-frequency mouse moves / Opus audio / RTT probes, never blocking
+//!   the control stream;
+//! - Plane 2 (priority 50/30): GoP-ordered Uni-Streams in separate slots per `display_id` +
+//!   zero-backlog queue + per-display IDR self-healing;
+//! - Plane 3 (priority -10): low-priority separate bulk Bi-Streams (file transfer / port mapping /
+//!   remote terminal).
 //!
-//! `PeerTransport` trait 实现与关闭流程拆分在 `multiplexer_peer.rs`。
+//! The `PeerTransport` trait implementation and close flow are split out into
+//! `multiplexer_peer.rs`.
 //!
 //! @author kongweiguang
 
@@ -44,7 +49,7 @@ use crate::{
 
 const BULK_ACCEPT_QUEUE_CAPACITY: usize = 32;
 
-/// 基于单条 Iroh `Connection` 的四平面 QUIC 复用传输适配器。
+/// Four-plane multiplexed QUIC transport adapter on top of a single Iroh `Connection`.
 pub struct IrohPeerTransport {
     pub(crate) mux: Arc<crate::multiplexer_sidecar::SidecarMux>,
     pub(crate) upgrade: Option<crate::p2p_upgrade_actor::P2pUpgradeController>,
@@ -68,12 +73,14 @@ pub struct IrohPeerTransport {
     pub(crate) abr_cursor: StdMutex<AbrMetricsCursor>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// 强制中转连接的路径监视守卫；非强制中转连接严格为 `None`。
+    /// Path watch guard of a forced relay connection; strictly `None` for connections without
+    /// forced relay.
     pub(crate) force_relay_guard: Option<crate::force_relay::RelayOnlyGuard>,
 }
 
 impl IrohPeerTransport {
-    /// 主动端（`connect`）初始化四平面复用器：立即建立高优先级 Plane 0 控制流并写入首字节路由标签。
+    /// Initializes the four-plane multiplexer on the active side (`connect`): establishes the
+    /// high-priority Plane 0 control stream immediately and writes the first-byte route tag.
     pub async fn from_initiator(
         conn: Connection,
         video_config: VideoQueueConfig,
@@ -82,27 +89,38 @@ impl IrohPeerTransport {
         let remaining = deadline.remaining();
         if remaining.is_zero() {
             return Err(AppError::Timeout(
-                "初始化 Plane 0 控制流前已超过截止时间".to_owned(),
+                "The deadline passed before initializing the Plane 0 control stream".to_owned(),
             ));
         }
         let (mut send, recv) = tokio::time::timeout(remaining, conn.open_bi())
             .await
-            .map_err(|_| AppError::Timeout("打开 Plane 0 控制流超时".to_owned()))?
-            .map_err(|err| AppError::Transport(format!("打开 Plane 0 控制流失败：{err}")))?;
+            .map_err(|_| {
+                AppError::Timeout("Opening the Plane 0 control stream timed out".to_owned())
+            })?
+            .map_err(|err| {
+                AppError::Transport(format!("Failed to open the Plane 0 control stream: {err}"))
+            })?;
         let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
         tokio::time::timeout(
             deadline.remaining().max(Duration::from_millis(50)),
             send.write_all(&[STREAM_TAG_CONTROL]),
         )
         .await
-        .map_err(|_| AppError::Timeout("写入 Plane 0 控制流标识超时".to_owned()))?
-        .map_err(|err| AppError::Transport(format!("写入 Plane 0 控制流标识失败：{err}")))?;
+        .map_err(|_| {
+            AppError::Timeout("Writing the Plane 0 control stream identifier timed out".to_owned())
+        })?
+        .map_err(|err| {
+            AppError::Transport(format!(
+                "Failed to write the Plane 0 control stream identifier: {err}"
+            ))
+        })?;
 
         let control = ControlPlane::ready(send, recv);
         Self::spawn_with_control(conn, control, video_config)
     }
 
-    /// 被动端（`accept`）初始化四平面复用器：后台分派器自动识别首条控制流与后续批量子流。
+    /// Initializes the four-plane multiplexer on the passive side (`accept`): the background
+    /// dispatcher identifies the first control stream and later bulk substreams automatically.
     pub fn from_acceptor(
         conn: Connection,
         video_config: VideoQueueConfig,
@@ -111,7 +129,8 @@ impl IrohPeerTransport {
         Self::spawn_with_control(conn, control, video_config)
     }
 
-    /// 组装四平面状态并拉起后台 Bi-Stream 路由、按屏分槽视频发送枢纽与视频接收协作任务。
+    /// Assembles the four-plane state and starts the background Bi-Stream routing, the per-display
+    /// slotted video send hub and the video receive task.
     fn spawn_with_control(
         conn: Connection,
         control: Arc<ControlPlane>,
@@ -210,8 +229,10 @@ impl IrohPeerTransport {
         })
     }
 
-    /// 非阻塞有序入队一条 Plane 0 控制消息，交由本连接唯一顺序写协程原子写出：
-    /// 供接收泵异步回复 `Pong`、`SystemControlAck` 与 UIPI 边沿通知，消除跨平面死锁、乱序与无界任务堆积。
+    /// Enqueues a Plane 0 control message non-blockingly and in order, for this connection's single
+    /// sequential write task to write atomically:
+    /// used by the receive pump to reply asynchronously with `Pong`, `SystemControlAck` and UIPI
+    /// edge notifications, eliminating cross-plane deadlock, reordering and unbounded task pile-up.
     pub fn try_enqueue_control(&self, message: ControlMessage) -> bool {
         if self.shutdown.is_cancelled() || self.conn.close_reason().is_some() {
             return false;
@@ -219,20 +240,24 @@ impl IrohPeerTransport {
         self.mux.writer.enqueue(message)
     }
 
-    /// 附加强制中转路径守卫；只有强制中转拨号完成的连接才会携带。
+    /// Attaches the forced relay path guard; only connections whose forced relay dial completed
+    /// carry one.
     pub(crate) fn attach_force_relay_guard(&mut self, guard: crate::force_relay::RelayOnlyGuard) {
         self.force_relay_guard = Some(guard);
     }
 
-    /// 返回强制中转路径真实状态；非强制中转连接为 `None`。
+    /// Returns the real forced relay path state; `None` for connections without forced relay.
     pub fn force_relay_path_state(&self) -> Option<crate::force_relay::RelayOnlyState> {
         self.force_relay_guard.as_ref().map(|guard| guard.state())
     }
 
-    /// 绑定旧版无参发送端 GoP 断链自愈回调（任一屏幕断链即触发）。
+    /// Binds the legacy parameterless sender GoP break self-healing callback (triggered when any
+    /// display breaks).
     ///
-    /// 兼容约束：若同时注册了 `set_on_display_idr_needed`，按屏回调优先，本回调不再被调用；
-    /// 若绑定瞬间已有屏幕处于等待 IDR 状态，将立即触发一次回调消除建链竞态。
+    /// Compatibility constraint: if `set_on_display_idr_needed` is also registered, the per-display
+    /// callback takes priority and this one is no longer called;
+    /// if a display is already waiting for an IDR at bind time, the callback fires once immediately
+    /// to remove the setup race.
     pub fn set_on_idr_needed(&self, callback: IdrNeededCallback) {
         let immediate = Arc::clone(&callback);
         *self
@@ -246,8 +271,10 @@ impl IrohPeerTransport {
         }
     }
 
-    /// 绑定按屏幕精确索要 IDR 的发送端自愈回调：仅为 GoP 断链的那块屏幕（`display_id`）请求关键帧，
-    /// 副屏断链绝不再连带强制主屏重出 IDR。绑定瞬间已在等待 IDR 的屏幕会逐个立即补发一次。
+    /// Binds the sender self-healing callback that requests IDR precisely per display: a keyframe
+    /// is requested only for the display (`display_id`) whose GoP broke,
+    /// and a secondary display break never forces the primary to emit an IDR as well. Displays
+    /// already waiting for an IDR at bind time are each resent once immediately.
     pub fn set_on_display_idr_needed(&self, callback: DisplayIdrNeededCallback) {
         let immediate = Arc::clone(&callback);
         *self
@@ -264,8 +291,10 @@ impl IrohPeerTransport {
         }
     }
 
-    /// 绑定接收端入站视频流 `StreamReset` / 半截断开即时回调，供主控端 0ms 下发 `RequestIdr`；
-    /// 受影响屏幕通过 `recv_video_event` 的 `StreamReset { display_id }` 精确上报。
+    /// Binds the immediate callback for receiver-side inbound video stream `StreamReset` /
+    /// half-closed truncation, so the viewer can send `RequestIdr` within 0ms;
+    /// the affected display is reported precisely via `StreamReset { display_id }` from
+    /// `recv_video_event`.
     pub fn set_on_recv_stream_reset(&self, callback: IdrNeededCallback) {
         let immediate = Arc::clone(&callback);
         *self
@@ -277,49 +306,61 @@ impl IrohPeerTransport {
         }
     }
 
-    /// 预注册主控端刚发起订阅的屏幕 `display_id`，使该屏首包丢失并被 `RESET_STREAM` 时仍能精确归因自愈。
+    /// Pre-registers the `display_id` of a display the viewer just subscribed to, so if its first
+    /// packet is lost and `RESET_STREAM`ed, self-healing can still be attributed precisely.
     pub fn register_expected_video_display(&self, display_id: u16) {
         self.incoming_video.register_display(display_id);
     }
 
-    /// 退订屏幕（`UnsubscribeDisplay`）后回收该 `display_id` 的发送槽位与接收槽位（幂等），
-    /// 防止已退订副屏的等待 IDR 状态持续催促或残留帧占用缓冲配额。
+    /// After unsubscribing a display (`UnsubscribeDisplay`), reclaims that `display_id`'s send and
+    /// receive slots (idempotent),
+    /// so an unsubscribed secondary display's waiting-for-IDR state does not keep nagging and
+    /// leftover frames do not occupy buffer quota.
     pub fn release_display(&self, display_id: u16) {
         let _ = self.video_hub.release_display(display_id);
         self.incoming_video.release_display(display_id);
     }
 
-    /// 返回当前活跃的 Plane 2 发送屏幕槽位（升序）。
+    /// Returns the currently active Plane 2 send display slots (ascending).
     pub fn active_video_send_displays(&self) -> Vec<u16> {
         self.video_hub.active_displays()
     }
 
-    /// 获取指定屏幕 `display_id` 的跨层无锁编码背压采样令牌（默认按本连接该屏幕槽位状态刷新；
-    /// 若通过 `set_video_backpressure_hub` 绑定了跨会话共享中心，则自动反映全部活跃订阅者的聚合状态）。
+    /// Gets the cross-layer lock-free encode backpressure sampling token for a given display
+    /// `display_id` (refreshed by default from this connection's slot state for that display;
+    /// if a cross-session shared hub is bound via `set_video_backpressure_hub`, it automatically
+    /// reflects the aggregated state of every active subscriber).
     pub fn video_send_backpressure_token(&self, display_id: u16) -> VideoSendBackpressureToken {
         self.video_hub.backpressure_token(display_id)
     }
 
-    /// 返回当前关联的多订阅者屏幕背压聚合中心句柄。
+    /// Returns the currently associated multi-subscriber display backpressure aggregation hub
+    /// handle.
     pub fn video_backpressure_hub(&self) -> Arc<VideoDisplayBackpressureHub> {
         self.video_hub.backpressure_hub()
     }
 
-    /// 将本连接全部屏幕发送槽位绑定至跨会话共享的 `VideoDisplayBackpressureHub`，
-    /// 实现“仅当同一 `display_id` 的全部活跃订阅会话均积压 > 25ms 时才触发上游编码背压”。
+    /// Binds every display send slot of this connection to the cross-session shared
+    /// `VideoDisplayBackpressureHub`,
+    /// so "upstream encode backpressure triggers only when every active subscribed session of the
+    /// same `display_id` is backlogged > 25ms".
     pub fn set_video_backpressure_hub(&self, hub: Arc<VideoDisplayBackpressureHub>) {
         self.video_hub.set_backpressure_hub(hub);
     }
 
-    /// 同步更新本连接视频目标码率（kbps）：立即作用于现有及后续新建屏幕发送槽位的大体积 4K IDR 动态预算缩放。
+    /// Synchronously updates this connection's target video bitrate (kbps): applies immediately to
+    /// the dynamic budget scaling of large 4K IDRs in existing and future display send slots.
     pub fn set_video_target_bitrate_kbps(&self, bitrate_kbps: u32) {
         self.video_hub.set_target_bitrate_kbps(bitrate_kbps);
     }
 
-    /// 将编码端本轮权威多屏分配原样交给发送枢纽，保证两侧启停同一批显示器。
+    /// Hands the encoder's authoritative multi-display allocation for this round to the send hub
+    /// as-is, so both sides start and stop the same set of displays.
     ///
-    /// 设计约束：调用方必须使用 `StreamBudget` 本次重配返回的同一个快照，不能在传输层
-    /// 再按到达顺序推算主屏；新建槽位也会继承该快照直至下一次权威重配。
+    /// Design constraint: callers must use the same snapshot returned by this `StreamBudget`
+    /// reconfiguration, and the transport layer must not
+    /// infer the primary display from arrival order; newly created slots also inherit that snapshot
+    /// until the next authoritative reconfiguration.
     pub fn apply_video_display_budget(
         &self,
         assignment: &nndesk_domain::stream::DisplayBudgetAssignment,
@@ -327,12 +368,14 @@ impl IrohPeerTransport {
         self.video_hub.apply_display_budget(assignment);
     }
 
-    /// 返回当前已同步的视频目标码率（kbps，未显式设置时为 `0`，由发送协程按实时 QUIC `cwnd/srtt` 自动驱动）。
+    /// Returns the currently synced target video bitrate (kbps; `0` when not set explicitly, in
+    /// which case the send task drives it automatically from live QUIC `cwnd/srtt`).
     pub fn video_target_bitrate_kbps(&self) -> u32 {
         self.video_hub.target_bitrate_kbps()
     }
 
-    /// 查询指定活跃屏幕发送槽位针对给定待发帧计算出的实时传输预算（槽位尚未创建时返回 `None`）。
+    /// Queries the live transport budget computed by a given active display send slot for a given
+    /// pending frame (`None` when the slot does not exist yet).
     pub fn display_video_frame_budget(
         &self,
         display_id: u16,
@@ -341,22 +384,25 @@ impl IrohPeerTransport {
         self.video_hub.display_frame_budget(display_id, frame)
     }
 
-    /// 返回指定屏幕发送槽位的独立指标（槽位不存在时为 `None`）。
+    /// Returns the separate metrics of a given display send slot (`None` when the slot does not
+    /// exist).
     pub fn display_video_queue_metrics(&self, display_id: u16) -> Option<VideoQueueMetrics> {
         self.video_hub.display_metrics(display_id)
     }
 
-    /// 接收下一条强类型 Plane 2 视频事件（区分正常 `Frame` 与流中断 `StreamReset`）。
+    /// Receives the next strongly typed Plane 2 video event (distinguishing a normal `Frame` from a
+    /// stream interruption `StreamReset`).
     pub async fn recv_video_event(&self) -> Result<Option<VideoRecvEvent>, AppError> {
         Ok(self.incoming_video.pop_event().await)
     }
 
-    /// 非阻塞读取并清除最早挂起的入站流 `StreamReset` 信号。
+    /// Non-blockingly reads and clears the earliest pending inbound stream `StreamReset` signal.
     pub fn take_received_stream_reset(&self) -> Option<Option<u16>> {
         self.incoming_video.take_stream_reset()
     }
 
-    /// 发送一帧显式标记为 1~2fps 静态桌面保活脉冲的重复 P 帧（不解除 ABR `IdleHold` 空闲冻结态）。
+    /// Sends a repeated P-frame explicitly marked as a 1~2fps static desktop keepalive pulse
+    /// (without lifting the ABR `IdleHold` idle freeze).
     pub async fn send_keepalive_video_frame(
         &self,
         header: &VideoFrameHeader,
@@ -365,7 +411,8 @@ impl IrohPeerTransport {
         self.enqueue_video_frame(header, payload, true)
     }
 
-    /// 原子采样供 `AbrController::observe_with_activity` 使用的完整网络与视频队列活动指标。
+    /// Atomically samples the full network and video queue activity metrics used by
+    /// `AbrController::observe_with_activity`.
     pub fn sample_abr_inputs(&self, host_in_keepalive_mode: bool) -> (AbrSample, AbrLinkActivity) {
         let (stats, rtt_ms_f32, delta_sent_packets, win_min, base_min, quic_path_id) = {
             let mut tracker = self
@@ -412,7 +459,8 @@ impl IrohPeerTransport {
         (sample, activity)
     }
 
-    /// 返回最近采样窗口的 RTT 一阶差分平滑抖动（毫秒，RFC 3550 风格 1/16 指数平滑）。
+    /// Returns the first-difference smoothed RTT jitter of the latest sample window (milliseconds,
+    /// RFC 3550-style 1/16 exponential smoothing).
     pub fn rtt_jitter_ms(&self) -> f32 {
         self.stats_tracker
             .lock()
@@ -420,7 +468,8 @@ impl IrohPeerTransport {
             .last_jitter_ms()
     }
 
-    /// 返回 Plane 2 全部屏幕（含已退役槽位）聚合后的连接级调度与拥塞丢帧指标，供 ABR 与测试观测。
+    /// Returns the connection-level scheduling and congestion drop metrics aggregated over every
+    /// Plane 2 display (including retired slots), for ABR and test observation.
     pub fn video_queue_metrics(&self) -> VideoQueueMetrics {
         let mut total = self.video_hub.aggregate_metrics();
         let rx = self
@@ -432,16 +481,20 @@ impl IrohPeerTransport {
         total
     }
 
-    /// 返回底层 Iroh `Connection` 的只读引用，供上层按需观测原始路径事件或诊断信息。
+    /// Returns a read-only reference to the underlying Iroh `Connection`, for upper layers to
+    /// observe raw path events or diagnostics as needed.
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
 
-    /// 零拷贝同步入队一帧所有权视频载荷至其 `display_id` 专属的 Plane 2 零积压发送队列。
+    /// Zero-copy synchronous enqueue of one owned video payload into the Plane 2 zero-backlog send
+    /// queue dedicated to its `display_id`.
     ///
-    /// 设计原因与约束：
-    /// - 每块屏幕拥有独立队列与发送协程，副屏关键帧/超时淘汰绝不波及主屏待发 P 帧；
-    /// - 仅需微秒级内存锁与 `Notify` 唤醒，无任何网络异步等待，可在编码桥接阻塞线程中直接调用。
+    /// Design and constraints:
+    /// - each display has its own queue and send task, so secondary display keyframes/timeout
+    ///   evictions never affect the primary's pending P-frames;
+    /// - only a microsecond in-memory lock and a `Notify` wakeup are needed, with no async network
+    ///   wait, so it can be called directly from the encoder bridge's blocking thread.
     pub fn try_enqueue_video_frame_owned(
         &self,
         header: VideoFrameHeader,
@@ -453,7 +506,7 @@ impl IrohPeerTransport {
         if header.payload_len as usize != payload.len() {
             return Err(AppError::Protocol(ProtocolError::InvalidPayload {
                 reason: format!(
-                    "视频帧头声明长度 {} 与实际载荷长度 {} 不一致",
+                    "The video frame header declares length {} but the actual payload length is {}",
                     header.payload_len,
                     payload.len()
                 ),
@@ -461,7 +514,7 @@ impl IrohPeerTransport {
         }
         if self.shutdown.is_cancelled() || self.conn.close_reason().is_some() {
             return Err(AppError::Transport(
-                "连接已关闭，无法继续发送视频帧".to_owned(),
+                "The connection is closed, so video frames cannot be sent".to_owned(),
             ));
         }
 
@@ -482,7 +535,8 @@ impl IrohPeerTransport {
         Ok(())
     }
 
-    /// 内部共享入队实现（同时服务常规视频帧与静态保活脉冲帧）。
+    /// Shared internal enqueue implementation (serving both regular video frames and static
+    /// keepalive pulse frames).
     pub(crate) fn enqueue_video_frame(
         &self,
         header: &VideoFrameHeader,

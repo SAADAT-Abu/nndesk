@@ -19,7 +19,8 @@ mod tests;
 /// 系统控制回执最长等待超时（8 秒）：若被控端未在期限内返回 Ack，则清理挂起态并提示重试。
 pub const SYSTEM_CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(8);
 
-const WAITING_FOR_VIRTUAL_TOPOLOGY: &str = "请求已确认，等待新增虚拟屏…";
+const WAITING_FOR_VIRTUAL_TOPOLOGY: &str =
+    "Request confirmed, waiting for the new virtual display…";
 
 /// 轻状态反馈条语义色级别：区分普通等待、成功确认与失败告警。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -200,9 +201,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry,
         });
         match target {
-            PrivacyScreenMode::Off => "正在请求关闭防窥模式…",
-            PrivacyScreenMode::BlackoutCurtain => "正在请求开启隐私黑屏…",
-            PrivacyScreenMode::MonitorPowerOff => "正在请求关闭物理屏…",
+            PrivacyScreenMode::Off => "Requesting to turn off privacy mode…",
+            PrivacyScreenMode::BlackoutCurtain => "Requesting to turn on the privacy black screen…",
+            PrivacyScreenMode::MonitorPowerOff => "Requesting to turn off the physical screen…",
         }
     }
 
@@ -224,9 +225,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry,
         });
         if target {
-            "正在请求锁定远端键鼠…"
+            "Requesting to lock the remote keyboard & mouse…"
         } else {
-            "正在请求解锁远端键鼠…"
+            "Requesting to unlock the remote keyboard & mouse…"
         }
     }
 
@@ -245,9 +246,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求静音被控端外放…"
+            "Requesting to mute the host speakers…"
         } else {
-            "正在请求取消被控端静音…"
+            "Requesting to unmute the host…"
         }
     }
 
@@ -269,9 +270,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求开启虚拟麦克风…"
+            "Requesting to turn on the virtual microphone…"
         } else {
-            "正在请求关闭虚拟麦克风…"
+            "Requesting to turn off the virtual microphone…"
         }
     }
 
@@ -293,9 +294,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求开启语音对讲…"
+            "Requesting to turn on voice chat…"
         } else {
-            "正在请求关闭语音对讲…"
+            "Requesting to turn off voice chat…"
         }
     }
 
@@ -314,9 +315,9 @@ impl SystemControlAckTracker {
             legacy_uncertain_retry: false,
         });
         if target {
-            "正在请求启用硬件编解码…"
+            "Requesting to enable hardware encoding…"
         } else {
-            "正在请求切换为软件编解码…"
+            "Requesting to switch to software encoding…"
         }
     }
 
@@ -413,12 +414,12 @@ impl SystemControlAckTracker {
     /// 重复点击与回执到达时共享同一等待阶段，避免已确认后仍提示用户等待回执。
     pub(super) fn virtual_display_wait_message(&self) -> Option<&'static str> {
         if self.pending_restore_displays.is_some() {
-            Some("正在恢复显示器，请稍候…")
+            Some("Restoring displays, please wait…")
         } else if self.pending_attach.as_ref().is_some_and(|op| op.accepted) {
             Some(WAITING_FOR_VIRTUAL_TOPOLOGY)
         } else {
             self.pending_virtual_display
-                .map(|_| "正在等待虚拟屏操作确认…")
+                .map(|_| "Waiting for the virtual display operation to be confirmed…")
         }
     }
 
@@ -491,13 +492,13 @@ impl SystemControlAckTracker {
             if op.tracked {
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "被控端防窥模式确认超时，状态待对账；仍允许显式关闭（Off）恢复",
+                    "The host's privacy mode confirmation timed out and the state needs reconciling; an explicit turn off (Off) is still allowed to recover",
                 ));
             } else {
                 self.legacy_privacy_uncertain = true;
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "被控端防窥模式确认超时且旧端无序号回执，实际状态不确定，仍允许显式关闭（Off）或重连对账",
+                    "The host's privacy mode confirmation timed out and the older host sent no sequenced receipt, so the actual state is uncertain; an explicit turn off (Off) or reconnecting to reconcile is still allowed",
                 ));
             }
         }
@@ -510,13 +511,13 @@ impl SystemControlAckTracker {
             if op.tracked {
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "锁定远端键鼠确认超时，状态待对账；仍允许显式解锁（false）恢复",
+                    "The remote keyboard & mouse lock confirmation timed out and the state needs reconciling; an explicit unlock (false) is still allowed to recover",
                 ));
             } else {
                 self.legacy_input_lock_uncertain = true;
                 outcomes.push(AckOutcome::simple(
                     BannerTone::Error,
-                    "锁定远端键鼠确认超时且旧端无序号回执，实际状态不确定，仍允许显式解锁（false）或重连对账",
+                    "The remote keyboard & mouse lock confirmation timed out and the older host sent no sequenced receipt, so the actual state is uncertain; an explicit unlock (false) or reconnecting to reconcile is still allowed",
                 ));
             }
         }
@@ -526,7 +527,7 @@ impl SystemControlAckTracker {
             self.pending_host_mute = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "被控端静音确认超时（超过 8 秒未响应），请重试",
+                "The host mute confirmation timed out (no response for more than 8 seconds). Please retry",
             ));
         }
         if let Some(op) = self.pending_mic_passthrough
@@ -535,7 +536,7 @@ impl SystemControlAckTracker {
             self.pending_mic_passthrough = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "虚拟麦克风确认超时（超过 8 秒未响应），请重试",
+                "The virtual microphone confirmation timed out (no response for more than 8 seconds). Please retry",
             ));
         }
         if let Some(op) = self.pending_voice_intercom
@@ -544,7 +545,7 @@ impl SystemControlAckTracker {
             self.pending_voice_intercom = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "语音对讲确认超时（超过 8 秒未响应），请重试",
+                "The voice chat confirmation timed out (no response for more than 8 seconds). Please retry",
             ));
         }
         if let Some(op) = self.pending_hardware_codec
@@ -553,16 +554,18 @@ impl SystemControlAckTracker {
             self.pending_hardware_codec = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "硬件编解码切换确认超时（超过 8 秒未响应），请重试",
+                "The hardware encoding switch confirmation timed out (no response for more than 8 seconds). Please retry",
             ));
         }
         if let Some(sent_at) = self.pending_virtual_display
             && is_expired(sent_at)
         {
             let message = match &self.pending_attach {
-                Some(attach) if attach.accepted => "等待新增虚拟屏超时，请重试",
-                Some(_) => "新建虚拟屏确认超时，请重试",
-                None => "虚拟屏操作确认超时，请重试",
+                Some(attach) if attach.accepted => {
+                    "Timed out waiting for the new virtual display. Please retry"
+                }
+                Some(_) => "The new virtual display confirmation timed out. Please retry",
+                None => "The virtual display operation confirmation timed out. Please retry",
             };
             self.clear_virtual_display();
             outcomes.push(AckOutcome::simple(BannerTone::Error, message));
@@ -573,7 +576,7 @@ impl SystemControlAckTracker {
             self.pending_restore_displays = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "恢复物理显示器确认超时（超过 8 秒未响应），请重试",
+                "The physical display restore confirmation timed out (no response for more than 8 seconds). Please retry",
             ));
         }
         if let Some(sent_at) = self.pending_display_mode
@@ -582,7 +585,7 @@ impl SystemControlAckTracker {
             self.pending_display_mode = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "切换远端分辨率确认超时（超过 8 秒未响应），请重试",
+                "The remote resolution switch confirmation timed out (no response for more than 8 seconds). Please retry",
             ));
         }
         if let Some(sent_at) = self.pending_display_scale
@@ -591,7 +594,7 @@ impl SystemControlAckTracker {
             self.pending_display_scale = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "修改远端缩放比例确认超时（超过 8 秒未响应），请重试",
+                "The remote scaling change confirmation timed out (no response for more than 8 seconds). Please retry",
             ));
         }
 

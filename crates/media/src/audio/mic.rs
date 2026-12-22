@@ -1,9 +1,14 @@
-//! 主控端超低延迟麦克风采集、WebRTC AEC3 回声消除与单声道真 Opus 编码引擎（`CpalMicrophoneCapturer`）：
-//! 1. 通过有状态 `StatefulResampler` 将任意采样率与单/双声道麦克风输入平滑转换为 48kHz 单声道 10ms（480 samples）帧；
-//! 2. 实时桥接本地 `CpalAudioPlayer` 播放参考音频流（`AudioRenderReferenceTap`），经纯 Rust `sonora` + `sonora-aec3`
-//!    消除外放扬声器回声与啸叫；
-//! 3. 经 `OpusAudioEncoder::new_microphone_mono()`（`Application::Voip`、48kHz、1ch、56 kbps、In-band FEC、DTX 关闭）
-//!    压缩为约 70 字节的紧凑 `MicAudio` 载荷，并支持按设备 ID/名称热切换麦克风。
+//! The viewer's ultra-low-latency microphone capture, WebRTC AEC3 echo cancellation and mono real
+//! Opus encoding engine (`CpalMicrophoneCapturer`):
+//! 1. converts microphone input of any sample rate and mono/stereo smoothly into 48kHz mono 10ms
+//!    (480 samples) frames through the stateful `StatefulResampler`;
+//! 2. bridges the local `CpalAudioPlayer` playback reference audio stream
+//!    (`AudioRenderReferenceTap`) in real time, removing loudspeaker echo and howling
+//!    through pure Rust `sonora` + `sonora-aec3`;
+//! 3. compresses with `OpusAudioEncoder::new_microphone_mono()` (`Application::Voip`, 48kHz, 1ch,
+//!    56 kbps, in-band FEC, DTX off)
+//!    into compact `MicAudio` payloads of about 70 bytes, supporting hot switching of the
+//!    microphone by device ID/name.
 //!
 //! @author kongweiguang
 
@@ -38,7 +43,8 @@ use crate::audio::{
     },
 };
 
-/// 集成 WebRTC AEC3 回声消除、真 Opus 超低延迟编码与热切换能力的麦克风采集器。
+/// Microphone capturer integrating WebRTC AEC3 echo cancellation, real Opus ultra-low-latency
+/// encoding and hot switching.
 pub struct CpalMicrophoneCapturer {
     stream: Option<Stream>,
     rx: Receiver<RawPcmCaptureChunk>,
@@ -57,24 +63,30 @@ pub struct CpalMicrophoneCapturer {
     channels: u8,
 }
 
-// SAFETY: `CpalMicrophoneCapturer` 封装后台已启动的 `cpal::Stream`、线程安全 `Receiver`、
-// 纯计算 `MicrophoneAecProcessor` / `OpusAudioEncoder` 及受管 MTA 监听器，在工作线程独占移动并在 `Drop` 时有序回收。
+// SAFETY: `CpalMicrophoneCapturer` wraps the started background `cpal::Stream`, a thread-safe
+// `Receiver`,
+// the pure computation `MicrophoneAecProcessor` / `OpusAudioEncoder` and a managed MTA listener,
+// moved exclusively on the worker thread and reclaimed in order on `Drop`.
 unsafe impl Send for CpalMicrophoneCapturer {}
 
 impl CpalMicrophoneCapturer {
-    /// 打开系统默认麦克风输入设备，自动接入默认主控端播放参考音频流启用 WebRTC AEC3 回声消除。
+    /// Opens the system default microphone input device, automatically attaching the viewer's
+    /// default playback reference audio stream to enable WebRTC AEC3 echo cancellation.
     ///
-    /// 安全约束：无输入设备时立即报错，绝不回退打开扬声器输出环回。
+    /// Safety constraint: with no input device it errors immediately, never falling back to opening
+    /// the speaker output loopback.
     pub fn new() -> Result<Self, AppError> {
         Self::new_with_aec(None, Some(default_playback_reference_tap()))
     }
 
-    /// 按指定麦克风设备 ID/名称（`None` 或 `"default"` 跟随系统默认麦克风）启动采集并保留默认 AEC3 参考流。
+    /// Starts capture on a given microphone device ID/name (`None` or `"default"` follows the
+    /// system default microphone), keeping the default AEC3 reference stream.
     pub fn new_with_device(device_selector: Option<&str>) -> Result<Self, AppError> {
         Self::new_with_aec(device_selector, Some(default_playback_reference_tap()))
     }
 
-    /// 按指定麦克风设备选择器与可选显式远端播放参考流句柄创建带 AEC3 回声消除的麦克风采集器。
+    /// Creates a microphone capturer with AEC3 echo cancellation from a given microphone device
+    /// selector and an optional explicit far-end playback reference handle.
     pub fn new_with_aec(
         device_selector: Option<&str>,
         reference_tap: Option<Arc<AudioRenderReferenceTap>>,
@@ -121,8 +133,10 @@ impl CpalMicrophoneCapturer {
         })
     }
 
-    /// 运行时无缝热切换目标麦克风输入设备：
-    /// 先只读校验目标麦克风存在（无效时不打断当前流），随后显式关闭旧流句柄、重置 AEC3 声学延迟滤波器并施加 5ms 淡入防爆音。
+    /// Hot switches the target microphone input device seamlessly at runtime:
+    /// first only validates read-only that the target microphone exists (not interrupting the
+    /// current stream when invalid), then explicitly closes the old stream handle, resets the AEC3
+    /// acoustic delay filter and applies a 5ms fade-in against pops.
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         {
@@ -142,27 +156,30 @@ impl CpalMicrophoneCapturer {
         Ok(())
     }
 
-    /// 返回当前显式锁定的麦克风设备标识符（`None` 表示跟随系统默认输入设备）。
+    /// Returns the currently explicitly locked microphone device identifier (`None` means following
+    /// the system default input device).
     pub fn selected_device(&self) -> Option<&str> {
         self.selected_device.as_deref()
     }
 
-    /// 动态调整麦克风单声道 Opus 编码码率（自动钳位在 `48~64 kbps`）。
+    /// Dynamically adjusts the microphone mono Opus encoding bitrate (clamped automatically to
+    /// `48~64 kbps`).
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) {
         self.encoder.set_bitrate_bps(bitrate_bps);
     }
 
-    /// 主动触发一次默认麦克风设备热重绑检查。
+    /// Actively triggers one default microphone device hot rebind check.
     pub fn trigger_device_rebind(&self) {
         self.rebind.bump_epoch();
     }
 
-    /// 返回自创建以来成功完成的热重绑次数。
+    /// Returns the number of hot rebinds completed successfully since creation.
     pub fn rebind_count(&self) -> u64 {
         self.rebind.rebind_count()
     }
 
-    /// 若检测到默认麦克风切换或旧流失效，释放旧流并按当前选择策略无缝重建。
+    /// If a default microphone switch or failed old stream is detected, releases the old stream and
+    /// rebuilds seamlessly per the current selection policy.
     fn maybe_rebind_stream(&mut self) {
         let now = Instant::now();
         if !self
@@ -205,7 +222,8 @@ impl CpalMicrophoneCapturer {
 }
 
 impl Drop for CpalMicrophoneCapturer {
-    /// 显式先停止并释放底层 `cpal::Stream`，确保音频回调彻底停止后再回收 AEC3 与通道状态。
+    /// Explicitly stops and releases the underlying `cpal::Stream` first, ensuring the audio
+    /// callback has fully stopped before reclaiming AEC3 and channel state.
     fn drop(&mut self) {
         self.stream = None;
     }
@@ -272,22 +290,23 @@ impl AudioCapturer for CpalMicrophoneCapturer {
     }
 }
 
-/// 在目标麦克风输入设备上构建定长 10ms 48kHz 单声道有状态重采样采集流（严禁回退输出设备）。
+/// Builds a fixed-length 10ms 48kHz mono stateful resampling capture stream on the target
+/// microphone input device (falling back to an output device is strictly forbidden).
 fn build_microphone_capture_stream(
     device_selector: Option<&str>,
     invalidated: Arc<AtomicBool>,
 ) -> Result<(Stream, Receiver<RawPcmCaptureChunk>, CpalOutputErrorSink), AppError> {
     let host = cpal::default_host();
     let device = resolve_input_device(&host, device_selector)?;
-    let supported = device
-        .default_input_config()
-        .map_err(|err| AppError::Media(format!("获取麦克风输入配置失败：{err}")))?;
+    let supported = device.default_input_config().map_err(|err| {
+        AppError::Media(format!("Failed to get the microphone input config: {err}"))
+    })?;
     build_raw_pcm_input_stream_from_device(
         &device,
         supported,
         usize::from(MIC_AUDIO_CHANNELS),
         OPUS_FRAME_SAMPLES_PER_CHANNEL,
         invalidated,
-        "麦克风",
+        "microphone",
     )
 }

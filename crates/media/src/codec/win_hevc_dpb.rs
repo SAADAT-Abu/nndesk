@@ -1,5 +1,7 @@
-//! 纯标准库（跨平台无 `cfg(windows)`）HEVC VPS、短期参考帧集（ST-RPS）、参数集仓库、Slice Segment Header 浅解析、
-//! 8.3.1 POC 卷绕与 8.3.2 RPS DPB 参考帧槽位状态机（含 Apple VideoToolbox POC 卷绕 Stand-in 替身容错）。
+//! Pure standard library (cross-platform, no `cfg(windows)`) HEVC VPS, short-term reference picture
+//! set (ST-RPS), parameter set store, shallow Slice Segment Header parsing,
+//! 8.3.1 POC wraparound and 8.3.2 RPS DPB reference frame slot state machine (including stand-in
+//! tolerance for Apple VideoToolbox POC wraparound).
 //!
 //! @author kongweiguang
 
@@ -15,19 +17,21 @@ use crate::codec::win_hevc_syntax::{
 const RECENT_DECODED_POC_WINDOW: usize = 64;
 pub const MAX_HEVC_DPB_REFS: usize = 15;
 
-/// 计算 `ceil(log2(x))`，用于推导 HEVC RPS 候选索引位宽。
+/// Computes `ceil(log2(x))`, used to derive the bit width of HEVC RPS candidate indexes.
 const fn ceil_log2(x: u32) -> u32 {
     u32::BITS - x.saturating_sub(1).leading_zeros()
 }
 
-/// 短期参考帧集 `st_ref_pic_set`（`neg` 为负向递减 `S0`，`pos` 为正向递增 `S1`）。
+/// Short-term reference picture set `st_ref_pic_set` (`neg` is the negative decreasing `S0`, `pos`
+/// the positive increasing `S1`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HevcShortTermRps {
     pub neg: Vec<(i32, bool)>,
     pub pos: Vec<(i32, bool)>,
 }
 
-/// 解析 `st_ref_pic_set`（7.3.7，支持帧间 RPS 预测），返回 `(rps, ref_num_delta_pocs)`。
+/// Parses `st_ref_pic_set` (7.3.7, supporting inter RPS prediction), returning
+/// `(rps, ref_num_delta_pocs)`.
 pub fn parse_short_term_rps(
     r: &mut BitReader<'_>,
     idx: usize,
@@ -43,7 +47,7 @@ pub fn parse_short_term_rps(
         let base = sets
             .get(idx.wrapping_sub(delta_idx))
             .filter(|_| delta_idx <= idx)
-            .ok_or_else(|| syntax_err("delta_idx_minus1 越界"))?;
+            .ok_or_else(|| syntax_err("delta_idx_minus1 out of range"))?;
         let (sign, abs) = (r.flag()?, r.ue_max(32767)? as i32 + 1);
         let drps = if sign { -abs } else { abs };
         let (nn, np) = (base.neg.len(), base.pos.len());
@@ -70,11 +74,11 @@ pub fn parse_short_term_rps(
         s.pos.sort_unstable_by_key(|a| a.0);
         (s.neg.len() + s.pos.len() <= 16)
             .then_some((s, n as u8))
-            .ok_or_else(|| syntax_err("预测 ST-RPS 超限"))
+            .ok_or_else(|| syntax_err("Predicted ST-RPS exceeds the limit"))
     } else {
         let (nn, np) = (r.ue_max(16)? as usize, r.ue_max(16)? as usize);
         if nn + np > 16 {
-            return Err(syntax_err("ST-RPS 超出 16 帧上限"));
+            return Err(syntax_err("ST-RPS exceeds the 16-frame limit"));
         }
         let mut s = HevcShortTermRps::default();
         let mut poc = 0i32;
@@ -91,7 +95,7 @@ pub fn parse_short_term_rps(
     }
 }
 
-/// HEVC 参数集缓存仓库（按 ID 维护最新 VPS `0..16`、SPS `0..16`、PPS `0..64`）。
+/// HEVC parameter set cache store (keeping the latest VPS `0..16`, SPS `0..16`, PPS `0..64` by ID).
 #[derive(Clone, Debug)]
 pub struct HevcParamSetStore {
     pub vps: [Option<Arc<HevcVps>>; 16],
@@ -100,7 +104,7 @@ pub struct HevcParamSetStore {
 }
 
 impl Default for HevcParamSetStore {
-    /// 创建包含空 VPS/SPS 槽位与 64 个空 PPS 槽位的参数集缓存仓库。
+    /// Creates a parameter set cache store with empty VPS/SPS slots and 64 empty PPS slots.
     fn default() -> Self {
         Self {
             vps: Default::default(),
@@ -111,7 +115,8 @@ impl Default for HevcParamSetStore {
 }
 
 impl HevcParamSetStore {
-    /// 解析并缓存单个 VPS / SPS / PPS NAL 单元；非参数集自动忽略。
+    /// Parses and caches a single VPS / SPS / PPS NAL unit; non-parameter sets are ignored
+    /// automatically.
     pub fn insert_nal(&mut self, nal: &[u8]) -> Result<(), AppError> {
         match hevc_nal_type(nal) {
             Some(NAL_VPS) => {
@@ -134,22 +139,22 @@ impl HevcParamSetStore {
         Ok(())
     }
 
-    /// 按 ID 查询缓存的 SPS。
+    /// Looks up a cached SPS by ID.
     pub fn sps(&self, id: u8) -> Result<Arc<HevcSps>, AppError> {
         self.sps[usize::from(id & 15)]
             .clone()
-            .ok_or_else(|| syntax_err(format!("缺少 SPS #{id}")))
+            .ok_or_else(|| syntax_err(format!("Missing SPS #{id}")))
     }
 
-    /// 按 ID 查询缓存的 PPS。
+    /// Looks up a cached PPS by ID.
     pub fn pps(&self, id: u8) -> Result<Arc<HevcPps>, AppError> {
         self.pps[usize::from(id & 63)]
             .clone()
-            .ok_or_else(|| syntax_err(format!("缺少 PPS #{id}")))
+            .ok_or_else(|| syntax_err(format!("Missing PPS #{id}")))
     }
 }
 
-/// Slice Header 长期参考帧条目。
+/// Slice Header long-term reference frame entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HevcLongTermRef {
     pub poc_lsb: u32,
@@ -158,7 +163,8 @@ pub struct HevcLongTermRef {
     pub delta_poc_msb_cycle: u32,
 }
 
-/// HEVC Slice Segment Header 浅解析结果（7.3.6.1，解析至 RPS 结束供 DXVA Short Slice 硬解）。
+/// HEVC Slice Segment Header shallow parse result (7.3.6.1, parsed up to the end of the RPS for
+/// DXVA Short Slice hardware decoding).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HevcSliceHeader {
     pub nal_type: u8,
@@ -176,11 +182,12 @@ pub struct HevcSliceHeader {
 }
 
 impl HevcSliceHeader {
-    /// 浅解析单个 VCL Slice NAL 头部（仅对前 2 KiB RBSP 脱壳，后续宏块由 GPU 硬件解析）。
+    /// Shallowly parses a single VCL Slice NAL header (only the first 2 KiB of RBSP are unescaped;
+    /// later macroblocks are parsed by GPU hardware).
     pub fn parse(nal: &[u8], store: &HevcParamSetStore) -> Result<Self, AppError> {
-        let nal_type = hevc_nal_type(nal).ok_or_else(|| syntax_err("非法 Slice NAL 头"))?;
+        let nal_type = hevc_nal_type(nal).ok_or_else(|| syntax_err("Invalid slice NAL header"))?;
         if nal.len() < 3 || (nal[1] & 0x07) == 0 {
-            return Err(syntax_err("非法 Slice temporal_id"));
+            return Err(syntax_err("Invalid slice temporal_id"));
         }
         let rb = unescape_rbsp(&nal[2..], 2048);
         let mut r = BitReader::new(&rb);
@@ -233,7 +240,7 @@ impl HevcSliceHeader {
                 .st_rps
                 .get(idx)
                 .cloned()
-                .ok_or_else(|| syntax_err("ST-RPS 越界"))?;
+                .ok_or_else(|| syntax_err("ST-RPS out of range"))?;
         }
         if sps.long_term_refs_present() {
             let n_sps = if sps.lt_ref_pics.is_empty() {
@@ -247,7 +254,7 @@ impl HevcSliceHeader {
                     let idx = r.bits(ceil_log2(sps.lt_ref_pics.len() as u32))? as usize;
                     *sps.lt_ref_pics
                         .get(idx)
-                        .ok_or_else(|| syntax_err("lt_idx 越界"))?
+                        .ok_or_else(|| syntax_err("lt_idx out of range"))?
                 } else {
                     (r.bits(u32::from(sps.log2_max_poc_lsb))?, r.flag()?)
                 };
@@ -269,7 +276,7 @@ impl HevcSliceHeader {
     }
 }
 
-/// DPB 中驻留的单张参考帧槽位描述。
+/// Description of a single reference frame slot resident in the DPB.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HevcRefSlot {
     pub surface_idx: usize,
@@ -277,7 +284,8 @@ pub struct HevcRefSlot {
     pub is_long_term: bool,
 }
 
-/// 当前待解码图像的 POC 及指向更新后 `HevcDpb::refs()` 的各参考列表下标。
+/// POC of the picture currently being decoded and the indexes of each reference list pointing into
+/// the updated `HevcDpb::refs()`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HevcPictureRefs {
     pub poc: i32,
@@ -287,7 +295,7 @@ pub struct HevcPictureRefs {
     pub stand_in_indices: Vec<usize>,
 }
 
-/// HEVC 解码图像缓冲（DPB）与 POC 卷绕追踪状态机。
+/// HEVC decoded picture buffer (DPB) and POC wraparound tracking state machine.
 #[derive(Clone, Debug, Default)]
 pub struct HevcDpb {
     refs: Vec<HevcRefSlot>,
@@ -299,37 +307,40 @@ pub struct HevcDpb {
 }
 
 impl HevcDpb {
-    /// 创建空 DPB 状态机。
+    /// Creates an empty DPB state machine.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 清空全部参考帧与序列状态（丢包 `flush` 或设备重建后等待下一帧 IRAP）。
+    /// Clears every reference frame and the sequence state (after a packet loss `flush` or device
+    /// rebuild, waiting for the next IRAP).
     pub fn clear(&mut self) {
         *self = Self::default();
     }
 
-    /// 仅清空驻留表面引用槽位（重建 D3D11 表面池时调用）。
+    /// Only clears the resident surface reference slots (called when rebuilding the D3D11 surface
+    /// pool).
     pub fn clear_refs(&mut self) {
         self.refs.clear();
     }
 
-    /// 标记收到 `EOS_NUT (36)`，使下一帧 IRAP 开启全新序列。
+    /// Marks that `EOS_NUT (36)` was received, so the next IRAP starts a brand-new sequence.
     pub fn mark_end_of_sequence(&mut self) {
         self.after_eos = true;
     }
 
-    /// 返回当前驻留的全部参考帧槽位切片。
+    /// Returns a slice of every currently resident reference frame slot.
     pub fn refs(&self) -> &[HevcRefSlot] {
         &self.refs
     }
 
-    /// 判断给定解码表面槽位 `surface_idx` 是否正被 DPB 引用。
+    /// Returns whether the given decode surface slot `surface_idx` is referenced by the DPB.
     pub fn is_surface_referenced(&self, surface_idx: usize) -> bool {
         self.refs.iter().any(|slot| slot.surface_idx == surface_idx)
     }
 
-    /// 根据首个 Slice Header 执行 POC 卷绕推导（8.3.1）与 RPS 标记淘汰（8.3.2，含 Stand-in 替身容错）。
+    /// Runs POC wraparound derivation (8.3.1) and RPS marking eviction (8.3.2, including stand-in
+    /// tolerance) from the first Slice Header.
     pub fn begin_picture(
         &mut self,
         sh: &HevcSliceHeader,
@@ -343,7 +354,9 @@ impl HevcDpb {
                 is_hevc_idr(t) || is_bla || !self.sequence_started || self.after_eos;
             (self.sequence_started, self.after_eos) = (true, false);
         } else if !self.sequence_started {
-            return Err(syntax_err("HEVC DPB 尚未收到首帧 IRAP 关键帧"));
+            return Err(syntax_err(
+                "The HEVC DPB has not received the first IRAP keyframe yet",
+            ));
         }
         if is_rasl && self.no_rasl_output {
             return Ok(None);
@@ -428,8 +441,9 @@ impl HevcDpb {
                         }
                     }
                     None if used && self.recent_decoded_pocs.contains(&target) => {
-                        let surf = alloc_stand_in(&self.refs)
-                            .ok_or_else(|| syntax_err("无空闲表面分配 Stand-in 替身帧"))?;
+                        let surf = alloc_stand_in(&self.refs).ok_or_else(|| {
+                            syntax_err("No free surface to allocate a stand-in frame")
+                        })?;
                         self.refs.push(HevcRefSlot {
                             surface_idx: surf,
                             poc: target,
@@ -446,7 +460,9 @@ impl HevcDpb {
             }
         }
         if let Some(lost) = missing_poc {
-            return Err(syntax_err(format!("HEVC 参考帧缺失（POC={lost}）")));
+            return Err(syntax_err(format!(
+                "HEVC reference frame missing (POC={lost})"
+            )));
         }
 
         let (mut remap, mut compacted) = (
@@ -471,10 +487,13 @@ impl HevcDpb {
         Ok(Some(pic_refs))
     }
 
-    /// 将刚完成硬解的表面登记为短期参考帧并记入最近 64 帧 POC 历史。
+    /// Registers the just hardware-decoded surface as a short-term reference frame and records it
+    /// in the POC history of the last 64 frames.
     pub fn commit_decoded_picture(&mut self, surface_idx: usize, poc: i32) -> Result<(), AppError> {
         if self.refs.len() >= MAX_HEVC_DPB_REFS {
-            return Err(syntax_err("HEVC DPB 参考帧超出 15 帧上限"));
+            return Err(syntax_err(
+                "HEVC DPB reference frames exceed the 15-frame limit",
+            ));
         }
         self.refs.push(HevcRefSlot {
             surface_idx,

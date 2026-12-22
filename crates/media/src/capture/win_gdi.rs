@@ -1,14 +1,25 @@
-//! Windows 原生 GDI (`BitBlt` + 持久化 `CreateDIBSection`) 屏幕采集降级后端与多屏枚举器：
-//! 当宿主机处于 RDP 会话、虚拟机、基础显示驱动或双显卡跨 LUID 导致 DXGI Desktop Duplication
-//! 不可用（`0x887A0004`）时，透明接管桌面采集，确保远控稳定低延迟出画。
+//! Windows native GDI (`BitBlt` + persistent `CreateDIBSection`) degraded screen capture backend
+//! and multi-display enumerator:
+//! when the host is in an RDP session, a virtual machine, a basic display driver, or dual GPUs
+//! across LUIDs make DXGI Desktop Duplication
+//! unavailable (`0x887A0004`), it takes over desktop capture transparently, keeping remote control
+//! displaying stably with low latency.
 //!
-//! 设计原因与约束：
-//! - **持久化 DIBSection 零重复分配**：同尺寸复用内存 DC 与 32bpp 顶向下 DIBSection，消除每帧 GDI 对象抖动；
-//! - **零碰撞向量化静屏去重**：通过持久化 `last_raw_frame` 直接执行 SIMD 加速 `memcmp` 精确比对，
-//!   既消除串行哈希开销又 100% 检出 1px 细微变化，静止时返回 `CaptureOutcome::Unchanged` 复用保活节能；
-//! - **单遍 Alpha 归一化复制**：画面变化时单遍按 32-bit 像素置 `alpha = 0xFF` 写入池化帧缓冲，避免二次全帧扫描；
-//! - **动态分辨率热感知**：定期轻量刷新当前显示器的真实坐标与宽高，远端改分辨率时自动重建表面并无缝联动编码器；
-//! - **不加 `CAPTUREBLT`**：避免 Windows 经典 GDI `CAPTUREBLT` 导致本机硬件鼠标闪烁（DWM 桌面已合成常规窗口）。
+//! Design and constraints:
+//! - **Persistent DIBSection with zero repeated allocation**: reuses the memory DC and 32bpp
+//!   top-down DIBSection at the same size, removing per-frame GDI object churn;
+//! - **Collision-free vectorized still screen dedup**: compares exactly against the persistent
+//!   `last_raw_frame` with SIMD-accelerated `memcmp`,
+//!   removing serial hashing cost while detecting 1px subtle changes 100% of the time, returning
+//!   `CaptureOutcome::Unchanged` when still to reuse keepalive and save power;
+//! - **Single-pass alpha normalizing copy**: when the picture changes it writes into the pooled
+//!   frame buffer in one pass setting `alpha = 0xFF` per 32-bit pixel, avoiding a second full-frame
+//!   scan;
+//! - **Dynamic resolution awareness**: periodically refreshes the current display's real
+//!   coordinates and size cheaply, rebuilding the surface automatically and linking seamlessly with
+//!   the encoder when the remote changes resolution;
+//! - **No `CAPTUREBLT`**: avoids the classic Windows GDI `CAPTUREBLT` making the local hardware
+//!   mouse flicker (the DWM desktop already composites regular windows).
 //!
 //! @author kongweiguang
 
@@ -55,14 +66,17 @@ use crate::{
     frame_pool::FrameBufferPool,
 };
 
-/// 静止帧无变化时的最小休眠让出间隔，避免 GDI 轮询空转占用 CPU。
+/// Minimum sleep yield interval when a still frame has not changed, so GDI polling does not spin
+/// and occupy the CPU.
 const GDI_UNCHANGED_POLL_MIN_SLEEP: Duration = Duration::from_millis(8);
-/// 静止帧轮询最大等待上限，确保指令与光标变化及时响应。
+/// Maximum wait cap for still frame polling, so commands and cursor changes are answered promptly.
 const GDI_UNCHANGED_POLL_MAX_SLEEP: Duration = Duration::from_millis(16);
-/// 周期性校验目标显示器分辨率与坐标变化的时间间隔（微秒级只读查询，兼顾实时性与零开销）。
+/// Interval for periodically checking the target display's resolution and coordinate changes (a
+/// microsecond-level read-only query, balancing responsiveness with zero cost).
 const GDI_GEOMETRY_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 持久化 32bpp 顶向下 DIBSection 表面：在分辨率未变时零重复分配 GDI 句柄，退出时 RAII 精确释放。
+/// Persistent 32bpp top-down DIBSection surface: zero repeated GDI handle allocation while the
+/// resolution is unchanged, released precisely by RAII on exit.
 struct PersistentDibSurface {
     mem_dc: HDC,
     dib: HBITMAP,
@@ -73,16 +87,18 @@ struct PersistentDibSurface {
 }
 
 impl PersistentDibSurface {
-    /// 创建匹配给定偶数宽高（至少 2×2）的兼容内存 DC 与 32bpp 顶向下 DIBSection。
+    /// Creates a compatible memory DC and 32bpp top-down DIBSection matching the given even width
+    /// and height (at least 2x2).
     fn create(screen_dc: HDC, width: u32, height: u32) -> Result<Self, AppError> {
         let width = (width & !1).max(2);
         let height = (height & !1).max(2);
-        // SAFETY: 使用已验证有效的 `screen_dc` 创建兼容内存 DC 与顶向下 32bpp DIBSection，失败路径严格成对清理。
+        // SAFETY: creates the compatible memory DC and top-down 32bpp DIBSection from an already
+        // validated `screen_dc`, with failure paths cleaned up strictly in pairs.
         unsafe {
             let mem_dc = CreateCompatibleDC(Some(screen_dc));
             if mem_dc.is_invalid() {
                 return Err(AppError::Media(
-                    "GDI CreateCompatibleDC 创建内存上下文失败".to_owned(),
+                    "GDI CreateCompatibleDC failed to create the memory context".to_owned(),
                 ));
             }
             let bmi = BITMAPINFO {
@@ -113,12 +129,14 @@ impl PersistentDibSurface {
                     }
                     let _ = DeleteDC(mem_dc);
                     return Err(AppError::Media(
-                        "GDI CreateDIBSection 返回空位图".to_owned(),
+                        "GDI CreateDIBSection returned a null bitmap".to_owned(),
                     ));
                 }
                 Err(err) => {
                     let _ = DeleteDC(mem_dc);
-                    return Err(AppError::Media(format!("GDI CreateDIBSection 失败：{err}")));
+                    return Err(AppError::Media(format!(
+                        "GDI CreateDIBSection failed: {err}"
+                    )));
                 }
             };
             let old_obj = SelectObject(mem_dc, HGDIOBJ(dib.0));
@@ -133,7 +151,7 @@ impl PersistentDibSurface {
         }
     }
 
-    /// 返回当前 DIBSection 像素缓冲区总字节数（`width * height * 4`）。
+    /// Returns the total byte count of the current DIBSection pixel buffer (`width * height * 4`).
     fn byte_len(&self) -> usize {
         (self.width as usize)
             .saturating_mul(self.height as usize)
@@ -143,7 +161,8 @@ impl PersistentDibSurface {
 
 impl Drop for PersistentDibSurface {
     fn drop(&mut self) {
-        // SAFETY: 按 GDI 句柄依赖逆序先恢复旧位图对象，再销毁 DIB 与内存 DC。
+        // SAFETY: restores the old bitmap object first in reverse GDI handle dependency order, then
+        // destroys the DIB and memory DC.
         unsafe {
             let _ = SelectObject(self.mem_dc, self.old_obj);
             let _ = DeleteObject(HGDIOBJ(self.dib.0));
@@ -152,19 +171,20 @@ impl Drop for PersistentDibSurface {
     }
 }
 
-/// 屏幕 DC RAII 释放守卫，保证任意分支退出均调用 `ReleaseDC(None, dc)`。
+/// Screen DC RAII release guard, guaranteeing `ReleaseDC(None, dc)` is called on every exit branch.
 struct ScreenDcGuard(HDC);
 
 impl Drop for ScreenDcGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: 配对释放 `GetDC(None)` 获取的桌面设备上下文。
+            // SAFETY: releases in a pair the desktop device context obtained by `GetDC(None)`.
             let _ = unsafe { ReleaseDC(None, self.0) };
         }
     }
 }
 
-/// 通过 `MonitorFromRect` + `GetDpiForMonitor` 读取给定显示器矩形的实际有效 DPI 缩放百分比。
+/// Reads the actual effective DPI scale percentage of a given display rect through
+/// `MonitorFromRect` + `GetDpiForMonitor`.
 fn query_gdi_rect_scale_percent(x: i32, y: i32, width: u32, height: u32) -> u16 {
     let rect = RECT {
         left: x,
@@ -172,7 +192,8 @@ fn query_gdi_rect_scale_percent(x: i32, y: i32, width: u32, height: u32) -> u16 
         right: x.saturating_add(width as i32),
         bottom: y.saturating_add(height as i32),
     };
-    // SAFETY: 只读查询覆盖指定桌面矩形的监视器句柄与有效 DPI。
+    // SAFETY: a read-only query of the monitor handle covering the given desktop rect and its
+    // effective DPI.
     unsafe {
         let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
         if monitor.0.is_null() {
@@ -191,7 +212,8 @@ fn query_gdi_rect_scale_percent(x: i32, y: i32, width: u32, height: u32) -> u16 
     }
 }
 
-/// 按 GDI 设备名（如 `\\.\DISPLAY1`）轻量查询该显示器当前实时 `(x, y, width, height)`，失败返回 `None`。
+/// Queries the display's current live `(x, y, width, height)` cheaply by GDI device name (such as
+/// `\\.\DISPLAY1`), returning `None` on failure.
 fn query_gdi_device_geometry(device_name: &str) -> Option<(i32, i32, u32, u32)> {
     if !device_name.starts_with(r"\\.\") {
         return None;
@@ -204,7 +226,7 @@ fn query_gdi_device_geometry(device_name: &str) -> Option<(i32, i32, u32, u32)> 
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    // SAFETY: `wide` 以 NUL 结尾且 `mode.dmSize` 已初始化。
+    // SAFETY: `wide` is NUL-terminated and `mode.dmSize` is initialized.
     let ok = unsafe {
         EnumDisplaySettingsExW(
             PCWSTR(wide.as_ptr()),
@@ -217,7 +239,8 @@ fn query_gdi_device_geometry(device_name: &str) -> Option<(i32, i32, u32, u32)> 
     if !ok || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
         return None;
     }
-    // SAFETY: `EnumDisplaySettingsExW` 成功后 `Anonymous2.dmPosition` 为有效坐标字段。
+    // SAFETY: after `EnumDisplaySettingsExW` succeeds `Anonymous2.dmPosition` is a valid coordinate
+    // field.
     let (x, y) = unsafe {
         (
             mode.Anonymous1.Anonymous2.dmPosition.x,
@@ -227,10 +250,13 @@ fn query_gdi_device_geometry(device_name: &str) -> Option<(i32, i32, u32, u32)> 
     Some((x, y, mode.dmPelsWidth, mode.dmPelsHeight))
 }
 
-/// 通过纯 Win32 GDI (`EnumDisplayDevicesW` + `EnumDisplaySettingsExW`) 枚举当前所有附着桌面的显示器。
+/// Enumerates every display currently attached to the desktop through pure Win32 GDI
+/// (`EnumDisplayDevicesW` + `EnumDisplaySettingsExW`).
 ///
-/// 设计原因：当宿主机无 DXGI 活跃输出（如部分 RDP/纯基础显示驱动/无 GPU 虚拟机）时，
-/// 仍能准确获取多屏坐标、物理分辨率、刷新率与 DPI 缩放比，兜底 `CaptureFactory::enumerate_displays()`。
+/// Design: when the host has no active DXGI outputs (such as some RDP/plain basic display
+/// driver/GPU-less virtual machines),
+/// it can still accurately get multi-display coordinates, physical resolution, refresh rate and DPI
+/// scale, as the fallback for `CaptureFactory::enumerate_displays()`.
 pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
     const MAX_GDI_DEVICES: u32 = 64;
     let mut displays = Vec::new();
@@ -241,7 +267,8 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
             cb: size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
-        // SAFETY: `dev.cb` 已按结构体大小精确初始化，只读枚举系统显示设备。
+        // SAFETY: `dev.cb` is initialized exactly to the struct size, enumerating system display
+        // devices read-only.
         let ok = unsafe { EnumDisplayDevicesW(None, dev_idx, &mut dev, 0).as_bool() };
         if !ok {
             break;
@@ -253,7 +280,7 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
             dmSize: size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        // SAFETY: `dev.DeviceName` 以 NUL 结尾，`mode.dmSize` 已初始化。
+        // SAFETY: `dev.DeviceName` is NUL-terminated and `mode.dmSize` is initialized.
         let has_mode = unsafe {
             EnumDisplaySettingsExW(
                 PCWSTR(dev.DeviceName.as_ptr()),
@@ -278,7 +305,8 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
             } else {
                 60
             };
-        // SAFETY: `DEVMODEW` 匿名联合体在 `EnumDisplaySettingsExW` 成功后 `Anonymous2.dmPosition` 有效。
+        // SAFETY: `Anonymous2.dmPosition` of the `DEVMODEW` anonymous union is valid after
+        // `EnumDisplaySettingsExW` succeeds.
         let (x, y) = unsafe {
             (
                 mode.Anonymous1.Anonymous2.dmPosition.x,
@@ -289,7 +317,7 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
         displays.push(DisplayInfo {
             id: next_id,
             name: if name.is_empty() {
-                format!("显示屏 {}", next_id + 1)
+                format!("Display {}", next_id + 1)
             } else {
                 name
             },
@@ -308,14 +336,15 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
     }
 
     if displays.is_empty() {
-        // 极端受限会话下用主屏系统度量构造兜底显示器描述符，保证仍可尝试 `BitBlt`。
-        // SAFETY: 只读查询主显示器像素宽高。
+        // In extremely restricted sessions it builds a fallback display descriptor from the primary
+        // display's system metrics, so `BitBlt` can still be tried.
+        // SAFETY: a read-only query of the primary display's pixel width and height.
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         if w > 0 && h > 0 {
             let scale_percent = query_gdi_rect_scale_percent(0, 0, w as u32, h as u32);
             displays.push(DisplayInfo {
                 id: 0,
-                name: "显示屏 1".to_owned(),
+                name: "Display 1".to_owned(),
                 model_name: None,
                 width: w as u32,
                 height: h as u32,
@@ -332,7 +361,8 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
     displays
 }
 
-/// 结合 DXGI（优先保留精确 EDID 型号与 DPI 缩放）与纯 GDI 枚举当前可用显示器列表。
+/// Combines DXGI (preferring to keep the exact EDID model and DPI scale) with pure GDI to enumerate
+/// the currently usable display list.
 fn resolve_available_displays() -> Vec<DisplayInfo> {
     if let Ok(dxgi) = enumerate_dxgi_displays()
         && !dxgi.is_empty()
@@ -342,7 +372,8 @@ fn resolve_available_displays() -> Vec<DisplayInfo> {
     enumerate_gdi_displays()
 }
 
-/// 单遍将 32bpp BGRA 源缓冲拷贝至目标缓冲并将每像素 Alpha 通道统一置为 `0xFF`，消除二次全帧内存遍历。
+/// Copies a 32bpp BGRA source buffer into the target buffer in one pass, setting each pixel's alpha
+/// channel to `0xFF`, removing a second full-frame memory traversal.
 fn copy_bgra_opaque_single_pass(src: &[u8], dst: &mut [u8]) {
     let len = src.len().min(dst.len());
     let (src_px, _) = src[..len].as_chunks::<4>();
@@ -352,7 +383,7 @@ fn copy_bgra_opaque_single_pass(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Windows 原生 GDI (`BitBlt`) 降级屏幕采集器。
+/// Windows native GDI (`BitBlt`) degraded screen capturer.
 pub struct WinGdiScreenCapturer {
     pool: FrameBufferPool,
     selected_display: DisplayInfo,
@@ -361,11 +392,13 @@ pub struct WinGdiScreenCapturer {
     last_geometry_check_at: Instant,
 }
 
-// SAFETY: `WinGdiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，不在多线程间共享 GDI 句柄。
+// SAFETY: `WinGdiScreenCapturer` is held exclusively by a single dedicated capture OS thread, and
+// GDI handles are never shared across threads.
 unsafe impl Send for WinGdiScreenCapturer {}
 
 impl WinGdiScreenCapturer {
-    /// 创建并绑定指定显示器（`None` 表示主显示器）的 GDI 降级屏幕采集器。
+    /// Creates the degraded GDI screen capturer bound to the given display (`None` means the
+    /// primary display).
     pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
         let _ = sync_current_thread_to_input_desktop();
         let displays = resolve_available_displays();
@@ -373,13 +406,13 @@ impl WinGdiScreenCapturer {
             Some(id) => displays
                 .into_iter()
                 .find(|d| d.id == id)
-                .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{id}")))?,
+                .ok_or_else(|| AppError::NotFound(format!("GDI display #{id} not found")))?,
             None => displays
                 .iter()
                 .find(|d| d.is_primary)
                 .or_else(|| displays.first())
                 .cloned()
-                .ok_or_else(|| AppError::Media("未检测到任何可用的 Windows 显示器".to_owned()))?,
+                .ok_or_else(|| AppError::Media("No usable Windows display detected".to_owned()))?,
         };
         debug!(
             display_id = selected_display.id,
@@ -396,7 +429,9 @@ impl WinGdiScreenCapturer {
         })
     }
 
-    /// 轻量刷新当前绑定显示器的实时坐标与分辨率，远端改分辨率时自动清理旧表面与静屏缓存。
+    /// Refreshes the live coordinates and resolution of the currently bound display cheaply,
+    /// clearing the old surface and still screen cache automatically when the remote changes
+    /// resolution.
     fn refresh_selected_geometry_if_due(&mut self, force: bool) {
         if !force && self.last_geometry_check_at.elapsed() < GDI_GEOMETRY_REFRESH_INTERVAL {
             return;
@@ -431,7 +466,8 @@ impl WinGdiScreenCapturer {
         }
     }
 
-    /// 确保已存在匹配目标尺寸的持久化 DIBSection，尺寸变化时安全重建。
+    /// Ensures a persistent DIBSection matching the target size exists, rebuilding it safely when
+    /// the size changes.
     fn ensure_surface(
         &mut self,
         screen_dc: HDC,
@@ -449,9 +485,9 @@ impl WinGdiScreenCapturer {
             self.surface = Some(PersistentDibSurface::create(screen_dc, w, h)?);
             self.last_raw_frame.clear();
         }
-        self.surface
-            .as_ref()
-            .ok_or_else(|| AppError::Media("GDI DIBSection 缓存未初始化".to_owned()))
+        self.surface.as_ref().ok_or_else(|| {
+            AppError::Media("The GDI DIBSection cache is not initialized".to_owned())
+        })
     }
 }
 
@@ -465,7 +501,7 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         let next = displays
             .into_iter()
             .find(|d| d.id == display_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{display_id}")))?;
+            .ok_or_else(|| AppError::NotFound(format!("GDI display #{display_id} not found")))?;
         self.selected_display = next;
         self.surface = None;
         self.last_raw_frame.clear();
@@ -477,7 +513,8 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         let _ = sync_current_thread_to_input_desktop();
         self.refresh_selected_geometry_if_due(false);
 
-        // SAFETY: 只读获取整个虚拟桌面设备上下文，并由 `ScreenDcGuard` 确保释放。
+        // SAFETY: obtains the whole virtual desktop device context read-only, with `ScreenDcGuard`
+        // ensuring it is released.
         let screen_dc = unsafe { GetDC(None) };
         if screen_dc.is_invalid() {
             thread::sleep(Duration::from_millis(25));
@@ -502,7 +539,8 @@ impl ScreenCapturer for WinGdiScreenCapturer {
             )
         };
 
-        // SAFETY: `screen_dc` 与 `mem_dc` 均有效且 DIBSection 尺寸与拷入尺寸完全一致。
+        // SAFETY: `screen_dc` and `mem_dc` are both valid, and the DIBSection size matches the
+        // copied size exactly.
         let blt_ok = unsafe {
             BitBlt(
                 mem_dc,
@@ -523,7 +561,8 @@ impl ScreenCapturer for WinGdiScreenCapturer {
             return Ok(CaptureOutcome::AccessLost);
         }
 
-        // SAFETY: `bits_ptr` 指向 `total_bytes` 有效 32bpp 顶向下 DIB 像素，存活至 `self.surface` 释放。
+        // SAFETY: `bits_ptr` points at `total_bytes` of valid 32bpp top-down DIB pixels, alive
+        // until `self.surface` is released.
         let src_slice = unsafe { std::slice::from_raw_parts(bits_ptr, total_bytes) };
         if self.last_raw_frame.len() == total_bytes && self.last_raw_frame.as_slice() == src_slice {
             let sleep_ms = u64::from(timeout_ms).clamp(
@@ -563,12 +602,14 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         Some("GDI")
     }
 
-    /// GDI 不提供可靠的独立光标形状与热点，始终诚实报告 `Excluded`。
+    /// GDI provides no reliable separate cursor shape and hotspot, so it always honestly reports
+    /// `Excluded`.
     fn cursor_capture_mode(&self) -> CursorCaptureMode {
         CursorCaptureMode::Excluded
     }
 
-    /// 所有请求都收敛到 GDI 实际具备的 `Excluded`，不产生虚假的 Separate 能力。
+    /// Every request converges to the `Excluded` that GDI actually has, without claiming a false
+    /// Separate capability.
     fn set_cursor_capture_mode(
         &mut self,
         _mode: CursorCaptureMode,

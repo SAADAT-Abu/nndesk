@@ -38,7 +38,7 @@ impl HeadlessHostRuntime {
                         if self.cancel.is_cancelled() || self.endpoint.is_closed() {
                             break;
                         }
-                        warn!("无头被控端接受入站连接失败：{err}");
+                        warn!("The headless host failed to accept an inbound connection: {err}");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
@@ -73,7 +73,7 @@ impl HeadlessHostRuntime {
         {
             Ok(record) => record,
             Err(err) => {
-                debug!("无头被控端入站握手或鉴权未通过：{err}");
+                debug!("The headless host inbound handshake or authentication did not pass: {err}");
                 return;
             }
         };
@@ -136,7 +136,7 @@ impl HeadlessHostRuntime {
             {
                 self.release_headless_display_for_session(record.session_id);
                 let readable_reason = format_media_start_failure(&err);
-                warn!(session_id = %record.session_id, "准备无头被控端虚拟显示器失败：{err}");
+                warn!(session_id = %record.session_id, "Failed to prepare the headless host virtual display: {err}");
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
                     peer.send_control(&ControlMessage::SessionClosing {
@@ -186,7 +186,7 @@ impl HeadlessHostRuntime {
                     self.release_headless_display_for_session(record.session_id);
                 }
                 let readable_reason = format_media_start_failure(&err);
-                warn!(session_id = %record.session_id, "启动无头被控端会话媒体管线失败：{err}");
+                warn!(session_id = %record.session_id, "Failed to start the headless host session media pipeline: {err}");
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
                     peer.send_control(&ControlMessage::SessionClosing {
@@ -302,7 +302,7 @@ impl HeadlessHostRuntime {
                 )
                 .await?;
                 let first = latest.first().ok_or_else(|| {
-                    AppError::Media("无头虚拟主屏挂载后未枚举到可用显示器".to_owned())
+                    AppError::Media("No usable display was enumerated after mounting the headless virtual primary display".to_owned())
                 })?;
                 record.negotiated.display_id = first.id;
                 effective_deps.displays = latest;
@@ -420,10 +420,14 @@ impl Drop for HeadlessHostRuntime {
             }
             let _ = self.virtual_display.restore_all();
             if let Err(err) = self.system_control.force_release_input_lock() {
-                tracing::warn!("无头宿主退出强制解除物理输入锁失败，保留恢复责任：{err}");
+                tracing::warn!(
+                    "The headless host failed to force-release the physical input lock on exit; keeping the restore responsibility: {err}"
+                );
             }
             if let Err(err) = self.system_control.reconcile_security_resources() {
-                tracing::warn!("无头宿主退出兜底恢复安全资源失败，保留恢复责任：{err}");
+                tracing::warn!(
+                    "The headless host fallback restore of security resources on exit failed; keeping the restore responsibility: {err}"
+                );
             }
             let _ = self.system_control.restore_display_settings();
         }

@@ -186,7 +186,7 @@ fn win_host_mute_endpoints_dedup_and_rollback_on_second_write_failure() -> TestR
         Ok(())
     });
     let err = result.expect_err("second endpoint failure must surface");
-    assert!(err.to_string().contains("回滚"), "err={err}");
+    assert!(err.to_string().contains("roll"), "err={err}");
     assert_eq!(
         writes,
         vec![

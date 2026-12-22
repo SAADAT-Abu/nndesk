@@ -1,12 +1,19 @@
-//! Wave 4 双向虚拟文件剪贴板目录树供给与 8 MiB 窗口按需流请求线缆协议回归测试。
+//! Wave 4 wire protocol regression tests for bidirectional virtual file clipboard tree offers and 8
+//! MiB windowed on-demand stream requests.
 //!
-//! 覆盖要点：
-//! 1. `postcard` 铁律：`WebRtcSignal` (53) 与 `DownloadRequest` (7) 既有判别子冻结不变，
-//!    `ClipboardVirtualFilesOffer` (54) 与 `StreamRangeRequest` (8) 的线缆编号冻结；
-//! 2. 特性位门控：`FEAT_BIDIR_VIRTUAL_FILE_TREE = 1 << 5` 并入 `KNOWN_FEATURE_BITS`，`required_feature_bit()` 精确返回该位；
-//! 3. 旧版桌面端/移动端兼容降级：未声明 `FEAT_BIDIR_VIRTUAL_FILE_TREE` 时绝不发新变体，仅筛选顶层普通文件降级为
-//!    `RemoteFilesOffered`（零文件夹、零 `/` 或 `\` 路径分隔符注入）；C→H 对旧被控端直接返回 `None`；
-//! 4. 编解码边界防御：空列表撤回往返一致，伪造 `..`、反斜杠、前导 `/` 或 Windows 盘符 `:` 在解码入口即刻拦截。
+//! Coverage:
+//! 1. `postcard` iron rule: the existing discriminants `WebRtcSignal` (53) and `DownloadRequest`
+//!    (7) stay frozen,
+//!    and the wire numbers of `ClipboardVirtualFilesOffer` (54) and `StreamRangeRequest` (8) are
+//!    frozen;
+//! 2. Feature bit gating: `FEAT_BIDIR_VIRTUAL_FILE_TREE = 1 << 5` is in `KNOWN_FEATURE_BITS` and
+//!    `required_feature_bit()` returns exactly that bit;
+//! 3. Older desktop/mobile downgrade: without `FEAT_BIDIR_VIRTUAL_FILE_TREE` the new variant is
+//!    never sent; only top-level regular files are downgraded to
+//!    `RemoteFilesOffered` (zero folders, zero `/` or `\` separators injected); C->H to an older
+//!    host returns `None` directly;
+//! 4. Codec boundary defence: an empty-list withdrawal round-trips, and forged `..`, backslashes, a
+//!    leading `/` or a Windows drive `:` are blocked at the decode entry.
 //!
 //! @author kongweiguang
 
@@ -26,7 +33,8 @@ type SampleTree = (
     (Option<u32>, Option<u64>),
 );
 
-/// 构造包含顶层文件、嵌套目录、子文件与空目录的典型复制树样本。
+/// Builds a typical copied tree sample with a top-level file, nested directories, child files and
+/// an empty directory.
 fn sample_clipboard_tree() -> SampleTree {
     let tops = vec![
         VirtualClipboardTopItem {
@@ -71,14 +79,15 @@ fn sample_clipboard_tree() -> SampleTree {
     (tops, entries, (Some(2), Some(5120)))
 }
 
-/// 单独固定旧消息的编号，使后续扩展可以继续追加。
+/// Pins the numbers of older messages separately, so later extensions can keep appending.
 #[test]
 fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_compatible() {
     assert_eq!(FEAT_BIDIR_VIRTUAL_FILE_TREE, 1 << 5);
     assert_ne!(KNOWN_FEATURE_BITS & FEAT_BIDIR_VIRTUAL_FILE_TREE, 0);
     assert_eq!(DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES, 8 * 1024 * 1024);
 
-    // 1. 既有末尾变体 WebRtcSignal 判别子冻结为 53，新追加的 ClipboardVirtualFilesOffer 为 54
+    // 1. The existing last variant WebRtcSignal is frozen at discriminant 53; the newly appended
+    //    ClipboardVirtualFilesOffer is 54
     let prev_wire = encode_control_frame(&ControlMessage::WebRtcSignal {
         kind: WebRtcSignalKind::EndOfCandidates,
         payload: String::new(),
@@ -109,7 +118,7 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
         offer_msg
     );
 
-    // 2. 空列表撤回消息往返验证
+    // 2. Round-trip check of the empty-list withdrawal message
     let withdraw_msg = ControlMessage::ClipboardVirtualFilesOffer {
         offer_id: 43,
         withdrawn: true,
@@ -124,7 +133,8 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
         withdraw_msg
     );
 
-    // 3. FileTransferFrame 既有 DownloadRequest 判别子冻结为 7，新增 StreamRangeRequest 判别子为 8
+    // 3. FileTransferFrame's existing DownloadRequest is frozen at discriminant 7; the new
+    //    StreamRangeRequest is 8
     let tid = TransferId::new();
     let dl_frame = BulkFrame::FileTransfer(FileTransferFrame::DownloadRequest {
         transfer_id: tid,
@@ -132,7 +142,8 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
         resume_offset: 0,
     });
     let dl_wire = encode_bulk_frame(&dl_frame).expect("encode DownloadRequest");
-    // BulkFrame::FileTransfer 判别子为 0，紧随其后的字节即 FileTransferFrame 判别子
+    // BulkFrame::FileTransfer has discriminant 0, and the next byte is the FileTransferFrame
+    // discriminant
     assert_eq!((dl_wire[4], dl_wire[5]), (0, 7));
 
     let range_frame = BulkFrame::FileTransfer(FileTransferFrame::StreamRangeRequest {
@@ -153,7 +164,8 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
 fn peer_capability_downgrade_filters_folders_and_nested_paths_for_legacy_peers() {
     let (tops, entries, stats) = sample_clipboard_tree();
 
-    // 1. 新版双端（支持 FEAT_BIDIR_VIRTUAL_FILE_TREE）：C→H 与 H→C 均产出完整目录树供给
+    // 1. Newer peers on both ends (supporting FEAT_BIDIR_VIRTUAL_FILE_TREE): both C->H and H->C
+    //    produce the full tree offer
     let modern_caps = PeerCapabilitiesExtInfo {
         feature_bits: FEAT_REMOTE_FILE_OFFER | FEAT_BIDIR_VIRTUAL_FILE_TREE,
         hw_encode: true,
@@ -178,9 +190,10 @@ fn peer_capability_downgrade_filters_folders_and_nested_paths_for_legacy_peers()
         }
     ));
 
-    // 2. 旧版桌面端/移动端（仅声明 FEAT_REMOTE_FILE_OFFER）：
-    //    - H→C 自动降级为 RemoteFilesOffered，仅保留顶层普通文件 readme.md，绝不含目录或带 `/` 的子文件！
-    //    - C→H 旧版被控端不识别文件供给，返回 None。
+    // 2. Older desktop/mobile (only declaring FEAT_REMOTE_FILE_OFFER):
+    //    - H->C downgrades to RemoteFilesOffered automatically, keeping only the top-level regular
+    //      file readme.md, never a directory or a child file with `/`!
+    //    - C->H: the older host does not understand file offers, so it returns None.
     let legacy_viewer_caps = PeerCapabilitiesExtInfo {
         feature_bits: FEAT_REMOTE_FILE_OFFER,
         hw_encode: true,
@@ -221,7 +234,8 @@ fn peer_capability_downgrade_filters_folders_and_nested_paths_for_legacy_peers()
         }
     );
 
-    // 若仅复制了文件夹（无顶层普通文件），向旧端降级返回 None，绝不发送空或非法路径
+    // If only folders were copied (no top-level regular files), downgrading for an older peer
+    // returns None and never sends an empty or illegal path
     let folders_only: Vec<VirtualClipboardTreeEntry> = entries
         .into_iter()
         .filter(|e| e.relative_path != "readme.md")
@@ -239,7 +253,7 @@ fn peer_capability_downgrade_filters_folders_and_nested_paths_for_legacy_peers()
         None
     );
 
-    // 3. 零扩展能力的极旧端：恒返回 None
+    // 3. Very old peers with zero extended capabilities: always return None
     let v2_caps = PeerCapabilitiesExtInfo::default();
     assert_eq!(
         negotiate_virtual_files_offer_for_peer(
@@ -255,7 +269,8 @@ fn peer_capability_downgrade_filters_folders_and_nested_paths_for_legacy_peers()
     );
 }
 
-/// 已知变体的非法载荷必须报错；按当前上限编码未知编号，避免协议扩展后误测合法消息。
+/// Illegal payloads of known variants must error; unknown numbers are encoded against the current
+/// cap so legal messages are not mis-tested after protocol extensions.
 #[test]
 fn wire_validation_rejects_traversal_backslashes_drive_letters_and_corrupted_known_tag() {
     for bad_rel in [
@@ -295,7 +310,8 @@ fn wire_validation_rejects_traversal_backslashes_drive_letters_and_corrupted_kno
             "必须拦截非法相对路径: {bad_rel:?}"
         );
 
-        // 即使攻击者绕过发送端直接手搓 postcard 帧字节，解码端同样必须在入口拦截！
+        // Even if an attacker bypasses the sender and hand-crafts postcard frame bytes, the decoder
+        // must still block it at the entry!
         let raw_payload = postcard::to_allocvec(&bad_msg).expect("raw postcard");
         let mut forged_frame = Vec::with_capacity(4 + raw_payload.len());
         forged_frame.extend_from_slice(&(raw_payload.len() as u32).to_be_bytes());

@@ -400,7 +400,9 @@ impl DesktopSessionBridge {
         if target.win32_hwnd.is_some()
             && let Err(err) = assign_session_window_taskbar_identity(&target)
         {
-            warn!("为远控会话窗口设置统一任务栏分组 AppUserModelID 失败：{err}");
+            warn!(
+                "Failed to set the unified taskbar group AppUserModelID for the remote control session window: {err}"
+            );
         }
         self.hook_generation.fetch_add(1, Ordering::AcqRel);
         *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
@@ -485,7 +487,9 @@ impl DesktopSessionBridge {
                             bridge.paste_sync_now().await;
                         }
                         if let Err(err) = orch.send_reliable_input(event).await {
-                            warn!("串行 FIFO 泵发送可靠输入事件失败：{err}");
+                            warn!(
+                                "The serial FIFO pump failed to send a reliable input event: {err}"
+                            );
                         }
                     }
                     ReliableInputQueueItem::ReleaseAllModifiers { .. } => {
@@ -679,15 +683,20 @@ impl DesktopSessionBridge {
                         other => other,
                     };
                     if attempt == 1 {
-                        return Err("可靠输入发送队列已满或会话已关闭".to_owned());
+                        return Err(
+                            "The reliable input send queue is full or the session is closed"
+                                .to_owned(),
+                        );
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err("可靠输入发送队列已满或会话已关闭".to_owned());
+                    return Err(
+                        "The reliable input send queue is full or the session is closed".to_owned(),
+                    );
                 }
             }
         }
-        Err("可靠输入发送队列已满或会话已关闭".to_owned())
+        Err("The reliable input send queue is full or the session is closed".to_owned())
     }
 
     pub(super) fn spawn_control(
@@ -698,7 +707,7 @@ impl DesktopSessionBridge {
         let transport = self
             .session
             .active_transport()
-            .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
+            .ok_or_else(|| "The current session is not connected yet".to_owned())?;
         let ack_kind = control_message_to_system_kind(&message);
         let tracked_failure = match &message {
             ControlMessage::TrackedSetPrivacyMode { request_seq, .. } => Some((
@@ -714,14 +723,17 @@ impl DesktopSessionBridge {
         let session = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
             if let Err(err) = transport.send_control(&message).await {
-                warn!(action = label, "发送会话控制消息失败：{err}");
+                warn!(
+                    action = label,
+                    "Failed to send the session control message: {err}"
+                );
                 if let Some((action, request_seq)) = tracked_failure {
                     session.push_local_tracked_send_failure(action, request_seq, &err.to_string());
                 } else if let Some(action) = ack_kind {
                     session.push_system_control_ack(SystemControlAck {
                         action,
                         accepted: false,
-                        detail: Some(format!("指令发送失败：{err}")),
+                        detail: Some(format!("Failed to send the command: {err}")),
                     });
                 }
             }

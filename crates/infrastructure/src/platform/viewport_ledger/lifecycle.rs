@@ -72,7 +72,7 @@ impl ViewportLedger {
                 if mark.to != owner.kind {
                     return Err(InfraError::Conflict {
                         reason: format!(
-                            "视口账本正在交接给 {:?}，当前启动方 {:?} 不能抢占",
+                            "The viewport ledger is being handed over to {:?}; the current launcher {:?} cannot take it over",
                             mark.to, owner.kind
                         ),
                     });

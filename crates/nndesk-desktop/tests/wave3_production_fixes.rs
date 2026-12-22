@@ -193,7 +193,7 @@ async fn self_loopback_failure_message_never_blames_disabled_public_relay() {
         Err(err) => err.to_string(),
     };
     assert!(
-        err.contains("连接本机自回环会话失败"),
+        err.contains("Failed to connect the local loopback session"),
         "错误信息应明确指出本机自回环失败：{err}"
     );
     assert!(

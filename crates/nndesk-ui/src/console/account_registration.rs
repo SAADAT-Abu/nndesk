@@ -12,9 +12,9 @@ use crate::{
 };
 
 /// 未知/旧版服务器的可选邀请码占位提示。
-pub const UNKNOWN_INVITE_PLACEHOLDER: &str = "邀请码（可选，仅邀请注册时填写）";
+pub const UNKNOWN_INVITE_PLACEHOLDER: &str = "Invite code (optional, only for invite registration)";
 /// 邀请制服务器的必填邀请码占位提示。
-pub const INVITE_REQUIRED_PLACEHOLDER: &str = "请输入邀请码";
+pub const INVITE_REQUIRED_PLACEHOLDER: &str = "Please enter an invite code";
 
 /// 一次账号异步请求的作用域；URL 规范化与表单修订号必须同时匹配才允许回写 UI。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,7 +74,7 @@ pub fn registration_policy_presentation(mode: RegistrationMode) -> RegistrationP
             show_invite_code: false,
             invite_code_required: false,
             submit_blocked: false,
-            status_badge: Some("当前服务器开放注册"),
+            status_badge: Some("This server has open registration"),
             invite_placeholder: UNKNOWN_INVITE_PLACEHOLDER,
             invite_caption: None,
             notice: None,
@@ -83,19 +83,23 @@ pub fn registration_policy_presentation(mode: RegistrationMode) -> RegistrationP
             show_invite_code: true,
             invite_code_required: true,
             submit_blocked: false,
-            status_badge: Some("邀请注册"),
+            status_badge: Some("Invite registration"),
             invite_placeholder: INVITE_REQUIRED_PLACEHOLDER,
-            invite_caption: Some("服务器要求邀请码，请联系管理员获取"),
+            invite_caption: Some(
+                "This server requires an invite code. Please contact the administrator",
+            ),
             notice: None,
         },
         RegistrationMode::Closed => RegistrationPolicyPresentation {
             show_invite_code: false,
             invite_code_required: false,
             submit_blocked: true,
-            status_badge: Some("已关闭注册"),
+            status_badge: Some("Registration closed"),
             invite_placeholder: UNKNOWN_INVITE_PLACEHOLDER,
             invite_caption: None,
-            notice: Some("当前服务器已关闭新账号注册，已有账号可直接登录"),
+            notice: Some(
+                "This server has closed new account registration. Existing accounts can sign in directly",
+            ),
         },
         RegistrationMode::Unknown => RegistrationPolicyPresentation {
             show_invite_code: true,
@@ -103,7 +107,7 @@ pub fn registration_policy_presentation(mode: RegistrationMode) -> RegistrationP
             submit_blocked: false,
             status_badge: None,
             invite_placeholder: UNKNOWN_INVITE_PLACEHOLDER,
-            invite_caption: Some("旧版服务器可留空；邀请注册时填写"),
+            invite_caption: Some("Leave empty for older servers; fill in for invite registration"),
             notice: None,
         },
     }
@@ -114,14 +118,18 @@ pub fn registration_policy_presentation(mode: RegistrationMode) -> RegistrationP
 pub fn registration_error_guidance(error: &RegistrationError) -> String {
     let retry = error
         .retry_after_secs
-        .map(|secs| format!("，请 {secs} 秒后重试"))
+        .map(|secs| format!(", please retry in {secs} s"))
         .unwrap_or_default();
     match error.kind {
         RegistrationErrorKind::InviteCodeInvalid => {
-            format!("邀请码无效或已过期，请联系管理员后重试{retry}")
+            format!(
+                "The invite code is invalid or expired. Please contact the administrator and retry{retry}"
+            )
         }
         RegistrationErrorKind::RegistrationClosed => {
-            format!("当前服务器已关闭注册，请直接登录已有账号{retry}")
+            format!(
+                "This server has closed registration. Please sign in with an existing account{retry}"
+            )
         }
         RegistrationErrorKind::Other => sanitize_account_error_message(&error.message),
     }
@@ -150,7 +158,8 @@ fn sanitize_account_error_message(message: &str) -> String {
         || has_raw_identifier
         || is_raw_single_token
     {
-        "操作未完成，请检查服务器与账号信息后重试".to_owned()
+        "The operation did not complete. Please check the server and account info and retry"
+            .to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -163,12 +172,14 @@ pub fn validate_registration_submission(
 ) -> Result<(), String> {
     let presentation = registration_policy_presentation(mode);
     if presentation.submit_blocked {
-        return Err("当前服务器已关闭新账号注册，已有账号可直接登录".to_owned());
+        return Err("This server has closed new account registration. Existing accounts can sign in directly".to_owned());
     }
     if presentation.invite_code_required
         && invite_code.map(str::trim).unwrap_or_default().is_empty()
     {
-        return Err("当前服务器开启邀请注册，请先填写邀请码".to_owned());
+        return Err(
+            "This server uses invite registration. Please enter an invite code first".to_owned(),
+        );
     }
     Ok(())
 }

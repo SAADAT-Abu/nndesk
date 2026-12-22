@@ -607,12 +607,15 @@ fn video_stream_termination_reason_surfaces_unexpected_eof_and_transport_errors(
     );
     let eof_reason = video_stream_termination_reason(&Ok::<Option<VideoRecvEvent>, AppError>(None))
         .expect("EOF must not be collapsed into silent success");
-    assert_eq!(eof_reason, "远端已停止发送画面，连接已中断");
+    assert_eq!(
+        eof_reason,
+        "The remote stopped sending video; the connection was interrupted"
+    );
     let err_reason = video_stream_termination_reason(&Err::<Option<VideoRecvEvent>, AppError>(
         AppError::Transport("video transport closed".to_owned()),
     ))
     .expect("transport error must surface a reason");
-    assert!(err_reason.starts_with("接收远端画面失败："));
+    assert!(err_reason.starts_with("Failed to receive the remote video: "));
     assert!(err_reason.contains("video transport closed"));
 }
 
@@ -724,7 +727,8 @@ async fn unexpected_video_eof_notifies_orchestrator_and_surfaces_failure_reason(
     let failed = session.snapshot();
     assert_eq!(failed.phase, nndesk_domain::SessionPhase::Failed);
     assert!(
-        failed.last_error.as_deref() == Some("远端已停止发送画面，连接已中断"),
+        failed.last_error.as_deref()
+            == Some("The remote stopped sending video; the connection was interrupted"),
         "unexpected video EOF must surface readable last_error: {:?}",
         failed.last_error
     );
@@ -749,10 +753,9 @@ async fn unexpected_video_eof_notifies_orchestrator_and_surfaces_failure_reason(
     let still = session.snapshot();
     assert_eq!(still.phase, nndesk_domain::SessionPhase::Failed);
     assert!(
-        still
-            .last_error
-            .as_deref()
-            .is_some_and(|e| e == "远端已停止发送画面，连接已中断" && !e.contains("后到控制流原因")),
+        still.last_error.as_deref().is_some_and(|e| e
+            == "The remote stopped sending video; the connection was interrupted"
+            && !e.contains("后到控制流原因")),
         "first failure reason must be preserved: {:?}",
         still.last_error
     );
@@ -902,7 +905,7 @@ async fn control_closing_reason_takes_priority_over_concurrent_video_eof() {
         "控制流显式关闭原因应优先于视频 EOF: {last_error}"
     );
     assert!(
-        !last_error.contains("远端已停止发送画面"),
+        !last_error.contains("The remote stopped sending video"),
         "控制流原因胜出时不得混入泛化视频断开原因: {last_error}"
     );
 }

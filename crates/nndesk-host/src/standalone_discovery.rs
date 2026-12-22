@@ -310,7 +310,7 @@ impl Discovery {
         let snapshot = match try_collect_windows_running_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                tracing::warn!(%error, "枚举系统进程快照失败，保留既有窗口归属");
+                tracing::warn!(%error, "Enumerating the system process snapshot failed; keeping the existing window ownership");
                 return;
             }
         };
@@ -401,7 +401,7 @@ impl Discovery {
                     continue;
                 }
                 Err(error) => {
-                    tracing::warn!(%error, app = %app, pid, "应用窗口发现失败，保留既有归属");
+                    tracing::warn!(%error, app = %app, pid, "App window discovery failed; keeping the existing ownership");
                     enum_errors.insert(app.clone());
                     continue;
                 }
@@ -688,7 +688,7 @@ pub(super) fn resolve(
     }
     let entry = system
         .list_apps_catalog_v2()
-        .map_err(|error| tracing::warn!(%error,"应用目录不可用"))
+        .map_err(|error| tracing::warn!(%error,"The app directory is unavailable"))
         .ok()?
         .into_iter()
         .find(|entry| stable_app_id(&entry.executable_path) == app)?;

@@ -1,7 +1,11 @@
-//! macOS 原生 VideoToolbox 硬件低延迟视频解码器（H.264 / HEVC，支持 4:2:0 `NV12`、4:4:4 `444v` 与 10-bit `P010`）：
-//! 动态提取 Annex-B 参数集构造 `CMVideoFormatDescription`、将 VCL NAL 转为 4 字节 AVCC/HVCC 送解、
-//! 支持 HEVC 4:4:4 RExt 原生 `444v` 硬解（不支持时优雅回退 `32BGRA`/`420v`）并复用 `mac_vt_ffi_pixel` 转 `BGRA8`，
-//! 集成 `kVTInvalidSessionErr (-12903)` 休眠恢复与 250ms IDR 节流状态机。
+//! macOS native VideoToolbox hardware low-latency video decoder (H.264 / HEVC, supporting 4:2:0
+//! `NV12`, 4:4:4 `444v` and 10-bit `P010`):
+//! dynamically extracts Annex-B parameter sets to build `CMVideoFormatDescription`, converts VCL
+//! NALs to 4-byte AVCC/HVCC for decoding,
+//! supports native HEVC 4:4:4 RExt `444v` hardware decoding (falling back gracefully to
+//! `32BGRA`/`420v` when unsupported) and reuses `mac_vt_ffi_pixel` to convert to `BGRA8`,
+//! with an integrated `kVTInvalidSessionErr (-12903)` sleep recovery and 250ms IDR throttling state
+//! machine.
 //!
 //! @author kongweiguang
 
@@ -36,7 +40,8 @@ use crate::codec::{
     mac_vt_policy::VtDecodeRecoveryState,
 };
 
-/// `VTDecompressionSessionRef` RAII 守卫：严格先等待异步帧结束、再 `Invalidate`、最后 `CFRelease`。
+/// `VTDecompressionSessionRef` RAII guard: strictly waits for async frames to finish first, then
+/// `Invalidate`, and finally `CFRelease`.
 struct VtDecompressionSessionGuard {
     raw: VtDecompressionSessionRef,
 }
@@ -44,7 +49,7 @@ struct VtDecompressionSessionGuard {
 impl Drop for VtDecompressionSessionGuard {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            // SAFETY: 遵循 Apple VideoToolbox 解码会话销毁顺序。
+            // SAFETY: follows the Apple VideoToolbox decode session destruction order.
             unsafe {
                 vt_decompression_session_wait_for_asynchronous_frames(self.raw);
                 vt_decompression_session_invalidate(self.raw);
@@ -55,7 +60,8 @@ impl Drop for VtDecompressionSessionGuard {
     }
 }
 
-/// 单帧同步解码回调结果槽（堆稳定分配并归 `MacVtDecoder` 独占持有，生命周期严格长于 `VTDecompressionSession`）。
+/// Single-frame synchronous decode callback result slot (heap-stable allocation held exclusively by
+/// `MacVtDecoder`, with a lifetime strictly longer than `VTDecompressionSession`).
 struct DecodeCallbackSlot {
     status: OsStatus,
     width: u32,
@@ -67,7 +73,7 @@ struct DecodeCallbackSlot {
 }
 
 impl DecodeCallbackSlot {
-    /// 构造可复用的堆稳定解码结果槽。
+    /// Builds a reusable heap-stable decode result slot.
     fn new() -> Self {
         Self {
             status: 0,
@@ -80,7 +86,8 @@ impl DecodeCallbackSlot {
         }
     }
 
-    /// 每帧送解前清零状态标记，保留 `bgra_out` 与各平面转换暂存容量。
+    /// Clears the state flags before each frame is decoded, keeping the capacity of `bgra_out` and
+    /// each plane conversion scratch buffer.
     fn prepare_for_frame(&mut self) {
         self.status = 0;
         self.width = 0;
@@ -90,9 +97,11 @@ impl DecodeCallbackSlot {
     }
 }
 
-/// macOS VideoToolbox 硬件视频解码器（支持 H.264 / HEVC 的 4:2:0、4:4:4 与 10-bit P010 硬解）。
+/// macOS VideoToolbox hardware video decoder (supporting hardware decoding of H.264 / HEVC 4:2:0,
+/// 4:4:4 and 10-bit P010).
 pub struct MacVtDecoder {
-    /// 字段顺序不变量：`session` 必须在 `decode_slot` 之前析构，确保回调完全停止后才释放结果槽。
+    /// Field order invariant: `session` must be dropped before `decode_slot`, so the result slot is
+    /// only released after callbacks have fully stopped.
     session: Option<VtDecompressionSessionGuard>,
     format_desc: Option<CfRef>,
     codec: VideoCodecKind,
@@ -105,22 +114,24 @@ pub struct MacVtDecoder {
     decode_slot: Box<DecodeCallbackSlot>,
 }
 
-// SAFETY: `MacVtDecoder` 由单一专用解码线程独占操作，输出回调在同一调用线程或排空屏障内完成。
+// SAFETY: `MacVtDecoder` is operated exclusively by a single dedicated decode thread, and output
+// callbacks complete on the same calling thread or inside the drain barrier.
 unsafe impl Send for MacVtDecoder {}
 
 impl MacVtDecoder {
-    /// 创建 macOS VideoToolbox 硬件解码器，先校验本机硬件解码支持性。
+    /// Creates the macOS VideoToolbox hardware decoder, checking local hardware decode support
+    /// first.
     pub fn new(codec: VideoCodecKind) -> Result<Self, AppError> {
         let Some(codec_type) = vt_codec_type(codec) else {
             return Err(AppError::Media(format!(
-                "macOS VideoToolbox 硬件解码器不支持 {codec:?}"
+                "The macOS VideoToolbox hardware decoder does not support {codec:?}"
             )));
         };
-        // SAFETY: `VTIsHardwareDecodeSupported` 为线程安全纯查询 C API。
+        // SAFETY: `VTIsHardwareDecodeSupported` is a thread-safe pure query C API.
         let supported = unsafe { vt_is_hardware_decode_supported(codec_type) != 0 };
         if !supported {
             return Err(AppError::Media(format!(
-                "当前 macOS 设备不支持 {codec:?} VideoToolbox 硬件解码"
+                "This macOS device does not support {codec:?} VideoToolbox hardware decoding"
             )));
         }
         Ok(Self {
@@ -137,7 +148,7 @@ impl MacVtDecoder {
         })
     }
 
-    /// 返回人类可读的硬件解码后端展示名称。
+    /// Returns the human-readable display name of the hardware decode backend.
     pub fn friendly_name(&self) -> &'static str {
         match self.codec {
             VideoCodecKind::H264 => "Apple VideoToolbox H.264 Hardware Decoder",
@@ -146,12 +157,13 @@ impl MacVtDecoder {
         }
     }
 
-    /// 消费一次受 250ms 节流保护的上游 IDR 请求标记。
+    /// Consumes one upstream IDR request flag protected by the 250ms throttle.
     pub fn take_idr_request(&mut self) -> bool {
         std::mem::take(&mut self.pending_idr_request)
     }
 
-    /// 按当前参数集、HDR10 与 4:4:4 色度标志重建 `VTDecompressionSession`（4:4:4 优先请求 `444v`，不支持时回退 `32BGRA`/`420v`）。
+    /// Rebuilds `VTDecompressionSession` by the current parameter sets, HDR10 and 4:4:4 chroma
+    /// flags (4:4:4 prefers requesting `444v`, falling back to `32BGRA`/`420v` when unsupported).
     fn recreate_session(&mut self, is_hdr10: bool, is_chroma_444: bool) -> Result<(), AppError> {
         self.session = None;
         self.format_desc = None;
@@ -178,7 +190,7 @@ impl MacVtDecoder {
             let io_surface = CfDictBuilder::new(0)?;
             let mut dest_attrs = CfDictBuilder::new(2)?;
             let mut decoder_spec = CfDictBuilder::new(2)?;
-            // SAFETY: 只读系统静态字符串常量。
+            // SAFETY: read-only system static string constants.
             unsafe {
                 dest_attrs.set_i32(K_CV_PIXEL_BUFFER_PIXEL_FORMAT_TYPE_KEY, pixel_format as i32)?;
                 dest_attrs.set_raw(
@@ -195,7 +207,7 @@ impl MacVtDecoder {
                 decompression_output_ref_con: ptr::null_mut(),
             };
             let mut raw_session: VtDecompressionSessionRef = ptr::null_mut();
-            // SAFETY: 参数字典与格式描述在调用期间有效。
+            // SAFETY: the parameter dictionary and format description are valid during the call.
             let status = unsafe {
                 vt_decompression_session_create(
                     K_CF_ALLOCATOR_DEFAULT,
@@ -216,11 +228,11 @@ impl MacVtDecoder {
 
         if created_session.is_null() {
             return Err(AppError::Media(format!(
-                "VTDecompressionSessionCreate 失败：OSStatus={last_status}, hdr10={is_hdr10}, 444={is_chroma_444}"
+                "VTDecompressionSessionCreate failed: OSStatus={last_status}, hdr10={is_hdr10}, 444={is_chroma_444}"
             )));
         }
 
-        // SAFETY: 系统静态键只读。
+        // SAFETY: system static keys are read-only.
         unsafe {
             let rt_st = vt_set_property(
                 created_session,
@@ -248,7 +260,8 @@ impl MacVtDecoder {
         Ok(())
     }
 
-    /// 统一处理解码失败（含 `-12903` 休眠失效与连续错误超阈值重建会话 + 250ms IDR 节流）。
+    /// Handles decode failures uniformly (including `-12903` sleep invalidation and rebuilding the
+    /// session when consecutive errors exceed the threshold + 250ms IDR throttling).
     fn handle_decode_failure(&mut self, os_status: OsStatus, now: Instant) {
         let action = self.recovery.on_decode_error(os_status, now);
         if action.should_recreate_session {
@@ -273,7 +286,8 @@ impl MacVtDecoder {
         }
     }
 
-    /// 解码单帧并复用调用方传入的 `dst_bgra` 缓冲区与内部平面暂存区。
+    /// Decodes a single frame, reusing the caller's `dst_bgra` buffer and the internal plane
+    /// scratch buffers.
     fn decode_with_bgra_buffer(
         &mut self,
         packet: &EncodedFrame,
@@ -326,13 +340,13 @@ impl MacVtDecoder {
             &self.avcc_scratch,
             self.format_desc
                 .as_ref()
-                .ok_or_else(|| AppError::Media("缺少 CMVideoFormatDescription".to_owned()))?
+                .ok_or_else(|| AppError::Media("Missing CMVideoFormatDescription".to_owned()))?
                 .as_ptr(),
         )?;
         let session_raw = self
             .session
             .as_ref()
-            .ok_or_else(|| AppError::Media("缺少 VTDecompressionSession".to_owned()))?
+            .ok_or_else(|| AppError::Media("Missing VTDecompressionSession".to_owned()))?
             .raw;
 
         std::mem::swap(&mut self.decode_slot.bgra_out, dst_bgra);
@@ -340,7 +354,8 @@ impl MacVtDecoder {
         let slot_ptr = (&raw mut *self.decode_slot).cast::<c_void>();
 
         let mut info_flags: u32 = 0;
-        // SAFETY: `decode_slot` 堆稳定且生命周期长于 `session`，异步回退分支立即 `WaitForAsynchronousFrames` 同步收束。
+        // SAFETY: `decode_slot` is heap-stable with a lifetime longer than `session`, and the async
+        // fallback branch synchronizes immediately with `WaitForAsynchronousFrames`.
         let decode_status = unsafe {
             let st = vt_decompression_session_decode_frame(
                 session_raw,
@@ -431,7 +446,8 @@ impl VideoDecoder for MacVtDecoder {
     }
 }
 
-/// VideoToolbox 解码输出回调：只读锁定 `CVPixelBuffer` 并转换为 `BGRA8`。
+/// VideoToolbox decode output callback: locks the `CVPixelBuffer` read-only and converts it to
+/// `BGRA8`.
 unsafe extern "C" fn vt_decode_output_callback(
     _decompression_output_ref_con: *mut c_void,
     source_frame_ref_con: *mut c_void,
@@ -444,30 +460,31 @@ unsafe extern "C" fn vt_decode_output_callback(
     if source_frame_ref_con.is_null() {
         return;
     }
-    // SAFETY: `source_frame_ref_con` 指向 `MacVtDecoder::decode_slot` 堆稳定地址。
+    // SAFETY: `source_frame_ref_con` points at the heap-stable address of
+    // `MacVtDecoder::decode_slot`.
     let slot = unsafe { &mut *source_frame_ref_con.cast::<DecodeCallbackSlot>() };
     slot.status = status;
     if status != 0 || image_buffer.is_null() {
         return;
     }
 
-    // SAFETY: 只读锁定并在转换后配对解锁。
+    // SAFETY: locked read-only and unlocked in a pair after the conversion.
     let lock_st = unsafe {
         cv_pixel_buffer_lock_base_address(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY)
     };
     if lock_st != 0 {
         slot.convert_error = Some(AppError::Media(format!(
-            "锁定解码 CVPixelBuffer 失败：status={lock_st}"
+            "Failed to lock the decode CVPixelBuffer: status={lock_st}"
         )));
         return;
     }
 
-    // SAFETY: 上方已成功对有效 `image_buffer` 完成只读锁定。
+    // SAFETY: the valid `image_buffer` was successfully locked read-only above.
     let conv = unsafe {
         convert_decoded_pixel_buffer_to_bgra(image_buffer, &mut slot.scratch, &mut slot.bgra_out)
     };
 
-    // SAFETY: 与上方 `cv_pixel_buffer_lock_base_address` 配对解锁。
+    // SAFETY: unlocks in a pair with `cv_pixel_buffer_lock_base_address` above.
     unsafe { cv_pixel_buffer_unlock_base_address(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
 
     match conv {

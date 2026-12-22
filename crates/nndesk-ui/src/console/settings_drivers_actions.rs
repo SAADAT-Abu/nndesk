@@ -68,9 +68,9 @@ pub(crate) fn init_driver_select_controls(
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
                 sync_driver_select_states(view, window, cx);
                 let msg = if next.is_none() {
-                    "虚拟显示器驱动已切换为自动选择（推荐）"
+                    "Virtual display driver switched to automatic selection (recommended)"
                 } else {
-                    "已更新首选虚拟显示器驱动，新建虚拟屏立即生效"
+                    "Preferred virtual display driver updated; it takes effect for new virtual displays immediately"
                 };
                 view.show_notice(NoticeKind::Success, msg, cx);
             } else {
@@ -96,9 +96,9 @@ pub(crate) fn init_driver_select_controls(
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
                 sync_driver_select_states(view, window, cx);
                 let msg = if next.is_none() {
-                    "虚拟麦克风声卡已切换为自动选择（推荐）"
+                    "Virtual microphone sound card switched to automatic selection (recommended)"
                 } else {
-                    "已更新首选虚拟麦克风声卡，下次启用虚拟麦立即生效"
+                    "Preferred virtual microphone sound card updated; it takes effect the next time the virtual microphone is enabled"
                 };
                 view.show_notice(NoticeKind::Success, msg, cx);
             } else {
@@ -186,7 +186,7 @@ pub(crate) fn trigger_refresh_peripheral_drivers(
     view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::Refresh,
-        "正在检测…",
+        "Detecting…",
     ));
     cx.notify();
 
@@ -202,7 +202,11 @@ pub(crate) fn trigger_refresh_peripheral_drivers(
                 Ok(snapshot) => {
                     view.peripheral_drivers = snapshot;
                     sync_driver_select_states(view, window, cx);
-                    view.show_notice(NoticeKind::Info, "已刷新虚拟外设驱动状态", cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        "Virtual peripheral driver status refreshed",
+                        cx,
+                    );
                 }
                 Err(err) => {
                     view.peripheral_drivers.last_error = Some(err.clone());
@@ -228,18 +232,18 @@ pub(crate) fn trigger_install_virtual_display_driver(
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::VirtualDisplay,
         if is_repair {
-            "正在修复…"
+            "Repairing…"
         } else {
-            "正在安装…"
+            "Installing…"
         },
     ));
     view.peripheral_drivers.last_error = None;
     view.show_notice(
         NoticeKind::Info,
         if is_repair {
-            "正在修复虚拟显示器驱动…"
+            "Repairing the virtual display driver…"
         } else {
-            "正在安装虚拟显示器驱动…"
+            "Installing the virtual display driver…"
         },
         cx,
     );
@@ -288,10 +292,14 @@ pub(crate) fn trigger_enable_steam_virtual_audio(
     view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::VirtualAudio,
-        "正在启用…",
+        "Enabling…",
     ));
     view.peripheral_drivers.last_error = None;
-    view.show_notice(NoticeKind::Info, "正在启用 Steam 虚拟声卡…", cx);
+    view.show_notice(
+        NoticeKind::Info,
+        "Enabling the Steam virtual sound card…",
+        cx,
+    );
 
     let bridge = Arc::clone(&view.bridge);
     cx.spawn_in(window, async move |this, cx| {

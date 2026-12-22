@@ -447,7 +447,7 @@ async fn disconnect_cancels_in_flight_connect_immediately_without_waiting_dial_t
     let cancel_started = Instant::now();
     let snap = viewer
         .disconnect_and_stop(
-            "用户按 Esc 取消连接",
+            "User pressed Esc to cancel the connection",
             ShutdownDeadline::from_timeout(Duration::from_secs(3)),
         )
         .await
@@ -515,7 +515,7 @@ async fn voice_intercom_and_virtual_mic_capabilities_are_independent() {
         .set_mic_passthrough(true)
         .expect_err("无成对虚拟声卡时必须拒绝虚拟麦克风");
     assert!(
-        mic_err.contains("虚拟声卡") || mic_err.contains("虚拟外设与驱动"),
+        mic_err.contains("virtual sound card") || mic_err.contains("虚拟外设与驱动"),
         "错误文案应明确引导配置虚拟声卡：{mic_err}"
     );
     // 语音对讲具备独立能力位，可成功派发开启与关闭指令

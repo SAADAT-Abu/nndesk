@@ -127,13 +127,13 @@ pub fn resolve_chroma_hdr_transition(
                 turned_off_hdr = true;
             }
             let note = match (turned_off_hdr, switched_codec) {
-                (true, _) => "已开启锐利 4:4:4；与 10-bit HDR 硬件互斥，已自动关闭 HDR".to_owned(),
-                (false, true) => "已开启锐利 4:4:4，编码器已自动切换为 HEVC".to_owned(),
-                (false, false) => "已切换为锐利 4:4:4".to_owned(),
+                (true, _) => "Sharp 4:4:4 enabled; it is mutually exclusive with 10-bit HDR in hardware, so HDR was turned off automatically".to_owned(),
+                (false, true) => "Sharp 4:4:4 enabled; the encoder switched to HEVC automatically".to_owned(),
+                (false, false) => "Switched to Sharp 4:4:4".to_owned(),
             };
             return (next, note);
         }
-        return (next, "已切换为常规 4:2:0".to_owned());
+        return (next, "Switched to Standard 4:2:0".to_owned());
     }
 
     if let Some(enable_hdr) = target_hdr {
@@ -143,7 +143,7 @@ pub fn resolve_chroma_hdr_transition(
             ColorDepth::Bit8
         };
         if !enable_hdr {
-            return (next, "已关闭 10-bit HDR".to_owned());
+            return (next, "10-bit HDR turned off".to_owned());
         }
         let mut switched_codec = false;
         let mut downgraded_chroma = false;
@@ -157,20 +157,19 @@ pub fn resolve_chroma_hdr_transition(
         }
         let note = match (downgraded_chroma, switched_codec) {
             (true, _) => {
-                "已开启 10-bit HDR；与锐利 4:4:4 硬件互斥，已自动切回常规 4:2:0".to_owned()
+                "10-bit HDR enabled; it is mutually exclusive with Sharp 4:4:4 in hardware, so it switched back to Standard 4:2:0 automatically".to_owned()
             }
-            (false, true) => "已开启 10-bit HDR，编码器已自动切换为 HEVC".to_owned(),
-            (false, false) => "已开启 10-bit HDR".to_owned(),
+            (false, true) => "10-bit HDR enabled; the encoder switched to HEVC automatically".to_owned(),
+            (false, false) => "10-bit HDR enabled".to_owned(),
         };
         return (next, note);
     }
 
-    (next, "画质配置已生效".to_owned())
+    (next, "Quality config applied".to_owned())
 }
 
 /// 关闭「硬件编解码加速」处于软编解码模式时的能力限制统一提示文案。
-pub const SOFTWARE_CODEC_LIMIT_NOTE: &str =
-    "软编解码模式仅支持 H.264 常规 4:2:0 (8-bit)，请先开启「硬件编解码加速」";
+pub const SOFTWARE_CODEC_LIMIT_NOTE: &str = "Software codec mode only supports H.264 Standard 4:2:0 (8-bit). Please enable “Hardware encoding acceleration” first";
 
 /// 校验软编解码模式（`!hardware_codec_enabled`）下对 `HEVC`/`AV1`、`真彩 4:4:4` 或 `HDR` 的请求：
 /// 若当前处于软编解码模式且请求超出 H.264 + YUV420 + 8-bit 能力范围，返回明确引导文案以拦截乐观假切换。

@@ -99,21 +99,24 @@ impl PathFeedbackState {
         let banner = match (previous_path, next.path_kind) {
             (Some(Relay), DirectLan | DirectWan) => {
                 let prefix = if self.pending.take().is_some() {
-                    "已切换至 P2P 直连"
+                    "Switched to a P2P direct connection"
                 } else {
-                    "已自动切换至 P2P 直连"
+                    "Switched to a P2P direct connection automatically"
                 };
                 self.saw_probing = false;
                 Some(match (previous_rtt, next.rtt_ms) {
                     (0, _) | (_, 0) => prefix.into(),
-                    (before, after) => format!("{prefix}（延迟 {before}ms → {after}ms）"),
+                    (before, after) => format!("{prefix} (latency {before}ms → {after}ms)"),
                 })
             }
             (Some(DirectLan | DirectWan), Relay) if !forced => {
                 // 已经稳定回落中继后清除残留手动探测上下文，防止后续再补弹超时提示。
                 self.pending = None;
                 self.saw_probing = false;
-                Some("直连链路波动，已无缝切回加密中转".into())
+                Some(
+                    "The direct link fluctuated; switched back to the encrypted relay seamlessly"
+                        .into(),
+                )
             }
             (_, Relay) if self.pending.is_some() => {
                 let mut banner = None;
@@ -125,7 +128,7 @@ impl PathFeedbackState {
                     {
                         self.pending = None;
                         self.saw_probing = false;
-                        banner = Some("本次直连穿透未成功，当前继续使用加密中转".into());
+                        banner = Some("This direct traversal attempt did not succeed; continuing with the encrypted relay".into());
                     }
                 }
                 banner

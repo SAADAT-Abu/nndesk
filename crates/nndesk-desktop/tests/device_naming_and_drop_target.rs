@@ -35,6 +35,10 @@ fn placeholder_device_name_covers_uuid_hex_and_friendly_fallbacks_without_false_
         "16552b...2ae7",
         ep.as_str(),
         "182b4aaf-f83a-4f0a-a33c-d4c70d6b4770",
+        "Windows device",
+        "macOS device",
+        "Linux device",
+        "Unnamed device",
         "Windows 设备",
         "macOS 设备",
         "Linux 设备",
@@ -65,11 +69,11 @@ fn placeholder_device_name_covers_uuid_hex_and_friendly_fallbacks_without_false_
     );
     assert_eq!(
         clean_peer_display_name_for_os("182b4aaf-f83a-4f0a-a33c-d4c70d6b4770", DeviceOs::MacOs),
-        "macOS 设备"
+        "macOS device"
     );
     assert_eq!(
         clean_peer_display_name_for_os("NNDesk-Host", DeviceOs::Linux),
-        "Linux 设备"
+        "Linux device"
     );
     assert_eq!(
         clean_peer_display_name_for_os("  办公室主力机  ", DeviceOs::Windows),
@@ -112,7 +116,7 @@ async fn legacy_short_hash_device_name_migrates_to_friendly_label_and_heals_on_h
     .expect("join devices");
     assert_eq!(devices.len(), 1);
     assert_eq!(
-        devices[0].name, "Windows 设备",
+        devices[0].name, "Windows device",
         "历史遗留的截断哈希名应自动迁愈为人类可读的系统默认名"
     );
 

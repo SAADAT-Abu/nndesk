@@ -1,17 +1,19 @@
-//! 拼音匹配引擎集成测试：覆盖单字查表、全拼/首字母转换与应用搜索的多候选模糊匹配。
+//! Pinyin matching engine integration tests: covers single-character lookup, full pinyin/initials
+//! conversion and multi-candidate fuzzy matching for app search.
 //!
 //! @author kongweiguang
 
 use nndesk_domain::pinyin::{char_pinyin, matches_app_query, to_pinyin_full, to_pinyin_initials};
 
-/// 构造窗口标题列表的测试辅助函数，避免各用例重复写 `to_string`。
+/// Test helper that builds a window title list, so each case need not repeat `to_string`.
 ///
-/// 设计原因：保持测试用例聚焦于匹配语义本身，减少样板代码。
+/// Design: keeps test cases focused on matching semantics and reduces boilerplate.
 fn titles(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// 验证常用汉字、边界字符与非汉字的单字查表行为。
+/// Verifies single-character lookup for common characters, boundary characters and non-Chinese
+/// characters.
 #[test]
 fn char_pinyin_looks_up_common_and_boundary_chars() {
     assert_eq!(char_pinyin('微'), Some("wei"));
@@ -25,7 +27,8 @@ fn char_pinyin_looks_up_common_and_boundary_chars() {
     assert_eq!(char_pinyin('😀'), None);
 }
 
-/// 验证全拼连写：汉字转小写无声调主读音，ASCII 字母数字小写保留，标点与空白丢弃。
+/// Verifies concatenated full pinyin: Chinese becomes lowercase toneless main readings, ASCII
+/// alphanumerics are lowercased and kept, punctuation and whitespace are dropped.
 #[test]
 fn full_pinyin_converts_han_and_keeps_ascii_alnum() {
     assert_eq!(to_pinyin_full("微信"), "weixin");
@@ -36,7 +39,8 @@ fn full_pinyin_converts_han_and_keeps_ascii_alnum() {
     assert_eq!(to_pinyin_full(""), "");
 }
 
-/// 验证首字母转换：汉字取主读音首字母，ASCII 字母数字小写保留。
+/// Verifies initials conversion: Chinese uses the initial of the main reading, ASCII alphanumerics
+/// are lowercased and kept.
 #[test]
 fn initials_take_first_letter_of_han() {
     assert_eq!(to_pinyin_initials("微信"), "wx");
@@ -46,7 +50,8 @@ fn initials_take_first_letter_of_han() {
     assert_eq!(to_pinyin_initials("飞书 7.0"), "fs70");
 }
 
-/// 验证静态表覆盖高频汉字与 U+4E00..=U+9FA5 全区间高覆盖率（远超 GB2312 一级 3755 字）。
+/// Verifies the static table covers high-frequency characters and has high coverage across
+/// U+4E00..=U+9FA5 (far beyond the 3755 GB2312 level-1 characters).
 #[test]
 fn covers_common_han_and_cjk_basic_block() {
     let sample = "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处府研队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严龙飞";
@@ -64,7 +69,7 @@ fn covers_common_han_and_cjk_basic_block() {
     );
 }
 
-/// 验证空查询与纯空白查询命中所有应用。
+/// Verifies empty and whitespace-only queries match every app.
 #[test]
 fn empty_or_blank_query_matches_everything() {
     assert!(matches_app_query("", "微信", None, &[]));
@@ -72,7 +77,8 @@ fn empty_or_blank_query_matches_everything() {
     assert!(matches_app_query("", "", None, &[]));
 }
 
-/// 验证全拼、前缀与忽略空白查询命中中文应用名（含多音字读音）。
+/// Verifies full pinyin, prefix and whitespace-insensitive queries match Chinese app names
+/// (including polyphone readings).
 #[test]
 fn full_pinyin_and_prefix_hit_chinese_name() {
     assert!(matches_app_query("weixin", "微信", None, &[]));
@@ -87,7 +93,7 @@ fn full_pinyin_and_prefix_hit_chinese_name() {
     assert!(matches_app_query("qqyinyue", "QQ 音乐", None, &[]));
 }
 
-/// 验证首字母简拼命中中文应用名（含多音字首字母）。
+/// Verifies abbreviated initials match Chinese app names (including polyphone initials).
 #[test]
 fn initials_hit_chinese_name() {
     assert!(matches_app_query("wx", "微信", None, &[]));
@@ -99,7 +105,8 @@ fn initials_hit_chinese_name() {
     assert!(matches_app_query("qqyy", "QQ 音乐", None, &[]));
 }
 
-/// 验证查询包含汉字时仅走原文子串匹配，避免同音字误命中。
+/// Verifies queries containing Chinese only use original-text substring matching, avoiding
+/// homophone false matches.
 #[test]
 fn chinese_query_uses_raw_substring_only() {
     assert!(matches_app_query("微信", "微信", None, &[]));
@@ -110,7 +117,7 @@ fn chinese_query_uses_raw_substring_only() {
     assert!(!matches_app_query("未信", "微信", None, &[]));
 }
 
-/// 验证英文名大小写不敏感匹配与去空白匹配。
+/// Verifies case-insensitive and whitespace-free matching of English names.
 #[test]
 fn english_name_is_case_insensitive() {
     assert!(matches_app_query("wechat", "微信", Some("WeChat"), &[]));
@@ -125,7 +132,7 @@ fn english_name_is_case_insensitive() {
     assert!(matches_app_query("Code", "Visual Studio Code", None, &[]));
 }
 
-/// 验证窗口标题候选支持原文、英文、全拼与首字母命中。
+/// Verifies window title candidates match by original text, English, full pinyin and initials.
 #[test]
 fn window_title_can_hit() {
     let wins = titles(&["文件传输助手", "Inbox - Outlook"]);
@@ -135,7 +142,7 @@ fn window_title_can_hit() {
     assert!(matches_app_query("传输", "微信", None, &wins));
 }
 
-/// 验证无关查询与纯标点查询不产生误命中。
+/// Verifies unrelated and punctuation-only queries produce no false matches.
 #[test]
 fn unrelated_query_does_not_match() {
     let wins = titles(&["文件传输助手"]);

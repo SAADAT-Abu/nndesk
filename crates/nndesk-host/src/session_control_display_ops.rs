@@ -24,7 +24,7 @@ use crate::session_control::{
 pub(crate) fn spawn_list_display_modes_op(ctx: Arc<ControlContext>, display_id: u16) {
     tokio::spawn(async move {
         let control = Arc::clone(&ctx.system_control);
-        let modes = run_blocking_bounded("枚举显示器分辨率档位", move || {
+        let modes = run_blocking_bounded("Enumerate display resolution presets", move || {
             control.list_display_modes(display_id)
         })
         .await
@@ -82,7 +82,7 @@ pub(crate) fn spawn_set_display_mode_op(
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         let control = Arc::clone(&ctx.system_control);
-        match run_blocking_bounded("调整分辨率", move || {
+        match run_blocking_bounded("Adjust the resolution", move || {
             control.set_display_mode(display_id, width, height, refresh_hz)
         })
         .await
@@ -114,7 +114,7 @@ pub(crate) fn spawn_set_display_mode_op(
                         SystemControlKind::DisplayMode,
                         false,
                         Some(format!(
-                            "当前虚拟显示器暂不支持 {width}×{height}，请在虚拟屏支持的分辨率档位中选择"
+                            "The current virtual display does not support {width}×{height}. Please choose from the resolution presets the virtual display supports"
                         )),
                     )
                     .await;
@@ -133,9 +133,13 @@ pub(crate) fn spawn_set_display_mode_op(
                 )
                 .await
                 {
-                    warn!(session_id = %ctx.session_id, width, height, "自动回退独占超级屏不可用：{fallback_err}");
+                    warn!(session_id = %ctx.session_id, width, height, "The automatic fallback dedicated super display is unavailable: {fallback_err}");
+                    let fallback_lower = fallback_err.to_lowercase();
                     let detail = if fallback_err.contains("正在使用虚拟屏")
                         || fallback_err.contains("冲突")
+                        || fallback_lower.contains("virtual display in use")
+                        || fallback_lower.contains("conflict")
+                        || fallback_lower.contains("used by another active")
                     {
                         fallback_err
                     } else {
@@ -174,7 +178,7 @@ pub(crate) fn spawn_set_display_scale_op(
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         let control = Arc::clone(&ctx.system_control);
-        match run_blocking_bounded("调整系统缩放", move || {
+        match run_blocking_bounded("Adjust the system scaling", move || {
             control.set_display_scale(display_id, scale_percent)
         })
         .await
@@ -210,7 +214,7 @@ pub(crate) fn spawn_set_display_scale_op(
 pub(crate) fn spawn_list_installed_apps_op(ctx: Arc<ControlContext>) {
     tokio::spawn(async move {
         let control = Arc::clone(&ctx.system_control);
-        let apps = run_blocking_bounded("枚举已安装应用", move || {
+        let apps = run_blocking_bounded("Enumerate installed apps", move || {
             control.list_installed_apps()
         })
         .await

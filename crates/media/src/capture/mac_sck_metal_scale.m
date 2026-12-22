@@ -1,13 +1,16 @@
 /**
  * @file crates/media/src/capture/mac_sck_metal_scale.m
- * @brief macOS Metal 双平面面积平均（Area-Average）GPU 零拷贝缩小器。
+ * @brief macOS Metal two-plane area-average GPU zero-copy downscaler.
  *
- * 设计原因与约束：
- * - ScreenCaptureKit 内置缩放采用单次双线性滤波，在 Retina HiDPI 桌面向窗口分辨率缩小时会导致代码小字发虚与混叠锯齿；
- * - 本模块通过 `CVMetalTextureCache` 将全尺寸 `420v`/`420f` `IOSurface` 的 Y（`R8Unorm`）与 UV（`RG8Unorm`）双平面
- *   零拷贝映射为 Metal 纹理，在 Compute Shader 中对目标纹素覆盖区执行 `n x n` 双线性网格面积平均（`n = clamp(ceil(ratio/2), 1, 4)`），
- *   输出到带 `IOSurface` 支撑的复用 `CVPixelBufferPool`，并通过 `CVBufferPropagateAttachments` 完整保留 BT.709 色彩附件，
- *   直通送入 VideoToolbox 硬件编码器全程零 CPU 像素接触。
+ * Design and constraints:
+ * - ScreenCaptureKit's built-in scaling uses a single bilinear filter pass, which blurs small code text and causes aliasing when
+ *   downscaling a Retina HiDPI desktop to window resolution;
+ * - this module maps the Y (`R8Unorm`) and UV (`RG8Unorm`) planes of full-size `420v`/`420f` `IOSurface`s
+ *   zero-copy into Metal textures through `CVMetalTextureCache`, runs an `n x n` bilinear grid area average over each target
+ *   texel's footprint in a Compute Shader (`n = clamp(ceil(ratio/2), 1, 4)`),
+ *   writes into a reused `IOSurface`-backed `CVPixelBufferPool`, keeps the BT.709 color attachments intact through
+ *   `CVBufferPropagateAttachments`,
+ *   and feeds the VideoToolbox hardware encoder directly, with the CPU never touching pixels.
  *
  * @author kongweiguang
  */
@@ -65,7 +68,8 @@ static NSString *const kNNDeskAreaDownsampleShaderSource =
   uint32_t _flushTick;
 }
 
-/// 初始化系统默认 Metal 设备、命令队列、面积平均 Compute Pipeline 与 `CVMetalTextureCache`。
+/// Initializes the system default Metal device, command queue, area-average Compute Pipeline and
+/// `CVMetalTextureCache`.
 - (instancetype)init {
   self = [super init];
   if (!self) {
@@ -106,7 +110,7 @@ static NSString *const kNNDeskAreaDownsampleShaderSource =
   return self;
 }
 
-/// 析构时配对释放复用 `CVPixelBufferPool` 与 `CVMetalTextureCache`。
+/// On dealloc, releases the reused `CVPixelBufferPool` and `CVMetalTextureCache` in a pair.
 - (void)dealloc {
   if (_pixelPool != NULL) {
     CVPixelBufferPoolRelease(_pixelPool);
@@ -118,7 +122,8 @@ static NSString *const kNNDeskAreaDownsampleShaderSource =
   }
 }
 
-/// 按目标宽高与像素格式（`420v` / `420f`）延迟创建或热重建带 `IOSurface` 与 Metal 兼容标志的 `CVPixelBufferPool`。
+/// Lazily creates or hot rebuilds a `CVPixelBufferPool` with `IOSurface` and Metal compatibility
+/// flags for the target width, height and pixel format (`420v` / `420f`).
 - (BOOL)ensurePixelPoolLockedForWidth:(uint32_t)width
                                height:(uint32_t)height
                           pixelFormat:(OSType)pixelFormat {
@@ -157,7 +162,7 @@ static NSString *const kNNDeskAreaDownsampleShaderSource =
   return YES;
 }
 
-/// 为指定 `CVPixelBuffer` 平面构建零拷贝 `CVMetalTextureRef` 包装视图。
+/// Builds a zero-copy `CVMetalTextureRef` wrapper view for the given `CVPixelBuffer` plane.
 - (CVMetalTextureRef)createPlaneTextureLocked:(CVPixelBufferRef)pixelBuffer
                                         plane:(size_t)planeIndex
                                   metalFormat:(MTLPixelFormat)metalFormat {
@@ -185,7 +190,8 @@ static NSString *const kNNDeskAreaDownsampleShaderSource =
   return textureOut;
 }
 
-/// 在 GPU 上将双平面 `420v`/`420f` 源帧按面积平均缩小为 `(dstWidth, dstHeight)`，返回 `+1` 持有的 `CVPixelBufferRef`。
+/// Downscales a two-plane `420v`/`420f` source frame on the GPU by area averaging to
+/// `(dstWidth, dstHeight)`, returning a `+1` held `CVPixelBufferRef`.
 - (CVPixelBufferRef)createScaled420vFrom:(CVPixelBufferRef)srcBuffer
                                    width:(uint32_t)dstWidth
                                   height:(uint32_t)dstHeight
@@ -215,7 +221,8 @@ static NSString *const kNNDeskAreaDownsampleShaderSource =
     return NULL;
   }
 
-  // 完整传播源帧的色彩空间、YCbCrMatrix 与色域附件，保证 VideoToolbox 零色偏编码。
+  // Fully propagates the source frame's color space, YCbCrMatrix and gamut attachments, so
+  // VideoToolbox encodes with zero color shift.
   CVBufferPropagateAttachments(srcBuffer, dstBuffer);
 
   CVMetalTextureRef srcY =
@@ -280,7 +287,8 @@ static NSString *const kNNDeskAreaDownsampleShaderSource =
 
 @end
 
-/// 创建 Metal 双平面面积平均缩小器句柄；若当前设备无可用 Metal 管线则返回 `NULL`。
+/// Creates the Metal two-plane area-average downscaler handle; returns `NULL` if the current device
+/// has no usable Metal pipeline.
 void *nndesk_metal_scaler_create(void) {
   @autoreleasepool {
     NNDeskMetalAreaDownscaler *scaler = [[NNDeskMetalAreaDownscaler alloc] init];
@@ -291,7 +299,8 @@ void *nndesk_metal_scaler_create(void) {
   }
 }
 
-/// 将源 `420v` `CVPixelBufferRef` 在 GPU 上缩小至 `(dst_width, dst_height)`，返回调用方独占拥有（`+1`）的 `CVPixelBufferRef`。
+/// Downscales the source `420v` `CVPixelBufferRef` on the GPU to `(dst_width, dst_height)`,
+/// returning a `CVPixelBufferRef` exclusively owned (`+1`) by the caller.
 void *nndesk_metal_scaler_scale_420v(void *handle,
                                      void *src_pixel_buffer,
                                      uint32_t dst_width,
@@ -309,7 +318,8 @@ void *nndesk_metal_scaler_scale_420v(void *handle,
   }
 }
 
-/// 销毁 Metal 缩小器句柄并释放底层命令队列、纹理缓存与缓冲池。
+/// Destroys the Metal downscaler handle and releases the underlying command queue, texture cache
+/// and buffer pool.
 void nndesk_metal_scaler_destroy(void *handle) {
   if (!handle) {
     return;

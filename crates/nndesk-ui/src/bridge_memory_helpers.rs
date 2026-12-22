@@ -119,7 +119,7 @@ impl InMemoryUiBridge {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| "内部状态锁不可用".to_owned())?;
+            .map_err(|_| "Internal state lock unavailable".to_owned())?;
         f(&mut guard)
     }
 
@@ -139,7 +139,7 @@ impl InMemoryUiBridge {
         let guard = self
             .state
             .lock()
-            .map_err(|_| "内部状态锁不可用".to_owned())?;
+            .map_err(|_| "Internal state lock unavailable".to_owned())?;
         f(&guard)
     }
 
@@ -151,7 +151,7 @@ impl InMemoryUiBridge {
                 .iter()
                 .any(|d| d.id == device_id)
                 .then_some(())
-                .ok_or_else(|| "未找到目标设备".to_owned())
+                .ok_or_else(|| "Target device not found".to_owned())
         })
     }
 
@@ -167,12 +167,12 @@ impl InMemoryUiBridge {
             }
             if guard.settings.revision != expected_revision {
                 return Err(format!(
-                    "配置版本冲突（期望 {}，当前 {}），请重试",
+                    "Config version conflict (expected {}, current {}). Please retry",
                     expected_revision, guard.settings.revision
                 ));
             }
             if matches!(&draft.relay_policy, RelayPolicy::Custom(urls) if urls.is_empty()) {
-                return Err("自定义私有中继列表不能为空".to_owned());
+                return Err("The custom private relay list cannot be empty".to_owned());
             }
             draft.revision = expected_revision.saturating_add(1);
             guard.settings = draft.clone();
@@ -304,7 +304,7 @@ impl InMemoryUiBridge {
                 .transfers
                 .iter_mut()
                 .find(|entry| entry.task.id == transfer_id)
-                .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+                .ok_or_else(|| "Target transfer task not found".to_owned())?;
             let now = Utc::now();
             if item.task.state == TransferState::Queued {
                 item.task
@@ -326,7 +326,7 @@ impl InMemoryUiBridge {
                 .transfers
                 .iter_mut()
                 .find(|entry| entry.task.id == transfer_id)
-                .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+                .ok_or_else(|| "Target transfer task not found".to_owned())?;
             let now = Utc::now();
             if item.task.state == TransferState::Queued {
                 item.task

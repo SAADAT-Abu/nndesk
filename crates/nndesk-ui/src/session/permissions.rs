@@ -12,29 +12,32 @@ use super::SessionFeature;
 pub fn localize_permission_label(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return "所需系统权限".to_owned();
+        return "Required system permissions".to_owned();
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "input_injection" | "accessibility" | "ax" | "辅助功能" => {
-            "辅助功能（输入控制）权限".to_owned()
+            "Accessibility (input control) permission".to_owned()
         }
-        "screen_recording" | "screen_capture" | "screencapture" | "屏幕录制" => {
-            "屏幕录制权限".to_owned()
-        }
-        "system_audio" | "audio_capture" | "audio" | "系统音频" | "系统音频录制" => {
-            "系统音频录制权限".to_owned()
-        }
-        "linux_display_session" => "Linux 图形桌面会话".to_owned(),
+        "screen_recording" | "screen_capture" | "screencapture" | "screen recording"
+        | "屏幕录制" => "Screen recording permission".to_owned(),
+        "system_audio"
+        | "audio_capture"
+        | "audio"
+        | "system audio"
+        | "system audio recording"
+        | "系统音频"
+        | "系统音频录制" => "System audio recording permission".to_owned(),
+        "linux_display_session" => "Linux graphical desktop session".to_owned(),
         "wayland_screencast_portal" | "wayland_remote_desktop_portal" => {
-            "Wayland 屏幕共享权限".to_owned()
+            "Wayland screen sharing permission".to_owned()
         }
-        "x11_display" => "X11 显示连接权限".to_owned(),
-        "uinput" => "Linux 输入注入权限（uinput）".to_owned(),
-        "microphone" | "mic" | "麦克风" => "麦克风权限".to_owned(),
+        "x11_display" => "X11 display connection permission".to_owned(),
+        "uinput" => "Linux input injection permission (uinput)".to_owned(),
+        "microphone" | "mic" | "麦克风" => "Microphone permission".to_owned(),
         _ => {
             // 未知值一律折叠为通用中文，绝不把内部键、下划线标识或旧版原始串透传到 UI。
-            tracing::debug!(raw_permission = %trimmed, "未知权限键已映射为通用中文提示");
-            "所需系统权限".to_owned()
+            tracing::debug!(raw_permission = %trimmed, "Unknown permission keys are mapped to a generic hint");
+            "Required system permissions".to_owned()
         }
     }
 }
@@ -55,12 +58,15 @@ fn canonical_permission_domain(raw: &str) -> Option<PermissionDomain> {
         "input_injection" | "accessibility" | "ax" | "辅助功能" => {
             Some(PermissionDomain::InputInjection)
         }
-        "screen_recording" | "screen_capture" | "screencapture" | "屏幕录制" => {
-            Some(PermissionDomain::ScreenRecording)
-        }
-        "system_audio" | "audio_capture" | "audio" | "系统音频" | "系统音频录制" => {
-            Some(PermissionDomain::SystemAudio)
-        }
+        "screen_recording" | "screen_capture" | "screencapture" | "screen recording"
+        | "屏幕录制" => Some(PermissionDomain::ScreenRecording),
+        "system_audio"
+        | "audio_capture"
+        | "audio"
+        | "system audio"
+        | "system audio recording"
+        | "系统音频"
+        | "系统音频录制" => Some(PermissionDomain::SystemAudio),
         "linux_display_session"
         | "wayland_screencast_portal"
         | "wayland_remote_desktop_portal"
@@ -109,7 +115,7 @@ pub(super) fn format_missing_permission_hint(
     tracing::debug!(
         ?feature,
         raw_missing = ?caps.missing_permissions,
-        "评估远端功能所需权限提示"
+        "Evaluate the permission hints needed for remote features"
     );
     let mut labels: Vec<String> = Vec::new();
     for raw in &caps.missing_permissions {
@@ -129,9 +135,9 @@ pub(super) fn format_missing_permission_hint(
                 tracing::debug!(
                     ?feature,
                     raw_permission = %trimmed,
-                    "未知权限键未匹配已知分类，使用通用中文提示"
+                    "The unknown permission key did not match a known category; using a generic hint"
                 );
-                let generic = "所需系统权限".to_owned();
+                let generic = "Required system permissions".to_owned();
                 if !labels.iter().any(|existing| existing == &generic) {
                     labels.push(generic);
                 }
@@ -141,6 +147,6 @@ pub(super) fn format_missing_permission_hint(
     if labels.is_empty() {
         String::new()
     } else {
-        format!("（缺少{}）", labels.join("、"))
+        format!(" (missing {})", labels.join(", "))
     }
 }

@@ -164,9 +164,12 @@ fn display_tab_label_hides_win32_device_paths_and_submenu_anchors_to_hovered_row
         ..DisplayDescriptor::default()
     };
 
-    assert_eq!(display_tab_label(&win_display_1), "显示屏 1");
-    assert_eq!(display_tab_label(&win_display_2), "显示屏 2");
-    assert_eq!(display_tab_label(&virtual_display), "独占虚拟屏");
+    assert_eq!(display_tab_label(&win_display_1), "Display 1");
+    assert_eq!(display_tab_label(&win_display_2), "Display 2");
+    assert_eq!(
+        display_tab_label(&virtual_display),
+        "Dedicated virtual display"
+    );
 
     let theme = ThemeTokens::from_dark(true, px(16.0));
     let topbar_h = f32::from(theme.metrics.session_topbar_height);
@@ -276,7 +279,7 @@ fn brand_logo_asset_and_assist_pin_formatting_meet_visual_contracts() {
         nndesk_ui::console::quick_assist::preferred_lan_address_label(&[
             "61.183.115.202:51820".to_owned(),
         ]),
-        "同网段直连"
+        "Same-subnet direct connection"
     );
 
     // 标准高度窗口下控制中心主动为右下角性能 HUD 预留垂直净空，HUD 稳固留在右下角且零重叠

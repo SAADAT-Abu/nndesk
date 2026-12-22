@@ -1,4 +1,5 @@
-//! 多显示器虚拟桌面绝对坐标映射、扫描码与 HID 解码、光标状态去重及 48kHz PCM 音频帧封装测试。
+//! Tests for multi-display virtual desktop absolute coordinate mapping, scancode and HID decoding,
+//! cursor state dedup and 48kHz PCM audio frame wrapping.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -11,11 +12,14 @@ use nndesk_media::{
 };
 use nndesk_protocol::{CursorShapeUpdate, DatagramPacket, MAX_DATAGRAM_BYTES};
 
-/// 验证双屏（含主屏左侧负坐标副屏）下 `0..=65535` 归一化绝对坐标精确映射，绝不越界或漂移。
+/// Verifies exact mapping of `0..=65535` normalized absolute coordinates with two displays
+/// (including a secondary display with negative coordinates left of the primary), never out of
+/// bounds or drifting.
 #[test]
 fn multi_monitor_negative_virtual_desktop_mapping_is_exact() {
-    // 副屏在主屏左侧：[-1920, 0) × [0, 1080)，主屏：[0, 1920) × [0, 1080)
-    // 虚拟桌面总边界：left=-1920, top=0, width=3840, height=1080
+    // The secondary display is left of the primary: [-1920, 0) x [0, 1080), the primary: [0, 1920)
+    // x [0, 1080)
+    // Total virtual desktop bounds: left=-1920, top=0, width=3840, height=1080
     let vdesk = VirtualDesktopBounds {
         left: -1920,
         top: 0,
@@ -35,23 +39,25 @@ fn multi_monitor_negative_virtual_desktop_mapping_is_exact() {
         height: 1080,
     };
 
-    // 左侧副屏左上角映射到虚拟桌面 (0, 0)
+    // The top-left corner of the left secondary display maps to virtual desktop (0, 0)
     assert_eq!(
         map_normalized_to_virtual_desktop(left_monitor, vdesk, 0, 0),
         (0, 0)
     );
-    // 主屏右下角映射到虚拟桌面 (65535, 65535)
+    // The bottom-right corner of the primary display maps to virtual desktop (65535, 65535)
     assert_eq!(
         map_normalized_to_virtual_desktop(primary_monitor, vdesk, u16::MAX, u16::MAX),
         (65535, 65535)
     );
-    // 主屏左上角 (x=0) 位于 3840 虚拟桌面中点偏右 1 像素（1920 / 3839 ≈ 0.50013）
+    // The top-left corner of the primary display (x=0) is 1 pixel right of the midpoint of the 3840
+    // virtual desktop (1920 / 3839 ~ 0.50013)
     let (mid_x, mid_y) = map_normalized_to_virtual_desktop(primary_monitor, vdesk, 0, 32768);
     assert!((mid_x - 32776).abs() <= 2, "mid_x={mid_x}");
     assert!((mid_y - 32768).abs() <= 2, "mid_y={mid_y}");
 }
 
-/// 验证硬件扫描码 `0xE0` 扩展前缀解析及 USB HID Usage 回退映射（含方向键与左右 Win 修饰键）。
+/// Verifies parsing of the hardware scancode `0xE0` extended prefix and the USB HID Usage fallback
+/// mapping (including arrow keys and the left/right Win modifiers).
 #[test]
 fn scancode_and_hid_decoding_preserves_extended_flag() {
     assert_eq!(
@@ -68,7 +74,8 @@ fn scancode_and_hid_decoding_preserves_extended_flag() {
             extended: true,
         })
     );
-    // 无原生扫描码时从 USB HID Usage (0xE3 = Left Meta / Win) 精确还原扩展扫描码 0xE05B
+    // Without a native scancode, the extended scancode 0xE05B is restored exactly from USB HID
+    // Usage (0xE3 = Left Meta / Win)
     assert_eq!(
         decode_hardware_scancode(0, Some(0xE3)),
         Some(HardwareScancode {
@@ -76,7 +83,8 @@ fn scancode_and_hid_decoding_preserves_extended_flag() {
             extended: true,
         })
     );
-    // 标点键（如 Comma 0x36 -> 0x33、Period 0x37 -> 0x34）与功能键 F1/F12 同样可经 HID Usage 完整还原
+    // Punctuation keys (such as Comma 0x36 -> 0x33, Period 0x37 -> 0x34) and the function keys
+    // F1/F12 can likewise be fully restored through HID Usage
     assert_eq!(
         decode_hardware_scancode(0, Some(0x36)),
         Some(HardwareScancode {
@@ -101,9 +109,10 @@ fn scancode_and_hid_decoding_preserves_extended_flag() {
     assert_eq!(decode_hardware_scancode(0, None), None);
 }
 
-/// 不变量回归测试：`nndesk_media::input::hid_usage_to_ps2_scancode` 必须与
-/// `nndesk_protocol::hid::HID_KEY_TABLE` 中所有具备非零 Set-1 扫描码的键位 100% 严格一致，
-/// 从源头杜绝后续新增 HID 键位时两张扫描码表再次漂移。
+/// Invariant regression test: `nndesk_media::input::hid_usage_to_ps2_scancode` must match
+/// 100% strictly every key with a non-zero Set-1 scancode in `nndesk_protocol::hid::HID_KEY_TABLE`,
+/// preventing at the source the two scancode tables from drifting again when HID keys are added
+/// later.
 #[test]
 fn hid_usage_to_ps2_scancode_matches_protocol_hid_table_completely() {
     for entry in nndesk_protocol::hid::HID_KEY_TABLE {
@@ -126,7 +135,8 @@ fn hid_usage_to_ps2_scancode_matches_protocol_hid_table_completely() {
     }
 }
 
-/// 验证光标状态追踪去重器过滤重复坐标与相同 `shape_id`，并在重置后允许重新全量同步。
+/// Verifies the cursor state tracking deduplicator filters repeated coordinates and identical
+/// `shape_id`, and allows a full resync again after a reset.
 #[test]
 fn cursor_state_tracker_deduplicates_unchanged_updates() {
     let mut tracker = CursorStateTracker::new();
@@ -151,10 +161,11 @@ fn cursor_state_tracker_deduplicates_unchanged_updates() {
         .expect("first cursor event");
     assert!(out1.shape_update.is_some());
 
-    // 完全一致的位置/可见性/形状应被去重过滤。
+    // A fully identical position/visibility/shape should be filtered as a duplicate.
     assert!(tracker.filter_delta(first.clone()).is_none());
 
-    // 仅位置变化且 shape_id 不变时应保留位置变化但剥离重复位图载荷。
+    // When only the position changes and shape_id stays the same, the position change should be
+    // kept but the repeated bitmap payload stripped.
     let moved = CursorInfo {
         x: 120,
         y: 200,
@@ -169,7 +180,8 @@ fn cursor_state_tracker_deduplicates_unchanged_updates() {
     assert!(tracker.filter_delta(first).is_some());
 }
 
-/// 验证 48kHz 立体声 5ms PCM 帧封装可无损装入单条 QUIC Datagram（<= 1200B）并完成重采样与音量往返。
+/// Verifies a 48kHz stereo 5ms PCM frame wrapping fits losslessly into a single QUIC Datagram (<=
+/// 1200B) and completes resampling and volume round trips.
 #[test]
 fn audio_pcm_framing_fits_single_quic_datagram_and_roundtrips() {
     let count = samples_per_frame(
@@ -218,14 +230,15 @@ fn audio_pcm_framing_fits_single_quic_datagram_and_roundtrips() {
     assert_eq!(resampled.len(), 480 * 2);
 }
 
-/// 验证光标位图（COLOR BGRA→RGBA 与 MASKED_COLOR XOR 描边）转换满足协议校验且具备稳定 `shape_id`。
+/// Verifies cursor bitmap conversion (COLOR BGRA->RGBA and MASKED_COLOR XOR outline) passes
+/// protocol validation and has a stable `shape_id`.
 #[test]
 fn cursor_bitmap_conversion_validates_against_protocol() {
     use nndesk_media::capture::cursor::{
         convert_color_pointer_to_rgba, convert_masked_color_pointer_to_rgba,
     };
 
-    // 2x2 BGRA COLOR 光标（像素 0 为红 B=10,G=20,R=240,A=255）
+    // 2x2 BGRA COLOR cursor (pixel 0 is red B=10,G=20,R=240,A=255)
     let bgra = [
         10, 20, 240, 255, 0, 255, 0, 255, // row 0
         255, 0, 0, 255, 0, 0, 0, 0, // row 1
@@ -235,7 +248,8 @@ fn cursor_bitmap_conversion_validates_against_protocol() {
     shape.validate().expect("protocol validation must pass");
     assert_eq!(&shape.rgba_pixels[0..4], &[240, 20, 10, 255]);
 
-    // 3x3 MASKED_COLOR 中心为反色 XOR 像素（mask=0xFF, RGB!=0），外圈应自动生成白色描边。
+    // The center of a 3x3 MASKED_COLOR is an inverted XOR pixel (mask=0xFF, RGB!=0), and the outer
+    // ring should get a white outline automatically.
     let mut masked = vec![0u8; 3 * 3 * 4];
     let (pixels, _) = masked.as_chunks_mut::<4>();
     for px in pixels {
@@ -246,12 +260,14 @@ fn cursor_bitmap_conversion_validates_against_protocol() {
     let ibeam = convert_masked_color_pointer_to_rgba(&masked, 3, 3, 12, 1, 1, true)
         .expect("MASKED_COLOR pointer must convert");
     ibeam.validate().expect("protocol validation must pass");
-    // 中心深色核，左上角邻域为白色描边。
+    // Dark center core, with a white outline in the top-left neighborhood.
     assert_eq!(&ibeam.rgba_pixels[center..center + 4], &[20, 20, 20, 255]);
     assert_eq!(&ibeam.rgba_pixels[0..4], &[255, 255, 255, 255]);
 }
 
-/// 验证显示器枚举无崩溃：在有图形会话时返回有效正分辨率，在无图形会话的 Linux 无头环境下返回清晰中文诊断错误。
+/// Verifies display enumeration does not crash: it returns a valid positive resolution with a
+/// graphics session, and a clear user-facing diagnostic error in a headless Linux environment
+/// without one.
 #[test]
 fn capture_factory_enumerates_displays_cleanly() {
     #[cfg(target_os = "linux")]

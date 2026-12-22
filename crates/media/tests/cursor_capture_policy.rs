@@ -1,4 +1,5 @@
-//! 光标采集策略、运行器确认热切换、坐标归一化与 SCK 根因回归测试。
+//! Root-cause regression tests for cursor capture policy, runner confirmed hot switching,
+//! coordinate normalization and SCK.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -26,7 +27,7 @@ use nndesk_media::{
 };
 use nndesk_protocol::CursorShapeUpdate;
 
-/// 构造单像素形状，供可见性与形状去重测试复用。
+/// Builds a single-pixel shape, reused by the visibility and shape dedup tests.
 fn shape(shape_id: u64, visible: bool) -> CursorShapeUpdate {
     CursorShapeUpdate {
         shape_id,
@@ -378,7 +379,8 @@ fn confirmed_display_switch_timeout_rolls_back_before_late_frame() {
     support::shutdown(host);
 }
 
-/// 暂停旧管线建立确定性基线，再验证迁移后只有显式放行的真实新帧能编码并发布边界。
+/// Pauses the old pipeline to establish a deterministic baseline, then verifies that after
+/// migration only explicitly released real new frames can be encoded and publish boundaries.
 fn assert_fresh_epoch_transition(
     initial: CursorCaptureMode,
     requested: CursorCaptureMode,
@@ -506,7 +508,8 @@ fn cursor_command_handle_clones_identity_state_and_mode_execution() {
         (0, CursorCaptureMode::Excluded)
     );
 
-    // 搬到独立线程的克隆必须拥有全部句柄资源，不能借用 `HostMediaRunner`。
+    // A clone moved to a separate thread must own every handle resource, and cannot borrow
+    // `HostMediaRunner`.
     let confirmed =
         thread::spawn(move || cloned.set_cursor_capture_mode(CursorCaptureMode::Embedded))
             .join()
@@ -639,7 +642,8 @@ fn rapid_a_b_a_reversal_skips_unemitted_b_and_publishes_only_fresh_r2() {
         "unemitted B must not collapse into feed"
     );
 
-    // 命令确认前可能已有旧帧在编码；以 R2 确认后的序号建立基线，避免把旧帧误当新帧。
+    // Old frames may already be encoding before the command is confirmed; the baseline is set from
+    // the sequence after R2 confirms, so old frames are not mistaken for new ones.
     support::drain_encoded(&host);
     let baseline_seq = host.next_frame_seq();
     support::assert_no_packet_at_or_after(&host, baseline_seq, Duration::from_millis(50));

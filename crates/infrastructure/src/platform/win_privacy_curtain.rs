@@ -32,11 +32,11 @@ use crate::{
 };
 
 /// 隐私防窥屏保幕居中显示的主提示文案。
-pub const PRIVACY_CURTAIN_NOTICE_TEXT: &str = "隐私防窥模式已开启 · 屏幕已被远程安全保护";
+pub const PRIVACY_CURTAIN_NOTICE_TEXT: &str =
+    "Privacy mode is on · the screen is under remote security protection";
 
 /// 隐私防窥屏保幕副标题：告知被控端现场用户紧急解除并安全锁屏的物理组合键。
-pub const PRIVACY_EMERGENCY_EXIT_HINT_TEXT: &str =
-    "本机物理键盘按 Ctrl + Alt + P 可紧急退出防窥并立即锁定屏幕";
+pub const PRIVACY_EMERGENCY_EXIT_HINT_TEXT: &str = "Press Ctrl + Alt + P on this computer's physical keyboard to exit privacy mode and lock the screen immediately";
 
 /// Win32 `KBDLLHOOKSTRUCT::flags` 中标识合成输入（`SendInput` / `keybd_event`）的标志位。
 pub const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
@@ -174,7 +174,7 @@ pub fn execute_emergency_privacy_exit_sequence(
             })
         }
         Ok(false) => Err(InfraError::VirtualDisplay {
-            reason: "紧急退出时物理屏未确认点亮，已中止 LockWorkStation 并保留恢复责任".to_owned(),
+            reason: "The physical display was not confirmed as lit during the emergency exit; LockWorkStation was aborted and restore responsibility kept".to_owned(),
         }),
         Err(err) => Err(err),
     }
@@ -300,12 +300,12 @@ pub fn classify_physical_display_recovery(
         Ok(topology) if topology.active_physical_count() > 0 => {
             PhysicalDisplayRecovery::ConfirmedOnline
         }
-        Ok(_) => {
-            PhysicalDisplayRecovery::PendingConfirmation("实时拓扑尚无活跃物理显示器".to_owned())
-        }
-        Err(reason) => {
-            PhysicalDisplayRecovery::PendingConfirmation(format!("读取实时显示拓扑失败：{reason}"))
-        }
+        Ok(_) => PhysicalDisplayRecovery::PendingConfirmation(
+            "The live topology has no active physical display yet".to_owned(),
+        ),
+        Err(reason) => PhysicalDisplayRecovery::PendingConfirmation(format!(
+            "Failed to read the live display topology: {reason}"
+        )),
     }
 }
 
@@ -353,7 +353,7 @@ pub(crate) fn apply_true_power_off_or_cursor_fallback(
                 if !set_windows_system_cursor_hidden(false) {
                     return Err(InfraError::SystemControl {
                         action: "privacy_screen",
-                        reason: "真熄屏启用后恢复物理光标失败，保留恢复责任等待重试".to_owned(),
+                        reason: "Restoring the physical cursor after enabling true screen-off failed; restore responsibility is kept waiting to retry".to_owned(),
                     });
                 }
                 disarm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden)?;
@@ -365,7 +365,9 @@ pub(crate) fn apply_true_power_off_or_cursor_fallback(
                     PRIVACY_TAKEOVER_ACTIVE.store(true, Ordering::Release);
                     return Err(InfraError::SystemControl {
                         action: "privacy_screen",
-                        reason: format!("防窥真熄屏接管部分失败，已保留恢复责任：{err}"),
+                        reason: format!(
+                            "The privacy true screen-off takeover partly failed; restore responsibility was kept: {err}"
+                        ),
                     });
                 }
                 disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff)?;
@@ -379,11 +381,15 @@ pub(crate) fn apply_true_power_off_or_cursor_fallback(
 
     arm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden)?;
     if !set_windows_system_cursor_hidden(true) {
-        let reason =
-            match disarm_global_state_watchdog(WatchdogGuardReason::WindowsSystemCursorHidden) {
-                Ok(()) => "隐藏系统物理光标失败，已回退看门狗保护".to_owned(),
-                Err(err) => format!("隐藏系统物理光标失败，且解除看门狗保护失败：{err}"),
-            };
+        let reason = match disarm_global_state_watchdog(
+            WatchdogGuardReason::WindowsSystemCursorHidden,
+        ) {
+            Ok(()) => "Hiding the system physical cursor failed; fell back to watchdog protection"
+                .to_owned(),
+            Err(err) => format!(
+                "Hiding the system physical cursor failed, and releasing the watchdog protection failed: {err}"
+            ),
+        };
         return Err(InfraError::SystemControl {
             action: "privacy_screen",
             reason,
@@ -426,7 +432,7 @@ impl PrivacyReleaseReport {
         } else {
             Err(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: failures.join("；"),
+                reason: failures.join("; "),
             })
         }
     }
@@ -448,7 +454,7 @@ pub(crate) fn release_true_power_off_and_cursor_detailed() -> PrivacyReleaseRepo
             .release_privacy_takeover()
             .map_err(|err| InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: format!("释放防窥真熄屏接管失败：{err}"),
+                reason: format!("Releasing the privacy true screen-off takeover failed: {err}"),
             })
     });
     let (takeover_released, physical_display, ccd_watchdog_disarmed) = match takeover_failed {
@@ -476,7 +482,9 @@ pub(crate) fn release_true_power_off_and_cursor_detailed() -> PrivacyReleaseRepo
             }
         }
         Err(err) => {
-            let reason = format!("释放防窥真熄屏接管失败，物理屏未能确认在线：{err}");
+            let reason = format!(
+                "Releasing the privacy true screen-off takeover failed, and the physical display could not be confirmed online: {err}"
+            );
             (Err(err), PhysicalDisplayRecovery::Failed(reason), false)
         }
     };
@@ -489,7 +497,7 @@ pub(crate) fn release_true_power_off_and_cursor_detailed() -> PrivacyReleaseRepo
         (
             Err(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "恢复系统物理光标失败（保留 Magnification 会话与看门狗等待重试）"
+                reason: "Restoring the system physical cursor failed (the Magnification session and watchdog are kept waiting to retry)"
                     .to_owned(),
             }),
             false,
@@ -545,7 +553,7 @@ pub(crate) fn relight_and_confirm_physical_display_online() -> PhysicalDisplayRe
                 .release_privacy_takeover()
                 .map_err(|err| InfraError::SystemControl {
                     action: "privacy_screen",
-                    reason: format!("紧急退出释放防窥真熄屏接管失败：{err}"),
+                    reason: format!("Releasing the privacy true screen-off takeover during the emergency exit failed: {err}"),
                 })
         }) {
             release_failure = Some(err.to_string());
@@ -569,7 +577,7 @@ pub(crate) fn relight_and_confirm_physical_display_online() -> PhysicalDisplayRe
                 disarm_global_state_watchdog(WatchdogGuardReason::WindowsCcdDisplayOff)
             {
                 return PhysicalDisplayRecovery::PendingConfirmation(format!(
-                    "物理屏已在线但解除 CCD 看门狗失败：{err}"
+                    "The physical display is online but releasing the CCD watchdog failed: {err}"
                 ));
             }
             return PhysicalDisplayRecovery::ConfirmedOnline;
@@ -594,7 +602,7 @@ pub fn set_windows_privacy_mode(mode: PrivacyScreenMode) -> Result<(), InfraErro
         let _ = (mode, resolve_privacy_virtual_display_port);
         Err(InfraError::Unsupported {
             feature: "privacy_screen",
-            reason: "当前非 Windows 平台".to_owned(),
+            reason: "This is not Windows".to_owned(),
         })
     }
 }
@@ -613,7 +621,7 @@ pub fn set_windows_privacy_mode_with_ticket(
         let _ = (mode, ticket);
         Err(InfraError::Unsupported {
             feature: "privacy_screen",
-            reason: "当前非 Windows 平台".to_owned(),
+            reason: "This is not Windows".to_owned(),
         })
     }
 }
@@ -676,7 +684,7 @@ pub(crate) fn acquire_privacy_takeover_on_port(
         let mut g = port.lock_state()?;
         if g.privacy_recovery_pending {
             return Err(AppError::Conflict(
-                "显示器尚未完全还原，请先重试还原显示器，再开启防窥".to_owned(),
+                "The displays are not fully restored yet. Retry restoring the displays first, then enable privacy mode".to_owned(),
             ));
         }
         let existing = g
@@ -691,7 +699,7 @@ pub(crate) fn acquire_privacy_takeover_on_port(
         if let Some(h) = existing {
             if g.privacy_takeover_refs == 0 {
                 return Err(AppError::Conflict(
-                    "上次防窥接管尚未清理，请先退出防窥模式再重试".to_owned(),
+                    "The previous privacy takeover has not been cleaned up yet. Exit privacy mode first and try again".to_owned(),
                 ));
             }
             g.privacy_takeover_refs = g.privacy_takeover_refs.saturating_add(1);
@@ -764,7 +772,7 @@ pub(crate) fn acquire_privacy_takeover_on_port(
                 if let Err(rollback) = rollback_privacy_attach(port, &attached) {
                     mark_privacy_recovery_pending(port);
                     return Err(privacy_pending_error(AppError::Internal(format!(
-                        "{error}，防窥回滚失败：{rollback}"
+                        "{error}, the privacy rollback failed: {rollback}"
                     ))));
                 }
                 return Err(error);
@@ -797,7 +805,7 @@ pub(crate) fn acquire_privacy_takeover_on_port(
         (reused, others)
     } else {
         return Err(AppError::InvalidState(
-            "无可用虚拟屏槽位用于防窥接管".to_owned(),
+            "No usable virtual display slot for the privacy takeover".to_owned(),
         ));
     };
     if let Err(error) =
@@ -807,7 +815,7 @@ pub(crate) fn acquire_privacy_takeover_on_port(
         if let Err(rollback) = release_privacy_locked(port, &mount) {
             mark_privacy_recovery_pending(port);
             return Err(AppError::Internal(format!(
-                "{error}，防窥回滚失败：{rollback}"
+                "{error}, the privacy rollback failed: {rollback}"
             )));
         }
         return Err(error.into());
@@ -827,7 +835,7 @@ fn mark_privacy_recovery_pending(port: &SystemVirtualDisplayPort) {
 /// 核验失败但已保留待恢复屏时的统一错误：告诉用户下一步，而不是留下难以解释的“上次接管未清理”。
 fn privacy_pending_error(error: AppError) -> AppError {
     AppError::InvalidState(format!(
-        "{error}；防窥接管未完成，已保留待恢复的虚拟屏，请先退出防窥或执行“恢复物理显示器”后重试"
+        "{error}; the privacy takeover did not finish and the pending virtual display was kept. Exit privacy mode or run “Restore physical displays” first, then retry"
     ))
 }
 
@@ -858,7 +866,7 @@ fn verify_privacy_preserved(
             }
             _ => {
                 return Err(AppError::Conflict(format!(
-                    "显示设备 {device} 的恢复记录与实时拓扑冲突（可能已被物理屏复用），已取消本次防窥"
+                    "The restore record of display device {device} conflicts with the live topology (it may have been reused by a physical display); this privacy request was cancelled"
                 )));
             }
         }
@@ -888,7 +896,7 @@ fn verify_privacy_target(
         }
         (None, None) if allow_unlisted => Ok(()),
         _ => Err(AppError::Conflict(format!(
-            "无法在实时拓扑中确认防窥虚拟屏 {target}，已取消本次防窥并保留原状态"
+            "Cannot confirm the privacy virtual display {target} in the live topology; this privacy request was cancelled and the original state kept"
         ))),
     }
 }
@@ -902,7 +910,9 @@ fn rollback_privacy_attach(
     let slot = VirtualDisplayRuntimeState::effective_slot(handle);
     port.backend()
         .destroy_virtual_display(handle)
-        .map_err(|error| AppError::Internal(format!("拆卸防窥屏失败：{error}")))?;
+        .map_err(|error| {
+            AppError::Internal(format!("Removing the privacy display failed: {error}"))
+        })?;
     let mut state = port.lock_state()?;
     state.remove_slot_records(handle, slot);
     state.privacy_takeover_refs = 0;
@@ -959,7 +969,7 @@ fn release_privacy_locked(
     // 句柄与恢复记录对不上时，先拆分句柄会拆错设备、再删记录会删错槽位，必须在任何破坏性操作前拒绝。
     if let Some(slot) = conflict {
         let error = AppError::InvalidState(format!(
-            "虚拟屏槽位 {slot} 的设备记录冲突，已停止操作并保留恢复记录，请刷新显示器列表后重试"
+            "The device record of virtual display slot {slot} conflicts; the operation was stopped and the restore record kept. Refresh the display list and try again"
         ));
         return Err(recovery_error(port, error, None));
     }
@@ -984,7 +994,7 @@ fn release_privacy_locked(
             .capture_topology_snapshot()
             .map_err(|error| {
                 AppError::InvalidState(format!(
-                    "无法读取实时显示拓扑，防窥未退出且已保留待恢复状态，请重试：{error}"
+                    "Cannot read the live display topology; privacy mode did not exit and the pending restore state was kept. Try again: {error}"
                 ))
             })?;
         for entry in &live.entries {

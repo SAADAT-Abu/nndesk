@@ -1,4 +1,6 @@
-//! 切网重连顶替与跨会话虚拟屏槽位归属回归测试辅助桩（慢速黑洞连接、多槽位虚拟屏计数探针与单次拨号器）。
+//! Helper stubs for network-switch reconnect replacement and cross-session virtual display slot
+//! ownership regression tests (slow black-hole connection, multi-slot virtual display counting
+//! probe and single-use dialer).
 //!
 //! @author kongweiguang
 
@@ -30,33 +32,33 @@ use nndesk_protocol::{DatagramPacket, VideoFrameHeader};
 
 use crate::support::MemoryPeerTransport;
 
-/// 零副作用输入注入测试桩。
+/// Side-effect-free input injection test stub.
 #[derive(Default)]
 pub struct NoopInjector;
 
 impl InputInjector for NoopInjector {
-    /// 接收可靠键盘或剪贴板快捷键事件。
+    /// Receives reliable keyboard or clipboard shortcut events.
     fn inject_reliable(&mut self, _event: &ReliableInputEvent) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// 接收归一化绝对鼠标移动事件。
+    /// Receives normalized absolute mouse movement events.
     fn inject_mouse_move(&mut self, _d: u16, _x: u16, _y: u16) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// 接收相对鼠标位移事件。
+    /// Receives relative mouse delta events.
     fn inject_mouse_relative(&mut self, _dx: i16, _dy: i16) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// 兜底释放全部修饰键。
+    /// Fallback release of every modifier.
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
         Ok(())
     }
 }
 
-/// 记录所有活跃虚拟屏槽位与历史卸载令牌的确定性测试桩。
+/// Deterministic test stub recording every active virtual display slot and historical detach token.
 #[derive(Default)]
 pub struct SpyVirtualDisplayPort {
     pub fail_restore: std::sync::atomic::AtomicBool,
@@ -65,7 +67,7 @@ pub struct SpyVirtualDisplayPort {
 }
 
 impl SpyVirtualDisplayPort {
-    /// 创建起始 `display_id = 100` 的虚拟显示器探针桩。
+    /// Creates a virtual display probe stub starting at `display_id = 100`.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             fail_restore: Default::default(),
@@ -74,14 +76,15 @@ impl SpyVirtualDisplayPort {
         })
     }
 
-    /// 返回当前仍处于激活状态的全部虚拟屏 `(display_id -> VirtualDisplaySpec)` 映射。
+    /// Returns the `(display_id -> VirtualDisplaySpec)` mapping of every virtual display still
+    /// active.
     pub fn active_specs(&self) -> BTreeMap<u16, VirtualDisplaySpec> {
         self.active_by_id.lock().expect("spy lock").clone()
     }
 }
 
 impl VirtualDisplayPort for SpyVirtualDisplayPort {
-    /// 创建或激活指定规格的虚拟显示器槽位。
+    /// Creates or activates a virtual display slot with the given spec.
     fn create_or_activate(
         &self,
         spec: VirtualDisplaySpec,
@@ -94,7 +97,8 @@ impl VirtualDisplayPort for SpyVirtualDisplayPort {
         ))
     }
 
-    /// 允许模拟驱动拒绝还原，以验证换主失败仍保留原持有者。
+    /// Allows simulating a driver that refuses to restore, to verify a failed ownership switch
+    /// still keeps the original holder.
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         if self.fail_restore.load(Ordering::Relaxed) {
             return Err(AppError::InvalidState("模拟驱动恢复失败".into()));
@@ -107,14 +111,15 @@ impl VirtualDisplayPort for SpyVirtualDisplayPort {
             .ok_or_else(|| AppError::NotFound(format!("missing vdd {}", handle.display_id)))
     }
 
-    /// 清空全部已激活虚拟显示器。
+    /// Clears every activated virtual display.
     fn restore_all(&self) -> Result<(), AppError> {
         self.active_by_id.lock().expect("spy lock").clear();
         Ok(())
     }
 }
 
-/// 模拟切网后旧 UDP 路径黑洞化的 `PeerTransport` 包装器：`close()` 会挂起指定时长以验证有界关闭与先还原后关流顺序。
+/// `PeerTransport` wrapper simulating the old UDP path black-holed after a network switch:
+/// `close()` hangs for the given time to verify bounded closing and the restore-before-close order.
 pub struct SlowClosePeerTransport {
     pub inner: MemoryPeerTransport,
     pub close_delay: Duration,
@@ -177,7 +182,8 @@ impl PeerTransport for SlowClosePeerTransport {
     }
 }
 
-/// 单次拨号适配器：让 `ViewerSessionOrchestrator` 使用预先配对的客户端传输实例。
+/// Single-use dialer adapter: lets `ViewerSessionOrchestrator` use a pre-paired client transport
+/// instance.
 struct SingleShotViewerEndpoint {
     local_id: EndpointIdentity,
     slot: Mutex<Option<Box<dyn PeerTransport>>>,
@@ -214,12 +220,12 @@ impl TransportEndpoint for SingleShotViewerEndpoint {
     }
 }
 
-/// 构造确定性的测试 `EndpointIdentity`。
+/// Builds a deterministic test `EndpointIdentity`.
 pub fn endpoint_id(tag: &str) -> EndpointIdentity {
     EndpointIdentity::parse(format!("nndesk_reconnect_{tag}_0123456789")).expect("valid endpoint")
 }
 
-/// 构造单块物理显示器描述符。
+/// Builds a single physical display descriptor.
 pub fn physical_display(id: u16, is_primary: bool) -> DisplayDescriptor {
     DisplayDescriptor {
         id,
@@ -237,7 +243,8 @@ pub fn physical_display(id: u16, is_primary: bool) -> DisplayDescriptor {
     }
 }
 
-/// 构造带虚拟显示器支持与单物理主屏的 `HostSessionOrchestrator`。
+/// Builds a `HostSessionOrchestrator` with virtual display support and a single physical primary
+/// display.
 pub fn build_host(vdd: Arc<SpyVirtualDisplayPort>) -> Arc<HostSessionOrchestrator> {
     let mut caps = CodecCapabilities::baseline();
     caps.supports_virtual_display = true;
@@ -262,7 +269,8 @@ pub fn build_host(vdd: Arc<SpyVirtualDisplayPort>) -> Arc<HostSessionOrchestrato
     )
 }
 
-/// 在给定客户端/服务端传输对上并行执行主控端拨号与被控端入站握手。
+/// Runs the viewer dial and the host inbound handshake in parallel on the given client/server
+/// transport pair.
 pub async fn connect_pair_with_host_transport(
     host: &Arc<HostSessionOrchestrator>,
     viewer_id: EndpointIdentity,

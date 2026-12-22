@@ -71,7 +71,7 @@ pub(crate) fn decode_stored_account_session_json(raw: &[u8]) -> Result<Option<St
         return Ok(None);
     }
     let text = std::str::from_utf8(raw)
-        .map_err(|err| format!("加密 Vault 云端会话不是有效 UTF-8：{err}"))?
+        .map_err(|err| format!("The encrypted Vault cloud session is not valid UTF-8: {err}"))?
         .to_owned();
     if text.trim().is_empty() {
         return Ok(None);
@@ -215,16 +215,22 @@ impl AccountSyncManager {
             let decoded = match decode_stored_account_session_json(&raw) {
                 Ok(Some(text)) => text,
                 Ok(None) => {
-                    debug!("本地 Vault 没有可恢复的账号会话（空值或显式注销标记）");
+                    debug!(
+                        "The local Vault has no recoverable account session (empty value or explicit sign-out marker)"
+                    );
                     return;
                 }
                 Err(err) => {
-                    warn!("解码加密 Vault 云端会话失败，已忽略并保持离线模式：{err}");
+                    warn!(
+                        "Failed to decode the encrypted Vault cloud session; ignored and staying offline: {err}"
+                    );
                     return;
                 }
             };
             let Ok(stored) = serde_json::from_str::<StoredAccountSession>(&decoded) else {
-                warn!("加密 Vault 中的账号会话 JSON 已损坏，已忽略并保持离线模式");
+                warn!(
+                    "The account session JSON in the encrypted Vault is corrupted; ignored and staying offline"
+                );
                 return;
             };
             let next_gen = {
@@ -250,17 +256,21 @@ impl AccountSyncManager {
             };
             // 安装会话后立即重算策略，清除上一次登录遗留的动态同账号信任。
             if let Err(err) = self.apply_effective_access_policy() {
-                warn!("恢复账号会话后清理旧动态信任策略失败：{err}");
+                warn!(
+                    "Failed to clean up the old dynamic trust policy after restoring the account session: {err}"
+                );
             }
             (stored, next_gen)
         };
         match self.api.me(&stored.server_url, &stored.token).await {
             Ok(me) => {
                 if self.session_generation.load(Ordering::SeqCst) != expected_gen {
-                    debug!("账号会话在启动恢复期间已被新登录或注销替代，忽略过期的恢复响应");
+                    debug!(
+                        "The account session was replaced by a new sign in or sign out during startup recovery; ignoring the expired recovery response"
+                    );
                     return;
                 }
-                info!(username = %me.username, "已自动恢复自建服务器账号登录态");
+                info!(username = %me.username, "Restored the self-hosted server account sign-in automatically");
                 if let Ok((health, _)) = self.api.health(&stored.server_url).await {
                     if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                         return;
@@ -290,16 +300,22 @@ impl AccountSyncManager {
                 }
             }
             Err(err) if err.contains("unauthorized") => {
-                warn!("已保存的账号令牌已失效，自动切回未登录状态：{err}");
+                warn!(
+                    "The saved account token has expired; switched back to signed out automatically: {err}"
+                );
                 if let Err(clear_err) = self.clear_local_session_if_generation(expected_gen).await {
-                    warn!("失效账号会话清理本地凭据失败：{clear_err}");
+                    warn!(
+                        "Failed to clear local credentials of the expired account session: {clear_err}"
+                    );
                 }
             }
             Err(err) => {
                 if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                     return;
                 }
-                warn!("恢复账号态时暂未连通服务器，保留会话并在后台按心跳重试：{err}");
+                warn!(
+                    "The server is not reachable yet while restoring the account; keeping the session and retrying in the background with heartbeats: {err}"
+                );
                 self.reapply_matching_custom_relay_hint().await;
                 if self.session_generation.load(Ordering::SeqCst) == expected_gen {
                     self.restart_heartbeat_task().await;
@@ -314,10 +330,13 @@ impl AccountSyncManager {
         match &guard.session {
             Some(sess) => {
                 let sync_summary = if guard.controller_endpoints.is_empty() {
-                    format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count)
+                    format!(
+                        "Synced {} account devices · 30s online heartbeat",
+                        guard.last_sync_count
+                    )
                 } else {
                     format!(
-                        "已同步 {} 台账号设备（含 {} 台免密主控端）· 30s 在线心跳",
+                        "Synced {} account devices (including {} passwordless controllers) · 30s online heartbeat",
                         guard.last_sync_count,
                         guard.controller_endpoints.len()
                     )
@@ -394,7 +413,7 @@ impl AccountSyncManager {
     ) -> Result<(), String> {
         policy
             .validate()
-            .map_err(|err| format!("更新被控端访问策略失败：{err}"))?;
+            .map_err(|err| format!("Failed to update the host access policy: {err}"))?;
         let effective = resolve_effective_device_name(&device_name);
         {
             let _apply_guard = self
@@ -488,14 +507,17 @@ impl AccountSyncManager {
             health.effective_qad_port_for(health.relay_url.as_deref().unwrap_or_default());
         let relay_status = match (&health.relay_url, effective_qad_port) {
             (Some(url), Some(port)) => format!(
-                "中继可用：{url}（QAD UDP {port} · 注册模式：{}）",
+                "Relay available: {url} (QAD UDP {port} · registration mode: {})",
                 health.registration_mode
             ),
             (Some(url), None) => {
-                format!("中继可用：{url}（注册模式：{}）", health.registration_mode)
+                format!(
+                    "Relay available: {url} (registration mode: {})",
+                    health.registration_mode
+                )
             }
             (None, _) => format!(
-                "纯目录/直连模式，未通告内置中继（注册模式：{}）",
+                "Directory/direct only mode, no built-in relay advertised (registration mode: {})",
                 health.registration_mode
             ),
         };
@@ -536,7 +558,9 @@ impl AccountSyncManager {
                     .delete_device(&sess.server_url, &sess.token, viewer_id.as_str())
                     .await
                 {
-                    debug!("退出登录清理桌面纯主控节点记录失败（继续注销）：{err}");
+                    debug!(
+                        "Failed to clean up the desktop controller-only node record on sign out (continuing sign out): {err}"
+                    );
                 }
                 if may_clear_service {
                     // DELETE 可能跨越新登录。重新取得 `session_op_lock` 后再次核对代次，
@@ -544,15 +568,21 @@ impl AccountSyncManager {
                     let _op_guard = self.session_op_lock.lock().await;
                     if self.session_generation.load(Ordering::SeqCst) == logout_gen {
                         if let Err(err) = svc.clear_cloud_session().await {
-                            debug!("通知系统服务清理云端会话失败（继续注销）：{err}");
+                            debug!(
+                                "Failed to tell the system service to clean up the cloud session (continuing sign out): {err}"
+                            );
                         }
                     } else {
-                        debug!("账号会话已在远程注销等待期间切换，跳过旧会话的服务端清除");
+                        debug!(
+                            "The account session switched while waiting for remote sign out; skipping server-side cleanup of the old session"
+                        );
                     }
                 }
             }
             if let Err(err) = self.api.logout(&sess.server_url, &sess.token).await {
-                debug!("退出登录通知服务端吊销令牌失败（仍继续本地清理）：{err}");
+                debug!(
+                    "Failed to tell the server to revoke the token on sign out (local cleanup continues): {err}"
+                );
             }
         }
         clear_result.map(|_| ())
@@ -627,7 +657,7 @@ impl AccountSyncManager {
                 .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
                 .await
             {
-                debug!(%endpoint_id, "同步设备属性变更至自建服务器失败：{err}");
+                debug!(%endpoint_id, "Failed to sync device property changes to the self-hosted server: {err}");
             }
         });
     }
@@ -649,7 +679,7 @@ impl AccountSyncManager {
                 .delete_device(&sess.server_url, &sess.token, &endpoint_id)
                 .await
             {
-                debug!(%endpoint_id, "同步删除设备至自建服务器失败：{err}");
+                debug!(%endpoint_id, "Failed to sync device removal to the self-hosted server: {err}");
             }
         });
     }

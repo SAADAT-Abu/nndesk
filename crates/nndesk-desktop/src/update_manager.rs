@@ -140,7 +140,7 @@ impl UpdateManager {
     /// 3. 不阻塞后续后台探测，在正式模式且已配置公钥时启动“延迟 5 秒首次静默检查 + 每 6 小时周期静默检查”循环。
     pub fn run_startup_maintenance(self: &Arc<Self>, enable_silent_check: bool) {
         if let Some(notice) = take_last_update_failure_notice(&self.updates_root) {
-            warn!("检测到上次自更新未完成，已回显错误提示：{notice}");
+            warn!("The last self-update did not finish; showing the error again: {notice}");
             {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.prepared_payload = None;
@@ -253,14 +253,16 @@ impl UpdateManager {
                     info!(
                         version = %release_ver,
                         release_tag = %release_tag,
-                        "后台静默检查发现新版本"
+                        "Background silent check found a new version"
                     );
                     self.notify_console_refresh();
                 }
             }
             Ok(None) => {}
             Err(err) => {
-                warn!("后台静默检查更新失败（保持原状态不打扰用户）：{err}");
+                warn!(
+                    "Background silent update check failed (keeping the state without disturbing the user): {err}"
+                );
             }
         }
     }
@@ -285,10 +287,12 @@ impl UpdateManager {
             match state.snapshot.phase {
                 UpdatePhase::Checking => return Ok(()),
                 UpdatePhase::Downloading { .. } => {
-                    return Err("正在下载更新包，请等待下载完成或先取消下载".to_owned());
+                    return Err("Downloading the update package. Please wait for the download to finish or cancel it first".to_owned());
                 }
                 UpdatePhase::Installing { .. } => {
-                    return Err("正在安装更新并准备重启，请稍候".to_owned());
+                    return Err(
+                        "Installing the update and preparing to restart, please wait".to_owned(),
+                    );
                 }
                 _ => {
                     state.preserve_startup_error = false;
@@ -317,7 +321,7 @@ impl UpdateManager {
                         info!(
                             version = %release.version,
                             release_tag = %release.release_tag,
-                            "检查更新命中新版本"
+                            "The update check found a new version"
                         );
                         state.snapshot.phase = phase_available(&release);
                         state.available_release = Some(release);
@@ -330,7 +334,7 @@ impl UpdateManager {
                         state.snapshot.phase = UpdatePhase::UpToDate { checked_at };
                     }
                     Err(message) => {
-                        warn!("检查应用更新失败：{message}");
+                        warn!("Failed to check for app updates: {message}");
                         state.snapshot.phase = UpdatePhase::Error { message };
                     }
                 }

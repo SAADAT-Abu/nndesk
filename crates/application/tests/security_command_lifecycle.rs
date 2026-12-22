@@ -1,7 +1,11 @@
-//! 宿主安全命令凭证生命周期回归测试：覆盖入队前撤销、执行后撤销补偿与超时迟到副作用补偿。
+//! Regression tests for the host security command credential lifecycle: covers revocation before
+//! enqueue, revocation compensation after execution and compensation for late side effects after
+//! timeout.
 //!
-//! 设计原因：隐私屏/物理输入锁阻塞任务在 6s 超时或断线后仍可能迟到生效，
-//! 必须由全局凭证保证副作用前拦截、副作用后补偿且绝不重复补偿。
+//! Design: privacy screen/physical input lock blocking tasks may still take effect late after a 6s
+//! timeout or disconnect,
+//! so the global credential must guarantee interception before side effects, compensation after
+//! side effects, and never double compensation.
 //!
 //! @author kongweiguang
 
@@ -30,12 +34,15 @@ use tokio::sync::oneshot;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// 进程级隐私屏资源槽跨 owner 共享，相关测试串行化避免并行测试互相接管代次。
+/// The process-wide privacy screen resource slot is shared across owners, so these tests are
+/// serialized so parallel tests cannot take over each other's generation.
 static PRIVACY_RESOURCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// 全局 `held_resources[SECURITY_RESOURCE_INPUT_LOCK]` 槽跨测试共享，相关回归测试串行化。
+/// The global `held_resources[SECURITY_RESOURCE_INPUT_LOCK]` slot is shared across tests, so these
+/// regression tests are serialized.
 static INPUT_LOCK_RESOURCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// 凭证在进入原生副作用前被撤销时，不得执行操作也不得补偿。
+/// When the credential is revoked before entering the native side effect, nothing may run and
+/// nothing may be compensated.
 #[tokio::test]
 async fn revoked_before_start_aborts_without_side_effect_or_compensation() -> TestResult {
     let owner = "security-test-before";
@@ -69,7 +76,8 @@ async fn revoked_before_start_aborts_without_side_effect_or_compensation() -> Te
     Ok(())
 }
 
-/// 原副作用已执行后凭证才被撤销，必须返回 `RevokedAfterEffect` 并恰好补偿一次。
+/// When the credential is revoked only after the original side effect ran, `RevokedAfterEffect`
+/// must be returned and compensation run exactly once.
 #[tokio::test]
 async fn revoked_after_effect_runs_compensation_exactly_once() -> TestResult {
     let owner = "security-test-after";
@@ -117,8 +125,10 @@ async fn revoked_after_effect_runs_compensation_exactly_once() -> TestResult {
     Ok(())
 }
 
-/// 确定性撤销/迟到副作用路径：用 oneshot 握手确认副作用已开始后再撤销凭证，
-/// 不依赖短超时竞态；释放阻塞后必须补偿恰好一次。
+/// Deterministic revocation/late side effect path: a oneshot handshake confirms the side effect
+/// started before the credential is revoked,
+/// without relying on a short-timeout race; after releasing the block, compensation must run
+/// exactly once.
 #[tokio::test]
 async fn timeout_revokes_credential_and_late_side_effect_compensates() -> TestResult {
     let owner = "security-test-timeout";
@@ -180,7 +190,8 @@ async fn timeout_revokes_credential_and_late_side_effect_compensates() -> TestRe
     Ok(())
 }
 
-/// 同一 owner/target 新代次登记后，旧代次副作用必须在平台入口前被代次闸门拦截。
+/// After a new generation is registered for the same owner/target, the old generation's side effect
+/// must be stopped by the generation gate before the platform entry.
 #[tokio::test]
 async fn newer_owner_generation_blocks_stale_side_effect_before_platform_call() -> TestResult {
     let owner = "security-test-superseded-before";
@@ -206,7 +217,8 @@ async fn newer_owner_generation_blocks_stale_side_effect_before_platform_call() 
     Ok(())
 }
 
-/// 仅登记新代次尚未提交 OS 副作用时，不得提前剥夺旧已执行请求的撤销补偿资格。
+/// A new generation that is only registered without committing OS side effects must not strip an
+/// older executed request of its revocation compensation eligibility early.
 #[tokio::test]
 async fn registered_newer_generation_does_not_preempt_old_compensation() -> TestResult {
     let owner = "security-test-superseded-comp";
@@ -250,7 +262,8 @@ async fn registered_newer_generation_does_not_preempt_old_compensation() -> Test
     Ok(())
 }
 
-/// 新代次真正提交 OS 副作用完成接管后，旧代次迟到补偿必须跳过，绝不能覆盖新代次状态。
+/// After the new generation really commits OS side effects and takes over, the old generation's
+/// late compensation must be skipped and never overwrite the new generation's state.
 #[tokio::test]
 async fn committed_newer_generation_blocks_stale_compensation() -> TestResult {
     let owner = "security-test-committed-superseded-comp";
@@ -306,7 +319,8 @@ async fn committed_newer_generation_blocks_stale_compensation() -> TestResult {
     Ok(())
 }
 
-/// 平台副作用与资源归属按真实 owner 记录，其他会话断线守卫无法误认领或清理。
+/// Platform side effects and resource ownership are recorded by the real owner, so other sessions'
+/// disconnect guards cannot claim or clean them up by mistake.
 #[tokio::test]
 async fn platform_effect_records_owner_scoped_resource_ownership() -> TestResult {
     let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
@@ -356,7 +370,8 @@ async fn platform_effect_records_owner_scoped_resource_ownership() -> TestResult
     Ok(())
 }
 
-/// 原生操作失败但凭证仍有效时返回 `Failed`，不误报超时或已补偿。
+/// When the native operation fails but the credential is still valid, `Failed` is returned, without
+/// falsely reporting a timeout or compensation.
 #[tokio::test]
 async fn failed_operation_reports_failure_without_compensation() -> TestResult {
     let owner = "security-test-failed";
@@ -383,8 +398,10 @@ async fn failed_operation_reports_failure_without_compensation() -> TestResult {
     Ok(())
 }
 
-/// A→B 接管回归：新 owner 登记/生效隐私屏代次后，旧 A 的迟到补偿与票据必须被条件式跳过，
-/// 不得发送 Off 覆盖 B 的权威状态；断线守卫只清理自身陈旧归属。
+/// A->B takeover regression: after the new owner registers/applies a privacy screen generation, old
+/// A's late compensation and tickets must be conditionally skipped,
+/// never sending Off over B's authoritative state; the disconnect guard only cleans up its own
+/// stale ownership.
 #[tokio::test]
 async fn owner_b_privacy_takeover_blocks_stale_a_compensation_and_preserves_b_ownership()
 -> TestResult {
@@ -485,7 +502,8 @@ async fn owner_b_privacy_takeover_blocks_stale_a_compensation_and_preserves_b_ow
     Ok(())
 }
 
-/// 真实超时路径：阻塞操作超过 timeout 后外层返回 TimedOut，迟到完成只补偿一次并完成凭证收尾。
+/// Real timeout path: after the blocking operation exceeds the timeout the outer layer returns
+/// TimedOut, and the late completion is compensated only once and finishes the credential wrap-up.
 #[tokio::test(start_paused = true)]
 async fn real_timeout_compensates_late_operation_exactly_once() -> TestResult {
     let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
@@ -526,7 +544,8 @@ async fn real_timeout_compensates_late_operation_exactly_once() -> TestResult {
         .await
     });
     started_rx.await?;
-    // 暂停时钟下必须显式推进到 40ms 期限，杜绝真实时间调度竞态。
+    // With the clock paused, it must be advanced explicitly to the 40ms deadline, eliminating
+    // real-time scheduling races.
     tokio::time::advance(Duration::from_millis(40)).await;
     let outcome = task.await?;
     assert_eq!(outcome, SecurityCommandOutcome::TimedOut);
@@ -540,7 +559,8 @@ async fn real_timeout_compensates_late_operation_exactly_once() -> TestResult {
     Ok(())
 }
 
-/// 仅登记未提交的新 owner 不得阻断旧 owner 条件释放；已真正提交 OS 副作用的接管才拒绝。
+/// A new owner that only registered without committing must not block the old owner's conditional
+/// release; only a takeover that really committed OS side effects refuses it.
 #[tokio::test]
 async fn conditional_privacy_release_ignores_uncommitted_owner_but_blocks_committed_takeover()
 -> TestResult {
@@ -607,8 +627,8 @@ async fn conditional_privacy_release_ignores_uncommitted_owner_but_blocks_commit
     Ok(())
 }
 
-/// 记录 `set_privacy_mode_with_ticket` 调用目标模式的测试桩，
-/// 用于验证迟到补偿按 `prior_mode` 回退而非盲目全局 Off。
+/// Test stub recording the target mode of `set_privacy_mode_with_ticket` calls,
+/// to verify late compensation falls back to `prior_mode` rather than a blind global Off.
 struct RecordingPowerControl {
     current_mode: Mutex<PrivacyScreenMode>,
     compensation_targets: Mutex<Vec<PrivacyScreenMode>>,
@@ -668,18 +688,22 @@ impl HostPowerControlPort for RecordingPowerControl {
     }
 }
 
-/// 场景 A：已有 BlackoutCurtain 活跃幕布，二次切换至 MonitorPowerOff 时在 `try_commit_effect`
-/// 前撤销。平台侧 `try_commit_effect` 原子返回 false，本地回滚恢复原 BlackoutCurtain，
-/// `effect_committed` 保持 false，外层绝不触发全局 Off 补偿。
+/// Scenario A: with an active BlackoutCurtain already in place, a second switch to MonitorPowerOff
+/// is revoked before `try_commit_effect`.
+/// The platform-side `try_commit_effect` atomically returns false, the local rollback restores the
+/// original BlackoutCurtain,
+/// `effect_committed` stays false, and the outer layer never triggers a global Off compensation.
 ///
-/// 若撤回 `try_commit_effect` 原子提交修复（回退为先检查后提交的非原子路径），
-/// 撤销与提交之间的窗口会让 `effect_committed` 被错误置真，外层补偿计数将变为 1，测试必然失败。
+/// If the `try_commit_effect` atomic commit fix were reverted (back to the non-atomic
+/// check-then-commit path),
+/// the window between revocation and commit would wrongly set `effect_committed`, the outer
+/// compensation count would become 1 and the test would fail.
 #[tokio::test]
 async fn second_switch_revoked_before_try_commit_rolls_back_locally_without_global_off()
 -> TestResult {
     let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
     let owner = "security-test-try-commit-rollback";
-    // 前置：已有 BlackoutCurtain 活跃幕布并完成归属登记。
+    // Precondition: an active BlackoutCurtain is in place with its ownership registered.
     let prior = register_security_command(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -708,15 +732,18 @@ async fn second_switch_revoked_before_try_commit_rolls_back_locally_without_glob
         switch,
         Duration::from_secs(5),
         move |ticket| {
-            // 模拟平台完成切换后、调用 try_commit_effect 前发生撤销：
-            // 真实平台链路在此窗口内 cancel，随后 try_commit_effect 原子判定失败。
+            // Simulate revocation after the platform finishes switching but before calling
+            // try_commit_effect:
+            // the real platform chain cancels in this window, and try_commit_effect then fails
+            // atomically.
             let _ = switch_for_op.cancel("try_commit_effect 前超时撤销");
             let committed = ticket.try_commit_effect(true);
             commit_returned_op.store(usize::from(committed), Ordering::SeqCst);
             if committed {
                 Ok(())
             } else {
-                // 平台本地回滚链路：恢复 prior_mode，abort_uncommitted，不登记 effect_committed。
+                // Platform local rollback chain: restore prior_mode, abort_uncommitted, without
+                // registering effect_committed.
                 Err(AppError::InvalidState(
                     "try_commit_effect 返回 false，已本地回滚原 BlackoutCurtain".to_owned(),
                 ))
@@ -729,13 +756,16 @@ async fn second_switch_revoked_before_try_commit_rolls_back_locally_without_glob
     )
     .await;
 
-    // try_commit_effect 必须返回 false（撤销已发生），effect_committed 未被置位。
+    // try_commit_effect must return false (revocation already happened), and effect_committed is
+    // not set.
     assert_eq!(commit_returned.load(Ordering::SeqCst), 0);
     assert!(!switch_for_assert.effect_committed());
-    // 本地回滚路径返回错误且未提交副作用 → AbortedBeforeEffect，外层补偿零触发。
+    // The local rollback path returns an error without committing side effects ->
+    // AbortedBeforeEffect, with zero outer compensation.
     assert_eq!(outcome, SecurityCommandOutcome::AbortedBeforeEffect);
     assert_eq!(compensation.load(Ordering::SeqCst), 0);
-    // 原 BlackoutCurtain 归属必须保留，未被全局 Off 补偿清除。
+    // The original BlackoutCurtain ownership must be kept and not cleared by a global Off
+    // compensation.
     assert!(security_resource_owned_by(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN
@@ -744,19 +774,21 @@ async fn second_switch_revoked_before_try_commit_rolls_back_locally_without_glob
     Ok(())
 }
 
-/// 场景 B：已有 BlackoutCurtain 活跃幕布，二次切换在 `try_commit_effect` 提交**之后**
-/// 才因超时触发外层迟到补偿。补偿必须按 `prior_mode`（BlackoutCurtain）回退恢复，
-/// 而非盲目全局 Off 误关原幕布。
+/// Scenario B: with an active BlackoutCurtain already in place, the second switch only triggers
+/// outer late compensation by timeout **after** `try_commit_effect` committed.
+/// Compensation must fall back to `prior_mode` (BlackoutCurtain),
+/// rather than a blind global Off that wrongly closes the original curtain.
 ///
-/// 若撤回 `compensate_privacy_mode_to_prior_mode` 修复（回退为盲目 Off），
-/// 记录到的补偿目标将是 Off 而非 BlackoutCurtain，测试必然失败。
+/// If the `compensate_privacy_mode_to_prior_mode` fix were reverted (back to a blind Off),
+/// the recorded compensation target would be Off rather than BlackoutCurtain and the test would
+/// fail.
 #[tokio::test]
 async fn second_switch_committed_then_timeout_compensates_to_prior_mode_not_off() -> TestResult {
     let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
     let owner = "security-test-committed-late-compensation";
     let prior_mode = PrivacyScreenMode::BlackoutCurtain;
 
-    // 前置：已有 BlackoutCurtain 活跃幕布并完成归属登记。
+    // Precondition: an active BlackoutCurtain is in place with its ownership registered.
     let prior = register_security_command(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -782,7 +814,8 @@ async fn second_switch_committed_then_timeout_compensates_to_prior_mode_not_off(
     let (committed_tx, committed_rx) = oneshot::channel();
     let committed_slot = Arc::new(Mutex::new(Some(committed_tx)));
     let committed_slot_op = Arc::clone(&committed_slot);
-    // 双向握手：worker 提交后阻塞等待测试方显式放行，100% 确定性零 sleep。
+    // Two-way handshake: after committing, the worker blocks until the test explicitly releases it,
+    // 100% deterministic with zero sleep.
     let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
 
     let task = tokio::spawn(async move {
@@ -790,7 +823,8 @@ async fn second_switch_committed_then_timeout_compensates_to_prior_mode_not_off(
             switch,
             Duration::from_secs(5),
             move |ticket| {
-                // 平台完成切换并成功提交：try_commit_effect 原子返回 true，effect_committed 置位。
+                // The platform finishes switching and commits successfully: try_commit_effect
+                // atomically returns true and effect_committed is set.
                 let committed = ticket.try_commit_effect(true);
                 assert!(committed, "提交前票据仍有效，try_commit_effect 必须成功");
                 if let Ok(mut slot) = committed_slot_op.lock()
@@ -798,27 +832,31 @@ async fn second_switch_committed_then_timeout_compensates_to_prior_mode_not_off(
                 {
                     let _ = tx.send(());
                 }
-                // 提交后阻塞等待测试方取消凭证并显式放行，杜绝固定 sleep 的调度竞态。
+                // After committing, it blocks until the test cancels the credential and releases it
+                // explicitly, eliminating the scheduling race of a fixed sleep.
                 let _ = proceed_rx.recv();
                 Ok(())
             },
             move |ticket| {
-                // 外层迟到补偿：按 prior_mode 回退，必须恢复 BlackoutCurtain 而非 Off。
+                // Outer late compensation: falls back to prior_mode and must restore
+                // BlackoutCurtain rather than Off.
                 compensate_privacy_mode_to_prior_mode(control_for_comp.as_ref(), prior_mode, ticket)
             },
         )
         .await
     });
 
-    // 等待平台侧 try_commit_effect 提交成功后，再撤销凭证模拟外层超时。
+    // Waits for the platform-side try_commit_effect to commit successfully, then revokes the
+    // credential to simulate the outer timeout.
     committed_rx.await?;
     assert!(switch_for_op.effect_committed());
     let _ = switch_for_cancel.cancel("try_commit_effect 提交后超时撤销");
-    // 显式放行 worker，使其从阻塞中返回并触发外层迟到补偿判定。
+    // Explicitly releases the worker so it returns from the block and triggers the outer late
+    // compensation decision.
     proceed_tx.send(())?;
 
     let outcome = task.await?;
-    // 提交后撤销 → RevokedAfterEffect，外层补偿被触发。
+    // Revoked after commit -> RevokedAfterEffect, and the outer compensation is triggered.
     assert!(matches!(
         outcome,
         SecurityCommandOutcome::RevokedAfterEffect {
@@ -827,14 +865,14 @@ async fn second_switch_committed_then_timeout_compensates_to_prior_mode_not_off(
         }
     ));
 
-    // 核心断言：补偿目标必须是 prior_mode（BlackoutCurtain），绝不是 Off。
+    // Core assertion: the compensation target must be prior_mode (BlackoutCurtain), never Off.
     let targets = control.compensation_targets.lock().unwrap();
     assert_eq!(targets.len(), 1, "迟到补偿必须恰好执行一次");
     assert_eq!(
         targets[0], prior_mode,
         "二次切换迟到补偿必须回退到 prior_mode={prior_mode:?}，严禁盲目全局 Off"
     );
-    // 最终模式仍为 BlackoutCurtain，原幕布未被关闭。
+    // The final mode is still BlackoutCurtain; the original curtain was not closed.
     assert_eq!(control.effective_privacy_mode(), prior_mode);
     drop(targets);
 
@@ -842,18 +880,21 @@ async fn second_switch_committed_then_timeout_compensates_to_prior_mode_not_off(
     Ok(())
 }
 
-/// P0 回归：断线释放（条件释放 Off 并清除归属）必须推进 `committed_owner_generation`，
-/// 令断线前已提交的二次切换的迟到 `prior_mode` 补偿全部失效，绝不重新开启黑幕。
+/// P0 regression: the disconnect release (conditionally releasing Off and clearing ownership) must
+/// advance `committed_owner_generation`,
+/// invalidating every late `prior_mode` compensation of a second switch committed before the
+/// disconnect, never reopening the blackout.
 ///
-/// 若撤回 `clear_security_resource_ownership` 中的代次推进修复，
-/// 断线前命令的 `can_compensate_effect` 仍返回 true，补偿会按 `prior_mode` 重开幕布，测试必然失败。
+/// If the generation advance fix in `clear_security_resource_ownership` were reverted,
+/// `can_compensate_effect` of pre-disconnect commands would still return true, compensation would
+/// reopen the curtain by `prior_mode` and the test would fail.
 #[tokio::test]
 async fn disconnect_release_advances_generation_and_blocks_prior_mode_late_compensation()
 -> TestResult {
     let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
     let owner = "security-test-disconnect-release-generation";
 
-    // 前置：已有 BlackoutCurtain 活跃幕布并完成归属登记。
+    // Precondition: an active BlackoutCurtain is in place with its ownership registered.
     let prior = register_security_command(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -866,7 +907,8 @@ async fn disconnect_release_advances_generation_and_blocks_prior_mode_late_compe
         SECURITY_RESOURCE_PRIVACY_SCREEN
     ));
 
-    // 二次切换：提交成功（effect_committed = true），随后被断线撤销。
+    // Second switch: commits successfully (effect_committed = true), then revoked by the
+    // disconnect.
     let switch = register_security_command(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -879,17 +921,19 @@ async fn disconnect_release_advances_generation_and_blocks_prior_mode_late_compe
     );
     assert!(switch.effect_committed());
 
-    // 断线释放：条件释放 Off 并清除归属，必须推进 committed_owner_generation。
+    // Disconnect release: conditionally releases Off and clears ownership, and must advance
+    // committed_owner_generation.
     nndesk_application::clear_security_resource_ownership(owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
     assert!(!security_resource_owned_by(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN
     ));
 
-    // 断线撤销二次切换凭证。
+    // The disconnect revokes the second switch's credential.
     let _ = switch.cancel("会话断线撤销");
 
-    // 断线前的迟到补偿必须被跳过：committed_owner_generation 已推进至严格大于该命令代次。
+    // Late compensation from before the disconnect must be skipped: committed_owner_generation has
+    // advanced to strictly greater than that command's generation.
     let compensation_called = Arc::new(AtomicUsize::new(0));
     let compensation_called_op = Arc::clone(&compensation_called);
     let outcome = nndesk_application::compensate_security_command_if_revoked(&switch, || {
@@ -907,7 +951,7 @@ async fn disconnect_release_advances_generation_and_blocks_prior_mode_late_compe
         "补偿闭包绝不允许被执行"
     );
 
-    // 补偿票据的 check 也必须失败。
+    // The compensation ticket's check must also fail.
     assert!(
         SecurityCommandTicket::compensation(&switch)
             .check()
@@ -917,20 +961,24 @@ async fn disconnect_release_advances_generation_and_blocks_prior_mode_late_compe
     Ok(())
 }
 
-/// P0 回归（关闭命令路径）：关闭命令执行 `try_commit_effect(false)` 已提前移除 `held_resources`，
-/// 紧接着断线时 `clear_security_resource_ownership` 发现 `clear_held == false`。
-/// 修复后只要没有其他 owner 持有，仍须推进 `committed_owner_generation`，
-/// 令旧关闭命令的 `prior_mode` 迟到补偿返回 `SkippedSuperseded`，绝不重开黑幕。
+/// P0 regression (close command path): the close command's `try_commit_effect(false)` has already
+/// removed `held_resources` early,
+/// and right after, on disconnect, `clear_security_resource_ownership` finds `clear_held == false`.
+/// After the fix, as long as no other owner holds it, `committed_owner_generation` must still be
+/// advanced,
+/// so the old close command's late `prior_mode` compensation returns `SkippedSuperseded` and never
+/// reopens the blackout.
 ///
-/// 若撤回修复（仅 `clear_held == true` 时推进），断线清理不会推进代次，
-/// 旧关闭命令的补偿资格仍然有效，测试必然失败。
+/// If the fix were reverted (advancing only when `clear_held == true`), disconnect cleanup would
+/// not advance the generation,
+/// the old close command's compensation eligibility would remain valid and the test would fail.
 #[tokio::test]
 async fn close_command_committed_off_then_disconnect_blocks_prior_mode_late_compensation()
 -> TestResult {
     let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
     let owner = "security-test-close-cmd-disconnect";
 
-    // 前置：已有 BlackoutCurtain 活跃幕布并完成归属登记。
+    // Precondition: an active BlackoutCurtain is in place with its ownership registered.
     let prior = register_security_command(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -943,7 +991,7 @@ async fn close_command_committed_off_then_disconnect_blocks_prior_mode_late_comp
         SECURITY_RESOURCE_PRIVACY_SCREEN
     ));
 
-    // 关闭命令：try_commit_effect(false) 提交 Off，提前移除 held_resources。
+    // Close command: try_commit_effect(false) commits Off and removes held_resources early.
     let close_cmd = register_security_command(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -955,20 +1003,23 @@ async fn close_command_committed_off_then_disconnect_blocks_prior_mode_late_comp
         "关闭命令提交前票据有效，try_commit_effect(false) 必须成功"
     );
     assert!(close_cmd.effect_committed());
-    // try_commit_effect(false) 已将 held_resources 移除，归属查询返回 false。
+    // try_commit_effect(false) has removed held_resources, so the ownership query returns false.
     assert!(!security_resource_owned_by(
         owner,
         SECURITY_RESOURCE_PRIVACY_SCREEN
     ));
 
-    // 断线清理：clear_held == false（held_resources 已被 try_commit_effect(false) 移除），
-    // 但修复后只要没有其他 owner 持有，仍须推进 committed_owner_generation。
+    // Disconnect cleanup: clear_held == false (held_resources was removed by
+    // try_commit_effect(false)),
+    // but after the fix, as long as no other owner holds it, committed_owner_generation must still
+    // be advanced.
     nndesk_application::clear_security_resource_ownership(owner, SECURITY_RESOURCE_PRIVACY_SCREEN);
 
-    // 断线撤销关闭命令凭证。
+    // The disconnect revokes the close command's credential.
     let _ = close_cmd.cancel("会话断线撤销");
 
-    // 旧关闭命令的 prior_mode 迟到补偿必须被跳过，绝不按 prior_mode 重开黑幕。
+    // The old close command's late prior_mode compensation must be skipped, never reopening the
+    // blackout by prior_mode.
     let compensation_called = Arc::new(AtomicUsize::new(0));
     let compensation_called_op = Arc::clone(&compensation_called);
     let outcome = nndesk_application::compensate_security_command_if_revoked(&close_cmd, || {
@@ -986,7 +1037,7 @@ async fn close_command_committed_off_then_disconnect_blocks_prior_mode_late_comp
         "补偿闭包绝不允许被执行"
     );
 
-    // 补偿票据的 check 也必须失败。
+    // The compensation ticket's check must also fail.
     assert!(
         SecurityCommandTicket::compensation(&close_cmd)
             .check()
@@ -996,8 +1047,10 @@ async fn close_command_committed_off_then_disconnect_blocks_prior_mode_late_comp
     Ok(())
 }
 
-/// P2 回归（A-10）：100 轮多会话创建/加锁/解锁与断线清理后，`SecurityCommandRegistry` 中
-/// 物理输入锁维度的 `latest_registered_generation` 与 `committed_owner_generation` 必须全部回收归零。
+/// P2 regression (A-10): after 100 rounds of multi-session create/lock/unlock and disconnect
+/// cleanup, the physical input lock dimension's
+/// `latest_registered_generation` and `committed_owner_generation` in `SecurityCommandRegistry`
+/// must all be reclaimed to zero.
 #[tokio::test]
 async fn multi_session_input_lock_lifecycle_reclaims_registry_generations_to_zero() -> TestResult {
     let _serial = INPUT_LOCK_RESOURCE_TEST_LOCK.lock().await;
@@ -1018,7 +1071,8 @@ async fn multi_session_input_lock_lifecycle_reclaims_registry_generations_to_zer
         .await;
         assert_eq!(lock_outcome, SecurityCommandOutcome::Applied);
 
-        // 持锁期间必须保留归属与代次条目，绝不提前回收。
+        // Ownership and generation entries must be kept while the lock is held, never reclaimed
+        // early.
         let held_diag = security_registry_diagnostics_for_owner_prefix(lock_prefix);
         assert_eq!(held_diag.input_lock_latest_registered_count, 1);
         assert_eq!(held_diag.input_lock_committed_owner_count, 1);
@@ -1047,7 +1101,8 @@ async fn multi_session_input_lock_lifecycle_reclaims_registry_generations_to_zer
     assert_eq!(after_unlock.input_lock_unfinished_entry_count, 0);
     assert!(!after_unlock.input_lock_held_by_prefix);
 
-    // 另一组 100 轮：加锁后直接走断线守卫清理（未发解锁命令），也必须全部回收归零。
+    // Another 100 rounds: going straight to disconnect guard cleanup after locking (without an
+    // unlock command) must also reclaim everything to zero.
     let disc_prefix = "host-session-a10-disc-";
     for idx in 0..100usize {
         let owner = format!("{disc_prefix}{idx}");
@@ -1078,8 +1133,10 @@ async fn multi_session_input_lock_lifecycle_reclaims_registry_generations_to_zer
     Ok(())
 }
 
-/// P2 回归（A-10 守卫边界）：存在在途补偿任务或待恢复责任时不得提前回收输入锁代次；
-/// 共享隐私屏全局代次在释放后继续保持单调递增保护。
+/// P2 regression (A-10 guard boundary): input lock generations must not be reclaimed early while an
+/// in-flight compensation task or pending recovery responsibility exists;
+/// the shared privacy screen global generation keeps its monotonic increase protection after
+/// release.
 #[tokio::test]
 async fn input_lock_reclaim_waits_for_inflight_compensation_and_recovery_while_privacy_stays_monotonic()
 -> TestResult {
@@ -1113,7 +1170,8 @@ async fn input_lock_reclaim_waits_for_inflight_compensation_and_recovery_while_p
 
     started_rx.await?;
     assert!(cred.cancel("测试在途撤销"));
-    // 清除归属时仍有未完成命令/补偿任务（!finished），不得提前回收代次条目。
+    // When ownership is cleared while a command/compensation task is unfinished (!finished),
+    // generation entries must not be reclaimed early.
     clear_security_resource_ownership(&owner_inflight, SECURITY_RESOURCE_INPUT_LOCK);
     let during_inflight = security_registry_diagnostics_for_owner_prefix(prefix);
     assert_eq!(during_inflight.input_lock_latest_registered_count, 1);
@@ -1134,7 +1192,8 @@ async fn input_lock_reclaim_waits_for_inflight_compensation_and_recovery_while_p
     assert_eq!(after_inflight.input_lock_committed_owner_count, 0);
     assert_eq!(after_inflight.input_lock_unfinished_entry_count, 0);
 
-    // 补偿失败登记待恢复责任时，`mark_finished` 后仍须保留条目直到显式清除恢复责任。
+    // When a failed compensation registers pending recovery responsibility, the entry must be kept
+    // after `mark_finished` until the recovery responsibility is cleared explicitly.
     let owner_recovery = format!("{prefix}recovery");
     let rec_cred = register_security_command(
         &owner_recovery,
@@ -1184,7 +1243,8 @@ async fn input_lock_reclaim_waits_for_inflight_compensation_and_recovery_while_p
     assert_eq!(after_recovery.input_lock_committed_owner_count, 0);
     assert_eq!(after_recovery.input_lock_recovery_owner_count, 0);
 
-    // 共享隐私屏资源在清理后必须继续保留全局代次单调递增保护。
+    // The shared privacy screen resource must keep its global monotonic generation protection after
+    // cleanup.
     let priv_owner = format!("{prefix}privacy");
     let priv_cred = register_security_command(
         &priv_owner,
@@ -1204,8 +1264,11 @@ async fn input_lock_reclaim_waits_for_inflight_compensation_and_recovery_while_p
     Ok(())
 }
 
-/// 并发新会话已在登记表申请隐私屏代次时，旧会话断线清理推进全局代次必须以新会话代次为上限，
-/// 防止越界毒化新会话的 `try_commit_effect`，同时仍彻底淘汰旧会话的陈旧凭证。
+/// When a concurrent new session has already requested a privacy screen generation in the registry,
+/// the old session's disconnect cleanup must cap the global generation advance at the new session's
+/// generation,
+/// so the new session's `try_commit_effect` is not poisoned by overshooting, while the old
+/// session's stale credentials are still fully retired.
 #[tokio::test]
 async fn clear_privacy_ownership_caps_generation_below_concurrent_new_session() -> TestResult {
     let _serial = PRIVACY_RESOURCE_TEST_LOCK.lock().await;
@@ -1221,7 +1284,8 @@ async fn clear_privacy_ownership_caps_generation_below_concurrent_new_session() 
     assert!(old_ticket.try_commit_effect(true));
     old_cred.mark_finished();
 
-    // 新会话在旧会话执行清属前已登记尚未提交的凭证。
+    // The new session registered an uncommitted credential before the old session cleared
+    // ownership.
     let new_cred = register_security_command(
         owner_new,
         SECURITY_RESOURCE_PRIVACY_SCREEN,
@@ -1231,7 +1295,8 @@ async fn clear_privacy_ownership_caps_generation_below_concurrent_new_session() 
 
     clear_security_resource_ownership(owner_old, SECURITY_RESOURCE_PRIVACY_SCREEN);
 
-    // 新会话必须仍能正常原子提交；旧会话新登记前的旧票据继续失效。
+    // The new session must still commit atomically as normal; the old session's tickets from before
+    // the new registration stay invalid.
     assert!(
         new_ticket.try_commit_effect(true),
         "旧会话释放不得越过已登记新会话代次造成误拒"
@@ -1241,8 +1306,9 @@ async fn clear_privacy_ownership_caps_generation_below_concurrent_new_session() 
     Ok(())
 }
 
-/// 当副作用执行完成瞬间外层取消信号恰好置位时，`run_security_command_with_cancel` 必须在 `mark_finished`
-/// 前完成撤销与补偿，不得直接返回 `Applied` 或跳过补偿。
+/// When the outer cancel signal is set at the exact moment the side effect completes,
+/// `run_security_command_with_cancel` must finish revocation and compensation
+/// before `mark_finished`, never returning `Applied` directly or skipping compensation.
 #[tokio::test]
 async fn run_security_command_with_cancel_compensates_when_cancelled_right_after_op() -> TestResult
 {

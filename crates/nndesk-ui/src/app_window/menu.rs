@@ -47,7 +47,7 @@ pub(super) fn action_arms_auto_activation(
 /// 首帧超时前不暴露无效操作，超时后只请求本窗口恢复画面。
 pub(super) fn first_frame_actions(timed_out: bool) -> Vec<(Action, String)> {
     if timed_out {
-        vec![(Action::Focus, "重试".into())]
+        vec![(Action::Focus, "Retry".into())]
     } else {
         Vec::new()
     }
@@ -77,16 +77,16 @@ impl StandaloneAppWindowView {
             return overlays::actions(&self.interaction.snapshot.status);
         }
         let mut rows = vec![
-            (Action::Quality(Quality::Auto), "自动".into()),
-            (Action::Quality(Quality::Smooth), "流畅".into()),
-            (Action::Quality(Quality::Balanced), "均衡".into()),
-            (Action::Quality(Quality::High), "高画质".into()),
-            (Action::Clipboard, "双向剪贴板".into()),
+            (Action::Quality(Quality::Auto), "Auto".into()),
+            (Action::Quality(Quality::Smooth), "Smooth".into()),
+            (Action::Quality(Quality::Balanced), "Balanced".into()),
+            (Action::Quality(Quality::High), "High quality".into()),
+            (Action::Clipboard, "Two-way clipboard".into()),
         ];
         if self.interaction.streaming() && self.interaction.snapshot.can_restore_original_bounds {
-            rows.push((Action::Bounds, "恢复远端原尺寸".into()));
+            rows.push((Action::Bounds, "Restore remote original size".into()));
         }
-        rows.push((Action::Reconnect, "重新连接".into()));
+        rows.push((Action::Reconnect, "Reconnect".into()));
         rows
     }
 
@@ -235,7 +235,7 @@ pub(super) fn render(
     let mut panel = popup_surface(theme, metrics.cc_menu_width)
         .occlude()
         .max_h(viewport.height - metrics.session_topbar_height - metrics.gap * 2.0)
-        .child(submenu_group_title(theme, "画质档位"))
+        .child(submenu_group_title(theme, "Quality preset"))
         .child(list)
         .when_some(connection_summary(snapshot), |panel, summary| {
             panel.child(

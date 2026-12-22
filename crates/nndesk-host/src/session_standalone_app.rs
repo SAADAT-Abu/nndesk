@@ -168,7 +168,7 @@ impl AppPump {
             tracing::warn!(
                 cancellation_reason = "InputQueueFull",
                 queue_depth = 256,
-                "单应用可靠输入队列耗尽，取消会话避免丢失抬起屏障"
+                "The single app reliable input queue is exhausted; cancelling the session to avoid losing the key-up barrier"
             );
             self.cancel.cancel();
         }
@@ -213,7 +213,7 @@ pub(crate) fn icons(
                 match system.extract_app_icon_png(path) {
                     Ok(icon) => icon,
                     Err(error) => {
-                        tracing::warn!(%error,"图标提取失败");
+                        tracing::warn!(%error,"Icon extraction failed");
                         None
                     }
                 }
@@ -223,7 +223,7 @@ pub(crate) fn icons(
             _=cancel.cancelled()=>{},
             result=tokio::time::timeout(std::time::Duration::from_secs(6),task)=>{
                 let reply=match result{Ok(Ok(message))=>message,_=>Message::AppIconsResponse{icons:vec![]}};
-                if let Err(error)=slot.send_control_prefer_p2p(&peer,&reply).await {tracing::warn!(%error,"图标回包失败");}
+                if let Err(error)=slot.send_control_prefer_p2p(&peer,&reply).await {tracing::warn!(%error,"Icon response failed");}
             }
         }
     });

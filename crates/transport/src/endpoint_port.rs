@@ -1,4 +1,5 @@
-//! `IrohTransportEndpoint` 对 `application::ports::transport::TransportEndpoint` 端口的实现。
+//! `IrohTransportEndpoint`'s implementation of the
+//! `application::ports::transport::TransportEndpoint` port.
 //!
 //! @author kongweiguang
 
@@ -23,7 +24,8 @@ impl TransportEndpoint for IrohTransportEndpoint {
         self.local_id.clone()
     }
 
-    /// 票据与带外穿透共用接口归属过滤，防止通告企业 VPN 地址。
+    /// Tickets and out-of-band traversal share the interface ownership filter, so enterprise VPN
+    /// addresses are never announced.
     fn local_direct_addrs(&self) -> Vec<String> {
         let Ok(endpoint) = self.current_endpoint() else {
             return Vec::new();
@@ -64,7 +66,8 @@ impl TransportEndpoint for IrohTransportEndpoint {
         Ok(Box::new(transport))
     }
 
-    /// 用途与中继策略正交，显式拨号也必须保留用户的强制中继选择。
+    /// Purpose and relay policy are orthogonal; explicit dials must also keep the user's forced
+    /// relay choice.
     async fn connect_with_purpose(
         &self,
         target: PeerAddress,
@@ -83,7 +86,8 @@ impl TransportEndpoint for IrohTransportEndpoint {
         Ok(Box::new(transport))
     }
 
-    /// 在关闭活跃端点前取消对应映射探测，避免后台任务继续持有网络资源。
+    /// Cancels the corresponding mapping probe before closing the active endpoint, so background
+    /// tasks do not keep holding network resources.
     async fn shutdown(&self, deadline: Instant) -> Result<(), AppError> {
         let budget = ShutdownDeadline::at(deadline);
         if self.closed.swap(true, Ordering::AcqRel) {
@@ -103,7 +107,7 @@ impl TransportEndpoint for IrohTransportEndpoint {
         if remaining.is_zero() {
             spawn_bounded_endpoint_close(endpoint);
             return Err(AppError::Timeout(
-                "关闭本地 Iroh 端点前截止时间已耗尽".to_owned(),
+                "The deadline ran out before closing the local Iroh endpoint".to_owned(),
             ));
         }
 
@@ -113,7 +117,7 @@ impl TransportEndpoint for IrohTransportEndpoint {
         {
             spawn_bounded_endpoint_close(endpoint);
             return Err(AppError::Timeout(
-                "关闭本地 Iroh 端点超过有界截止时间".to_owned(),
+                "Closing the local Iroh endpoint exceeded the bounded deadline".to_owned(),
             ));
         }
         Ok(())

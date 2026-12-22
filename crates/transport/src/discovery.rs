@@ -1,4 +1,4 @@
-//! 局域网 mDNS 自动发现（`iroh-mdns-address-lookup 0.6`）与热重挂代理模块。
+//! LAN mDNS auto-discovery (`iroh-mdns-address-lookup 0.6`) and hot reattach proxy module.
 //!
 //! @author kongweiguang
 
@@ -35,13 +35,14 @@ pub use crate::ticket_addr::{
     resolve_effective_dial_target,
 };
 
-/// NNDesk 局域网 mDNS 专属服务名，避免与其它 Iroh 应用的广播记录混淆。
+/// NNDesk's dedicated LAN mDNS service name, so it is not confused with other Iroh apps' broadcast
+/// records.
 pub const NNDESK_MDNS_SERVICE_NAME: &str = "nndesk";
 
 const DEFAULT_MDNS_CADENCE: Duration = Duration::from_millis(700);
 const DEFAULT_PEER_TTL: Duration = Duration::from_secs(30);
 
-/// 局域网 mDNS 发现配置。
+/// LAN mDNS discovery config.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LanDiscoveryConfig {
     pub service_name: String,
@@ -50,7 +51,8 @@ pub struct LanDiscoveryConfig {
 }
 
 impl Default for LanDiscoveryConfig {
-    /// 返回默认局域网发现参数（服务名 `nndesk`、700ms 探测节拍、30 秒节点过期时间）。
+    /// Returns the default LAN discovery parameters (service name `nndesk`, 700ms probe tick,
+    /// 30-second node expiry).
     fn default() -> Self {
         Self {
             service_name: NNDESK_MDNS_SERVICE_NAME.to_owned(),
@@ -119,7 +121,8 @@ impl ActiveMdnsSession {
     }
 }
 
-/// 基于 `iroh-mdns-address-lookup` 的局域网零配置发现实现，支持自动过期清理、防自环过滤与中继切换后端点重挂。
+/// LAN zero-config discovery built on `iroh-mdns-address-lookup`, supporting automatic expiry
+/// cleanup, self-loop filtering and endpoint reattach after a relay switch.
 pub struct MdnsLanDiscovery {
     local_id: EndpointIdentity,
     local_raw_id: Option<EndpointId>,
@@ -132,7 +135,8 @@ pub struct MdnsLanDiscovery {
 }
 
 impl MdnsLanDiscovery {
-    /// 绑定到 `IrohTransportEndpoint` 并自动注册端点热替换钩子。
+    /// Binds to an `IrohTransportEndpoint` and registers the endpoint hot replacement hook
+    /// automatically.
     pub async fn attach_to_transport(
         transport: &crate::endpoint::IrohTransportEndpoint,
         config: LanDiscoveryConfig,
@@ -148,7 +152,8 @@ impl MdnsLanDiscovery {
         Ok(discovery)
     }
 
-    /// 绑定到运行中的 `iroh::Endpoint` 并启动被动局域网监听（暂不对外广播设备名）。
+    /// Binds to a running `iroh::Endpoint` and starts passive LAN listening (without broadcasting
+    /// the device name yet).
     pub async fn attach_to_endpoint(
         endpoint: Endpoint,
         config: LanDiscoveryConfig,
@@ -173,7 +178,8 @@ impl MdnsLanDiscovery {
         Ok(discovery)
     }
 
-    /// 将当前 mDNS 代理热重挂到中继策略切换后新创建的 `iroh::Endpoint`，并立即按新端口刷新对外广播。
+    /// Hot-reattaches the current mDNS proxy to the `iroh::Endpoint` newly created after a relay
+    /// policy switch, and refreshes the outbound broadcast with the new port immediately.
     pub fn reattach_endpoint(&self, new_endpoint: Endpoint) {
         if let Ok(services) = new_endpoint.address_lookup() {
             services.add(self.proxy.clone());
@@ -200,7 +206,8 @@ impl MdnsLanDiscovery {
         );
     }
 
-    /// 构造纯内存模式的局域网发现表（不打开组播套接字），用于离线与确定性过期测试。
+    /// Builds an in-memory-only LAN discovery table (no multicast socket opened), for offline and
+    /// deterministic expiry tests.
     pub fn in_memory(local_id: EndpointIdentity, config: LanDiscoveryConfig) -> Self {
         Self {
             local_id,
@@ -214,12 +221,13 @@ impl MdnsLanDiscovery {
         }
     }
 
-    /// 返回当前发现器关联的本机节点标识。
+    /// Returns the local node identity this discoverer is associated with.
     pub fn local_endpoint_id(&self) -> &EndpointIdentity {
         &self.local_id
     }
 
-    /// 将一条 `DiscoveryEvent` 合并进局域网缓存：自动忽略本机回环并响应过期驱逐事件。
+    /// Merges a `DiscoveryEvent` into the LAN cache: ignores local loopback automatically and
+    /// responds to expiry eviction events.
     pub fn ingest_event(
         &self,
         event: DiscoveryEvent,
@@ -229,7 +237,8 @@ impl MdnsLanDiscovery {
         apply_discovery_event(&self.local_id, &self.peers, event, observed_at, wall_time);
     }
 
-    /// 直接记录或刷新一条局域网发现节点（自动过滤本机自身）。
+    /// Records or refreshes a LAN discovery node directly (filtering out this machine
+    /// automatically).
     pub fn record_peer_at(&self, peer: DiscoveredLanPeer, observed_at: Instant) {
         if peer.endpoint_id == self.local_id {
             return;
@@ -247,7 +256,8 @@ impl MdnsLanDiscovery {
         );
     }
 
-    /// 按指定单调时刻驱逐所有超过 `peer_ttl` 的过期节点并返回清理数量。
+    /// Evicts every node older than `peer_ttl` at the given monotonic instant and returns the
+    /// number removed.
     pub fn prune_expired_at(&self, now: Instant) -> usize {
         let mut guard = self
             .peers
@@ -259,7 +269,8 @@ impl MdnsLanDiscovery {
         before.saturating_sub(guard.len())
     }
 
-    /// 在指定单调时刻返回已过滤过期项后的稳定排序局域网节点快照。
+    /// Returns a stably sorted snapshot of LAN nodes with expired entries filtered out, at the
+    /// given monotonic instant.
     pub fn discovered_peers_at(&self, now: Instant) -> Vec<DiscoveredLanPeer> {
         let _ = self.prune_expired_at(now);
         let guard = self
@@ -295,15 +306,17 @@ impl MdnsLanDiscovery {
             .advertise(advertise)
             .service_name(self.config.service_name.clone())
             .discovery_cadence(cadence);
-        // 只把明确的物理 LAN（或无物理网卡时的受控网桥）交给组播层；
-        // 空列表不调用新增方法，保留 Android 等环境的上游默认行为。
+        // Only hands explicit physical LAN interfaces (or a controlled bridge when there is no
+        // physical NIC) to the multicast layer;
+        // an empty list does not call the new method, keeping the upstream default behaviour in
+        // environments such as Android.
         let interfaces = crate::net_env_probe::local_mdns_ipv4s();
         if !interfaces.is_empty() {
             builder = builder.multicast_interfaces_v4(interfaces);
         }
-        let lookup = builder
-            .build(raw_id)
-            .map_err(|err| AppError::Transport(format!("启动局域网 mDNS 发现失败：{err}")))?;
+        let lookup = builder.build(raw_id).map_err(|err| {
+            AppError::Transport(format!("Failed to start LAN mDNS discovery: {err}"))
+        })?;
 
         *self
             .last_advertise

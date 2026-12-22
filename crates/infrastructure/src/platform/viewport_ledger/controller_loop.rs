@@ -316,7 +316,7 @@ pub fn resolve_shared_viewport_ledger_path_with_inputs(
         .ok_or_else(|| {
             InfraError::invalid_input(
                 "viewport_ledger_path",
-                "无法解析活动窗口自适应账本默认目录，请显式指定配置根目录",
+                "Cannot resolve the default directory of the active window fitting ledger; specify the config root directory explicitly",
             )
         })
 }

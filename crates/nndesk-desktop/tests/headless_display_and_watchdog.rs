@@ -97,7 +97,9 @@ fn headless_desktop_mount_failure_message_is_clear_and_not_auth_misleading() {
     let mapped = nndesk_desktop::host_service::headless_display::map_headless_mount_failure(&inner);
     let message = mapped.to_string();
     assert!(
-        message.contains("无头桌面宿主自动挂载虚拟主屏失败："),
+        message.contains(
+            "The headless desktop host failed to mount the virtual primary display automatically: "
+        ),
         "应明确说明无头桌面宿主自动挂载虚拟主屏失败：{message}"
     );
     assert!(
@@ -107,13 +109,13 @@ fn headless_desktop_mount_failure_message_is_clear_and_not_auth_misleading() {
     let friendly = nndesk_desktop::shared_peer::format_media_start_failure(&mapped);
     assert_eq!(
         friendly,
-        "被控端媒体管线启动失败：无头桌面宿主自动挂载虚拟主屏失败：虚拟显示器操作失败：当前非 Windows 平台不支持 MttVDD PnP 设备控制",
+        "The host media pipeline failed to start: The headless desktop host failed to mount the virtual primary display automatically: 虚拟显示器操作失败：当前非 Windows 平台不支持 MttVDD PnP 设备控制",
         "面向主控端的最终文案应自然易读且无嵌套冗余“媒体管线错误”前缀"
     );
     assert!(
-        !message.contains("鉴权")
+        !message.contains("Authentication")
             && !message.contains("AuthFailed")
-            && !friendly.contains("鉴权")
+            && !friendly.contains("Authentication")
             && !friendly.contains("AuthFailed"),
         "自动挂载失败文案不得包含会误导为鉴权失败的术语：{message} / {friendly}"
     );

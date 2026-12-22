@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// 模拟失焦与安全桌面切换，失败重试不丢键也不触碰真实桌面。
+/// Simulates focus loss and secure desktop switches, with failure retries neither losing keys nor
+/// touching the real desktop.
 #[test]
 fn lost_focus_and_uac_release_all_edges() {
     let mut engine = WindowInputEngine::with_worker(std::sync::Arc::new(WinSendInputWorker::new()));
@@ -73,7 +74,8 @@ fn lost_focus_and_uac_release_all_edges() {
     );
 }
 
-/// 桌面归属切换到单应用窗口前必须完整释放桌面持键；失败保留旧归属并阻塞切换。
+/// Before desktop ownership switches to a single-app window, the desktop held keys must be fully
+/// released; on failure the old ownership is kept and the switch blocked.
 #[test]
 fn desktop_to_app_transition_releases_held_inputs_or_blocks_switch() {
     let desktop = InputOwner::Desktop {
@@ -135,7 +137,9 @@ fn desktop_to_app_transition_releases_held_inputs_or_blocks_switch() {
     assert!(!app_release_called);
 }
 
-/// 单应用窗口间切换也先释放旧窗持键，失败时不建立新归属；关闭单应用不影响并存桌面归属。
+/// Switching between single-app windows also releases the old window's held keys first, without
+/// establishing new ownership on failure; closing a single app does not affect a coexisting desktop
+/// ownership.
 #[test]
 fn app_window_switch_releases_keys_and_close_preserves_desktop() {
     let first_session = SessionId::new();
@@ -212,7 +216,8 @@ fn app_window_switch_releases_keys_and_close_preserves_desktop() {
     assert_eq!(coord.owner, InputOwner::None);
 }
 
-/// 迟到的 RemoteApp `ReleaseAll` 不得抢走桌面归属，也不得释放桌面按住的 Ctrl。
+/// A late RemoteApp `ReleaseAll` must not grab the desktop ownership, nor release the Ctrl the
+/// desktop is holding.
 #[test]
 fn delayed_app_release_all_never_steals_desktop_ownership() {
     let desktop = InputOwner::Desktop {
@@ -253,7 +258,8 @@ fn delayed_app_release_all_never_steals_desktop_ownership() {
     assert_eq!(coord.epoch, 7, "归属不应发生任何切换");
 }
 
-/// 前台/可见性预检失败的目标不得驱逐当前归属；预检通过的真实「按下」才允许接管。
+/// A target failing the foreground/visibility precheck must not evict the current ownership; only a
+/// real "press" passing the precheck may take over.
 #[test]
 fn ineligible_app_target_never_displaces_current_owner() {
     let desktop = InputOwner::Desktop {
@@ -305,7 +311,8 @@ fn ineligible_app_target_never_displaces_current_owner() {
     assert_eq!(coord.epoch, 3);
 }
 
-/// 桌面尾事件（抬键/抬鼠标/空滚轮/强制释放）绝不申请归属，只有真实按下与文本才申请。
+/// Desktop trailing events (key up/mouse up/empty scroll/forced release) never claim ownership;
+/// only real presses and text do.
 #[test]
 fn desktop_tail_events_never_claim_ownership() {
     let released_key = nndesk_protocol::ReliableInputEvent::Key {
@@ -346,7 +353,8 @@ fn desktop_tail_events_never_claim_ownership() {
     ));
 }
 
-/// 几何变化与被动忽略不得合成抬起；安全、遮挡、失焦和硬屏障都必须释放持键。
+/// Geometry changes and passive ignores must not synthesize releases; security, occlusion, focus
+/// loss and hard barriers must all release held keys.
 #[test]
 fn geometry_change_preserves_held_input_but_security_failures_release() {
     assert!(!outcome_requires_release(
@@ -370,7 +378,8 @@ fn geometry_change_preserves_held_input_but_security_failures_release() {
     }
 }
 
-/// 巡检优先级：安全与前台失败优先返回释放，纯几何变化只返回重扫且不做命中测试。
+/// Inspection priority: security and foreground failures return a release first, and a pure
+/// geometry change only returns a rescan without hit testing.
 #[test]
 fn inspection_prefers_security_failures_and_geometry_never_hits_or_releases() {
     assert_eq!(
@@ -422,7 +431,8 @@ fn inspection_prefers_security_failures_and_geometry_never_hits_or_releases() {
     );
 }
 
-/// 同窗换代/换槽只改绑持键账本，HWND 身份变化或旧绑定不符必须拒绝改绑。
+/// A same-window generation/slot change only rebinds the held key ledger, and an HWND identity
+/// change or mismatched old binding must refuse the rebind.
 #[test]
 fn held_drag_rebinds_only_for_same_window_identity_and_binding() {
     let mut engine = WindowInputEngine::default();
@@ -465,7 +475,8 @@ fn held_drag_rebinds_only_for_same_window_identity_and_binding() {
     assert!(engine.keys.contains(&key) && engine.buttons.contains(&MouseButton::Left));
 }
 
-/// 归属改名只接受当前会话同窗旧绑定，拒绝跨会话或身份变化的偷带持键。
+/// Ownership renaming only accepts an old binding of the same window in the current session,
+/// refusing smuggled held keys across sessions or identity changes.
 #[test]
 fn coordinator_rebind_preserves_held_input_without_transition_release() {
     let session = SessionId::new();
@@ -522,7 +533,8 @@ fn coordinator_rebind_preserves_held_input_without_transition_release() {
     assert_eq!(coord.epoch, 1);
 }
 
-/// 失败释放保留原账本供重试，成功后清空，不产生虚假抬起或遗漏。
+/// A failed release keeps the original ledger for retries and clears it on success, producing no
+/// fake releases or omissions.
 #[test]
 fn failed_release_preserves_ledger_until_retry_succeeds() {
     let mut engine = WindowInputEngine::default();
@@ -546,7 +558,8 @@ fn failed_release_preserves_ledger_until_retry_succeeds() {
     assert!(!engine.retry);
 }
 
-/// 构造含 Ctrl 和左键的持键账本，释放测试不启动真实输入线程。
+/// Builds a held key ledger with Ctrl and the left button, so the release tests do not start a real
+/// input thread.
 fn release_ledger() -> WindowInputEngine {
     let mut engine = WindowInputEngine::with_worker(std::sync::Arc::new(WinSendInputWorker::new()));
     engine.keys.insert(resolve_win_key(0x1d, None).unwrap());
@@ -568,7 +581,8 @@ fn release_ledger() -> WindowInputEngine {
     engine
 }
 
-/// 首次、二次和 worker 最终校验的几何变化都不得丢释放；瞬时失败必须补偿到账本归零。
+/// Geometry changes at the first, second and final worker checks must not drop releases; transient
+/// failures must be compensated until the ledger is zero.
 #[test]
 fn geometry_changed_at_every_release_check_still_releases_and_zeroes_ledger() {
     let checkpoints = [
@@ -609,14 +623,16 @@ fn geometry_changed_at_every_release_check_still_releases_and_zeroes_ledger() {
     }
 }
 
-/// 三次外框查询的脚本化系统事实，只在第 `failure_at` 次返回几何不可用。
+/// Scripted system facts for three outer frame queries, returning geometry unavailable only on
+/// query number `failure_at`.
 struct ScriptedSystem {
     desktop: VirtualDesktopBounds,
     state: Mutex<(std::collections::VecDeque<Option<Rect>>, usize)>,
 }
 
 impl ScriptedSystem {
-    /// 构造恰好三次查询的脚本，并记录真实调用次数供断言检查点未被跳过。
+    /// Builds a script of exactly three queries and records the real call count, for asserting no
+    /// checkpoint was skipped.
     fn new(rect: Rect, failure_at: usize) -> Self {
         let results = (1..=3)
             .map(|index| {
@@ -638,24 +654,24 @@ impl ScriptedSystem {
         }
     }
 
-    /// 返回已经执行的外框查询次数。
+    /// Returns the number of outer frame queries already run.
     fn calls(&self) -> usize {
         self.state.lock().unwrap().1
     }
 }
 
 impl WindowInputSystem for ScriptedSystem {
-    /// 测试窗口始终未最小化。
+    /// The test window is never minimized.
     fn is_iconic(&self, _: u64) -> bool {
         false
     }
 
-    /// 前台始终是目标父窗口，隔离几何校验场景。
+    /// The foreground is always the target parent window, isolating the geometry check scenario.
     fn foreground_window(&self) -> u64 {
         1001
     }
 
-    /// 按脚本返回第几次真实外框查询结果。
+    /// Returns the result of the Nth real outer frame query per the script.
     fn bounds(&self, _: &WindowInstanceToken, _: bool) -> Option<Rect> {
         let mut state = self.state.lock().unwrap();
         state.1 += 1;
@@ -665,32 +681,34 @@ impl WindowInputSystem for ScriptedSystem {
             .unwrap_or_else(|| panic!("外框查询超过脚本的三次检查点"))
     }
 
-    /// 前台 UIPI 始终有效。
+    /// Foreground UIPI is always valid.
     fn check_foreground_integrity(&self) -> Result<(), WindowInputOutcome> {
         Ok(())
     }
 
-    /// 命中点 UIPI 始终有效。
+    /// Hit point UIPI is always valid.
     fn check_point_integrity(&self, _: (i32, i32)) -> Result<(), WindowInputOutcome> {
         Ok(())
     }
 
-    /// 命中根窗口始终是目标父窗口。
+    /// The hit root window is always the target parent window.
     fn window_root_at(&self, _: (i32, i32)) -> u64 {
         1001
     }
 
-    /// 使用固定负坐标虚拟桌面，避免真实显示拓扑影响坐标断言。
+    /// Uses a fixed virtual desktop with negative coordinates, so the real display topology does
+    /// not affect coordinate assertions.
     fn virtual_desktop_bounds(&self) -> VirtualDesktopBounds {
         self.desktop
     }
 }
 
-/// 只接受当前目标实例的发现器，父窗口前台与命中授权始终有效。
+/// A discoverer that only accepts the current target instance, with parent window foreground and
+/// hit authorization always valid.
 struct AcceptDiscovery;
 
 impl WindowDiscoveryPort for AcceptDiscovery {
-    /// 本测试不枚举目录。
+    /// This test does not enumerate the directory.
     fn enumerate(
         &self,
         _: &str,
@@ -699,12 +717,12 @@ impl WindowDiscoveryPort for AcceptDiscovery {
         Err(nndesk_application::WindowCaptureError::Unsupported)
     }
 
-    /// 目标实例始终有效。
+    /// The target instance is always valid.
     fn validate(&self, _: &WindowInstanceToken) -> bool {
         true
     }
 
-    /// 本测试没有子浮层。
+    /// This test has no child overlays.
     fn owned_popups(
         &self,
         _: &WindowInstanceToken,
@@ -712,7 +730,7 @@ impl WindowDiscoveryPort for AcceptDiscovery {
         Ok(Vec::new())
     }
 
-    /// 本测试不订阅生命周期。
+    /// This test does not subscribe to lifecycle.
     fn subscribe(
         &self,
     ) -> Result<
@@ -723,7 +741,7 @@ impl WindowDiscoveryPort for AcceptDiscovery {
     }
 }
 
-/// 构造与 `release_ledger` 同身份、同外框的真实 InputTarget。
+/// Builds a real InputTarget with the same identity and outer frame as `release_ledger`.
 fn scripted_target(system: Arc<ScriptedSystem>, rect: Rect) -> InputTarget {
     InputTarget {
         discovery: Arc::new(AcceptDiscovery),
@@ -753,7 +771,8 @@ fn scripted_target(system: Arc<ScriptedSystem>, rect: Rect) -> InputTarget {
     }
 }
 
-/// 键盘和鼠标释放必须实际经过初始、二次及 worker 三个检查点，失败后确定性补偿到账本归零。
+/// Keyboard and mouse releases must actually pass the initial, second and worker checkpoints,
+/// compensating deterministically after failure until the ledger is zero.
 #[test]
 fn send_checkpoints_preserve_releases_coordinates_and_compensation() {
     let rect = Rect {
@@ -807,7 +826,7 @@ fn send_checkpoints_preserve_releases_coordinates_and_compensation() {
                     assert_eq!(batch.len(), if mouse { 2 } else { 1 }, "{checkpoint}");
                     if mouse {
                         assert_eq!(batch[0].r#type, INPUT_MOUSE);
-                        // SAFETY: 已断言第一个 INPUT 是鼠标分支。
+                        // SAFETY: the first INPUT has been asserted to be the mouse branch.
                         let input = unsafe { batch[0].Anonymous.mi };
                         assert_eq!(
                             (input.dx, input.dy),
@@ -843,7 +862,8 @@ fn send_checkpoints_preserve_releases_coordinates_and_compensation() {
     }
 }
 
-/// 几何豁免不覆盖安全失败；持久失败保留账本，后续补偿成功才清零。
+/// The geometry exemption does not cover security failures; a persistent failure keeps the ledger,
+/// and only a later successful compensation clears it.
 #[test]
 fn release_geometry_waiver_preserves_security_and_retry_ledger() {
     assert_eq!(
@@ -871,7 +891,8 @@ fn release_geometry_waiver_preserves_security_and_retry_ledger() {
     assert!(engine.held.is_none() && !engine.retry);
 }
 
-/// 持键降级点与普通映射使用同一虚拟桌面换算，负坐标副屏不会被夹到其他窗口。
+/// The held key degraded point and ordinary mapping use the same virtual desktop conversion, so a
+/// secondary display with negative coordinates is not clamped onto another window.
 #[test]
 fn degraded_mouse_point_uses_the_same_absolute_mapping() {
     let desktop = VirtualDesktopBounds {
@@ -897,7 +918,9 @@ fn degraded_mouse_point_uses_the_same_absolute_mapping() {
     );
 }
 
-/// 窗口按住鼠标左键期间发生重绑后，在下一帧/指针移动抵达前执行 `inspect` 绝不得因旧 `mapped_rect` 反复报 `GeometryChanged`。
+/// After a rebind while the window holds the left mouse button, `inspect` run before the next
+/// frame/pointer move arrives must never keep reporting `GeometryChanged` because of the old
+/// `mapped_rect`.
 #[test]
 fn inspect_after_rebind_suppresses_stale_mapped_rect_storm() {
     let mut engine = release_ledger();
@@ -923,6 +946,7 @@ fn inspect_after_rebind_suppresses_stale_mapped_rect_storm() {
         std::sync::Arc::new(ScriptedSystem::new(new_rect, usize::MAX)),
         new_rect,
     );
-    // `bounds()` 调用 #1（`geometry_changed`）与 #2（`check_positional`）均匹配 `new_rect`，不得被旧 `800x600` 触发 `GeometryChanged`。
+    // `bounds()` call #1 (`geometry_changed`) and #2 (`check_positional`) both match `new_rect`,
+    // and must not trigger `GeometryChanged` from the old `800x600`.
     assert_eq!(engine.inspect(Some(&target)), WindowInputOutcome::Ignored);
 }

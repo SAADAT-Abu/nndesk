@@ -1,4 +1,6 @@
-//! Wave 4 应用层双向虚拟文件目录树枚举（防符号链接逃逸 + 1.5s 预算 + 路径净化）与 8 MiB 窗口流取消回归测试。
+//! Wave 4 application-layer regression tests for two-way virtual file directory tree enumeration
+//! (symlink escape prevention + 1.5s budget + path sanitization) and 8 MiB window stream
+//! cancellation.
 //!
 //! @author kongweiguang
 
@@ -30,7 +32,7 @@ use nndesk_protocol::{
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use uuid::Uuid;
 
-/// 零外部依赖的临时测试目录守卫，析构时自动递归清理。
+/// Temporary test directory guard with zero external dependencies, cleaned up recursively on drop.
 struct ScopedTempDir(PathBuf);
 
 impl ScopedTempDir {
@@ -51,8 +53,10 @@ impl Drop for ScopedTempDir {
     }
 }
 
-/// 容量受限的背压模拟 `BulkStream`（单方向发送队列容量仅 1 帧），
-/// 用于精确复现“发送端阻塞在满载套接字/流控窗口中写出 `Chunk` 时，接收端发来 `Cancel`”的并发场景。
+/// Capacity-limited backpressure `BulkStream` simulation (send queue capacity of only 1 frame per
+/// direction),
+/// used to precisely reproduce the concurrent case "the receiver sends `Cancel` while the sender is
+/// blocked writing a `Chunk` into a full socket/flow control window".
 struct BackpressuredBulkStream {
     tx: mpsc::Sender<BulkFrame>,
     rx: AsyncMutex<mpsc::Receiver<BulkFrame>>,
@@ -137,7 +141,7 @@ fn sanitize_virtual_relative_path_rejects_traversal_drives_and_windows_reserved_
         sanitize_virtual_relative_path("中文目录/报告 (1).pdf").expect("valid unicode"),
         "中文目录/报告 (1).pdf"
     );
-    // "COMPUTER" 首段并非保留设备名 COM1..9，必须正常放行
+    // The leading segment "COMPUTER" is not the reserved device name COM1..9 and must be allowed
     assert_eq!(
         sanitize_virtual_relative_path("COMPUTER/config.toml").expect("valid prefix"),
         "COMPUTER/config.toml"
@@ -154,7 +158,8 @@ fn tree_enumerator_preserves_empty_dirs_skips_symlinks_enforces_budget_and_shelf
     let top_doc = tmp.path().join("notes.txt");
     fs::write(&top_doc, b"hello-bidir").expect("notes.txt");
 
-    // 构造指向目录外的越界目录联接/符号链接，验证递归遍历严格跳过重解析点
+    // Builds an out-of-bounds directory junction/symlink pointing outside the directory, verifying
+    // recursive traversal strictly skips reparse points
     let outside = ScopedTempDir::new("outside");
     fs::write(outside.path().join(" leaked.key"), b"TOP_SECRET").expect("outside secret");
     let link_created = create_dir_link_or_junction(outside.path(), &project.join("escape_link"));
@@ -189,7 +194,7 @@ fn tree_enumerator_preserves_empty_dirs_skips_symlinks_enforces_budget_and_shelf
         ]
     );
 
-    // 验证向新旧对端协商导出的控制消息
+    // Verifies the control messages negotiated and exported for new and old peers
     let modern_msg = snap
         .to_control_message_for_peer(
             &PeerCapabilitiesExtInfo {
@@ -221,7 +226,8 @@ fn tree_enumerator_preserves_empty_dirs_skips_symlinks_enforces_budget_and_shelf
         other => panic!("unexpected downgraded message: {other:?}"),
     }
 
-    // 货架鉴权：已供给文件允许打开，未供给的宿主机敏感文件严格拒绝
+    // Shelf authorization: offered files may be opened, while unoffered sensitive host files are
+    // strictly refused
     assert!(
         shelf
             .authorize_stream_source(&top_doc.to_string_lossy())
@@ -233,7 +239,8 @@ fn tree_enumerator_preserves_empty_dirs_skips_symlinks_enforces_budget_and_shelf
         Err(AppError::PermissionDenied(_))
     ));
 
-    // 轮转超过 MAX_VIRTUAL_CLIP_SHELF_SLOTS (4) 次后，最早批次自动淘汰失效
+    // After rotating more than MAX_VIRTUAL_CLIP_SHELF_SLOTS (4) times, the oldest batch is evicted
+    // and invalidated automatically
     for _ in 0..MAX_VIRTUAL_CLIP_SHELF_SLOTS {
         shelf.offer_paths(std::slice::from_ref(&project));
     }
@@ -243,7 +250,8 @@ fn tree_enumerator_preserves_empty_dirs_skips_symlinks_enforces_budget_and_shelf
             .is_err()
     );
 
-    // 模拟 1.5s 时间预算耗尽：顶层摘要完整保留，统计总数诚实置为 None 不阻塞调用方
+    // Simulates the 1.5s time budget running out: the top-level summary is kept fully, and the
+    // total count is honestly set to None without blocking the caller
     let mut step = 0usize;
     let partial = enumerate_virtual_clipboard_tree_until(99, &[project, top_doc], || {
         step += 1;
@@ -259,7 +267,7 @@ fn tree_enumerator_preserves_empty_dirs_skips_symlinks_enforces_budget_and_shelf
 async fn windowed_8mib_stream_reads_across_three_windows_with_per_window_blake3() {
     let tmp = ScopedTempDir::new("stream8m");
     let big_path = tmp.path().join("large_17mib.bin");
-    // 17 MiB + 321 字节 -> 跨越 8 MiB + 8 MiB + ~1 MiB 三个滑动窗口
+    // 17 MiB + 321 bytes -> spans three sliding windows of 8 MiB + 8 MiB + ~1 MiB
     let total_len = (VIRTUAL_STREAM_WINDOW_BYTES as usize) * 2 + (1024 * 1024) + 321;
     let expected: Vec<u8> = (0..total_len)
         .map(|i| ((i.wrapping_mul(17) ^ (i >> 9)) & 0xFF) as u8)
@@ -338,7 +346,8 @@ async fn blocked_sender_aborts_and_closes_file_handle_immediately_on_cancel_fram
     let src_path = tmp.path().join("locked_during_send.bin");
     fs::write(&src_path, vec![0x5A_u8; 4 * 1024 * 1024]).expect("write 4 MiB");
 
-    // 容量仅 1 的背压流：发送端发出 Offer + 第 1 块 Chunk 后即在 send_frame 内阻塞等待流控窗口
+    // Backpressure stream with capacity 1: after sending the Offer and the 1st Chunk, the sender
+    // blocks inside send_frame waiting for the flow control window
     let (client_stream, server_stream) = BackpressuredBulkStream::pair(1);
     let src_for_server = src_path.clone();
     let tid = TransferId::new();
@@ -358,7 +367,8 @@ async fn blocked_sender_aborts_and_closes_file_handle_immediately_on_cancel_fram
         .await
     });
 
-    // 接收端只取走首帧 Offer，故意不再消费后续 Chunk 让发送端阻塞在 send_frame(Chunk)
+    // The receiver only takes the first Offer frame and deliberately consumes no further Chunks, so
+    // the sender blocks in send_frame(Chunk)
     let first = client_stream
         .recv_frame()
         .await
@@ -370,7 +380,8 @@ async fn blocked_sender_aborts_and_closes_file_handle_immediately_on_cancel_fram
     ));
     tokio::task::yield_now().await;
 
-    // 此时通过独立反向流发送 Cancel，验证发送端 tokio::select! 在毫秒级唤醒并立即释放文件句柄
+    // Now send Cancel through the separate reverse stream, verifying the sender's tokio::select!
+    // wakes within milliseconds and releases the file handle immediately
     let cancel_sent_at = Instant::now();
     client_stream
         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
@@ -387,12 +398,15 @@ async fn blocked_sender_aborts_and_closes_file_handle_immediately_on_cancel_fram
     assert!(matches!(server_res, Err(AppError::Cancelled(_))));
     assert!(cancel_sent_at.elapsed() < Duration::from_millis(250));
 
-    // Windows 下若 File 句柄未释放，remove_file 或重命名会被共享锁拦截；此处立即删除验证句柄已 0ms 关闭
+    // On Windows, if the File handle were not released, remove_file or rename would be blocked by
+    // the sharing lock; deleting immediately here verifies the handle closed within 0ms
     fs::remove_file(&src_path).expect("local source File handle must already be closed");
 }
 
-/// 单线程运行时中，Offer 腾出队列槽后读任务会一直运行到挂起；此时仍持有接收锁才说明它已在等 Chunk。
-/// 占住反向写队列后从同步线程重复取消，要求本地先返回，放行后对端也只能收到一帧。
+/// On a single-threaded runtime, once the Offer frees a queue slot the read task runs until it
+/// pends; still holding the receive lock then shows it is already waiting for a Chunk.
+/// With the reverse write queue occupied, cancel repeatedly from a synchronous thread; the local
+/// side must return first, and once released the peer may receive only one frame.
 #[tokio::test(flavor = "current_thread")]
 async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_mutex() {
     let (client_stream, server_stream) = BackpressuredBulkStream::pair(1);
@@ -481,7 +495,8 @@ async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_m
     );
 }
 
-/// 请求写入被背压阻塞时取消读取，要求放行后对端也不会收到脱离请求的 Cancel 帧。
+/// Cancel the read while the request write is blocked by backpressure; once released, the peer must
+/// not receive a Cancel frame detached from a request.
 #[tokio::test]
 async fn cancelling_a_blocked_request_does_not_append_a_cancel_frame() {
     let (client, server) = BackpressuredBulkStream::pair(1);
@@ -524,7 +539,8 @@ async fn cancelling_a_blocked_request_does_not_append_a_cancel_frame() {
     );
 }
 
-/// 在测试目录下构造目录符号链接（Unix）或无需管理员权限的 NTFS 目录联接（Windows `mklink /J`）。
+/// Builds a directory symlink (Unix) or an NTFS directory junction that needs no admin rights
+/// (Windows `mklink /J`) under the test directory.
 fn create_dir_link_or_junction(target_dir: &Path, link_path: &Path) -> bool {
     #[cfg(unix)]
     {

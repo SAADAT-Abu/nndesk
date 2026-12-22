@@ -73,7 +73,7 @@ pub(crate) fn render_drivers_tab(
                 .min_w_0()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("自动探测本机虚拟显示与音频驱动，切换首选驱动后即时生效"),
+                .child("Detects this computer's virtual display and audio drivers automatically; changing the preferred driver takes effect immediately"),
         )
         .child(
             Button::new("settings-driver-refresh-all")
@@ -82,9 +82,9 @@ pub(crate) fn render_drivers_tab(
                 .disabled(refresh_busy)
                 .icon(IconName::RefreshCw)
                 .label(if refresh_busy {
-                    "检测中…"
+                    "Detecting…"
                 } else {
-                    "重新检测"
+                    "Detect again"
                 })
                 .on_click(cx.listener(|view, _, window, cx| {
                     trigger_refresh_peripheral_drivers(view, window, cx);
@@ -125,23 +125,23 @@ fn render_display_driver_card(
         || ready_count == 0
         || matches!(display_action, DisplayDriverAction::Busy(_));
     let placeholder = match display.readiness {
-        DriverReadiness::Unsupported => "当前平台不支持",
-        DriverReadiness::ActionAvailable => "驱动权限受限，请先修复",
-        _ => "未检测到可用虚拟屏驱动",
+        DriverReadiness::Unsupported => "Not supported on this platform",
+        DriverReadiness::ActionAvailable => "Driver permissions are limited. Please repair first",
+        _ => "No usable virtual display driver detected",
     };
 
     let header_status = match display.readiness {
         DriverReadiness::Ready => (
             true,
             if ready_count > 1 {
-                format!("已就绪 · {ready_count} 个可用")
+                format!("Ready · {ready_count} available")
             } else {
-                "已就绪".to_owned()
+                "Ready".to_owned()
             },
         ),
-        DriverReadiness::ActionAvailable => (false, "权限受限".to_owned()),
-        DriverReadiness::NeedsInstall => (false, "未安装".to_owned()),
-        DriverReadiness::Unsupported => (false, "不支持".to_owned()),
+        DriverReadiness::ActionAvailable => (false, "Permission limited".to_owned()),
+        DriverReadiness::NeedsInstall => (false, "Not installed".to_owned()),
+        DriverReadiness::Unsupported => (false, "Not supported".to_owned()),
     };
 
     let select_control = div()
@@ -153,19 +153,19 @@ fn render_display_driver_card(
                 .small()
                 .disabled(select_disabled)
                 .placeholder(placeholder)
-                .accessibility_label("首选虚拟显示器驱动"),
+                .accessibility_label("Preferred virtual display driver"),
         )
         .into_any_element();
 
     let mut card = panel_card(theme)
         .child(render_card_title_with_status(
-            "虚拟显示器驱动",
+            "Virtual display driver",
             header_status.0,
             header_status.1,
             theme,
         ))
         .child(setting_row(
-            "首选驱动",
+            "Preferred driver",
             display_status,
             !is_unsupported,
             theme,
@@ -184,20 +184,20 @@ fn render_display_driver_card(
             }))
             .into_any_element();
         let install_hint = if display.managed_vdd_installed {
-            "内置 MttVDD 已托管 · 兼容标准 Windows IddCx 虚拟显示器驱动"
+            "Built-in MttVDD managed · compatible with standard Windows IddCx virtual display drivers"
         } else {
-            "支持内置 MttVDD 及标准 Windows IddCx 虚拟显示器驱动，用于独占虚拟屏与无头远控"
+            "Supports the built-in MttVDD and standard Windows IddCx virtual display drivers for dedicated virtual displays and headless remote control"
         };
         card = card
             .child(setting_row(
-                "断开远控后保留虚拟显示器",
-                "开启后远控断开时不自动卸载虚拟屏，下次重连自动重新纳管（适合服务器常驻高分桌面）",
+                "Keep virtual displays after remote control disconnects",
+                "When enabled, virtual displays are not removed when remote control disconnects and are managed again on the next reconnect (good for servers with a persistent high resolution desktop)",
                 true,
                 theme,
                 keep_switch,
             ))
             .child(render_install_action_row(
-                "安装与获取",
+                "Install & get",
                 install_hint,
                 render_display_install_actions(display, display_action, cx),
                 theme,
@@ -227,23 +227,23 @@ fn render_audio_driver_card(
     let select_disabled =
         is_unsupported || ready_count == 0 || matches!(audio_action, AudioDriverAction::Busy(_));
     let placeholder = match audio.readiness {
-        DriverReadiness::Unsupported => "当前平台不支持",
-        DriverReadiness::ActionAvailable => "检测到 Steam 驱动，请先启用",
-        _ => "未检测到成对虚拟声卡",
+        DriverReadiness::Unsupported => "Not supported on this platform",
+        DriverReadiness::ActionAvailable => "Steam driver detected. Please enable it first",
+        _ => "No paired virtual sound card detected",
     };
 
     let header_status = match audio.readiness {
         DriverReadiness::Ready => (
             true,
             if ready_count > 1 {
-                format!("已就绪 · {ready_count} 个可用")
+                format!("Ready · {ready_count} available")
             } else {
-                "已就绪".to_owned()
+                "Ready".to_owned()
             },
         ),
-        DriverReadiness::ActionAvailable => (false, "可启用 Steam".to_owned()),
-        DriverReadiness::NeedsInstall => (false, "未配置".to_owned()),
-        DriverReadiness::Unsupported => (false, "不支持".to_owned()),
+        DriverReadiness::ActionAvailable => (false, "Steam can be enabled".to_owned()),
+        DriverReadiness::NeedsInstall => (false, "Not configured".to_owned()),
+        DriverReadiness::Unsupported => (false, "Not supported".to_owned()),
     };
 
     let select_control = div()
@@ -255,19 +255,19 @@ fn render_audio_driver_card(
                 .small()
                 .disabled(select_disabled)
                 .placeholder(placeholder)
-                .accessibility_label("首选虚拟麦克风声卡"),
+                .accessibility_label("Preferred virtual microphone sound card"),
         )
         .into_any_element();
 
     let mut card = panel_card(theme)
         .child(render_card_title_with_status(
-            "虚拟麦克风驱动",
+            "Virtual microphone driver",
             header_status.0,
             header_status.1,
             theme,
         ))
         .child(setting_row(
-            "首选虚拟声卡",
+            "Preferred virtual sound card",
             audio_status,
             !is_unsupported,
             theme,
@@ -276,8 +276,8 @@ fn render_audio_driver_card(
 
     if !is_unsupported {
         card = card.child(render_install_action_row(
-            "安装与获取",
-            "自动配对本机虚拟声卡驱动，未配置时仍可扬声器对讲",
+            "Install & get",
+            "Pairs this computer's virtual sound card driver automatically; speaker voice chat still works when not configured",
             render_audio_install_actions(audio, audio_action, cx),
             theme,
         ));
@@ -357,10 +357,10 @@ fn render_display_install_actions(
         let is_repair =
             summary.readiness == DriverReadiness::ActionAvailable || summary.managed_vdd_installed;
         let label = match summary.readiness {
-            DriverReadiness::NeedsInstall => "一键安装内置驱动",
-            DriverReadiness::ActionAvailable => "一键修复驱动权限",
-            DriverReadiness::Ready if summary.managed_vdd_installed => "重新安装 / 修复",
-            DriverReadiness::Ready => "安装内置 MttVDD",
+            DriverReadiness::NeedsInstall => "Install built-in driver",
+            DriverReadiness::ActionAvailable => "Repair driver permissions",
+            DriverReadiness::Ready if summary.managed_vdd_installed => "Reinstall / repair",
+            DriverReadiness::Ready => "Install built-in MttVDD",
             DriverReadiness::Unsupported => "",
         };
         let icon = if is_repair {
@@ -392,15 +392,15 @@ fn render_display_install_actions(
             .small()
             .icon(IconName::SquareArrowOutUpRight)
             .label(if emphasize {
-                "获取 MttVDD 驱动"
+                "Get the MttVDD driver"
             } else {
-                "获取官方驱动"
+                "Get the official driver"
             })
             .on_click(cx.listener(move |view, _, _, cx| {
                 trigger_open_driver_url(
                     view,
                     url_owned.clone(),
-                    "已打开 MttVDD 虚拟显示器驱动官方页面，安装完成后请点击重新检测",
+                    "Opened the official MttVDD virtual display driver page. Click Detect again after installing",
                     cx,
                 );
             }));
@@ -438,7 +438,7 @@ fn render_audio_install_actions(
         let mut btn = Button::new("settings-driver-audio-steam")
             .small()
             .icon(IconName::Volume2)
-            .label("启用 Steam 虚拟声卡")
+            .label("Enable the Steam virtual sound card")
             .on_click(cx.listener(|view, _, window, cx| {
                 trigger_enable_steam_virtual_audio(view, window, cx);
             }));
@@ -455,12 +455,12 @@ fn render_audio_install_actions(
         let mut btn = Button::new("settings-driver-audio-vbcable")
             .small()
             .icon(IconName::SquareArrowOutUpRight)
-            .label("获取 VB-Cable")
+            .label("Get VB-Cable")
             .on_click(cx.listener(move |view, _, _, cx| {
                 trigger_open_driver_url(
                     view,
                     url_owned.clone(),
-                    "已打开 VB-Cable 官方页面，安装完成后请点击重新检测",
+                    "Opened the official VB-Cable page. Click Detect again after installing",
                     cx,
                 );
             }));

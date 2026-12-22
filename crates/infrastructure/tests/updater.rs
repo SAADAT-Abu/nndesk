@@ -258,7 +258,7 @@ fn install_kind_detection_handles_windows_inno_macos_bundle_and_linux_deb_vs_app
     assert!(
         detected_dev
             .manual_update_reason()
-            .is_some_and(|reason| reason.contains("官方安装程序"))
+            .is_some_and(|reason| reason.contains("official installer"))
     );
 
     // UTF-16LE 注册表字符串解码（带引号与 NUL 终止符）。
@@ -500,7 +500,7 @@ fn windows_rejects_portable_binary_self_replacement() {
     };
     let err = apply_extracted_update_and_relaunch(&payload, &exe, temp.path())
         .expect_err("Windows must reject portable binary self replacement");
-    assert!(err.to_string().contains("管理员安装版"));
+    assert!(err.to_string().contains("administrator installer"));
 }
 
 /// 返回一个确定已退出的短生命周期子进程 PID，避免 Windows 更新协调脚本阻塞等待测试进程。

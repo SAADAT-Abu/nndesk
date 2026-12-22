@@ -140,11 +140,11 @@ fn virtual_display_ranking_prioritizes_drivers_and_skips_modeless_usb_dummy() {
 fn disp_change_error_codes_translate_to_clear_chinese_diagnostics() {
     assert!(format_disp_change_error(0).contains("DISP_CHANGE_SUCCESSFUL"));
     let restart_msg = format_disp_change_error(1);
-    assert!(restart_msg.contains("重启") || restart_msg.contains("虚拟监视器"));
+    assert!(restart_msg.contains("restart") || restart_msg.contains("virtual monitor"));
     assert!(restart_msg.contains("DISP_CHANGE_RESTART"));
 
     let bad_mode = format_disp_change_error(-2);
-    assert!(bad_mode.contains("不支持该分辨率或刷新率"));
+    assert!(bad_mode.contains("resolution or refresh rate is not supported"));
     assert!(bad_mode.contains("DISP_CHANGE_BADMODE"));
 
     assert!(format_disp_change_error(-1).contains("DISP_CHANGE_FAILED"));

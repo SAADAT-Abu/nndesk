@@ -1,17 +1,20 @@
-//! 单窗口 BGRA 合成，所有相交计算只使用有效内容区而非编码器补边。
+//! Single-window BGRA compositing, where every intersection computation uses only the valid content
+//! area rather than encoder padding.
 //! @author kongweiguang
 
 use nndesk_application::{
     DiscoveredWindow, DiscoveredWindowKind, DiscoveredWindowRect as Rect, WindowInstanceToken,
 };
 
-/// 限制为 D3D11 单纹理上限，避免异常窗口尺寸引发整数回绕或无界分配。
+/// Limited to the D3D11 single texture cap, so abnormal window sizes cannot cause integer
+/// wraparound or unbounded allocation.
 pub fn aligned_size(width: i32, height: i32) -> Option<(u32, u32)> {
     let even = |size: i32| (1..=16384).contains(&size).then(|| (size as u32 + 1) & !1);
     Some((even(width)?, even(height)?))
 }
 
-/// 强归属瞬态和弱视觉浮层都可合成展示；输入授权不复用此视觉判据。
+/// Strongly owned transients and weak visual overlays can both be composited for display; input
+/// authorization does not reuse this visual criterion.
 pub fn same_process_popup(parent: &WindowInstanceToken, popup: &DiscoveredWindow) -> bool {
     matches!(
         popup.kind,
@@ -32,7 +35,8 @@ pub(super) struct Patch {
     pub pitch: u32,
 }
 
-/// 错开负坐标弹窗的源起点；CPU 和 GPU 共享完全相同的字节偏移与行距。
+/// Offsets the source origin of popups at negative coordinates; the CPU and GPU share exactly the
+/// same byte offsets and row pitch.
 pub(super) fn clip(parent: Rect, popup: Rect) -> Option<Patch> {
     aligned_size(parent.width, parent.height)?;
     let pitch = aligned_size(popup.width, popup.height)?.0 * 4;
@@ -54,7 +58,8 @@ pub(super) fn clip(parent: Rect, popup: Rect) -> Option<Patch> {
     })
 }
 
-/// 输入输出均按偶数尺寸紧密存储；截断缓冲区整块拒绝，避免半帧修改。
+/// Input and output are both stored tightly at even sizes; a truncated buffer is rejected whole,
+/// avoiding half-frame modification.
 pub fn composite(parent: Rect, output: &mut [u8], popup: Rect, pixels: &[u8]) -> bool {
     let Some(patch) = clip(parent, popup) else {
         return false;
@@ -89,12 +94,13 @@ pub(crate) mod native {
         UI::WindowsAndMessaging::*,
     };
 
-    /// 原生句柄仅在通过宿主令牌核验的路径内使用。
+    /// Native handles are only used within paths verified by the host token.
     pub(crate) fn hwnd(token: &WindowInstanceToken) -> HWND {
         HWND(token.handle.0 as usize as *mut _)
     }
 
-    /// 打印使用完整外框，WGC 使用去除不可见缩放边框的 DWM 原点。
+    /// Printing uses the full outer frame, while WGC uses the DWM origin without the invisible
+    /// resize border.
     pub(crate) fn bounds(token: &WindowInstanceToken, extended: bool) -> Option<Rect> {
         let mut area = RECT::default();
         unsafe {
@@ -118,7 +124,8 @@ pub(crate) mod native {
         })
     }
 
-    /// 每次只向空白内存 DC 请求指定 HWND 重绘；调用前后均验证身份，拒绝竞态产生的像素。
+    /// Each time only the given HWND is asked to repaint into a blank memory DC; the identity is
+    /// verified before and after the call, refusing pixels produced by a race.
     pub(in crate::capture) fn print(
         discovery: &dyn WindowDiscoveryPort,
         token: &WindowInstanceToken,
@@ -191,7 +198,8 @@ pub(crate) mod native {
         (discovery.validate(token) && bounds(token, false)? == rect).then_some((rect, data))
     }
 
-    /// 扫描与打印之间可能更换所有者，禁止陈旧的归属跨窗口生效。
+    /// The owner may change between scanning and printing, so stale ownership must not take effect
+    /// across windows.
     fn owner_matches(parent: &WindowInstanceToken, popup: &WindowInstanceToken) -> bool {
         use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, SetLastError};
         unsafe {
@@ -203,7 +211,8 @@ pub(crate) mod native {
         }
     }
 
-    /// 从后往前覆盖；无法再次验证的弹窗直接省略，绝不扩大取像范围。
+    /// Overlays from back to front; popups that cannot be verified again are simply omitted, never
+    /// widening the capture area.
     pub(in crate::capture) fn overlays(
         discovery: &dyn WindowDiscoveryPort,
         target: &WindowCaptureTarget,

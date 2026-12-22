@@ -1,4 +1,5 @@
-//! Windows DXGI 输出身份选择回归测试：优先稳定设备名，其次显式编号，绝不把陈旧编号静默回落到主屏/首屏。
+//! Windows DXGI output identity selection regression tests: stable device names first, then
+//! explicit numbers, never silently falling back from a stale number to the primary/first display.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -16,7 +17,8 @@ fn display(id: u16, name: &str, is_primary: bool) -> DisplayInfo {
     }
 }
 
-/// 验证已记录输出设备名优先于编号偏移：PnP 重排后即使 display_id 变了仍锁定同一物理输出。
+/// Verifies a recorded output device name takes priority over number offsets: after a PnP reorder,
+/// even if display_id changed it stays locked to the same physical output.
 #[test]
 fn stored_output_name_wins_over_explicit_and_primary_ids() {
     let outputs = vec![
@@ -36,7 +38,8 @@ fn stored_output_name_wins_over_explicit_and_primary_ids() {
     );
 }
 
-/// 验证没有设备名时按显式编号选择；陈旧编号不存在时返回 None，不错误回落到主屏或首屏。
+/// Verifies selection by explicit number when there is no device name; when a stale number does not
+/// exist it returns None, without wrongly falling back to the primary or first display.
 #[test]
 fn explicit_display_id_never_falls_back_to_primary_or_first_when_stale() {
     let outputs = vec![
@@ -60,7 +63,8 @@ fn explicit_display_id_never_falls_back_to_primary_or_first_when_stale() {
     );
 }
 
-/// 验证既无设备名也无显式编号（初始化默认主屏）时才选择主屏，其次首个输出。
+/// Verifies the primary display is chosen only when there is neither a device name nor an explicit
+/// number (initialization default primary), then the first output.
 #[test]
 fn default_selection_prefers_primary_then_first_output() {
     let outputs = vec![

@@ -1,11 +1,12 @@
-//! mDNS 多网卡接口与地址分类回归：物理 LAN 优先、虚拟/VPN/WAN 零泄漏及受控网桥回退。
+//! mDNS multi-NIC interface and address classification regression: physical LAN first, zero leakage
+//! of virtual/VPN/WAN, and controlled bridge fallback.
 //! @author kongweiguang
 
 use std::net::{IpAddr, Ipv4Addr};
 
 use nndesk_transport::{InterfaceAddrSample, mdns_ipv4s_from_samples};
 
-/// 构造不依赖本机网络环境的接口采样。
+/// Builds interface samples independent of the local network environment.
 fn sample(name: &str, ip: impl Into<IpAddr>) -> InterfaceAddrSample {
     InterfaceAddrSample {
         name: name.to_owned(),
@@ -14,7 +15,8 @@ fn sample(name: &str, ip: impl Into<IpAddr>) -> InterfaceAddrSample {
     }
 }
 
-/// 构造带显式环回标记的采样，验证 OS 标记和地址分类同时生效。
+/// Builds samples with an explicit loopback flag, verifying that the OS flag and address
+/// classification both take effect.
 fn loopback_sample(name: &str, ip: Ipv4Addr) -> InterfaceAddrSample {
     InterfaceAddrSample {
         name: name.to_owned(),
@@ -23,7 +25,8 @@ fn loopback_sample(name: &str, ip: Ipv4Addr) -> InterfaceAddrSample {
     }
 }
 
-/// 物理 Ethernet/Wi-Fi 保留顺序，其他所有地址类别和虚拟接口不得混入，网桥也不抢占物理候选。
+/// Physical Ethernet/Wi-Fi keep their order, all other address categories and virtual interfaces
+/// must not mix in, and bridges do not crowd out physical candidates.
 #[test]
 fn physical_lan_order_and_address_filter_are_exact() {
     let samples = vec![
@@ -59,7 +62,8 @@ fn physical_lan_order_and_address_filter_are_exact() {
     );
 }
 
-/// 即使隧道/虚拟适配器分配了 RFC 1918 地址，也不能进入 mDNS 组播接口列表。
+/// Even if a tunnel/virtual adapter is assigned an RFC 1918 address, it must not enter the mDNS
+/// multicast interface list.
 #[test]
 fn virtual_tunnel_and_container_names_never_leak_private_addresses() {
     for name in [
@@ -100,7 +104,8 @@ fn virtual_tunnel_and_container_names_never_leak_private_addresses() {
     }
 }
 
-/// 通用数字网桥按虚拟接口排除；没有物理网卡时只允许明确的 LAN 网桥回退。
+/// Generic numbered bridges are excluded as virtual interfaces; only an explicit LAN bridge
+/// fallback is allowed when there is no physical NIC.
 #[test]
 fn bridge_fallback_is_controlled_and_physical_always_wins() {
     for name in ["br0", "br123", "bridge0", "bridge123"] {
@@ -141,7 +146,8 @@ fn bridge_fallback_is_controlled_and_physical_always_wins() {
     );
 }
 
-/// 空采样、纯公网/特殊地址和纯虚拟接口都返回空列表，交由上游默认行为处理。
+/// Empty samples, public/special addresses only and virtual interfaces only all return an empty
+/// list, left to the upstream default behaviour.
 #[test]
 fn empty_and_ineligible_samples_have_empty_fallback() {
     assert!(mdns_ipv4s_from_samples(&[]).is_empty());
@@ -158,7 +164,7 @@ fn empty_and_ineligible_samples_have_empty_fallback() {
     assert!(mdns_ipv4s_from_samples(&samples).is_empty());
 }
 
-/// RFC 1918 边界之外的地址不能因 `is_private` 或路由来源而误入。
+/// Addresses outside the RFC 1918 bounds must not get in through `is_private` or the route source.
 #[test]
 fn rfc1918_boundaries_and_special_use_ranges_are_enforced() {
     for accepted in [
@@ -192,7 +198,8 @@ fn rfc1918_boundaries_and_special_use_ranges_are_enforced() {
     }
 }
 
-/// 常见物理 Ethernet/Wi-Fi 名称可通行，未知名称和未建模 WAN/虚拟适配器必须失败关闭。
+/// Common physical Ethernet/Wi-Fi names pass, while unknown names and unmodelled WAN/virtual
+/// adapters must fail closed.
 #[test]
 fn physical_name_allowlist_is_cross_platform_and_unknown_names_fail_closed() {
     let ip = "192.168.1.40".parse::<Ipv4Addr>().unwrap();
@@ -243,7 +250,8 @@ fn physical_name_allowlist_is_cross_platform_and_unknown_names_fail_closed() {
     }
 }
 
-/// 同一私网地址若同时挂在排除接口上，不能通过物理别名或网桥别名绕过过滤。
+/// If the same private address also sits on an excluded interface, it cannot bypass filtering
+/// through a physical alias or bridge alias.
 #[test]
 fn duplicate_address_on_excluded_interface_is_rejected() {
     let ip = "192.168.1.25".parse::<Ipv4Addr>().unwrap();

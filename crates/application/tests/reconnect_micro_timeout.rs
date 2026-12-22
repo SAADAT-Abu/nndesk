@@ -1,6 +1,9 @@
-//! 主控端 `reconnect` / `disconnect` 旧连接 `ReleaseAllModifiers` 200ms 独立微超时回归测试。
+//! Regression tests for the separate 200ms micro-timeout of `ReleaseAllModifiers` on the old
+//! connection in viewer `reconnect` / `disconnect`.
 //!
-//! 验证切网瞬间旧 QUIC 连接进入网络黑洞时，释放修饰键与关闭旧连接绝不耗尽外层重连握手或关闭总预算。
+//! Verifies that when the old QUIC connection enters a network black hole at the moment of a
+//! network switch, releasing modifiers and closing the old connection never exhaust the outer
+//! reconnect handshake or total close budget.
 //!
 //! @author kongweiguang
 
@@ -35,7 +38,8 @@ fn endpoint_id(tag: &str) -> EndpointIdentity {
     EndpointIdentity::parse(format!("nndesk_micro_{tag}_0123456789")).expect("valid endpoint")
 }
 
-/// 模拟切网瞬间旧连接黑洞挂起的 `PeerTransport`：一旦 `blackholed == true`，`send_control` 与 `close` 均挂起 5s。
+/// `PeerTransport` simulating the old connection black-holed at the moment of a network switch:
+/// once `blackholed == true`, both `send_control` and `close` hang for 5s.
 struct BlackholeSwitchTransport {
     inner: Box<dyn PeerTransport>,
     blackholed: Arc<AtomicBool>,
@@ -106,7 +110,8 @@ impl PeerTransport for BlackholeSwitchTransport {
     }
 }
 
-/// 将首条出站连接包装为可随时切入黑洞态的测试端点，第二条重连连接走正常内存通道。
+/// Wraps the first outbound connection as a test endpoint that can enter the black hole state at
+/// any time, while the second reconnect connection uses a normal in-memory channel.
 struct FirstConnBlackholeEndpoint {
     inner: Arc<MemoryEndpoint>,
     first_flag: Arc<AtomicBool>,
@@ -230,7 +235,8 @@ async fn viewer_reconnect_bounds_modifier_release_and_old_close_to_200ms_micro_t
         .await
         .expect("initial connect");
 
-    // 切入网络黑洞：若 `ReleaseAllModifiers` 误用 `deadline.remaining()`（3s），重连将被耗尽超时！
+    // Enter the network black hole: if `ReleaseAllModifiers` wrongly used `deadline.remaining()`
+    // (3s), the reconnect would time out!
     blackhole_flag.store(true, Ordering::SeqCst);
     let started = Instant::now();
     let snap = viewer

@@ -1,4 +1,5 @@
-//! 旁路直连收包续期与失活截止时间的边界回归。@author kongweiguang
+//! Boundary regression of sidecar direct receive renewal and the inactivity deadline. @author
+//! kongweiguang
 
 use super::*;
 use crate::{
@@ -10,7 +11,8 @@ use crate::{
 use nndesk_protocol::PunchMode;
 use std::{net::UdpSocket, time::Duration};
 
-/// 短阈值保持原值快速回退；从 500ms 起按 RTT 放宽，但始终不超过 4 秒。
+/// Short thresholds keep the original value for fast fallback; from 500ms they widen by RTT, but
+/// never beyond 4 seconds.
 #[test]
 fn inactivity_timeout_boundaries() {
     assert_eq!(
@@ -43,7 +45,8 @@ fn inactivity_timeout_boundaries() {
     );
 }
 
-/// 仅 QUIC 入站计数增长时续期；裸 UDP 计数不变、租约撤销和倒退时间均不得延长存活。
+/// Renews only when the QUIC inbound count grows; an unchanged raw UDP count, a revoked lease and
+/// backwards time must not extend liveness.
 #[tokio::test]
 async fn renewal_requires_growth_and_never_regresses() {
     let base = tokio::time::Instant::now();
@@ -59,7 +62,8 @@ async fn renewal_requires_growth_and_never_regresses() {
     );
 }
 
-/// 失活判定在阈值前一瞬保持存活，到达阈值时刻立即失效。
+/// The inactivity decision stays alive just before the threshold and becomes invalid at the
+/// threshold instant.
 #[tokio::test]
 async fn inactivity_deadline_exact_boundary() {
     let base = tokio::time::Instant::now();
@@ -78,7 +82,8 @@ async fn inactivity_deadline_exact_boundary() {
     assert!(direct_inactivity_reached(base, Duration::ZERO, base));
 }
 
-/// 绑定一对真实回环 UDP 套接字并完成双向 TLS 握手，避免依赖宿主机真实网络。
+/// Binds a pair of real loopback UDP sockets and completes a mutual TLS handshake, avoiding a
+/// dependency on the host's real network.
 async fn sidecar_pair() -> (DirectQuicSidecar, DirectQuicSidecar) {
     let bind = || {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -118,7 +123,8 @@ async fn sidecar_pair() -> (DirectQuicSidecar, DirectQuicSidecar) {
     (client.unwrap(), server.unwrap())
 }
 
-/// 真实套接字收到 QUIC 报文后刷新收包时刻，关闭撤销租约后读取不到旧时间。
+/// The real socket refreshes the receive time after a QUIC packet arrives, and the old time can no
+/// longer be read after close revokes the lease.
 #[tokio::test]
 async fn sidecar_receive_timestamp_tracks_real_socket_and_clears_on_close() {
     let (client, server) = sidecar_pair().await;

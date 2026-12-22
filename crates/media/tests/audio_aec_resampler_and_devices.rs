@@ -1,5 +1,7 @@
-//! 有状态相位连续重采样器（`StatefulResampler`）、主控端麦克风 WebRTC AEC3 回声消除
-//! （`MicrophoneAecProcessor` + `AudioRenderReferenceTap`）以及音频设备枚举与隐私防偷采回归测试。
+//! Regression tests for the stateful phase-continuous resampler (`StatefulResampler`), controller
+//! microphone WebRTC AEC3 echo cancellation
+//! (`MicrophoneAecProcessor` + `AudioRenderReferenceTap`), and audio device enumeration with
+//! privacy protection against covert capture.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -18,7 +20,7 @@ use nndesk_media::audio::{
     },
 };
 
-/// 计算信号均方根（RMS）。
+/// Computes the signal root mean square (RMS).
 fn rms(buf: &[f32]) -> f32 {
     if buf.is_empty() {
         return 0.0;
@@ -27,8 +29,10 @@ fn rms(buf: &[f32]) -> f32 {
     (energy / (buf.len() as f64)).sqrt() as f32
 }
 
-/// 验证 `StatefulResampler` 在 `44.1kHz -> 48kHz` 跨数百次不规则细碎回调块时保持严格相位连续，
-/// 与整段一次性重采样结果逐样本误差 `< 1e-5`，彻底消除旧版无状态重采样每秒百次的回调边界底噪。
+/// Verifies `StatefulResampler` keeps strict phase continuity across hundreds of irregular small
+/// `44.1kHz -> 48kHz` callback chunks,
+/// with per-sample error `< 1e-5` against resampling the whole segment at once, fully removing the
+/// callback boundary noise floor the old stateless resampler created hundreds of times per second.
 #[test]
 fn stateful_resampler_preserves_phase_continuity_across_chunk_boundaries() {
     let src_rate = 44_100u32;
@@ -42,12 +46,13 @@ fn stateful_resampler_preserves_phase_continuity_across_chunk_boundaries() {
         full_input.push((TAU * 1_000.0 * t).cos() * 0.6);
     }
 
-    // 基准参考：整段 1 秒连续送入单次 `StatefulResampler`。
+    // Baseline reference: the whole continuous 1 second is fed into a single `StatefulResampler`.
     let mut one_shot_resampler = StatefulResampler::new(src_rate, 2, dst_rate, 2);
     let mut reference_out = Vec::new();
     one_shot_resampler.process(&full_input, &mut reference_out);
 
-    // 流式分块：使用包含极短块（1 帧、7 帧）与非整除 WASAPI 常见块（441、448、137 帧）循环切分输入。
+    // Streaming chunks: the input is cut cyclically with very short chunks (1 frame, 7 frames) and
+    // common non-dividing WASAPI chunks (441, 448, 137 frames).
     let chunk_frame_sizes = [1usize, 7, 441, 448, 13, 220, 99, 512, 3];
     let mut chunked_resampler = StatefulResampler::new(src_rate, 2, dst_rate, 2);
     let mut chunked_out = Vec::with_capacity(reference_out.len());
@@ -81,7 +86,8 @@ fn stateful_resampler_preserves_phase_continuity_across_chunk_boundaries() {
         "跨回调边界有状态重采样与连续参考波形最大偏差必须 < 1e-5，实测 {max_diff}"
     );
 
-    // 验证相邻帧斜率无跳变尖峰（1000Hz 余弦波 @ 48kHz 理论最大单步差分 = 0.6 * 2π * 1000 / 48000 ≈ 0.0785）。
+    // Verifies there are no slope jump spikes between adjacent frames (the theoretical maximum
+    // single-step difference of a 1000Hz cosine @ 48kHz = 0.6 * 2pi * 1000 / 48000 ~ 0.0785).
     let max_right_step = chunked_out
         .as_chunks::<2>()
         .0
@@ -96,7 +102,8 @@ fn stateful_resampler_preserves_phase_continuity_across_chunk_boundaries() {
         "1kHz 信号重采样后不得存在回调边界相位突变尖峰，实测最大步进 {max_right_step}"
     );
 
-    // 验证双声道麦克风（左声道静音、仅右声道有声）下混为单声道时等权保留信号而非丢弃右声道。
+    // Verifies that downmixing a stereo microphone (left channel silent, only the right channel has
+    // sound) to mono keeps the signal with equal weights rather than dropping the right channel.
     let mut stereo_to_mono = StatefulResampler::new(48_000, 2, 48_000, 1);
     let right_only = [0.0_f32, 0.8, 0.0, -0.8, 0.0, 0.4];
     let mut mono_out = Vec::new();
@@ -106,8 +113,10 @@ fn stateful_resampler_preserves_phase_continuity_across_chunk_boundaries() {
     assert!((mono_out[1] + 0.4).abs() < 1e-6);
 }
 
-/// 验证主控端外放扬声器参考流（`AudioRenderReferenceTap`）桥接至 `MicrophoneAecProcessor`（WebRTC AEC3）后，
-/// 在模拟声卡 20ms 批量回调抖动与 50ms 空间声学延迟下，能够精准对齐参考流并将扬声器回声抑制 `>= 15 dB`。
+/// Verifies that after the controller's loudspeaker reference stream (`AudioRenderReferenceTap`) is
+/// bridged to `MicrophoneAecProcessor` (WebRTC AEC3),
+/// under simulated 20ms sound card batch callback jitter and a 50ms spatial acoustic delay, it
+/// aligns the reference stream accurately and suppresses speaker echo by `>= 15 dB`.
 #[test]
 fn microphone_aec3_cancels_speaker_playback_echo_via_reference_tap() {
     let tap = Arc::new(AudioRenderReferenceTap::new());
@@ -115,7 +124,8 @@ fn microphone_aec3_cancels_speaker_playback_echo_via_reference_tap() {
     let mut reference_producer = tap.take_producer().expect("测试独占 AEC 参考生产者");
     assert!(tap.prepare_render(STREAM_AUDIO_SAMPLE_RATE));
 
-    // 模拟 3 秒宽带调制信号（全频带辅音噪声 + 语音包络，匹配真实外放会议频谱激励）。
+    // Simulates a 3 second wideband modulated signal (full-band consonant noise + speech envelope,
+    // matching the spectral excitation of a real loudspeaker meeting).
     let total_frames = 300usize;
     let total_samples = total_frames * OPUS_FRAME_SAMPLES_PER_CHANNEL;
     let echo_delay_samples = 2_400usize; // 50ms 典型外放扬声器到麦克风环路延迟
@@ -139,8 +149,10 @@ fn microphone_aec3_cancels_speaker_playback_echo_via_reference_tap() {
     let mut tail_residual_out = Vec::new();
 
     for frame_idx in 0..total_frames {
-        // 模拟真实声卡每 20ms（偶数拍推 2 帧 = 960 帧双声道，奇数拍不推）的异步块回调抖动，
-        // 同步验证 `MicrophoneAecProcessor` 的 1:1 参考帧解抖动锁相不会插入假零洞。
+        // Simulates the async chunk callback jitter of a real sound card every 20ms (pushing 2
+        // frames = 960 stereo frames on even beats, nothing on odd beats),
+        // verifying in sync that the 1:1 reference frame dejitter phase lock of
+        // `MicrophoneAecProcessor` inserts no fake zero holes.
         if frame_idx % 2 == 0 && frame_idx + 2 <= total_frames {
             let chunk_start = frame_idx * OPUS_FRAME_SAMPLES_PER_CHANNEL;
             let chunk_end = (frame_idx + 2) * OPUS_FRAME_SAMPLES_PER_CHANNEL;
@@ -167,7 +179,8 @@ fn microphone_aec3_cancels_speaker_playback_echo_via_reference_tap() {
             .expect("AEC3 处理麦克风帧成功");
         assert_eq!(clean_out.len(), OPUS_FRAME_SAMPLES_PER_CHANNEL);
 
-        // 统计最后 1 秒（匹配滤波器与自适应 FIR 收敛稳态期）的输入回声与输出残余能量。
+        // Measures the input echo and output residual energy over the last 1 second (the converged
+        // steady state of the matched filter and adaptive FIR).
         if frame_idx >= 200 {
             tail_input_echo.extend_from_slice(&mic_echo);
             tail_residual_out.extend_from_slice(&clean_out);
@@ -183,7 +196,9 @@ fn microphone_aec3_cancels_speaker_playback_echo_via_reference_tap() {
     );
 }
 
-/// 验证音频输入/输出枚举、选择器归一化，以及输出选择器严格隔离输入流向（杜绝回退偷采物理麦克风）。
+/// Verifies audio input/output enumeration, selector normalization, and that the output selector
+/// strictly isolates the input direction (preventing a fallback that covertly captures the physical
+/// microphone).
 #[test]
 fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly() {
     assert_eq!(normalize_device_selector(None), None);
@@ -210,7 +225,9 @@ fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly()
 
     let outputs = enumerate_audio_output_devices();
     let inputs = enumerate_audio_input_devices();
-    // 验证真机枚举输出与输入列表无任何重复 ID 或重复归一化名称（根治多路 DP 同名显示器音频重复项）。
+    // Verifies the real device enumeration output and input lists have no duplicate IDs or
+    // duplicate normalized names (fixing at the root duplicate audio entries from multiple
+    // same-named DP displays).
     let mut seen_out_names = HashSet::new();
     let mut seen_out_ids = HashSet::new();
     for dev in &outputs {
@@ -241,11 +258,14 @@ fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly()
     }
 
     let host = cpal::default_host();
-    // 传入不存在的输出设备标识符必须报错，严禁静默回退。
+    // Passing a nonexistent output device identifier must fail, strictly forbidding a silent
+    // fallback.
     assert!(resolve_output_device(&host, Some("__nonexistent_output_endpoint_id__")).is_err());
     assert!(resolve_input_device(&host, Some("__nonexistent_mic_endpoint_id__")).is_err());
 
-    // 若本机存在物理麦克风输入设备，将其名称/ID 传给 `resolve_output_device` 必须被拒绝（除非同名虚拟线同时存在于输出列表）。
+    // If a physical microphone input device exists on this machine, passing its name/ID to
+    // `resolve_output_device` must be rejected (unless a same-named virtual cable also exists in
+    // the output list).
     for mic in &inputs {
         let same_in_outputs = outputs
             .iter()
@@ -260,8 +280,10 @@ fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly()
     }
 }
 
-/// 验证 `deduplicate_audio_devices` 对 NVIDIA HDA 同名多 Pin 显示器端点（如双 `PHL 279P1`）与重复 ID 执行保序去重，
-/// 且在后出同名项为系统默认设备时自动保留活跃默认端点的真实 GUID 并稳定置顶。
+/// Verifies `deduplicate_audio_devices` deduplicates same-named multi-Pin NVIDIA HDA display
+/// endpoints (such as two `PHL 279P1`) and duplicate IDs while keeping order,
+/// and when the later same-named entry is the system default device, it automatically keeps the
+/// real GUID of the active default endpoint and pins it stably to the top.
 #[test]
 fn deduplicate_audio_devices_removes_duplicate_nvidia_hda_endpoints_and_keeps_active_default() {
     let raw = vec![
@@ -289,7 +311,7 @@ fn deduplicate_audio_devices_removes_duplicate_nvidia_hda_endpoints_and_keeps_ac
             is_default: false,
             is_virtual: false,
         },
-        // 完全相同 ID 的重复上报条目
+        // Duplicate reported entries with exactly the same ID
         AudioDeviceBrief {
             id: "{0.0.0.00000000}.{realtek-spk}".to_owned(),
             name: "扬声器 (Realtek(R) Audio)".to_owned(),
@@ -305,21 +327,25 @@ fn deduplicate_audio_devices_removes_duplicate_nvidia_hda_endpoints_and_keeps_ac
         "5 条含同名双 Pin 与同 ID 重复的条目去重后应精确剩余 3 条"
     );
 
-    // 默认设备置顶且必须继承第 2 个活跃默认 Pin 的真实 GUID，而非第 1 个非默认死 Pin。
+    // The default device is pinned to the top and must inherit the real GUID of the 2nd, active
+    // default Pin, not the 1st non-default dead Pin.
     assert_eq!(deduped[0].name, "PHL 279P1 (NVIDIA High Definition Audio)");
     assert_eq!(deduped[0].id, "{0.0.0.00000000}.{active-dp-pin-2}");
     assert!(deduped[0].is_default);
     assert!(!deduped[0].is_virtual);
 
-    // 其余设备保持原始首次出现顺序，且中文「虚拟音频」被准确标记为 `is_virtual = true`。
+    // Other devices keep their original first-seen order, and the Chinese name 「虚拟音频」 ("virtual
+    // audio") is correctly marked as `is_virtual = true`.
     assert_eq!(deduped[1].name, "UU远程虚拟音频设备");
     assert!(deduped[1].is_virtual);
     assert_eq!(deduped[2].name, "扬声器 (Realtek(R) Audio)");
     assert!(!deduped[2].is_virtual);
 }
 
-/// 根因回归：验证媒体层多虚拟声卡家族分类、同家族成对路由（VB-Cable + UU远程 + Steam + 多通道 CABLE-A/B）
-/// 以及单边虚拟扬声器不误报为可用虚拟麦克风。
+/// Root-cause regression: verifies the media layer's classification of multiple virtual sound card
+/// families, same-family paired routing (VB-Cable + UU远程 (UU Remote) + Steam + multi-channel
+/// CABLE-A/B)
+/// and that a one-sided virtual speaker is not misreported as a usable virtual microphone.
 #[test]
 fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false_positive() {
     assert_eq!(
@@ -404,14 +430,16 @@ fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false
         },
     ];
 
-    // 默认按家族优先级选中 VB-Cable，且子通道 CABLE-A 与 CABLE-A 精确配对
+    // By default VB-Cable is chosen by family priority, and the sub-channel CABLE-A pairs exactly
+    // with CABLE-A
     let default_pair = resolve_paired_virtual_mic_devices(&renders, &captures, None)
         .expect("多虚拟声卡环境应自动选出成对 VB-Cable");
     assert_eq!(default_pair.family, VirtualAudioFamily::VbCable);
     assert_eq!(default_pair.render_device_id, "vb-a-in");
     assert_eq!(default_pair.capture_device_id, "vb-a-out");
 
-    // preferred 指向主 VB-Cable Output 时应精确配对主 VB-Cable Input
+    // When preferred points at the main VB-Cable Output it should pair exactly with the main
+    // VB-Cable Input
     let main_vb = resolve_paired_virtual_mic_devices(
         &renders,
         &captures,
@@ -422,27 +450,30 @@ fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false
     assert_eq!(main_vb.render_device_id, "vb-main-in");
     assert_eq!(main_vb.capture_device_id, "vb-main-out");
 
-    // preferred 指向 UU 远程名称子串：渲染端与录音端同步落在 UuRemote 家族
+    // When preferred points at a UU Remote name substring: both the render and recording sides land
+    // in the UuRemote family
     let uu_pair = resolve_paired_virtual_mic_devices(&renders, &captures, Some("UU远程"))
         .expect("preferred 指向 UU 远程时应成对命中 UuRemote");
     assert_eq!(uu_pair.family, VirtualAudioFamily::UuRemote);
     assert_eq!(uu_pair.render_device_id, "uu-out");
     assert_eq!(uu_pair.capture_device_id, "uu-in");
 
-    // preferred 指向 Steam：同步落在 SteamStreaming 家族
+    // When preferred points at Steam: both land in the SteamStreaming family
     let steam_pair = resolve_paired_virtual_mic_devices(&renders, &captures, Some("Steam"))
         .expect("preferred 指向 Steam 时应成对命中 SteamStreaming");
     assert_eq!(steam_pair.family, VirtualAudioFamily::SteamStreaming);
     assert_eq!(steam_pair.render_device_id, "steam-mic-in");
     assert_eq!(steam_pair.capture_device_id, "steam-mic-out");
 
-    // preferred 指向物理麦克风时绝不返回物理设备，而是回退至高优先级成对虚拟声卡
+    // When preferred points at a physical microphone it never returns the physical device, falling
+    // back instead to a high priority paired virtual sound card
     let phys_pref =
         resolve_paired_virtual_mic_devices(&renders, &captures, Some("Microphone (Realtek"))
             .expect("物理麦 preferred 应安全回退至成对虚拟声卡");
     assert_eq!(phys_pref.family, VirtualAudioFamily::VbCable);
 
-    // 仅存在物理音箱/物理麦，或仅有虚拟扬声器但无对应录音端 -> 必须返回 None
+    // Only physical speakers/microphones, or only a virtual speaker with no matching recording side
+    // -> must return None
     assert!(
         resolve_paired_virtual_mic_devices(&renders[..1], &captures[..1], None).is_none(),
         "仅物理设备绝不可误判为虚拟麦克风"
@@ -452,7 +483,9 @@ fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false
         "仅有 UU 渲染端 + VB-Cable 录音端（跨家族单边残缺）绝不可误判为可用虚拟麦克风"
     );
 
-    // 偏好同时命中单边虚拟设备与另一成对虚拟声卡时，应继续匹配后续成对偏好家族而不回退错家族
+    // When the preference matches both a one-sided virtual device and another paired virtual sound
+    // card, it should keep matching later paired preference families without falling back to the
+    // wrong family
     let pref_renders = vec![
         AudioDeviceBrief {
             id: "vb-r".to_owned(),
@@ -494,8 +527,10 @@ fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false
     assert_eq!(matched_second_pref.render_device_id, "todesk-r");
     assert_eq!(matched_second_pref.capture_device_id, "todesk-c");
 
-    // 对齐 nndesk-infrastructure：通用虚拟声卡家族同时存在虚拟扬声器与虚拟麦克风渲染端时，
-    // 必须优先选中虚拟麦克风渲染端而非排在前面的虚拟扬声器端。
+    // Aligned with nndesk-infrastructure: when a generic virtual sound card family has both a
+    // virtual speaker and a virtual microphone render side,
+    // the virtual microphone render side must be chosen first rather than the virtual speaker
+    // listed earlier.
     let generic_renders = vec![
         AudioDeviceBrief {
             id: "{generic-spk}".to_owned(),
@@ -524,7 +559,9 @@ fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false
     assert_eq!(generic_pair.capture_device_id, "{generic-mic-cap}");
 }
 
-/// Windows 真机冒烟：验证原生 WASAPI Loopback 在静音环境下依靠静默保活 + 10ms 超时补零可持续产出真 Opus 帧不断流。
+/// Windows real device smoke test: verifies native WASAPI Loopback in a silent environment keeps
+/// producing real Opus frames without breaking the stream, relying on silent keepalive +
+/// zero-filling on a 10ms timeout.
 #[cfg(windows)]
 #[test]
 fn windows_wasapi_loopback_emits_continuous_10ms_opus_frames_even_when_silent() {

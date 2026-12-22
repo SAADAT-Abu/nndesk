@@ -1,4 +1,5 @@
-//! 使用真实回环 UDP 验证端口预测、双向证据、QUIC 身份与句柄交接。
+//! Uses real loopback UDP to verify port prediction, two-way evidence, QUIC identity and handle
+//! handover.
 //! @author kongweiguang
 
 use std::{
@@ -20,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 
 const NONCE: u64 = 0x0162_6384_8586_8788;
 
-/// 固定首部向量锁定字节序、字段宽度与截断 MAC 的覆盖边界。
+/// Fixed header vectors pin byte order, field widths and the coverage boundary of the truncated
+/// MAC.
 #[test]
 fn authenticated_wire_contract() {
     let key = derive_punch_key(NONCE, "A", "B", &[1; 32], &[2; 32]);
@@ -61,7 +63,8 @@ fn authenticated_wire_contract() {
     }
 }
 
-/// 固定全部公开输入，仅改变任一端加密交换的指纹，验证接收端拒绝认证。
+/// Fixes every public input and changes only either side's encrypted exchange fingerprint,
+/// verifying the receiver refuses authentication.
 #[test]
 fn punch_mac_requires_both_negotiated_certificates() {
     let key = derive_punch_key(NONCE, "A", "B", &[1; 32], &[2; 32]);
@@ -72,7 +75,7 @@ fn punch_mac_requires_both_negotiated_certificates() {
     }
 }
 
-/// FIPS 的 abc 向量防止误用 BLAKE3 或摘要编码后的文本。
+/// The FIPS abc vector prevents mistakenly using BLAKE3 or the text of an encoded digest.
 #[test]
 fn standard_sha256_fingerprint() {
     assert_eq!(
@@ -91,7 +94,8 @@ fn standard_sha256_fingerprint() {
     );
 }
 
-/// 覆盖步长方向、极值和整域排列，保证范围收敛且不会重复耗尽预算。
+/// Covers step direction, extremes and full-domain permutation, ensuring the range converges and
+/// the budget is never used up by repeats.
 #[test]
 fn bounded_deterministic_plans() {
     for (local, ls, remote, rs, v6, expected) in [
@@ -125,14 +129,14 @@ fn bounded_deterministic_plans() {
     assert_eq!(ports[..256], build_birthday_target_ports(NONCE, 256));
 }
 
-/// 独立绑定可避免并行测试之间争用固定端口。
+/// Separate binding avoids contention over fixed ports between parallel tests.
 async fn socket() -> UdpSocket {
     bind_resilient_udp_socket((Ipv4Addr::LOCALHOST, 0).into())
         .await
         .unwrap()
 }
 
-/// 与生产信令一样由双方反向填入身份和目标列表。
+/// Like production signalling, both sides fill in identity and target lists for each other.
 fn config(local: &str, remote: &str, target: SocketAddr, mode: PunchMode) -> OobPunchConfig {
     OobPunchConfig {
         session_nonce: NONCE,
@@ -147,7 +151,7 @@ fn config(local: &str, remote: &str, target: SocketAddr, mode: PunchMode) -> Oob
     }
 }
 
-/// 回收双向交接结果并核对真实的互反四元组。
+/// Collects the two-way handover results and checks the real mirrored four-tuples.
 async fn punch_pair(
     left: Vec<UdpSocket>,
     right: Vec<UdpSocket>,
@@ -165,7 +169,7 @@ async fn punch_pair(
     (left, right)
 }
 
-/// 保存原始端口，验证从 Tokio 到标准库的交接。
+/// Keeps the original port, verifying the handover from Tokio to the standard library.
 async fn cone_pair() -> (OobPunchSuccess, OobPunchSuccess) {
     let left = socket().await;
     let right = socket().await;
@@ -182,7 +186,7 @@ async fn cone_pair() -> (OobPunchSuccess, OobPunchSuccess) {
     pair
 }
 
-/// 存活期间禁止重绑，销毁后允许复用同一地址。
+/// Rebinding is forbidden while alive, and the same address may be reused after drop.
 #[tokio::test]
 async fn exact_cone_socket_handoff() {
     let pair = cone_pair().await;
@@ -192,7 +196,8 @@ async fn exact_cone_socket_handoff() {
     assert!(StdSocket::bind(addr).is_ok());
 }
 
-/// 监听方仅知道无响应的地址，因此成功必须先经过第五步预测再反探实测源端口。
+/// The listener only knows unresponsive addresses, so success must first go through the fifth
+/// prediction step and then probe back the measured source port.
 #[tokio::test]
 async fn stride_reaches_unannounced_port() {
     let listener = socket().await;
@@ -211,7 +216,8 @@ async fn stride_reaches_unannounced_port() {
     .await;
 }
 
-/// 真实绑定到预测表内的端口；双方公布的基础候选均不响应。
+/// Really binds to a port in the prediction table; neither side's published base candidates
+/// respond.
 #[tokio::test]
 async fn birthday_collision_releases_other_sockets() {
     let sink = socket().await;
@@ -247,7 +253,8 @@ async fn birthday_collision_releases_other_sockets() {
     }
 }
 
-/// 重复回送同一个有效 Pong 不能产生第二份 RTT 证据，超时与取消均释放整池。
+/// Echoing the same valid Pong again cannot produce a second piece of RTT evidence, and timeout and
+/// cancellation both release the whole pool.
 #[tokio::test]
 async fn duplicate_pong_timeout_and_cancel_release_pool() {
     let responder = socket().await;
@@ -280,7 +287,8 @@ async fn duplicate_pong_timeout_and_cancel_release_pool() {
     let mut limited = config("A", "B", responder.local_addr().unwrap(), BirthdaySpray);
     limited.max_packets_per_sec = 10;
     let (result, ()) = tokio::join!(execute_oob_punch(pool, limited, cancel.clone()), async {
-        // 清除上一轮仍在接收队列的探测，以首个本轮报文为限速窗口起点。
+        // Clears probes from the previous round still in the receive queue, using the first packet
+        // of this round as the start of the rate limit window.
         let mut bytes = [0; 28];
         let peer = loop {
             let (_, peer) = responder.recv_from(&mut bytes).await.unwrap();
@@ -305,7 +313,7 @@ async fn duplicate_pong_timeout_and_cancel_release_pool() {
     }
 }
 
-/// 用真实握手区分服务端钉扎失败与客户端凭据被拒。
+/// Uses a real handshake to tell a server pinning failure from client credentials being refused.
 async fn sidecars(
     bad_client_pin: bool,
     bad_server_pin: bool,
@@ -343,7 +351,8 @@ async fn sidecars(
     )
 }
 
-/// 确认连接适配器支持三种传输原语，持有克隆和流时仍可释放原始 UDP 端口。
+/// Confirms the connection adapter supports the three transport primitives, and the original UDP
+/// port can still be released while clones and streams are held.
 #[tokio::test]
 async fn mtls_sidecar_planes_and_close() {
     let (client, server) = sidecars(false, false).await;
@@ -382,7 +391,8 @@ async fn mtls_sidecar_planes_and_close() {
     .unwrap();
 }
 
-/// 两端分别配置错误指纹，确认对端证书的私钥握手与身份钉扎都不可跳过。
+/// Configures a wrong fingerprint on each side, confirming neither the private key handshake of the
+/// peer certificate nor identity pinning can be skipped.
 #[tokio::test]
 async fn both_mtls_pins_are_mandatory() {
     for (client_pin, server_pin) in [(true, false), (false, true)] {

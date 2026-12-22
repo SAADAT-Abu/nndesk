@@ -420,7 +420,7 @@ fn failed_prevent_sleep_persistence_never_mutates_os_sleep_inhibition() {
         .save_ui_preferences(enable)
         .expect_err("偏好写盘失败必须返回错误");
     assert!(
-        err.contains("偏好") || err.contains("替换"),
+        err.contains("preference") || err.contains("replace"),
         "意外错误：{err}"
     );
     assert_eq!(

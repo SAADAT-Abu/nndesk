@@ -1,13 +1,20 @@
-//! MttVDD 跨进程独占租约、XML/PnP 原子事务、零闪屏复用与闭环回滚生命周期管理。
+//! MttVDD cross-process exclusive lease, XML/PnP atomic transactions, zero-flicker reuse and
+//! closed-loop rollback lifecycle management.
 //!
-//! 根因与约束：
-//! - 旧版管道重载指令是空操作、启用态 `<count>0</count>` 会被钳制为 1；因此把“池内屏数”建模为
-//!   显式状态：`count >= 1` 只在 PnP 启用事务前写入，`count == 0` 仅作为与 `DICS_DISABLE` 配对的空闲意图；
-//! - 全局 XML/PnP 屏数天然是单写者资源：持有活动显示或执行任何 XML/PnP/复用事务都必须独占
-//!   `mttvdd.lock` 的活动租约与操作闸门，避免两个进程同时活跃后互相 PnP 重启破坏显示或死锁；
-//! - 事务失败必须把 XML 与 PnP 状态回滚到操作前快照；回滚再失败时保留恢复日志与内存记录并返回
-//!   `RollbackPending`，绝不假报成功或清空现场；
-//! - 所有等待均有界（默认 6 秒），CCD/枚举/PnP 端口均可注入替身，测试不接触真实宿主显示设备。
+//! Root cause and constraints:
+//! - the old pipe reload command is a no-op, and an enabled `<count>0</count>` is clamped to 1; so
+//!   the "pool display count" is modeled
+//!   as explicit state: `count >= 1` is only written before a PnP enable transaction, and
+//!   `count == 0` only serves as the idle intent paired with `DICS_DISABLE`;
+//! - the global XML/PnP display count is inherently a single-writer resource: holding an active
+//!   display or running any XML/PnP/reuse transaction must exclusively hold
+//!   the active lease and operation gate of `mttvdd.lock`, so two simultaneously active processes
+//!   do not break displays or deadlock through each other's PnP restarts;
+//! - a failed transaction must roll back XML and PnP state to the pre-operation snapshot; if the
+//!   rollback fails too, the recovery journal and in-memory record are kept and
+//!   `RollbackPending` returned, never falsely reporting success or wiping the context;
+//! - every wait is bounded (6 seconds by default), and the CCD/enumeration/PnP ports can all be
+//!   replaced by doubles, so tests never touch real host display devices.
 //!
 //! @author kongweiguang
 
@@ -38,19 +45,21 @@ pub use ports::{
 
 use lock::{LockAttemptError, LockGuard, MttVddLock, lock_attempt_to_error};
 
-/// 跨进程锁文件名（位于 MttVDD 共享配置/状态目录）。
+/// Cross-process lock file name (in the MttVDD shared config/state directory).
 pub const MTT_VDD_LOCK_FILENAME: &str = "mttvdd.lock";
 
-/// 事务恢复日志文件名（仅在事务进行中或回滚失败时存在）。
+/// Transaction recovery journal file name (exists only during a transaction or after a failed
+/// rollback).
 pub const MTT_VDD_RECOVERY_FILENAME: &str = "mttvdd.recovery.json";
 
-/// 默认等待 PnP 设备上线与显示适配器枚举的最长时限（6 秒）。
+/// Default maximum wait for the PnP device to come online and display adapters to enumerate (6
+/// seconds).
 pub const MTT_VDD_PNP_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// 默认等待轮询间隔（100 毫秒）。
+/// Default wait poll interval (100 milliseconds).
 pub const MTT_VDD_PNP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// MttVDD 池配置：XML/锁/恢复日志路径与有界等待参数。
+/// MttVDD pool config: XML/lock/recovery journal paths and bounded wait parameters.
 #[derive(Clone, Debug)]
 pub struct MttVddPoolConfig {
     pub hardware_id: String,
@@ -62,7 +71,8 @@ pub struct MttVddPoolConfig {
 }
 
 impl MttVddPoolConfig {
-    /// 以给定 `vdd_settings.xml` 路径推导同目录锁与恢复日志路径。
+    /// Derives the lock and recovery journal paths in the same directory from the given
+    /// `vdd_settings.xml` path.
     pub fn new(xml_path: impl Into<PathBuf>) -> Self {
         let xml_path = xml_path.into();
         let parent = xml_path
@@ -80,25 +90,26 @@ impl MttVddPoolConfig {
         }
     }
 
-    /// 显式覆盖锁文件路径（供测试注入临时目录）。
+    /// Explicitly overrides the lock file path (for tests to inject a temp directory).
     pub fn with_lock_path(mut self, lock_path: impl Into<PathBuf>) -> Self {
         self.lock_path = lock_path.into();
         self
     }
 
-    /// 显式覆盖有界等待参数（测试可缩短超时验证回滚）。
+    /// Explicitly overrides the bounded wait parameters (tests can shorten timeouts to verify
+    /// rollback).
     pub fn with_wait_timeout(mut self, timeout: Duration) -> Self {
         self.wait_timeout = timeout;
         self
     }
 
-    /// 显式覆盖等待轮询间隔。
+    /// Explicitly overrides the wait poll interval.
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
     }
 
-    /// 显式覆盖硬件 ID（默认 `Root\MttVDD`）。
+    /// Explicitly overrides the hardware ID (default `Root\MttVDD`).
     pub fn with_hardware_id(mut self, hardware_id: impl Into<String>) -> Self {
         self.hardware_id = hardware_id.into();
         self
@@ -106,13 +117,15 @@ impl MttVddPoolConfig {
 }
 
 impl Default for MttVddPoolConfig {
-    /// 使用生产默认 `C:\VirtualDisplayDriver\vdd_settings.xml` 与同目录锁/恢复日志。
+    /// Uses the production default `C:\VirtualDisplayDriver\vdd_settings.xml` with the
+    /// lock/recovery journal in the same directory.
     fn default() -> Self {
         Self::new(MTT_VDD_DEFAULT_XML_PATH)
     }
 }
 
-/// 附加或数量变更事务的结果：新枚举输出名、旧设备名重排映射与是否零闪屏复用。
+/// Result of an attach or count change transaction: the new enumerated output name, the old device
+/// name reorder mapping and whether it was a zero-flicker reuse.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MttVddCountOutcome {
     pub applied_count: u8,
@@ -122,7 +135,8 @@ pub struct MttVddCountOutcome {
     pub outputs: Vec<String>,
 }
 
-/// 空闲回收结果：显式区分已停用、本就空闲与无头防黑屏保留。
+/// Idle reclaim result: explicitly distinguishes disabled, already idle and kept for headless
+/// anti-black-screen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MttVddIdleOutcome {
     AlreadyIdle,
@@ -130,7 +144,8 @@ pub enum MttVddIdleOutcome {
     KeptAliveHeadless,
 }
 
-/// 纯函数：按系统枚举顺序把旧 MttVDD 输出名对齐到重启后的新名称，生成重排重绑映射。
+/// Pure function: aligns old MttVDD output names to the new names after restart in system
+/// enumeration order, producing the reorder/rebind mapping.
 pub fn reconcile_mtt_output_names(
     previous: &[String],
     current: &[String],
@@ -143,8 +158,10 @@ pub fn reconcile_mtt_output_names(
         .collect()
 }
 
-/// 仅针对受管槽位记录重排：优先保留仍在线且同名的绑定，缺失名称按枚举顺序分配给尚未占用的新输出，
-/// 同时返回已分配给旧槽位的新输出集合（小写）供新附加槽位选择剩余输出。
+/// Only records reordering for managed slots: prefers keeping bindings that are still online with
+/// the same name, assigns missing names in enumeration order to new outputs not yet taken,
+/// and also returns the set of new outputs already assigned to old slots (lowercase), so newly
+/// attached slots pick from the remaining outputs.
 pub(super) fn reconcile_tracked_mtt_outputs(
     tracked_outputs: &[String],
     current: &[String],
@@ -178,7 +195,8 @@ pub(super) fn reconcile_tracked_mtt_outputs(
     (rebound, used_current)
 }
 
-/// 判断单个适配输出是否属于 `Root\MttVDD` 硬件 ID（严格前缀匹配，不解析昵称）。
+/// Returns whether a single adapter output belongs to the `Root\MttVDD` hardware ID (strict prefix
+/// match, without parsing nicknames).
 pub(super) fn is_mtt_vdd_display_adapter(adapter: &DisplayAdapterInfo) -> bool {
     is_mtt_vdd_adapter_device_id(&adapter.device_id)
 }
@@ -189,7 +207,8 @@ pub(super) struct PoolInner {
     pending_recovery: Option<MttVddRecoveryRecord>,
 }
 
-/// 独占事务守卫：持有操作闸门，并在进入前无活动租约时临时获取独占活动租约。
+/// Exclusive transaction guard: holds the operation gate, and temporarily takes the exclusive
+/// active lease on entry when there is no active lease.
 pub(super) struct ExclusiveTx {
     gate: Option<LockGuard>,
     new_lease: Option<LockGuard>,
@@ -201,14 +220,18 @@ impl ExclusiveTx {
         self.had_active_lease
     }
 
-    /// 结束事务并确定活动租约去留：保留活动屏时把新租约登记进池状态，归零时释放租约。
-    /// 若提交后登记/释放状态失败，返回显式已提交错误（绝不误报为已回滚）；成功后清理池内待恢复缓存。
+    /// Ends the transaction and decides whether the active lease stays: registers the new lease in
+    /// the pool state when keeping an active display, and releases it when zeroing.
+    /// If registering/releasing state fails after commit, returns an explicit already-committed
+    /// error (never misreported as rolled back); after success the pool's pending recovery cache is
+    /// cleared.
     pub(super) fn finish(self, pool: &MttVddPool, keep_active: bool) -> Result<(), MttVddOpError> {
         self.finish_with_pending_policy(pool, keep_active, true)
     }
 
-    /// 回滚失败已登记待恢复记录时结束事务：只收敛锁与租约状态，绝不清空 `pending_recovery`，
-    /// 保证 `pending_recovery()` 持续可见直到恢复真正成功。
+    /// Ends the transaction when a failed rollback has already registered a pending recovery
+    /// record: only the lock and lease state are converged, never clearing `pending_recovery`,
+    /// so `pending_recovery()` stays visible until recovery really succeeds.
     pub(super) fn finish_preserving_pending(
         self,
         pool: &MttVddPool,
@@ -217,7 +240,8 @@ impl ExclusiveTx {
         self.finish_with_pending_policy(pool, keep_active, false)
     }
 
-    /// 锁与租约收敛实现；`clear_pending` 仅在正常事务提交或成功恢复后为真。
+    /// Lock and lease convergence implementation; `clear_pending` is only true after a normal
+    /// transaction commit or a successful recovery.
     fn finish_with_pending_policy(
         mut self,
         pool: &MttVddPool,
@@ -234,11 +258,13 @@ impl ExclusiveTx {
                         }
                     }
                     Err(err) => {
-                        // 提交已生效且屏幕已激活，必须保留 OS 租约直到进程退出以免显示失去保护。
+                        // The commit has taken effect and the screen is activated, so the OS lease
+                        // must be kept until the process exits, or the display would lose
+                        // protection.
                         std::mem::forget(lease);
                         drop(self.gate.take());
                         return Err(MttVddOpError::RollbackPending(format!(
-                            "MttVDD 事务已提交并激活显示，但登记占用租约失败：{err}"
+                            "The MttVDD transaction was committed and the display activated, but registering the occupancy lease failed: {err}"
                         )));
                     }
                 }
@@ -248,7 +274,7 @@ impl ExclusiveTx {
                     Err(err) => {
                         drop(self.gate.take());
                         return Err(MttVddOpError::RollbackPending(format!(
-                            "MttVDD 事务已提交，但清理池内待恢复缓存失败：{err}"
+                            "The MttVDD transaction was committed, but cleaning up the pool's pending restore cache failed: {err}"
                         )));
                     }
                 }
@@ -265,7 +291,7 @@ impl ExclusiveTx {
                 Err(err) => {
                     drop(self.gate.take());
                     return Err(MttVddOpError::RollbackPending(format!(
-                        "MttVDD 事务已提交归零，但清理池内租约状态失败：{err}"
+                        "The MttVDD transaction was committed to zero, but cleaning up the pool lease state failed: {err}"
                     )));
                 }
             }
@@ -274,7 +300,8 @@ impl ExclusiveTx {
         Ok(())
     }
 
-    /// 事务未提交即失败时放弃新获取的租约并释放闸门；原有活动租约始终留在池状态中保持保护。
+    /// When the transaction fails before commit, the newly acquired lease is given up and the gate
+    /// released; an existing active lease always stays in the pool state to keep protection.
     pub(super) fn abort(mut self, err: MttVddOpError) -> MttVddOpError {
         drop(self.new_lease.take());
         drop(self.gate.take());
@@ -282,20 +309,22 @@ impl ExclusiveTx {
     }
 }
 
-/// MttVDD 统一生命周期池：所有外部端口均可注入，生产环境装配真实 SetupAPI/CCD 实现。
+/// MttVDD unified lifecycle pool: every external port can be injected, and production assembles the
+/// real SetupAPI/CCD implementation.
 pub struct MttVddPool {
     config: MttVddPoolConfig,
     pnp: Arc<dyn crate::platform::win_mtt_pnp::MttVddPnpPort>,
     displays: Arc<dyn MttVddDisplayEnumeratorPort>,
     ccd: Arc<dyn MttVddCcdPort>,
-    /// 进程内串行化池变更（锁内 I/O 不持有内部状态互斥锁，避免查询/日志被长等待阻塞）。
+    /// Serializes pool changes within the process (I/O under the lock does not hold the internal
+    /// state mutex, so queries/logs are not blocked by long waits).
     op_gate: Mutex<()>,
     inner: Mutex<PoolInner>,
     locks: MttVddLock,
 }
 
 impl MttVddPool {
-    /// 构造注入全部端口的测试或生产池实例。
+    /// Builds a test or production pool instance with every port injected.
     pub fn new(
         config: MttVddPoolConfig,
         pnp: Arc<dyn crate::platform::win_mtt_pnp::MttVddPnpPort>,
@@ -314,7 +343,8 @@ impl MttVddPool {
         }
     }
 
-    /// 构造生产默认端口装配（真实 SetupAPI + 宿主显示枚举 + CCD 拓扑实现）。
+    /// Builds the production default port assembly (real SetupAPI + host display enumeration + CCD
+    /// topology implementation).
     pub fn system() -> Self {
         Self::new(
             MttVddPoolConfig::default(),
@@ -324,34 +354,37 @@ impl MttVddPool {
         )
     }
 
-    /// 获取池配置引用（只读诊断用）。
+    /// Gets a reference to the pool config (for read-only diagnostics).
     pub fn config(&self) -> &MttVddPoolConfig {
         &self.config
     }
 
-    /// 返回当前保留的失败回滚记录（不吞失败现场，供上层诊断与重试）。
+    /// Returns the currently kept failure rollback record (not swallowing the failure context, for
+    /// upper layer diagnostics and retries).
     pub fn pending_recovery(&self) -> Option<MttVddRecoveryRecord> {
         self.lock_inner()
             .ok()
             .and_then(|inner| inner.pending_recovery.clone())
     }
 
-    /// 进程内操作闸门，冲突时显式返回 I/O 失败。
+    /// In-process operation gate, explicitly returning an I/O failure on conflict.
     pub(super) fn lock_operation_gate(&self) -> Result<MutexGuard<'_, ()>, MttVddOpError> {
-        self.op_gate
-            .lock()
-            .map_err(|_| MttVddOpError::IoFailure("MttVDD 生命周期操作锁已中毒".to_owned()))
+        self.op_gate.lock().map_err(|_| {
+            MttVddOpError::IoFailure("The MttVDD lifecycle operation lock is poisoned".to_owned())
+        })
     }
 
-    /// 短临界区内部状态锁。
+    /// Short critical section internal state lock.
     pub(super) fn lock_inner(&self) -> Result<MutexGuard<'_, PoolInner>, MttVddOpError> {
-        self.inner
-            .lock()
-            .map_err(|_| MttVddOpError::IoFailure("MttVDD 池状态锁已中毒".to_owned()))
+        self.inner.lock().map_err(|_| {
+            MttVddOpError::IoFailure("The MttVDD pool state lock is poisoned".to_owned())
+        })
     }
 
-    /// 进入独占事务：先取操作闸门，再复用已有活动租约或获取独占活动租约。
-    /// 已有活动租约不会被释放或重获取，因此不存在回滚/提交窗口丢失保护的问题。
+    /// Enters an exclusive transaction: takes the operation gate first, then reuses the existing
+    /// active lease or takes the exclusive active lease.
+    /// An existing active lease is never released or reacquired, so no rollback/commit window loses
+    /// protection.
     pub(super) fn begin_exclusive_transaction(&self) -> Result<ExclusiveTx, MttVddOpError> {
         let gate = self
             .locks
@@ -378,7 +411,8 @@ impl MttVddPool {
         }
     }
 
-    /// 探测是否存在其它进程持有 MttVDD 活动租约；本池自身持有租约时直接判定无其它进程。
+    /// Probes whether another process holds the MttVDD active lease; when this pool holds the lease
+    /// itself it is judged that there is no other process.
     pub fn other_process_active(&self) -> Result<bool, MttVddOpError> {
         if self.lock_inner()?.owner_lease.is_some() {
             return Ok(false);
@@ -390,12 +424,13 @@ impl MttVddPool {
         }
     }
 
-    /// 查询目标硬件 ID 设备节点的 PnP 状态。
+    /// Queries the PnP state of the device node of the target hardware ID.
     pub fn query_pnp_state(&self) -> Result<MttVddPnpState, MttVddOpError> {
         self.pnp.query_state(&self.config.hardware_id)
     }
 
-    /// 枚举当前宿主中严格匹配 MttVDD 的显示输出（保持系统枚举顺序）。
+    /// Enumerates the display outputs in the current host strictly matching MttVDD (keeping the
+    /// system enumeration order).
     pub(super) fn enumerate_mtt_outputs(&self) -> Result<Vec<DisplayAdapterInfo>, MttVddOpError> {
         Ok(self
             .displays
@@ -405,7 +440,8 @@ impl MttVddPool {
             .collect())
     }
 
-    /// 防黑屏守卫：仅当存在其它活跃物理屏或非 MttVDD 显示输出时才允许停用 MttVDD。
+    /// Anti-black-screen guard: MttVDD may only be disabled when other active physical screens or
+    /// non-MttVDD display outputs exist.
     pub fn ensure_not_last_display(&self) -> Result<(), MttVddOpError> {
         let adapters = self.displays.enumerate_adapters()?;
         if adapters.iter().any(|adapter| {
@@ -414,12 +450,14 @@ impl MttVddPool {
             return Ok(());
         }
         Err(MttVddOpError::WouldBlackout(
-            "MttVDD 是宿主机当前唯一活跃显示输出，已拒绝停用以防止无头黑屏".to_owned(),
+            "MttVDD is the host's only active display output; refused to disable it to prevent a headless black screen".to_owned(),
         ))
     }
 
-    /// 非末屏分离守卫：只要目标输出不是系统中唯一活跃显示（还有其它物理屏或 MttVDD 屏），
-    /// 就允许在独占事务下分离该目标；否则在触碰 CCD 前拒绝以防黑屏。
+    /// Non-last-display detach guard: as long as the target output is not the only active display
+    /// in the system (other physical or MttVDD screens remain),
+    /// detaching the target under an exclusive transaction is allowed; otherwise it is refused
+    /// before touching CCD to prevent a black screen.
     pub fn ensure_target_not_last_display(&self, target_device: &str) -> Result<(), MttVddOpError> {
         let target = target_device.trim();
         let adapters = self.displays.enumerate_adapters()?;
@@ -433,12 +471,14 @@ impl MttVddPool {
             return Ok(());
         }
         Err(MttVddOpError::WouldBlackout(format!(
-            "MttVDD 输出 {target} 是宿主机当前唯一活跃显示，已拒绝分离以防止无头黑屏"
+            "MttVDD output {target} is the host's only active display; refused to detach it to prevent a headless black screen"
         )))
     }
 
-    /// 零闪屏复用探测：驱动已启用、XML 屏数与目标一致且恰好存在一个未激活的已注册 MttVDD
-    /// 输出精确支持请求模式时，允许在独占租约下直接通过 CCD 复用而不改写 XML 或重启 PnP。
+    /// Zero-flicker reuse probe: when the driver is enabled, the XML display count matches the
+    /// target and exactly one inactive registered MttVDD
+    /// output exactly supports the requested mode, reuse directly through CCD under the exclusive
+    /// lease is allowed without rewriting the XML or restarting PnP.
     pub(super) fn find_reuse_candidate(
         &self,
         count: u8,
@@ -493,7 +533,8 @@ impl MttVddPool {
 }
 
 impl Drop for MttVddPool {
-    /// 释放进程持锁句柄；内核同时会在进程崩溃时自动回收全部锁。
+    /// Releases the process's lock handles; the kernel also reclaims every lock automatically when
+    /// the process crashes.
     fn drop(&mut self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.owner_lease = None;

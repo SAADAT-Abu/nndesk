@@ -154,7 +154,7 @@ impl ComInitGuard {
         } else {
             Err(InfraError::SystemControl {
                 action: "audio_endpoint_policy",
-                reason: format!("初始化 COM 套间失败：{hr:?}"),
+                reason: format!("Failed to initialize the COM apartment: {hr:?}"),
             })
         }
     }
@@ -230,7 +230,7 @@ impl OwnedPolicyConfig {
         Err(InfraError::SystemControl {
             action: "audio_endpoint_policy",
             reason: format!(
-                "创建 Windows IPolicyConfig / IPolicyConfigVista 实例全部失败（最后 HRESULT={last_hr:?}）"
+                "Creating every Windows IPolicyConfig / IPolicyConfigVista instance failed (last HRESULT={last_hr:?})"
             ),
         })
     }
@@ -246,7 +246,7 @@ impl OwnedPolicyConfig {
             return Err(InfraError::SystemControl {
                 action: "set_default_audio_endpoint",
                 reason: format!(
-                    "IPolicyConfig::SetDefaultEndpoint(role={}) 失败：{hr:?}",
+                    "IPolicyConfig::SetDefaultEndpoint(role={}) failed: {hr:?}",
                     role.0
                 ),
             });
@@ -260,7 +260,7 @@ fn read_device_id_and_name(device: &IMMDevice) -> Result<(String, String), Infra
     // SAFETY: `GetId()` 返回由 `CoTaskMemAlloc` 分配的宽字符串。
     let id_ptr = unsafe { device.GetId() }.map_err(|err| InfraError::SystemControl {
         action: "enum_capture_endpoints",
-        reason: format!("IMMDevice::GetId 失败：{err}"),
+        reason: format!("IMMDevice::GetId failed: {err}"),
     })?;
     let id_guard = OwnedCoTaskMem(id_ptr);
     let endpoint_id = unsafe { id_guard.0.to_string() }.unwrap_or_default();
@@ -327,7 +327,7 @@ pub(crate) fn enumerate_active_render_endpoints()
         }
         .map_err(|err| InfraError::SystemControl {
             action: "enum_render_endpoints",
-            reason: format!("创建 IMMDeviceEnumerator 失败：{err}"),
+            reason: format!("Failed to create IMMDeviceEnumerator: {err}"),
         })?;
         let default_render_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
             .ok()
@@ -339,7 +339,7 @@ pub(crate) fn enumerate_active_render_endpoints()
         let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
             .map_err(|err| InfraError::SystemControl {
                 action: "enum_render_endpoints",
-                reason: format!("EnumAudioEndpoints(eRender) 失败：{err}"),
+                reason: format!("EnumAudioEndpoints(eRender) failed: {err}"),
             })?;
         let count = unsafe { collection.GetCount() }.unwrap_or(0);
         let mut out = Vec::with_capacity(count as usize);
@@ -374,12 +374,12 @@ pub(crate) fn enumerate_active_capture_endpoints() -> Result<Vec<CaptureEndpoint
         }
         .map_err(|err| InfraError::SystemControl {
             action: "enum_capture_endpoints",
-            reason: format!("创建 IMMDeviceEnumerator 失败：{err}"),
+            reason: format!("Failed to create IMMDeviceEnumerator: {err}"),
         })?;
         let collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }
             .map_err(|err| InfraError::SystemControl {
                 action: "enum_capture_endpoints",
-                reason: format!("EnumAudioEndpoints(eCapture) 失败：{err}"),
+                reason: format!("EnumAudioEndpoints(eCapture) failed: {err}"),
             })?;
         let count = unsafe { collection.GetCount() }.unwrap_or(0);
         let mut out = Vec::with_capacity(count as usize);
@@ -416,7 +416,7 @@ fn query_default_snapshot_for_flow(
         }
         .map_err(|err| InfraError::SystemControl {
             action,
-            reason: format!("创建 IMMDeviceEnumerator 失败：{err}"),
+            reason: format!("Failed to create IMMDeviceEnumerator: {err}"),
         })?;
         let get_role = |role: ERole| -> Option<String> {
             let dev = unsafe { enumerator.GetDefaultAudioEndpoint(data_flow, role) }.ok()?;
@@ -488,7 +488,7 @@ pub(crate) fn apply_default_capture_endpoint(
         set_console,
         set_communications,
         set_multimedia,
-        "录音设备 Endpoint ID 不能为空",
+        "The recording device Endpoint ID cannot be empty",
     )
 }
 
@@ -507,7 +507,7 @@ pub(crate) fn apply_default_render_endpoint(
         set_console,
         set_communications,
         set_multimedia,
-        "播放设备 Endpoint ID 不能为空",
+        "The playback device Endpoint ID cannot be empty",
     )
 }
 
@@ -552,13 +552,13 @@ pub(crate) fn restore_default_audio_endpoints_snapshot(
     let mut failures = Vec::new();
     restore_single_flow_roles(
         &snapshot.render,
-        "播放(eRender)",
+        "playback (eRender)",
         apply_default_render_endpoint,
         &mut failures,
     );
     restore_single_flow_roles(
         &snapshot.capture,
-        "录音(eCapture)",
+        "recording (eCapture)",
         apply_default_capture_endpoint,
         &mut failures,
     );
@@ -567,7 +567,7 @@ pub(crate) fn restore_default_audio_endpoints_snapshot(
     } else {
         Err(InfraError::SystemControl {
             action: "restore_default_audio_endpoints",
-            reason: failures.join("；"),
+            reason: failures.join("; "),
         })
     }
 }
@@ -602,7 +602,9 @@ fn restore_single_flow_roles<F>(
         if let Some(id) = maybe_id.map(str::trim).filter(|s| !s.is_empty())
             && let Err(err) = apply_fn(id, set_console, set_comm, set_mm)
         {
-            failures.push(format!("还原默认{flow_label}/{role_name} 失败：{err}"));
+            failures.push(format!(
+                "Restoring the default {flow_label}/{role_name} failed: {err}"
+            ));
         }
     }
 }

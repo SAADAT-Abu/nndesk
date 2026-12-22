@@ -374,7 +374,7 @@ impl HostCursorRegistry {
             tracing::warn!(
                 target = ?command.target_mode,
                 applied = ?applied.1,
-                "光标捕获命令未确认应用，保留最后呈现并等待全新边界"
+                "The cursor capture command was not confirmed as applied; keeping the last presentation and waiting for a fresh boundary"
             );
         }
         // 命令失败只能清理尚未绑定线缆帧的请求；已编码边界必须留待容量恢复后发布。

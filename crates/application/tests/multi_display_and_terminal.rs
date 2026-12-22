@@ -1,4 +1,6 @@
-//! v3 应用层多槽位虚拟屏、单连接多屏订阅、高刷与 4:4:4/HDR 互斥协商、音频/PTY 端口与纯终端网格测试。
+//! v3 application-layer tests for multi-slot virtual displays, single-connection multi-display
+//! subscriptions, high refresh and 4:4:4/HDR exclusive negotiation, audio/PTY ports and the pure
+//! terminal grid.
 //!
 //! @author kongweiguang
 
@@ -65,7 +67,8 @@ struct MultiSlotVirtualDisplaySpy {
 }
 
 impl Default for MultiSlotVirtualDisplaySpy {
-    /// 每个替身独立记录单屏兜底调用和两类故障，避免并发测试互相影响。
+    /// Each double records its own single-display fallback calls and both fault kinds, so
+    /// concurrent tests do not affect each other.
     fn default() -> Self {
         Self {
             next_id: AtomicU16::new(100),
@@ -80,7 +83,8 @@ impl Default for MultiSlotVirtualDisplaySpy {
 }
 
 impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
-    /// 默认遵循请求槽位，仅在模拟后端改派时覆盖它，使槽位选择与令牌格式可以独立验证。
+    /// Follows the requested slot by default and only overrides it when the simulated backend
+    /// reassigns, so slot selection and token format can be verified independently.
     fn create_or_activate(
         &self,
         spec: VirtualDisplaySpec,
@@ -98,7 +102,8 @@ impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
         Ok(handle)
     }
 
-    /// 单独记录未登记屏的卸载请求，以检测批量还原是否越权触发单屏兜底。
+    /// Records detach requests for unregistered displays separately, to detect whether batch
+    /// restore wrongly triggers the single-display fallback.
     fn detach_untracked_virtual_display(
         &self,
         display_id: u16,
@@ -111,7 +116,8 @@ impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
         Ok(())
     }
 
-    /// 身份不明和临时故障都保留设备供重试，只有活跃表已无对应令牌时才明确返回离线。
+    /// Unknown identity and transient faults both keep the device for retry; offline is returned
+    /// explicitly only when the active table no longer has a matching token.
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         if self
             .unverifiable_tokens
@@ -181,7 +187,8 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
     host_caps.max_width = 3840;
     host_caps.max_height = 2160;
 
-    // 初始 2 块物理屏：允许最多再挂 3 块扩展虚拟屏（总屏 2 + 3 = 5）
+    // Start with 2 physical displays: at most 3 more extended virtual displays may be attached (2 +
+    // 3 = 5 displays in total)
     let host = Arc::new(
         HostSessionOrchestrator::new(
             AccessPolicy::default(),
@@ -247,7 +254,8 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
     let record = accept_task.await.expect("record");
     let mut injector = NoopInjector;
 
-    // 连续挂载 3 块扩展虚拟屏（槽位 0、1、2），绝不误拆前序槽位！
+    // Attach 3 extended virtual displays in a row (slots 0, 1, 2), never tearing down an earlier
+    // slot!
     for slot in 0..3u8 {
         host.handle_control_message(
             record.session_id,
@@ -266,7 +274,7 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
     assert_eq!(active_handles.len(), 3);
     assert_eq!(spy_vdd.active.lock().expect("lock").len(), 3);
 
-    // 越界槽位 3（第 4 块扩展屏）必须明确报错拒绝
+    // Out-of-range slot 3 (the 4th extended display) must be refused with an explicit error
     let over_err = host
         .handle_control_message(
             record.session_id,
@@ -282,7 +290,9 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
         .expect_err("4th extend slot must fail");
     assert!(matches!(over_err, AppError::InvalidState(_)));
 
-    // 单连接多屏分窗订阅：订阅第 1 块扩展屏与物理副屏，关闭副屏仅退订不断主连接
+    // Single-connection multi-display window subscriptions: subscribe to the 1st extended display
+    // and the physical secondary display; closing the secondary only unsubscribes without dropping
+    // the main connection
     let middle_vdd_id = active_handles[1].display_id;
     host.handle_control_message(
         record.session_id,
@@ -298,7 +308,8 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
             .contains_key(&middle_vdd_id)
     );
 
-    // 单独拔除中间槽位虚拟屏，其余 2 块虚拟屏保持完好且对应订阅自动清理
+    // Detach the middle slot's virtual display alone; the other 2 virtual displays stay intact and
+    // their subscriptions are cleaned up automatically
     host.handle_control_message(
         record.session_id,
         &ControlMessage::DetachVirtualDisplay {
@@ -315,7 +326,8 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
             .contains_key(&middle_vdd_id)
     );
 
-    // 当物理屏增加到 4 块时（4 物理 + 已有 2 虚拟 -> 先清空重测：4 物理屏下挂第 2 块扩展虚拟屏触发 5 总屏上限）
+    // When physical displays grow to 4 (4 physical + 2 existing virtual -> clear and retest first:
+    // with 4 physical displays, attaching the 2nd extended virtual display hits the 5-display cap)
     host.handle_control_message(
         record.session_id,
         &ControlMessage::RestoreDisplays,
@@ -357,7 +369,8 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
         .expect_err("6th total display must be rejected");
     assert!(matches!(total_cap_err, AppError::InvalidState(_)));
 
-    // 切换进入独占超级屏：自动卸下扩展虚拟屏，仅保留 1 块超级屏句柄
+    // Switching into the exclusive super display: extended virtual displays are detached
+    // automatically, keeping only 1 super display handle
     host.handle_control_message(
         record.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -377,7 +390,7 @@ async fn host_supports_3_extend_virtual_displays_5_total_cap_super_screen_and_mu
         VirtualDisplayMode::SuperScreenExclusive
     );
 
-    // 会话断开时自动清空并恢复物理拓扑
+    // On session disconnect, everything is cleared automatically and the physical topology restored
     host.disconnect_session(
         record.session_id,
         "test done",
@@ -400,7 +413,8 @@ fn stream_negotiation_unlocks_144hz_for_virtual_display_and_arbitrates_444_hdr_e
     caps.max_width = 3840;
     caps.max_height = 2160;
 
-    // 即使当前枚举到的物理主屏仅 60Hz，只要主机支持虚拟显示器高刷，请求 144fps 必须放行！
+    // Even if the enumerated physical primary is only 60Hz, a 144fps request must be allowed as
+    // long as the host supports high-refresh virtual displays!
     let game_req = StreamProfile::high_refresh_game();
     let neg_high_fps = negotiate_stream_for_display(
         &game_req,
@@ -413,7 +427,8 @@ fn stream_negotiation_unlocks_144hz_for_virtual_display_and_arbitrates_444_hdr_e
     assert_eq!(neg_high_fps.target_fps, 144);
     assert!(neg_high_fps.true_opus_enabled);
 
-    // 硬件声明 4:4:4 与 10-bit HDR 互斥：在真彩基础上打开 HDR -> 自动切常规色彩 4:2:0 + Bit10 并给出明确原因
+    // Hardware declares 4:4:4 and 10-bit HDR mutually exclusive: turning on HDR on top of true
+    // color -> switches automatically to regular color 4:2:0 + Bit10 with an explicit reason
     let prev_true_color = StreamProfile::office_true_color();
     let mut both_req = prev_true_color.clone();
     both_req.quality_preset = QualityPreset::Custom;
@@ -435,7 +450,8 @@ fn stream_negotiation_unlocks_144hz_for_virtual_display_and_arbitrates_444_hdr_e
             .any(|r| r.contains("HDR"))
     );
 
-    // 在 HDR 基础上新开启真彩 4:4:4 -> 自动关闭 HDR 保留 Yuv444 + Bit8 并给出明确原因
+    // Turning on true color 4:4:4 on top of HDR -> turns off HDR automatically, keeping Yuv444 +
+    // Bit8 with an explicit reason
     let prev_hdr = StreamProfile::ultra_hdr();
     let mut toggle_444 = prev_hdr.clone();
     toggle_444.quality_preset = QualityPreset::Custom;
@@ -454,7 +470,7 @@ fn stream_negotiation_unlocks_144hz_for_virtual_display_and_arbitrates_444_hdr_e
         neg_prefer_444
             .adjustment_reasons
             .iter()
-            .any(|r| r.contains("真彩"))
+            .any(|r| r.contains("true color"))
     );
 }
 
@@ -529,10 +545,14 @@ async fn connect_test_session(
     accept_task.await.expect("record")
 }
 
-/// 回归锁死虚拟屏编号漂移根因：
-/// 1. 驱动返回的初始 `handle.display_id` 与 DXGI 真实 `display_id` 不一致时，经 `rebind_virtual_display_id` 对齐后可精确拔除；
-/// 2. 拔除第 1 块虚拟屏导致第 2 块虚拟屏 DXGI 编号从 2 顺移至 1 时，`update_displays` 按设备名统一校正句柄编号、活跃屏与分窗订阅。
-/// 3. 旧设备先离线但槽位尚未释放时，关闭复用该编号的新设备必须命中当前设备名。
+/// Regression lock for the root cause of virtual display ID drift:
+/// 1. When the initial `handle.display_id` returned by the driver differs from the real DXGI
+///    `display_id`, it can be detached exactly after alignment via `rebind_virtual_display_id`;
+/// 2. When detaching the 1st virtual display shifts the 2nd virtual display's DXGI ID from 2 to 1,
+///    `update_displays` corrects handle IDs, the active display and window subscriptions by device
+///    name.
+/// 3. When the old device goes offline first but its slot is not yet released, closing the new
+///    device reusing that ID must hit the current device name.
 #[tokio::test]
 async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
     let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -608,7 +628,7 @@ async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
     )
     .expect("subscribe shifted target");
 
-    // 关闭虚拟屏 #1（DXGI ID=1）
+    // Close virtual display #1 (DXGI ID=1)
     host.handle_control_message(
         record.session_id,
         &ControlMessage::DetachVirtualDisplay { display_id: 1 },
@@ -617,7 +637,7 @@ async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
     .expect("detach rebound vdd #1");
     assert_eq!(host.session_virtual_displays(record.session_id).len(), 1);
 
-    // DXGI 刷新拓扑：剩余的 DISPLAY101 从 ID=2 顺移为 ID=1
+    // DXGI refreshes the topology: the remaining DISPLAY101 shifts from ID=2 to ID=1
     host.update_displays(vec![
         physical_display(0, true),
         virtual_display_desc(1, "\\\\.\\DISPLAY101"),
@@ -625,7 +645,7 @@ async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
     assert_eq!(host.active_display_id(record.session_id), Some(1));
     assert!(host.subscribed_displays(record.session_id).contains_key(&1));
 
-    // 再次关闭虚拟屏 #1（原 DISPLAY101）
+    // Close virtual display #1 again (formerly DISPLAY101)
     host.handle_control_message(
         record.session_id,
         &ControlMessage::DetachVirtualDisplay { display_id: 1 },
@@ -663,7 +683,8 @@ async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
     assert_eq!(spy_vdd.active.lock().expect("lock")[0].slot, 0);
 }
 
-/// 宿主合成的名称不等于端口令牌，只有完整占位描述可交由原会话按受管句柄关闭。
+/// Names synthesized by the host differ from port tokens; only a full placeholder description may
+/// be closed by the original session as a managed handle.
 #[tokio::test]
 async fn request_virtual_display_detaches_host_placeholder_only_for_its_owner() {
     let port = reconnect_harness::SpyVirtualDisplayPort::new();
@@ -712,9 +733,12 @@ async fn request_virtual_display_detaches_host_placeholder_only_for_its_owner() 
     assert_eq!(host.displays(), vec![physical_display(0, true)]);
 }
 
-/// 回归锁死预存在/孤儿虚拟屏兜底卸载与跨会话隔离：
-/// - 无人持有的孤儿屏仅允许显式单屏关闭，批量还原必须跳过；
-/// - 若该虚拟屏归属另一活跃会话，则必须返回 `AppError::Conflict` 拒绝越权关闭。
+/// Regression lock for fallback detach of pre-existing/orphaned virtual displays and cross-session
+/// isolation:
+/// - an orphaned display owned by no one may only be closed by an explicit single-display close,
+///   and batch restore must skip it;
+/// - if the virtual display belongs to another active session, `AppError::Conflict` must be
+///   returned to refuse the unauthorized close.
 #[tokio::test]
 async fn detach_and_restore_untracked_virtual_display_respects_session_isolation() {
     let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -746,7 +770,7 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
     let session_b = connect_test_session(&host, "host_orphan_b", "viewer_b", pin.code()).await;
 
     let mut injector = NoopInjector;
-    // 会话 B 挂载了一块专属虚拟屏（驱动分配 ID=100）
+    // Session B attached its own virtual display (driver-assigned ID=100)
     host.handle_control_message(
         session_b.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -761,7 +785,8 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
     .expect("session B attach");
     let b_id = host.active_display_id(session_b.session_id).expect("b id");
 
-    // 会话 A 试图关闭会话 B 持有的虚拟屏 -> 必须被跨会话隔离拒绝
+    // Session A tries to close the virtual display held by session B -> must be refused by
+    // cross-session isolation
     let conflict = host
         .handle_control_message(
             session_a.session_id,
@@ -771,7 +796,8 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
         .expect_err("must reject detaching another session's virtual display");
     assert!(matches!(conflict, AppError::Conflict(_)));
 
-    // 会话 A 单独关闭无人认领的孤儿虚拟屏 #1（\\\\.\\DISPLAY2）-> 兜底卸载成功并从拓扑移除
+    // Session A alone closes the unclaimed orphaned virtual display #1 (\\\\.\\DISPLAY2) -> the
+    // fallback detach succeeds and it is removed from the topology
     host.handle_control_message(
         session_a.session_id,
         &ControlMessage::DetachVirtualDisplay { display_id: 1 },
@@ -784,8 +810,10 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
     );
     assert!(!host.displays().iter().any(|d| d.id == 1 && d.is_virtual));
 
-    // 会话 B 释放自有虚拟屏后，若宿主机拓扑中仍有归属不明的孤儿虚拟屏：
-    // 批量 `RestoreDisplays` 不得越权盲拆未知归属屏幕，需留给用户显式单屏 `DetachVirtualDisplay` 关闭。
+    // After session B releases its own virtual display, if the host topology still has an orphaned
+    // virtual display of unknown ownership:
+    // batch `RestoreDisplays` must not blindly tear down displays of unknown ownership; that is
+    // left to an explicit single-display `DetachVirtualDisplay` by the user.
     host.handle_control_message(
         session_b.session_id,
         &ControlMessage::DetachVirtualDisplay { display_id: b_id },
@@ -811,7 +839,8 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
         "RestoreDisplays 不应删除未确认归属的虚拟屏"
     );
 
-    // 用户显式单屏关闭 #1（\\.\DISPLAY3）时，才按设备名精确兜底卸载
+    // Only when the user explicitly closes #1 (\\.\DISPLAY3) is the fallback detach done precisely
+    // by device name
     host.handle_control_message(
         session_a.session_id,
         &ControlMessage::DetachVirtualDisplay { display_id: 1 },
@@ -828,8 +857,10 @@ async fn detach_and_restore_untracked_virtual_display_respects_session_isolation
     assert!(!host.displays().iter().any(|d| d.is_virtual));
 }
 
-/// 回归锁死跨进程隔离：两个独立宿主实例各持有一块虚拟屏时，
-/// 进程 A 执行 `RestoreDisplays` 仅卸载进程 A 确认归属的屏幕，绝不拆掉进程 B 正在使用的虚拟屏。
+/// Regression lock for cross-process isolation: when two independent host instances each hold a
+/// virtual display,
+/// process A running `RestoreDisplays` only detaches displays confirmed as owned by process A,
+/// never tearing down the virtual display process B is using.
 #[tokio::test]
 async fn restore_displays_does_not_detach_virtual_display_owned_by_another_process() {
     let shared_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -865,7 +896,7 @@ async fn restore_displays_does_not_detach_virtual_display_owned_by_another_proce
     let sess_b = connect_test_session(&host_proc_b, "host_pb", "viewer_pb", pin_b.code()).await;
 
     let mut injector = NoopInjector;
-    // 进程 A 与进程 B 各挂载一块虚拟屏
+    // Process A and process B each attach a virtual display
     host_proc_a
         .handle_control_message(
             sess_a.session_id,
@@ -899,7 +930,7 @@ async fn restore_displays_does_not_detach_virtual_display_owned_by_another_proce
         .active_display_id(sess_b.session_id)
         .expect("id b");
 
-    // 两个进程都能在系统拓扑枚举中同时看到这两块在线虚拟屏
+    // Both processes can see both online virtual displays in the system topology enumeration
     let combined_topology = vec![
         physical_display(0, true),
         virtual_display_desc(id_a, &format!("\\\\.\\DISPLAY{id_a}")),
@@ -908,7 +939,8 @@ async fn restore_displays_does_not_detach_virtual_display_owned_by_another_proce
     host_proc_a.update_displays(combined_topology.clone());
     host_proc_b.update_displays(combined_topology);
 
-    // 进程 A 连续两次执行 RestoreDisplays（第一次清自有屏，第二次已无自有句柄但拓扑中仍有进程 B 的虚拟屏）
+    // Process A runs RestoreDisplays twice (the first clears its own display; the second has no own
+    // handles left but process B's virtual display is still in the topology)
     host_proc_a
         .handle_control_message(
             sess_a.session_id,
@@ -924,7 +956,8 @@ async fn restore_displays_does_not_detach_virtual_display_owned_by_another_proce
         )
         .expect("proc A second restore");
 
-    // 进程 B 持有的虚拟屏必须完好无损地留在底层活跃表中，且未触发任何 untracked 卸载
+    // The virtual display held by process B must stay intact in the underlying active table, and no
+    // untracked detach may be triggered
     let remaining_active: Vec<u16> = shared_vdd
         .active
         .lock()
@@ -942,7 +975,8 @@ async fn restore_displays_does_not_detach_virtual_display_owned_by_another_proce
     );
 }
 
-/// 同一编号先后指向不同设备时，旧句柄不得删除新设备的缓存和订阅，也不能绕过其他会话的归属校验。
+/// When the same ID points to different devices over time, an old handle must not delete the new
+/// device's cache and subscriptions, nor bypass other sessions' ownership checks.
 #[tokio::test]
 async fn stale_owned_id_cannot_detach_or_unsubscribe_another_sessions_display() {
     let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -1020,10 +1054,13 @@ async fn stale_owned_id_cannot_detach_or_unsubscribe_another_sessions_display() 
     assert_eq!(host.session_virtual_displays(second.session_id).len(), 1);
 }
 
-/// 回归锁死批量 `RestoreDisplays` 部分失败语义：
-/// 当一块虚拟屏卸载成功、另一块底层返回身份无法确认（`InvalidState`）时，
-/// 仅移除成功项的订阅与缓存拓扑，完整保留无法确认项的状态并返回明确错误。
-/// 失败设备离线后仍需保留重试句柄，但活动画面与协商结果必须回到在线主屏。
+/// Regression lock for partial failure semantics of batch `RestoreDisplays`:
+/// when one virtual display detaches successfully and another's backend reports its identity cannot
+/// be confirmed (`InvalidState`),
+/// only the successful item's subscriptions and cached topology are removed, the unconfirmable
+/// item's state is kept fully and an explicit error is returned.
+/// The retry handle must be kept after the failed device goes offline, but the active picture and
+/// negotiation must return to the online primary display.
 #[tokio::test]
 async fn restore_displays_partial_failure_keeps_unverifiable_display_and_removes_succeeded() {
     let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -1051,7 +1088,7 @@ async fn restore_displays_partial_failure_keeps_unverifiable_display_and_removes
     let session = connect_test_session(&host, "host_partial", "viewer_partial", pin.code()).await;
     let mut injector = NoopInjector;
 
-    // 挂载两块扩展虚拟屏并分别订阅分窗流
+    // Attach two extended virtual displays and subscribe to each one's window stream
     host.handle_control_message(
         session.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -1099,7 +1136,8 @@ async fn restore_displays_partial_failure_keeps_unverifiable_display_and_removes
         .expect("subscribe display");
     }
 
-    // 模拟 slot 1 对应句柄底层身份无法核实（返回 InvalidState）
+    // Simulate that the backend identity of the slot 1 handle cannot be verified (returns
+    // InvalidState)
     let unverifiable_token = spy_vdd
         .active
         .lock()
@@ -1124,7 +1162,8 @@ async fn restore_displays_partial_failure_keeps_unverifiable_display_and_removes
         .expect_err("partial failure must return explicit error");
     assert!(matches!(err, AppError::InvalidState(_)));
 
-    // 成功项 id_ok 已被卸载并从缓存拓扑与订阅移除；无法确认项 id_unverifiable 完整保留
+    // The successful item id_ok has been detached and removed from the cached topology and
+    // subscriptions; the unconfirmable item id_unverifiable is kept fully
     assert!(
         !host.displays().iter().any(|d| d.id == id_ok),
         "成功卸载项应从缓存拓扑移除"
@@ -1173,7 +1212,8 @@ async fn restore_displays_partial_failure_keeps_unverifiable_display_and_removes
     );
 }
 
-/// 让断开和撤销共用真实握手与两块在线屏，避免直接修改宿主内部状态绕过归属校验。
+/// Disconnect and revocation share a real handshake and two online displays, avoiding bypassing
+/// ownership checks by modifying host internals directly.
 async fn connected_host_for_teardown(
     spy: Arc<MultiSlotVirtualDisplaySpy>,
 ) -> (
@@ -1224,7 +1264,8 @@ async fn connected_host_for_teardown(
     (host, session.session_id, pin.code().to_owned())
 }
 
-/// 逆序卸载首项失败仍须处理其余屏，后续握手重试时不得误清已复用旧编号的设备。
+/// If the first item of the reverse-order detach fails, the remaining displays must still be
+/// handled, and later handshake retries must not clear a device that reused the old ID.
 #[tokio::test]
 async fn disconnect_preserves_failed_display_until_retry_without_purging_reused_id() {
     let spy = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -1263,7 +1304,8 @@ async fn disconnect_preserves_failed_display_until_retry_without_purging_reused_
     assert_eq!(host.displays(), vec![physical_display(0, true), reused]);
 }
 
-/// 断网前一块设备已离线但仍在缓存，另一块的旧编号被复用，清理只能摘除设备名相符的缓存。
+/// Before the network drop one device was already offline but still cached and another reused its
+/// old ID; cleanup may only remove the cache entry whose device name matches.
 #[tokio::test]
 async fn network_disconnect_purges_confirmed_offline_device_but_not_reused_id() {
     let spy = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -1292,7 +1334,8 @@ async fn network_disconnect_purges_confirmed_offline_device_but_not_reused_id() 
     assert!(spy.active.lock().expect("lock").is_empty());
 }
 
-/// 设备名直传的超级屏同样具备稳定身份，断开前已复用其编号的唯一虚拟主屏必须保留。
+/// A super display passed by device name also has a stable identity, so the only virtual primary
+/// that reused its ID before the disconnect must be kept.
 #[tokio::test]
 async fn disconnect_preserves_replacement_primary_for_bare_device_token() {
     let spy = Arc::new(MultiSlotVirtualDisplaySpy {
@@ -1328,7 +1371,8 @@ async fn disconnect_preserves_replacement_primary_for_bare_device_token() {
     assert_eq!(host.displays(), vec![replacement]);
 }
 
-/// 强制撤销遇到持续故障时，常驻开关不能让下一会话接管，故障消失后的握手仍要重试清理。
+/// When forced revocation hits a persistent fault, the resident switch must not let the next
+/// session take over, and the handshake must still retry cleanup after the fault clears.
 #[tokio::test]
 async fn revoked_displays_retry_without_becoming_adoptable() {
     let spy = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -1364,10 +1408,13 @@ async fn revoked_displays_retry_without_becoming_adoptable() {
     assert_eq!(host.displays(), vec![physical_display(0, true)]);
 }
 
-/// 验证「断开远控后保留虚拟显示器」开关：
-/// - 开启时 `SessionClosing` 跳过卸载并将虚拟屏暂存至 `retained_virtual_displays`；
-/// - 后续新会话重连时按设备名对齐实时 `display_id` 自动重新纳管，支持手动关闭或再次断开保留；
-/// - 关闭该开关（默认）时，断开即卸载虚拟屏。
+/// Verifies the "keep virtual displays after remote control disconnects" switch:
+/// - when on, `SessionClosing` skips the detach and stashes the virtual displays in
+///   `retained_virtual_displays`;
+/// - when a new session later reconnects, they are re-adopted automatically by aligning the live
+///   `display_id` by device name, supporting manual close or retention again on the next
+///   disconnect;
+/// - when the switch is off (the default), virtual displays are detached on disconnect.
 #[tokio::test]
 async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect() {
     let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -1412,13 +1459,15 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
     .expect("attach vdd");
     assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
 
-    // 模拟宿主机实时拓扑（驱动句柄 token 中设备名为 \\.\DISPLAY100，DXGI 实时 ID 为 1）
+    // Simulates the host's live topology (device name in the driver handle token is \\.\DISPLAY100,
+    // live DXGI ID is 1)
     host.update_displays(vec![
         physical_display(0, true),
         virtual_display_desc(1, "\\\\.\\DISPLAY100"),
     ]);
 
-    // 会话 1 正常断开：由于开启常驻虚拟屏，底层驱动不得卸载，句柄转入 retained_virtual_displays
+    // Session 1 disconnects normally: since resident virtual displays are on, the underlying driver
+    // must not detach, and the handle moves into retained_virtual_displays
     host.handle_control_message(
         session_1.session_id,
         &ControlMessage::SessionClosing {
@@ -1430,7 +1479,8 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
     assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
     assert_eq!(host.retained_virtual_displays().len(), 1);
 
-    // 会话 2 重连：自动重新纳管保留的虚拟屏，按设备名对齐实时 ID=1，并同步写入分窗订阅快照
+    // Session 2 reconnects: the retained virtual display is re-adopted automatically, aligned to
+    // live ID=1 by device name, and written into the window subscription snapshot
     let session_2 = connect_test_session(&host, "host_keep_2", "viewer_keep_2", pin.code()).await;
     assert!(host.retained_virtual_displays().is_empty());
     let adopted = host.session_virtual_displays(session_2.session_id);
@@ -1445,8 +1495,10 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
             .contains_key(&1)
     );
 
-    // 模拟控制通道异常断开（断网，未收到 SessionClosing 直接调用 disconnect_session）：
-    // 开启常驻开关时，手动虚拟屏仍应保留并允许下次重连无缝接管。
+    // Simulate an abnormal control channel drop (network loss, calling disconnect_session directly
+    // without receiving SessionClosing):
+    // with the resident switch on, manual virtual displays should still be kept and taken over
+    // seamlessly on the next reconnect.
     host.disconnect_session(
         session_2.session_id,
         "control channel ended",
@@ -1461,7 +1513,8 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
     );
     assert_eq!(host.retained_virtual_displays().len(), 1);
 
-    // 断网后重连：应自动重新接管保留的虚拟屏并同步分窗订阅
+    // Reconnect after the network drop: the retained virtual display should be taken over again
+    // automatically and the window subscriptions synced
     let session_2b =
         connect_test_session(&host, "host_keep_2b", "viewer_keep_2b", pin.code()).await;
     assert!(host.retained_virtual_displays().is_empty());
@@ -1473,7 +1526,8 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
         "断网重连接管后必须同步写入分窗订阅"
     );
 
-    // 宿主主动撤销/踢出远控会话（revoke_session）：即使开启常驻开关也必须强制卸载，防止被踢对端桌面被继承
+    // The host actively revokes/kicks the remote session (revoke_session): even with the resident
+    // switch on it must force a detach, so the kicked peer's desktop cannot be inherited
     host.revoke_session(
         session_2b.session_id,
         "revoked by host",
@@ -1487,7 +1541,8 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
     );
     assert!(host.retained_virtual_displays().is_empty());
 
-    // 关闭开关后重连：先前滞留的虚拟屏句柄不再被纳管而是自动清理
+    // Reconnect after turning the switch off: previously retained virtual display handles are no
+    // longer adopted but cleaned up automatically
     let session_3 = connect_test_session(&host, "host_keep_3", "viewer_keep_3", pin.code()).await;
     host.handle_control_message(
         session_3.session_id,
@@ -1521,12 +1576,19 @@ async fn keep_virtual_displays_on_disconnect_retains_and_readopts_on_reconnect()
     assert!(spy_vdd.active.lock().expect("lock").is_empty());
 }
 
-/// 回归锁死常驻虚拟屏重连纳管及显式还原的安全边界：
-/// 1. 设备离线：原虚拟屏断开后被外部移除，重连绝不按旧 ID 盲目纳管，自动丢弃失效句柄；
-/// 2. ID 复用：原虚拟屏离线后另一块不同设备名的虚拟屏复用了相同数字 ID，重连绝不误纳管到新屏上；
-/// 3. 槽位冲突：另一活跃会话正占用同一槽位时，重连绝不抢占，且原保留句柄继续留存在 `retained_virtual_displays` 不丢失。
-/// 4. 同槽还原：暂存屏失败不得转入本会话，重试时也不得误清复用旧编号的设备。
-/// 5. 显式关闭暂存屏必须按句柄卸载，失败可重试，成功后不得留下可重新接管的记录。
+/// Regression lock for the safety boundaries of resident virtual display reconnect adoption and
+/// explicit restore:
+/// 1. Device offline: the original virtual display was removed externally after the disconnect;
+///    reconnect never blindly adopts by old ID and discards the invalid handle automatically;
+/// 2. ID reuse: after the original virtual display went offline, another virtual display with a
+///    different device name reused the same numeric ID; reconnect never adopts the new display by
+///    mistake;
+/// 3. Slot conflict: when another active session holds the same slot, reconnect never takes over,
+///    and the original retained handle stays in `retained_virtual_displays` without being lost.
+/// 4. Same-slot restore: a failed stashed display must not move into this session, and retries must
+///    not clear a device that reused the old ID.
+/// 5. Explicitly closing a stashed display must detach by handle; failures may be retried, and
+///    success must leave no record that could be taken over again.
 #[tokio::test]
 async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_slot_conflicts() {
     let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -1554,7 +1616,8 @@ async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_sl
         .expect("pin");
     let mut injector = NoopInjector;
 
-    // 场景 1 & 2：设备离线 + 旧 ID 被另一块不同设备名的虚拟屏复用
+    // Scenarios 1 & 2: device offline + old ID reused by another virtual display with a different
+    // device name
     let s1 = connect_test_session(&host, "host_safe_1", "viewer_safe_1", pin.code()).await;
     host.handle_control_message(
         s1.session_id,
@@ -1578,7 +1641,8 @@ async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_sl
     .expect("s1 closing");
     assert_eq!(host.retained_virtual_displays().len(), 1);
 
-    // 原设备 \\.\DISPLAY100 已离线，另一块新设备 \\.\DISPLAY200 复用了数字 ID=100
+    // The original device \\.\DISPLAY100 is offline, and another new device \\.\DISPLAY200 reused
+    // numeric ID=100
     host.update_displays(vec![
         physical_display(0, true),
         virtual_display_desc(100, "\\\\.\\DISPLAY200"),
@@ -1590,9 +1654,11 @@ async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_sl
     );
     assert!(host.retained_virtual_displays().is_empty());
 
-    // 场景 3：槽位冲突 —— s2 与 s3 同时在线，s2 挂载 slot 0（\\.\DISPLAY101）后断开保留；
-    // 随后活跃会话 s3 占用了 slot 0（\\.\DISPLAY102）；此时 s4 连入不得抢占 slot 0，
-    // 且 \\.\DISPLAY101 句柄必须继续保留在 retained_virtual_displays 中绝不丢失。
+    // Scenario 3: slot conflict -- s2 and s3 are online at the same time; s2 attaches slot 0
+    // (\\.\DISPLAY101) then disconnects with retention;
+    // then active session s3 takes slot 0 (\\.\DISPLAY102); s4 connecting now must not take over
+    // slot 0,
+    // and the \\.\DISPLAY101 handle must stay in retained_virtual_displays and never be lost.
     let s3 = connect_test_session(&host, "host_safe_3", "viewer_safe_3", pin.code()).await;
     host.handle_control_message(
         s2.session_id,
@@ -1621,7 +1687,7 @@ async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_sl
     .expect("s2 closing");
     assert_eq!(host.retained_virtual_displays().len(), 1);
 
-    // 活跃会话 s3 占用 slot 0
+    // Active session s3 takes slot 0
     host.handle_control_message(
         s3.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -1646,7 +1712,8 @@ async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_sl
         virtual_display_desc(2, &s3_dev),
     ]);
 
-    // s4 连入：slot 0 已被 s3 占用，s4 不得纳管且 retained_virtual_displays 不得丢弃原句柄
+    // s4 connects: slot 0 is held by s3, so s4 must not adopt it and retained_virtual_displays must
+    // not drop the original handle
     let s4 = connect_test_session(&host, "host_safe_4", "viewer_safe_4", pin.code()).await;
     assert!(
         host.session_virtual_displays(s4.session_id).is_empty(),
@@ -1750,7 +1817,8 @@ async fn keep_virtual_displays_readopt_rejects_offline_id_reuse_and_preserves_sl
     assert!(spy_vdd.untracked_detached.lock().expect("lock").is_empty());
 }
 
-/// 重连时只有超级屏订阅，单屏关闭和批量还原都必须把主流订阅补回实际恢复的物理屏。
+/// With only a super display subscription on reconnect, both single-display close and batch restore
+/// must add the main stream subscription back to the physical display actually restored.
 #[tokio::test]
 async fn restoring_readopted_super_screen_subscribes_to_recovered_primary() {
     for bulk in [false, true] {
@@ -1825,10 +1893,15 @@ async fn restoring_readopted_super_screen_subscribes_to_recovered_primary() {
     }
 }
 
-/// 回归锁死「独占超级屏保留 -> 关闭常驻开关（含临时卸载失败重试）-> 首次重连」闭环：
-/// 1. 关闭常驻开关时若底层卸载临时失败，必须保留可重试句柄而非 `mem::take` 后静默丢失；
-/// 2. 首次重连必须在取拓扑/流协商快照之前完成滞留超级屏清理并回填物理主屏；
-/// 3. 客户端收到的 `DisplayTopology`、`NegotiateStream.display_id` 与服务端实际 `subscribed_displays` 必须完全一致，绝不选中已卸载超级屏导致黑屏。
+/// Regression lock for the "retained exclusive super display -> turn off resident switch (including
+/// a transient detach failure retry) -> first reconnect" loop:
+/// 1. If the underlying detach fails transiently when turning off the resident switch, a retryable
+///    handle must be kept instead of being silently lost after `mem::take`;
+/// 2. The first reconnect must finish cleaning up the retained super display and refill the
+///    physical primary before taking the topology/stream negotiation snapshot;
+/// 3. The `DisplayTopology` and `NegotiateStream.display_id` the client receives must exactly match
+///    the server's actual `subscribed_displays`, never selecting a detached super display and going
+///    black.
 #[tokio::test]
 async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_first_reconnect_negotiation()
  {
@@ -1859,7 +1932,8 @@ async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_fir
     let s1 = connect_test_session(&host, "host_sup_1", "viewer_sup_1", pin.code()).await;
     let mut injector = NoopInjector;
 
-    // 1. 挂载独占超级屏，并模拟系统拓扑仅剩独占超级屏（物理屏已关断）
+    // 1. Attach the exclusive super display and simulate the system topology having only the
+    //    exclusive super display left (physical displays turned off)
     host.handle_control_message(
         s1.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -1884,7 +1958,7 @@ async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_fir
     super_desc.is_primary = true;
     host.update_displays(vec![super_desc]);
 
-    // 2. 开启常驻时断开，超级屏被保留在 retained_virtual_displays 中
+    // 2. Disconnect with resident on; the super display is kept in retained_virtual_displays
     host.handle_control_message(
         s1.session_id,
         &ControlMessage::SessionClosing {
@@ -1896,7 +1970,8 @@ async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_fir
     assert_eq!(host.retained_virtual_displays().len(), 1);
     assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
 
-    // 3. 关闭常驻开关时模拟一次底层卸载失败：失败句柄必须保留以便后续重试，绝不丢失
+    // 3. Simulate one underlying detach failure when turning off the resident switch: the failed
+    //    handle must be kept for later retries and never lost
     *spy_vdd.fail_restore_once.lock().expect("lock") = true;
     host.set_keep_virtual_displays_on_disconnect(false);
     assert_eq!(
@@ -1906,8 +1981,10 @@ async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_fir
     );
     assert_eq!(spy_vdd.active.lock().expect("lock").len(), 1);
 
-    // 4. 首次重连：握手必须在采样拓扑与流协商前完成重试清理并回填物理主屏（id=0），
-    //    客户端收到的 DisplayTopology、NegotiateStream 与服务端订阅全部一致。
+    // 4. First reconnect: the handshake must finish the retry cleanup and refill the physical
+    //    primary (id=0) before sampling the topology and negotiating streams,
+    //    and the DisplayTopology, NegotiateStream and server subscriptions the client receives must
+    //    all agree.
     let viewer_id = endpoint("viewer_sup_reconnect");
     let host_id = endpoint("host_sup_reconnect");
     let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
@@ -1983,9 +2060,12 @@ async fn disabling_keep_virtual_displays_cleans_retained_super_screen_before_fir
     );
 }
 
-/// 回归锁死重编号场景下按稳定设备名精准清理暂存虚拟屏：
-/// 暂存屏 A（旧 id=2）重编号变为 id=1、另一块屏 B 复用 id=2 后，关闭常驻开关必须仅按稳定设备名清除 A，
-/// 绝不能拿旧数字 ID=2 误清 B，重连客户端收到的拓扑中只保留物理屏与 B。
+/// Regression lock for precisely cleaning stashed virtual displays by stable device name when
+/// renumbered:
+/// after stashed display A (old id=2) is renumbered to id=1 and another display B reuses id=2,
+/// turning off the resident switch must clear only A by stable device name,
+/// never clearing B by the old numeric ID=2, and the topology the reconnecting client receives
+/// keeps only the physical display and B.
 #[tokio::test]
 async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_device_name_only() {
     let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
@@ -2015,7 +2095,7 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
     let s1 = connect_test_session(&host, "host_renum_1", "viewer_renum_1", pin.code()).await;
     let mut injector = NoopInjector;
 
-    // 1. 挂载虚拟屏 A（初始驱动编号 100），经拓扑刷新重绑为 id=2
+    // 1. Attach virtual display A (initial driver ID 100), rebound to id=2 after a topology refresh
     host.handle_control_message(
         s1.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -2042,7 +2122,7 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
         2
     );
 
-    // 2. 开启常驻断开，A（记录着旧 id=2）进入 retained_virtual_displays
+    // 2. Disconnect with resident on; A (recorded with old id=2) enters retained_virtual_displays
     host.handle_control_message(
         s1.session_id,
         &ControlMessage::SessionClosing {
@@ -2053,7 +2133,8 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
     .expect("s1 closing");
     assert_eq!(host.retained_virtual_displays().len(), 1);
 
-    // 3. 系统发生重编号：A 变为 id=1，另一块虚拟屏 B（\\\\.\\DISPLAY_B）复用了 id=2
+    // 3. The system renumbers: A becomes id=1, and another virtual display B (\\\\.\\DISPLAY_B)
+    //    reuses id=2
     let dev_b = "\\\\.\\DISPLAY_B";
     host.update_displays(vec![
         physical_display(0, true),
@@ -2061,7 +2142,8 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
         virtual_display_desc(2, dev_b),
     ]);
 
-    // 4. 关闭常驻开关：底层按 token 卸载 A，缓存拓扑必须按稳定设备名只移除 A（id=1），完整保留 B（id=2）
+    // 4. Turn off the resident switch: the backend detaches A by token, and the cached topology
+    //    must remove only A (id=1) by stable device name, keeping B (id=2) intact
     host.set_keep_virtual_displays_on_disconnect(false);
     assert!(host.retained_virtual_displays().is_empty());
     assert!(spy_vdd.active.lock().expect("lock").is_empty());
@@ -2077,7 +2159,8 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
         "复用旧 ID=2 的虚拟屏 B 绝不能被误删"
     );
 
-    // 5. 重连验证客户端收到的 DisplayTopology 只保留物理屏与 B，不包含已卸载的 A
+    // 5. On reconnect, verify the DisplayTopology the client receives keeps only the physical
+    //    display and B, without the detached A
     let viewer_id = endpoint("viewer_renum_reconnect");
     let host_id = endpoint("host_renum_reconnect");
     let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
@@ -2130,7 +2213,9 @@ async fn disabling_keep_virtual_displays_purges_renumbered_retained_display_by_d
     assert!(snap.displays.iter().any(|d| d.id == 2 && d.name == dev_b));
 }
 
-/// 越界或超额请求不能提前拆掉独占屏及其订阅，修正请求后应能直接切换到扩展屏。
+/// Out-of-range or over-quota requests must not tear down the exclusive display and its
+/// subscriptions early; after correcting the request it should switch directly to an extended
+/// display.
 #[test]
 fn rejected_extend_slot_keeps_super_screen_until_valid_retry() -> Result<(), AppError> {
     let port = MultiSlotVirtualDisplaySpy::default();
@@ -2156,7 +2241,8 @@ fn rejected_extend_slot_keeps_super_screen_until_valid_retry() -> Result<(), App
     Ok(())
 }
 
-/// 后端改派到零号槽时，裸设备令牌不含槽号，第二次自动分配和逐屏卸载都必须以实际槽位为准。
+/// When the backend reassigns to slot zero, the bare device token has no slot number, so the second
+/// auto allocation and per-display detach must both go by the actual slot.
 #[test]
 fn extend_virtual_display_tracks_zero_without_slot_token() -> Result<(), AppError> {
     let mut port = MultiSlotVirtualDisplaySpy {
@@ -2192,7 +2278,8 @@ fn extend_virtual_display_tracks_zero_without_slot_token() -> Result<(), AppErro
     Ok(())
 }
 
-/// 后端误报已占用或越界的槽位时，可靠的新设备身份可精确回滚，既不漏屏也不拆除旧设备。
+/// When the backend falsely reports a slot as occupied or out of range, a reliable new device
+/// identity allows precise rollback, neither missing a display nor tearing down the old device.
 #[test]
 fn extend_virtual_display_rejects_invalid_backend_slots() -> Result<(), AppError> {
     for reported in [0, 3] {
@@ -2212,7 +2299,8 @@ fn extend_virtual_display_rejects_invalid_backend_slots() -> Result<(), AppError
     Ok(())
 }
 
-/// 错误槽号和旧设备身份同时返回时，回滚会误拆原屏，必须只报告冲突。
+/// When a wrong slot number and an old device identity are returned together, rollback would tear
+/// down the original display by mistake, so only the conflict must be reported.
 #[test]
 fn invalid_slot_with_repeated_identity_never_detaches_original() -> Result<(), AppError> {
     let port = MultiSlotVirtualDisplaySpy {
@@ -2230,8 +2318,10 @@ fn invalid_slot_with_repeated_identity_never_detaches_original() -> Result<(), A
     Ok(())
 }
 
-/// 复刻 Windows IddCx 的真实编号行为：句柄临时号恒为 `slot + 1`，设备名则是系统最终枚举出的
-/// `\\.\DISPLAY{N}`；两块物理屏 0、1 会把第一块虚拟屏排到 2，于是第二块的临时号同样落在 2。
+/// Reproduces the real Windows IddCx numbering behaviour: the handle's temporary ID is always
+/// `slot + 1`, while the device name is the system's final enumerated `\\.\DISPLAY{N}`; two
+/// physical displays 0 and 1 put the first virtual display at 2, so the second one's temporary ID
+/// also lands on 2.
 struct WindowsTempSlotPort {
     plugged: Mutex<Vec<String>>,
     rebindings: Mutex<Vec<(String, String)>>,
@@ -2247,7 +2337,8 @@ impl Default for WindowsTempSlotPort {
 }
 
 impl WindowsTempSlotPort {
-    /// 登记下一次 PnP 重启产生的旧/新输出设备名映射，供端口在被消费时返回给编排器。
+    /// Registers the old/new output device name mapping produced by the next PnP restart, for the
+    /// port to return to the orchestrator when consumed.
     fn queue_rebinding(&self, old: &str, new: &str) {
         self.rebindings
             .lock()
@@ -2257,7 +2348,8 @@ impl WindowsTempSlotPort {
 }
 
 impl VirtualDisplayPort for WindowsTempSlotPort {
-    /// 临时编号与设备名分离，正是宿主机只能靠设备身份重绑真实 DXGI 编号的原因。
+    /// The separation of temporary IDs and device names is exactly why the host can only rebind
+    /// real DXGI IDs by device identity.
     fn create_or_activate(
         &self,
         spec: VirtualDisplaySpec,
@@ -2272,7 +2364,8 @@ impl VirtualDisplayPort for WindowsTempSlotPort {
         ))
     }
 
-    /// 按稳定设备名卸载，禁止用可能复用的临时编号猜测目标。
+    /// Detaches by stable device name, never guessing the target from a temporary ID that may be
+    /// reused.
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         let device = handle.device_name().ok_or_else(|| {
             AppError::NotFound(format!("未找到已激活的虚拟显示器 #{}", handle.display_id))
@@ -2290,13 +2383,15 @@ impl VirtualDisplayPort for WindowsTempSlotPort {
         Ok(())
     }
 
-    /// 模拟端口在 PnP 重启后一次性交出待消费的设备名重排映射。
+    /// Simulates the port handing over the pending device name reorder mapping at once after a PnP
+    /// restart.
     fn take_device_rebindings(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.rebindings.lock().expect("lock"))
     }
 }
 
-/// 建立“双物理屏 0/1 + IddCx 临时编号端口”的真实重排现场，供临时号与重排回归共用。
+/// Sets up the real reorder scenario of "two physical displays 0/1 + IddCx temporary ID port",
+/// shared by the temporary ID and reorder regressions.
 async fn idd_temp_session(
     tag: &str,
 ) -> (
@@ -2311,7 +2406,8 @@ async fn idd_temp_session(
     .await
 }
 
-/// 以给定物理屏建立 IddCx 临时编号现场，便于复现“挂载期间热插拔物理屏”的交错。
+/// Sets up an IddCx temporary ID scenario with the given physical displays, to reproduce the
+/// interleaving of "a physical display hot-plugged during attach".
 async fn idd_temp_session_with(
     tag: &str,
     displays: Vec<DisplayDescriptor>,
@@ -2353,8 +2449,10 @@ async fn idd_temp_session_with(
     (host, port, record.session_id)
 }
 
-/// 回归锁死：PnP 重启产生 `\\.\DISPLAY#` 重排映射时，编排器必须在拓扑对齐前
-/// 先更新已存句柄/订阅身份，再按新设备名重绑真实 display_id，并通过控制与漂移两条提交路径都生效。
+/// Regression lock: when a PnP restart produces a `\\.\DISPLAY#` reorder mapping, the orchestrator
+/// must update stored handle/subscription identities
+/// before topology alignment, then rebind the real display_id by the new device name, taking effect
+/// through both the control and drift commit paths.
 #[tokio::test]
 async fn pnp_rebindings_update_handle_identity_before_display_reconcile() -> Result<(), AppError> {
     let (host, port, sid) = idd_temp_session("pnp_rebind").await;
@@ -2383,7 +2481,8 @@ async fn pnp_rebindings_update_handle_identity_before_display_reconcile() -> Res
         .expect("bind first screen at DXGI 2");
     assert_eq!(host.active_display_id(sid), Some(2));
 
-    // 控制提交路径：PnP 重启后旧 DISPLAY2 变为 DISPLAY3，且新枚举编号从 2 重排到 1。
+    // Control commit path: after a PnP restart the old DISPLAY2 becomes DISPLAY3, and the new
+    // enumeration ID is reordered from 2 to 1.
     port.queue_rebinding("\\\\.\\DISPLAY2", "\\\\.\\DISPLAY3");
     host.try_commit_control_displays(
         sid,
@@ -2404,7 +2503,8 @@ async fn pnp_rebindings_update_handle_identity_before_display_reconcile() -> Res
     assert_eq!(handle.display_id, 1, "句柄必须按重绑后设备名认领新编号");
     assert_eq!(host.active_display_id(sid), Some(1));
 
-    // 漂移提交路径：链式重排 DISPLAY3 -> DISPLAY5 -> DISPLAY6 一次折叠并更新活跃屏。
+    // Drift commit path: the chained reorder DISPLAY3 -> DISPLAY5 -> DISPLAY6 is folded at once and
+    // the active display updated.
     let generation = host.displays_with_generation().0;
     port.queue_rebinding("\\\\.\\DISPLAY3", "\\\\.\\DISPLAY4");
     port.queue_rebinding("\\\\.\\DISPLAY4", "\\\\.\\DISPLAY5");
@@ -2430,7 +2530,8 @@ async fn pnp_rebindings_update_handle_identity_before_display_reconcile() -> Res
     Ok(())
 }
 
-/// 以扩展模式挂载指定槽位的虚拟屏，复刻真实 Windows 驱动“临时号 `slot + 1`”的挂载语义。
+/// Attaches a virtual display in the given slot in extended mode, reproducing the real Windows
+/// driver attach semantics of "temporary ID `slot + 1`".
 fn attach_extend(
     host: &HostSessionOrchestrator,
     session_id: nndesk_domain::SessionId,
@@ -2450,15 +2551,19 @@ fn attach_extend(
     )
 }
 
-/// 回归锁死：驱动临时号 `slot + 1` 在双物理屏主机上与已重绑的真实号重复时，会话仍要能定位新屏，
-/// 精确重绑到 3；重绑与退订不得迁移原屏编号及其订阅，卸载第二块也不能误拆第一块。
-/// 同时核对旧 `RequestVirtualDisplay` 与多槽 `AttachVirtualDisplay` 走同一套身份校正。
+/// Regression lock: when the driver temporary ID `slot + 1` collides with an already rebound real
+/// ID on a host with two physical displays, the session must still locate the new display
+/// and rebind it exactly to 3; rebinding and unsubscribing must not move the original display's ID
+/// and subscriptions, and detaching the second must not tear down the first.
+/// Also checks that the old `RequestVirtualDisplay` and the multi-slot `AttachVirtualDisplay` go
+/// through the same identity correction.
 #[tokio::test]
 async fn repeated_driver_temp_number_rebinds_only_the_new_screen() -> Result<(), AppError> {
     let (host, port, sid) = idd_temp_session("idd_temp").await;
     let mut injector = NoopInjector;
 
-    // 第一块虚拟屏：临时号 1 与物理屏 1 重号，必须换成会话内部占位号，再按设备名重绑到 DXGI 2。
+    // First virtual display: temporary ID 1 collides with physical display 1, so it must switch to
+    // the session-internal placeholder ID and then rebind to DXGI 2 by device name.
     host.handle_control_message(
         sid,
         &ControlMessage::AttachVirtualDisplay {
@@ -2494,7 +2599,8 @@ async fn repeated_driver_temp_number_rebinds_only_the_new_screen() -> Result<(),
     )?;
     let subscribed = host.subscribed_displays(sid);
 
-    // 第二块虚拟屏：临时号同样为 2，与第一块重绑后的真实号重复。
+    // Second virtual display: its temporary ID is also 2, colliding with the first one's rebound
+    // real ID.
     host.handle_control_message(
         sid,
         &ControlMessage::AttachVirtualDisplay {
@@ -2514,7 +2620,7 @@ async fn repeated_driver_temp_number_rebinds_only_the_new_screen() -> Result<(),
     assert_ne!(second.display_id, first.display_id);
     assert!(live.iter().all(|display| display.id != second.display_id));
 
-    // 过期代际与旧句柄都不能改写已提交的编号和订阅。
+    // Neither expired generations nor old handles may rewrite committed IDs and subscriptions.
     assert_eq!(
         host.try_commit_control_displays(sid, base, live.clone(), Some((&second, 3))),
         None
@@ -2553,7 +2659,8 @@ async fn repeated_driver_temp_number_rebinds_only_the_new_screen() -> Result<(),
             .contains_key(&second.display_id)
     );
 
-    // 卸载第二块只释放它自己的设备与订阅，第一块屏及其订阅保持不动。
+    // Detaching the second only releases its own device and subscriptions; the first display and
+    // its subscriptions stay untouched.
     host.handle_control_message(
         sid,
         &ControlMessage::DetachVirtualDisplay { display_id: 3 },
@@ -2570,7 +2677,8 @@ async fn repeated_driver_temp_number_rebinds_only_the_new_screen() -> Result<(),
     assert_eq!(host.subscribed_displays(sid), subscribed);
     assert_eq!(host.active_display_id(sid), Some(2));
 
-    // 旧兼容入口同样走设备身份校正：临时号 2 再次重复，仍应只重绑到新的 DXGI 3。
+    // The old compatibility entry also goes through device identity correction: temporary ID 2
+    // collides again and should still rebind only to the new DXGI 3.
     host.handle_control_message(
         sid,
         &ControlMessage::RequestVirtualDisplay {
@@ -2599,16 +2707,20 @@ async fn repeated_driver_temp_number_rebinds_only_the_new_screen() -> Result<(),
     Ok(())
 }
 
-/// 回归锁死：真实主机追加虚拟屏会把既有屏整体重排（A: 2 -> 3、新屏 B 占 2）。
-/// 提交必须按完整且唯一的设备身份规划对应关系，并在同一临界区原子迁移，
-/// 保留 A 的订阅并把 B 立为主流；不再因“目标号已被旧句柄占用”把合法重排永久拒掉。
+/// Regression lock: on a real host, adding a virtual display renumbers existing displays as a whole
+/// (A: 2 -> 3, new display B takes 2).
+/// The commit must plan the mapping from complete and unique device identities and move them
+/// atomically in the same critical section,
+/// keeping A's subscriptions and making B the main stream; legitimate reorders are no longer
+/// refused forever because "the target ID is held by an old handle".
 #[tokio::test]
 async fn renumbered_existing_screen_migrates_atomically_with_new_attachment() -> Result<(), AppError>
 {
     let (host, _port, sid) = idd_temp_session("renumber").await;
     let mut injector = NoopInjector;
 
-    // A：slot0 先重绑到 DXGI 2，并订阅该屏作为需要保留的旧订阅。
+    // A: slot0 rebinds to DXGI 2 first and subscribes to that display as the old subscription to
+    // keep.
     attach_extend(&host, sid, 0, &mut injector)?;
     let (base, screen_a) = host.active_display_attachment(sid).expect("screen A");
     let live = vec![
@@ -2629,12 +2741,12 @@ async fn renumbered_existing_screen_migrates_atomically_with_new_attachment() ->
     )?;
     let subscribed = host.subscribed_displays(sid);
 
-    // B：slot1 的驱动临时号同样为 2，与 A 已重绑的真实号冲突。
+    // B: slot1's driver temporary ID is also 2, conflicting with A's rebound real ID.
     attach_extend(&host, sid, 1, &mut injector)?;
     let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
     assert_ne!(screen_b.display_id, 2, "临时号不得与已重绑的真实号共存");
 
-    // 真实枚举把既有屏整体重排：A 变成 3，B 占 2。
+    // The real enumeration renumbers existing displays as a whole: A becomes 3 and B takes 2.
     let renumbered = vec![
         physical_display(0, true),
         physical_display(1, false),
@@ -2668,8 +2780,10 @@ async fn renumbered_existing_screen_migrates_atomically_with_new_attachment() ->
     Ok(())
 }
 
-/// 回归锁死：旧号真冲突（既有句柄无法在枚举中定位却仍占着目标号）时，
-/// 重排提交必须整体拒绝，不得迁一半或改掉订阅，也不得推进拓扑代际。
+/// Regression lock: when there is a true old-ID conflict (an existing handle cannot be located in
+/// the enumeration but still holds the target ID),
+/// the reorder commit must be refused as a whole, without moving half or changing subscriptions,
+/// and without advancing the topology generation.
 #[tokio::test]
 async fn renumbered_commit_rejects_unresolved_old_number_without_partial_write()
 -> Result<(), AppError> {
@@ -2697,7 +2811,8 @@ async fn renumbered_commit_rejects_unresolved_old_number_without_partial_write()
 
     attach_extend(&host, sid, 1, &mut injector)?;
     let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
-    // A 的设备 `\\.\DISPLAY2` 从枚举中消失，只能保留旧号 2；B 也映射到 2，规划后仍重复。
+    // A's device `\\.\DISPLAY2` disappears from the enumeration, so only old ID 2 can be kept; B
+    // also maps to 2, so they still collide after planning.
     let conflicting = vec![
         physical_display(0, true),
         physical_display(1, false),
@@ -2732,15 +2847,18 @@ async fn renumbered_commit_rejects_unresolved_old_number_without_partial_write()
     Ok(())
 }
 
-/// 回归锁死：枚举抖动时前序虚拟屏离线、另一块屏重排到它的旧号，离线句柄必须让位到保留占位号，
-/// 否则两块句柄共用同一编号，重绑会同时迁移两者、按 id 卸载也无法区分设备；
-/// 设备重新出现时必须按设备名回到真实编号。
+/// Regression lock: when enumeration jitters, an earlier virtual display goes offline and another
+/// display is reordered onto its old ID, so the offline handle must yield to a reserved placeholder
+/// ID;
+/// otherwise both handles share one ID, rebinding moves both, and detaching by id cannot tell the
+/// devices apart;
+/// when the device reappears it must return to its real ID by device name.
 #[tokio::test]
 async fn offline_screen_yields_reused_id_to_renumbered_live_screen() -> Result<(), AppError> {
     let (host, _port, sid) = idd_temp_session("offline_yield").await;
     let mut injector = NoopInjector;
 
-    // A: slot0 -> DXGI 2；B: slot1 -> DXGI 3。
+    // A: slot0 -> DXGI 2; B: slot1 -> DXGI 3.
     attach_extend(&host, sid, 0, &mut injector)?;
     let (base, screen_a) = host.active_display_attachment(sid).expect("screen A");
     let live = vec![
@@ -2761,7 +2879,8 @@ async fn offline_screen_yields_reused_id_to_renumbered_live_screen() -> Result<(
     host.try_commit_control_displays(sid, pending, live, Some((&screen_b, 3)))
         .expect("B at DXGI 3");
 
-    // A 的设备暂时离线，B 重排到旧号 2：A 必须让位，不能与在线屏共用编号。
+    // A's device is temporarily offline and B is reordered onto old ID 2: A must yield and cannot
+    // share an ID with an online display.
     host.update_displays(vec![
         physical_display(0, true),
         physical_display(1, false),
@@ -2785,7 +2904,7 @@ async fn offline_screen_yields_reused_id_to_renumbered_live_screen() -> Result<(
     assert_eq!(ids.len(), handles.len(), "同一会话内句柄编号必须唯一");
     assert_eq!(host.active_display_id(sid), Some(2), "在线屏仍是当前主流");
 
-    // 按 id 卸载只能命中在线屏 B，不得误拆离线句柄 A。
+    // Detaching by id may only hit the online display B, never the offline handle A.
     host.handle_control_message(
         sid,
         &ControlMessage::DetachVirtualDisplay { display_id: 2 },
@@ -2799,7 +2918,8 @@ async fn offline_screen_yields_reused_id_to_renumbered_live_screen() -> Result<(
         "卸载必须命中在线设备而不是离线句柄"
     );
 
-    // 设备重新出现时按设备名回到真实编号，占位号自然失效。
+    // When the device reappears it returns to its real ID by device name, and the placeholder ID
+    // expires naturally.
     host.update_displays(vec![
         physical_display(0, true),
         physical_display(1, false),
@@ -2813,12 +2933,16 @@ async fn offline_screen_yields_reused_id_to_renumbered_live_screen() -> Result<(
     Ok(())
 }
 
-/// 回归锁死：未确认屏的临时号在热插拔重排后可能与已迁移的旧屏同号。
-/// 普通漂移提交必须按身份让位（不能两块屏共号），回滚必须按（槽位 + 模式 + 令牌）定向卸载，
-/// 不得误拆已确认屏、更不得删掉它的订阅或改动主流。
+/// Regression lock: an unconfirmed display's temporary ID may equal the ID of an old display that
+/// moved after a hot-plug reorder.
+/// The ordinary drift commit must yield by identity (two displays cannot share an ID), and rollback
+/// must detach in a targeted way by (slot + mode + token),
+/// never tearing down the confirmed display, let alone deleting its subscriptions or changing the
+/// main stream.
 #[tokio::test]
 async fn unconfirmed_temp_number_cannot_hijack_renumbered_screen() -> Result<(), AppError> {
-    // 从 1 块物理屏开始：A(slot0) 落 DXGI 1，随后 B(slot1) 的临时号 2 当前空闲。
+    // Start from 1 physical display: A(slot0) lands on DXGI 1, then B(slot1)'s temporary ID 2 is
+    // currently free.
     let (host, port, sid) =
         idd_temp_session_with("temp_hijack", vec![physical_display(0, true)]).await;
     let mut injector = NoopInjector;
@@ -2845,14 +2969,16 @@ async fn unconfirmed_temp_number_cannot_hijack_renumbered_screen() -> Result<(),
         .find(|display| display.is_virtual)
         .expect("A descriptor");
 
-    // B：slot1 临时号 2，此刻确实空闲，因此原样保留 2。
+    // B: slot1 temporary ID 2 really is free at this moment, so 2 is kept as-is.
     let before_b = host.session_virtual_displays(sid);
     attach_extend(&host, sid, 1, &mut injector)?;
     let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
     assert_eq!(screen_b.display_id, 2, "空闲临时号应原样保留");
 
-    // 热插入物理屏 P1：驱动重排后普通漂移提交（无 attachment）的关屏快照为 [P0, P1, A@2]，B 尚不可见。
-    // 与其它会话触发提交的效果一致：apply_displays_locked 会对本会话按设备名重算编号。
+    // Hot-plug physical display P1: after the driver reorders, the ordinary drift commit (no
+    // attachment) snapshot is [P0, P1, A@2], and B is not yet visible.
+    // Same effect as a commit triggered by another session: apply_displays_locked recomputes this
+    // session's IDs by device name.
     let hot_plugged = vec![
         physical_display(0, true),
         physical_display(1, false),
@@ -2891,7 +3017,7 @@ async fn unconfirmed_temp_number_cannot_hijack_renumbered_screen() -> Result<(),
         "漂移提交后不应再有其它写入"
     );
 
-    // 回滚 B：必须按令牌定向卸载，绝不能按编号 2 拆到 A。
+    // Roll back B: must detach in a targeted way by token, never tearing down A by ID 2.
     host.rollback_unconfirmed_attachment(sid, &before_b, Some(&screen_a_before))?;
     let remaining = host.session_virtual_displays(sid);
     assert_eq!(remaining.len(), 1);
@@ -2919,20 +3045,22 @@ async fn unconfirmed_temp_number_cannot_hijack_renumbered_screen() -> Result<(),
     Ok(())
 }
 
-/// 回归锁死：未确认屏的临时号在漂移提交时若正被新热插拔物理屏占用，必须让位，
-/// 否则后续重映射会把该物理屏的主流与订阅一起迁给这个未确认屏。
+/// Regression lock: if an unconfirmed display's temporary ID is taken by a newly hot-plugged
+/// physical display at drift commit, it must yield,
+/// otherwise a later remap would move that physical display's main stream and subscriptions to the
+/// unconfirmed display.
 #[tokio::test]
 async fn hot_plugged_online_id_is_never_reclaimed_by_unconfirmed_temp_number()
 -> Result<(), AppError> {
     let (host, _port, sid) =
         idd_temp_session_with("hotplug_keep", vec![physical_display(0, true)]).await;
     let mut injector = NoopInjector;
-    // B: slot0 临时号 1，此刻在线拓扑只有 P0@0，因此原样保留 1。
+    // B: slot0 temporary ID 1; right now the online topology only has P0@0, so 1 is kept as-is.
     attach_extend(&host, sid, 0, &mut injector)?;
     let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
     assert_eq!(screen_b.display_id, 1);
 
-    // 热插入物理屏 P1 占用编号 1（B 尚未被枚举）：B 必须让位。
+    // Hot-plug physical display P1 taking ID 1 (B not yet enumerated): B must yield.
     let hot_plugged = vec![physical_display(0, true), physical_display(1, false)];
     let generation = host
         .try_commit_drifted_displays(sid, pending, hot_plugged.clone())
@@ -2947,7 +3075,7 @@ async fn hot_plugged_online_id_is_never_reclaimed_by_unconfirmed_temp_number()
         "未确认屏不得占用新热插拔物理屏的编号"
     );
 
-    // 用户把 P1 设为主流并订阅：订阅键为 1。
+    // The user makes P1 the main stream and subscribes: the subscription key is 1.
     host.handle_control_message(
         sid,
         &ControlMessage::SwitchDisplay { display_id: 1 },
@@ -2964,7 +3092,7 @@ async fn hot_plugged_online_id_is_never_reclaimed_by_unconfirmed_temp_number()
     let subscribed = host.subscribed_displays(sid);
     assert!(subscribed.contains_key(&1));
 
-    // B 随后出现在 2：不得迁移 P1 的主流与订阅。
+    // B then appears at 2: P1's main stream and subscriptions must not move.
     let mut with_b = hot_plugged;
     with_b.push(virtual_display_desc(2, "\\\\.\\DISPLAY2"));
     host.try_commit_drifted_displays(sid, generation, with_b)
@@ -2988,8 +3116,10 @@ async fn hot_plugged_online_id_is_never_reclaimed_by_unconfirmed_temp_number()
     Ok(())
 }
 
-/// 回归锁死：未确认屏超时回滚时，若其临时号已被新热插拔物理屏接管并成为主流，
-/// 回滚只能按令牌拆除自己，不得删掉该物理屏的订阅或把主流切回挂载前的屏。
+/// Regression lock: when an unconfirmed display times out and rolls back, if its temporary ID was
+/// taken over by a newly hot-plugged physical display that became the main stream,
+/// the rollback may only tear itself down by token, never deleting that physical display's
+/// subscriptions or switching the main stream back to the pre-attach display.
 #[tokio::test]
 async fn timed_out_unconfirmed_screen_keeps_hot_plugged_main_and_subscription()
 -> Result<(), AppError> {
@@ -3006,7 +3136,7 @@ async fn timed_out_unconfirmed_screen_keeps_hot_plugged_main_and_subscription()
     let (pending, screen_b) = host.active_display_attachment(sid).expect("screen B");
     assert_eq!(screen_b.display_id, 1);
 
-    // 热插入 P1@1，B 让位；用户把 P1 设为主流并订阅。
+    // Hot-plug P1@1, B yields; the user makes P1 the main stream and subscribes.
     let generation = host
         .try_commit_drifted_displays(
             sid,
@@ -3029,7 +3159,8 @@ async fn timed_out_unconfirmed_screen_keeps_hot_plugged_main_and_subscription()
     )?;
     let subscribed = host.subscribed_displays(sid);
 
-    // B 超时未确认：回滚只拆 B（按令牌），保留 P1 主流与订阅，不切回 P0。
+    // B times out unconfirmed: rollback only tears down B (by token), keeping P1's main stream and
+    // subscriptions without switching back to P0.
     host.rollback_unconfirmed_attachment(sid, &before_attach, Some(&restore_active))?;
     assert!(host.session_virtual_displays(sid).is_empty());
     assert!(
@@ -3050,9 +3181,11 @@ async fn timed_out_unconfirmed_screen_keeps_hot_plugged_main_and_subscription()
     Ok(())
 }
 
-/// 回归锁死：当底层因无头主屏占着槽位 0 而将客户端请求的 `slot=0` 顺延分配到 `slot=1` 时，
-/// `SessionVirtualDisplaySlots` 必须保留底层返回的真实槽位 `1`（而非覆写回 `0`），
-/// 保证后续再新建第二块扩展屏时不会与已挂载的 `slot=1` 碰撞。
+/// Regression lock: when the backend, because a headless primary holds slot 0, shifts the client's
+/// requested `slot=0` allocation to `slot=1`,
+/// `SessionVirtualDisplaySlots` must keep the real slot `1` returned by the backend (rather than
+/// overwriting it back to `0`),
+/// so creating a second extended display later does not collide with the attached `slot=1`.
 #[test]
 fn extend_virtual_display_preserves_backend_fallback_slot_when_slot_zero_occupied() {
     struct HeadlessSlot0Port {

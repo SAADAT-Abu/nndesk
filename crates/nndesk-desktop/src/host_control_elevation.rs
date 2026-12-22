@@ -34,8 +34,7 @@ use crate::{
 const ELEVATION_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// 生产环境确认 `NNDeskHostService` 已进入运行/启动中状态、即将自重启切入服务托管前向主控端回发的权威提示文案。
-pub const AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL: &str =
-    "被控端高权限系统服务已就绪，正在自动切换至服务托管并重连…";
+pub const AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL: &str = "The host's elevated system service is ready; switching to service hosting and reconnecting automatically…";
 
 /// 触发被控端桌面进程自重启前用于确保 QUIC 控制回执帧刷出的有界让步时长（300ms）。
 pub const AUTO_SWITCH_QUIC_FLUSH_DELAY: Duration = Duration::from_millis(300);
@@ -46,8 +45,7 @@ const PRE_TAKEOVER_RESPAWN_BUDGET: Duration = Duration::from_secs(6);
 const PRE_TAKEOVER_IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 当物理屏不支持请求分辨率且被控端未启用虚拟屏驱动导致超级屏回退亦不可用时，返回给终端用户的统一中文提示（严禁裸露内部英文标识）。
-pub const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
-    "被控端物理屏不支持该分辨率，请在被控端「设置 → 驱动」启用虚拟屏驱动后使用超高分或窗口自适应";
+pub const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str = "The host physical display does not support this resolution. Enable the virtual display driver in “Settings → Drivers” on the host to use ultra high resolutions or window adaptation";
 
 /// 判断 `set_display_mode` 错误消息是否命中物理屏分辨率上限/模式不匹配标记（`physical_display_mode_mismatch`）。
 ///
@@ -71,7 +69,10 @@ where
     L: FnOnce() -> Result<(), InfraError>,
 {
     if !is_windows {
-        return Err("被控端当前非 Windows 平台，暂不支持启用 Windows 高权限系统服务".to_owned());
+        return Err(
+            "The host is not on Windows, so the Windows elevated system service cannot be enabled"
+                .to_owned(),
+        );
     }
 
     if matches!(
@@ -79,22 +80,24 @@ where
         Ok(HostServiceRuntimeState::Running | HostServiceRuntimeState::StartPending)
     ) {
         return Ok(
-            "被控端后台系统服务已在运行，重连会话或重启被控端 nnDesk 后即可操控高权限窗口"
+            "The host background system service is already running; reconnect the session or restart nnDesk on the host to control elevated windows"
                 .to_owned(),
         );
     }
 
-    launch_setup().map_err(|err| format!("启用被控端高权限系统服务未完成：{err}"))?;
+    launch_setup().map_err(|err| {
+        format!("Enabling the host elevated system service did not finish: {err}")
+    })?;
 
     match query_status() {
         Ok(HostServiceRuntimeState::Running | HostServiceRuntimeState::StartPending) => Ok(
-            "被控端后台系统服务已安装并启动，重连会话或重启被控端 nnDesk 后即可操控高权限窗口"
+            "The host background system service was installed and started; reconnect the session or restart nnDesk on the host to control elevated windows"
                 .to_owned(),
         ),
         Ok(other) => Err(format!(
-            "被控端系统服务安装已执行，但当前服务状态仍为 {other:?}，请在被控端检查权限或服务日志"
+            "The host system service installation ran, but the service state is still {other:?}. Please check permissions or service logs on the host"
         )),
-        Err(err) => Err(format!("被控端系统服务安装后回读状态失败：{err}")),
+        Err(err) => Err(format!("Failed to read back the state after installing the host system service: {err}")),
     }
 }
 
@@ -198,7 +201,7 @@ async fn adopt_host_seed_into_service_before_takeover(ctx: &ControlRxContext) {
     }
     let Some(snap) = initial_snap else {
         warn!(
-            "服务托管切换前等待 NNDeskHostService 控制管道超时，将交由重启后的桌面端补完身份移交"
+            "Timed out waiting for the NNDeskHostService control pipe before switching to service hosting; the restarted desktop will finish the identity handover"
         );
         return;
     };
@@ -220,7 +223,7 @@ async fn adopt_host_seed_into_service_before_takeover(ctx: &ControlRxContext) {
             warn!(
                 service_endpoint = %snap.endpoint_id.short_label(),
                 expected_endpoint = %expected_ep.short_label(),
-                "NNDeskHostService 已采用其他节点身份，拒绝在托管切换前覆盖 AdoptAndSync"
+                "NNDeskHostService has adopted another node identity; refusing to overwrite AdoptAndSync before switching hosting"
             );
         }
         return;
@@ -251,24 +254,30 @@ async fn adopt_host_seed_into_service_before_takeover(ctx: &ControlRxContext) {
                 {
                     info!(
                         endpoint_id = %expected_ep.short_label(),
-                        "远程提权前已将 host_seed 移交 NNDeskHostService 并确认同 EndpointId 重启就绪"
+                        "Before remote elevation, host_seed was handed over to NNDeskHostService and a restart with the same EndpointId was confirmed ready"
                     );
                     return;
                 }
             }
-            warn!("远程提权身份移交后等待系统服务以同 EndpointId 重启超时，仍继续切换托管");
+            warn!(
+                "Timed out waiting for the system service to restart with the same EndpointId after the remote elevation identity handover; continuing to switch hosting"
+            );
         }
         Ok(HostServiceResponse::Snapshot(next_snap)) if next_snap.endpoint_id == expected_ep => {
             info!(
                 endpoint_id = %expected_ep.short_label(),
-                "NNDeskHostService 已同步持有当前 host_seed，准备移交托管"
+                "NNDeskHostService already holds the current host_seed in sync; preparing to hand over hosting"
             );
         }
         Ok(other) => {
-            warn!("远程提权预移交 AdoptAndSync 返回非预期响应：{other:?}");
+            warn!(
+                "The remote elevation pre-handover AdoptAndSync returned an unexpected response: {other:?}"
+            );
         }
         Err(err) => {
-            warn!("远程提权预移交 host_seed 至系统服务失败（将由重启后桌面端补完）：{err}");
+            warn!(
+                "Failed to pre-hand over host_seed to the system service for remote elevation (the restarted desktop will finish it): {err}"
+            );
         }
     }
 }
@@ -284,7 +293,7 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
                 SystemControlKind::EnableHostService,
                 false,
                 Some(
-                    "被控端正在等待启用高权限系统服务的管理员权限确认（UAC），请先在被控端完成确认"
+                    "The host is waiting for administrator confirmation (UAC) to enable the elevated system service. Please confirm on the host first"
                         .to_owned(),
                 ),
             )
@@ -309,9 +318,9 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
             _ = ctx.cancel_ctrl.cancelled() => return,
             timed = tokio::time::timeout(ELEVATION_CONTROL_OP_TIMEOUT, blocking) => match timed {
                 Ok(Ok(res)) => res,
-                Ok(Err(join_err)) => Err(format!("启用被控端高权限系统服务任务异常：{join_err}")),
+                Ok(Err(join_err)) => Err(format!("The task enabling the host elevated system service failed: {join_err}")),
                 Err(_) => Err(
-                    "等待被控端启用高权限系统服务的管理员权限确认（UAC）超时（90s）".to_owned(),
+                    "Timed out waiting for administrator confirmation (UAC) on the host to enable the elevated system service (90s)".to_owned(),
                 ),
             }
         };
@@ -358,7 +367,7 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
                 }
             }
             Err(reason) => {
-                warn!(session_id = %ctx.session_id, "远程请求启用高权限系统服务未成功：{reason}");
+                warn!(session_id = %ctx.session_id, "The remote request to enable the elevated system service did not succeed: {reason}");
                 send_system_control_ack(
                     &ctx.peer_ctrl,
                     &ctx.webrtc_slot,
@@ -376,7 +385,7 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
 pub(crate) fn spawn_list_display_modes_op(ctx: Arc<ControlRxContext>, display_id: u16) {
     tokio::spawn(async move {
         let sys = Arc::clone(&ctx.system_control);
-        let modes = match run_blocking_bounded("枚举显示器分辨率档位", move || {
+        let modes = match run_blocking_bounded("Enumerate display resolution presets", move || {
             sys.list_display_modes(display_id)
         })
         .await
@@ -406,7 +415,7 @@ pub(crate) fn spawn_set_display_scale_op(
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         let sys = Arc::clone(&ctx.system_control);
-        match run_blocking_bounded("调整系统 DPI 缩放", move || {
+        match run_blocking_bounded("Adjust system DPI scaling", move || {
             sys.set_display_scale(display_id, scale_percent)
         })
         .await
@@ -446,15 +455,17 @@ pub(crate) fn spawn_set_display_scale_op(
 pub(crate) fn spawn_list_installed_apps_op(ctx: Arc<ControlRxContext>) {
     tokio::spawn(async move {
         let sys = Arc::clone(&ctx.system_control);
-        let apps =
-            match run_blocking_bounded("枚举已安装应用", move || sys.list_installed_apps()).await
-            {
-                Ok(list) => list,
-                Err(reason) => {
-                    warn!(session_id = %ctx.session_id, "{reason}");
-                    Vec::new()
-                }
-            };
+        let apps = match run_blocking_bounded("Enumerate installed apps", move || {
+            sys.list_installed_apps()
+        })
+        .await
+        {
+            Ok(list) => list,
+            Err(reason) => {
+                warn!(session_id = %ctx.session_id, "{reason}");
+                Vec::new()
+            }
+        };
         let _ = ctx
             .webrtc_slot
             .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::InstalledAppsList { apps })

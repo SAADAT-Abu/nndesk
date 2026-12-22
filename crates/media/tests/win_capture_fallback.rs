@@ -1,7 +1,9 @@
-//! Windows D3D11 设备分级降级策略、DXGI → GDI 透明降级判定、真实后端短标签透传与 GDI 采集器回归测试。
+//! Regression tests for the Windows D3D11 device tiered degradation policy, the DXGI -> GDI
+//! transparent degradation decision, real backend short label passthrough and the GDI capturer.
 //!
-//! 永久锁死 Issue #2 根因（`D3D11CreateDevice` 强制 `VIDEO_SUPPORT` 且仅限 FL 11_x 引发 `0x887A0004`）
-//! 及同类 RDP / 虚拟机 / 基础显示驱动场景下的采集降级闭环。
+//! Permanently locks down the Issue #2 root cause (`D3D11CreateDevice` forcing `VIDEO_SUPPORT` and
+//! only FL 11_x, causing `0x887A0004`)
+//! and the capture degradation closed loop in similar RDP / VM / basic display driver scenarios.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -75,7 +77,8 @@ impl VideoEncoder for DummyEncoder {
     }
 }
 
-/// 验证全平台 `CaptureBackendKind::short_label` 映射唯一且包含 Windows GDI 降级标签。
+/// Verifies the cross-platform `CaptureBackendKind::short_label` mapping is unique and includes the
+/// Windows GDI degradation label.
 #[test]
 fn capture_backend_kind_short_labels_include_win_gdi() {
     assert_eq!(
@@ -92,8 +95,10 @@ fn capture_backend_kind_short_labels_include_win_gdi() {
     assert_eq!(CaptureBackendKind::Stub.short_label(), "Stub");
 }
 
-/// 验证 DXGI → GDI 透明降级判定：对 `0x887A0004` / `D3D11CreateDevice` 放行降级，
-/// 对锁屏/安全桌面权限拒绝（`0x80070005`）与不存在的显示器 ID 严禁误降级。
+/// Verifies the DXGI -> GDI transparent degradation decision: degradation is allowed for
+/// `0x887A0004` / `D3D11CreateDevice`,
+/// and wrong degradation is strictly forbidden for lock screen/secure desktop permission denials
+/// (`0x80070005`) and nonexistent display IDs.
 #[test]
 fn windows_dxgi_to_gdi_fallback_policy_protects_access_denied_and_not_found() {
     let unsupported = AppError::Media(
@@ -115,8 +120,9 @@ fn windows_dxgi_to_gdi_fallback_policy_protects_access_denied_and_not_found() {
     assert!(!should_fallback_windows_dxgi_to_gdi(&not_found));
 }
 
-/// 验证 `HostMediaRunner::spawn_with_capturer_builder` 同步透传采集器真实后端短标签（如 `"GDI"`），
-/// 杜绝组合根在发生降级后仍虚假上报 `"DXGI"`。
+/// Verifies `HostMediaRunner::spawn_with_capturer_builder` passes through the capturer's real
+/// backend short label in sync (such as `"GDI"`),
+/// so the composition root never falsely reports `"DXGI"` after a degradation.
 #[test]
 fn host_media_runner_propagates_honest_capture_backend_label() {
     let mut runner = HostMediaRunner::spawn_with_capturer_builder(
@@ -132,8 +138,10 @@ fn host_media_runner_propagates_honest_capture_backend_label() {
         .expect("优雅停止成功");
 }
 
-/// Windows 回归测试：锁定 `D3D11CreateDevice` 三级标志降级梯队（含无 `VIDEO_SUPPORT` 与无特殊标志兜底）
-/// 及 `11_1..9_1` 全特性级别覆盖，防止再次退化为强制 `VIDEO_SUPPORT` + 仅 `11_x`。
+/// Windows regression test: locks down the three-tier flag degradation ladder of
+/// `D3D11CreateDevice` (including no `VIDEO_SUPPORT` and a fallback with no special flags)
+/// and full feature level coverage `11_1..9_1`, preventing a regression to forced `VIDEO_SUPPORT` +
+/// only `11_x`.
 #[cfg(windows)]
 #[test]
 fn d3d11_capture_device_tiers_include_no_video_and_legacy_feature_levels() {
@@ -157,8 +165,10 @@ fn d3d11_capture_device_tiers_include_no_video_and_legacy_feature_levels() {
     assert!(levels.contains(&0x9100), "应包含 D3D_FEATURE_LEVEL_9_1");
 }
 
-/// Windows 回归测试：启动重试预算耗尽后，持续 `DXGI_ERROR_UNSUPPORTED (0x887A0004)` 必须交还上层降级 GDI，
-/// 而锁屏 `0x80070005`、`ACCESS_LOST` 与息屏无输出（`None`）继续进入延迟恢复态。
+/// Windows regression test: after the startup retry budget is exhausted, persistent
+/// `DXGI_ERROR_UNSUPPORTED (0x887A0004)` must be handed back to the upper layer to degrade to GDI,
+/// while lock screen `0x80070005`, `ACCESS_LOST` and screen-off with no output (`None`) keep
+/// entering the delayed recovery state.
 #[cfg(windows)]
 #[test]
 fn dxgi_startup_recovery_policy_releases_persistent_unsupported_for_gdi_fallback() {
@@ -186,7 +196,9 @@ fn dxgi_startup_recovery_policy_releases_persistent_unsupported_for_gdi_fallback
     ));
 }
 
-/// Windows 实机回归测试：验证 GDI 降级采集器可枚举显示器、诚实上报 `"GDI"` 标签并安全抓取或回报桌面过渡态。
+/// Windows real device regression test: verifies the GDI degradation capturer can enumerate
+/// displays, honestly reports the `"GDI"` label and safely grabs frames or reports desktop
+/// transitions.
 #[cfg(windows)]
 #[test]
 fn win_gdi_capturer_smoke_enumerates_and_captures_safely() {
@@ -194,7 +206,8 @@ fn win_gdi_capturer_smoke_enumerates_and_captures_safely() {
 
     let gdi_displays = enumerate_gdi_displays();
     if gdi_displays.is_empty() {
-        // 无头 CI 沙箱无桌面度量时跳过抓帧，仅保证枚举不崩溃。
+        // A headless CI sandbox without desktop metrics skips grabbing frames, only making sure
+        // enumeration does not crash.
         return;
     }
     let pool = FrameBufferPool::new(4, 16 * 1024 * 1024);

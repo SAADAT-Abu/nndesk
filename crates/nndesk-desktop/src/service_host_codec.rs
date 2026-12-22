@@ -126,7 +126,9 @@ pub fn merge_hardware_codec_status(
             (true, true) => HardwareCodecSource::Both,
             (true, false) => HardwareCodecSource::HostService,
             (false, true) => HardwareCodecSource::Local,
-            (false, false) => unreachable!("由外层条件保证至少一侧外部禁用"),
+            (false, false) => unreachable!(
+                "The outer condition guarantees at least one side is disabled externally"
+            ),
         };
         let service_hw_encoder =
             service.mode == HostHardwareCodecModeDto::Active && service.hw_encoder;
@@ -179,7 +181,9 @@ pub fn merge_hardware_codec_status(
             (true, true) => HardwareCodecSource::Both,
             (true, false) => HardwareCodecSource::HostService,
             (false, true) => HardwareCodecSource::Local,
-            (false, false) => unreachable!("由外层条件保证至少一侧平台不支持"),
+            (false, false) => unreachable!(
+                "The outer condition guarantees at least one side's platform is unsupported"
+            ),
         };
         return HardwareCodecStatusSnapshot {
             mode: HardwareCodecMode::PlatformUnsupported,

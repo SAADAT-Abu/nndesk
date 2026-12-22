@@ -643,7 +643,7 @@ fn p0_6_console_identity_change_fails_closed_before_io_and_offer() -> TestResult
             .check_list_roots_permitted()
             .expect_err("身份失效必须拒绝根枚举");
         let user_message = HostFileAccessGuard::format_error_for_user(&err);
-        assert!(user_message.contains("重新连接会话"));
+        assert!(user_message.contains("Reconnect the session"));
         assert!(!user_message.contains("file_access_identity"));
         assert!(!user_message.contains("S-1-"));
     }

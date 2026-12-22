@@ -1,8 +1,13 @@
-//! Wave 2 生产健壮性回归测试：
-//! 1. 验证 `StatefulResampler` 在 `44.1kHz / 48kHz / 96kHz` × `1ch / 2ch / 6ch (5.1) / 8ch (7.1)`
-//!    全矩阵采样率与声道拓扑下零变调、零越界、保留 ITU-R BS.775 中置人声与环绕声且杜绝 LFE 低音炮串音；
-//! 2. 验证 USB 耳机中途拔出时的 `try_open_with_default_fallback` 默认端点优雅回退及虚拟麦严格隔离；
-//! 3. 验证播放/麦克风设备热切换时 `AudioRenderReferenceTap` 代数推进、AEC3 声学延迟突跳重收敛与真机热切换不断流。
+//! Wave 2 production robustness regression tests:
+//! 1. verifies `StatefulResampler` over the full matrix of `44.1kHz / 48kHz / 96kHz` x
+//!    `1ch / 2ch / 6ch (5.1) / 8ch (7.1)`
+//!    sample rates and channel topologies gives zero pitch shift and zero out-of-bounds access,
+//!    keeps ITU-R BS.775 center vocals and surround, and prevents LFE subwoofer crosstalk;
+//! 2. verifies the graceful default endpoint fallback of `try_open_with_default_fallback` when a
+//!    USB headset is unplugged mid-session, and strict virtual microphone isolation;
+//! 3. verifies `AudioRenderReferenceTap` generation advancement, AEC3 reconvergence after an
+//!    acoustic delay jump and uninterrupted real device hot switching when hot switching
+//!    playback/microphone devices.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -18,7 +23,7 @@ use nndesk_media::audio::{
     STREAM_AUDIO_SAMPLE_RATE, StatefulResampler, try_open_with_default_fallback,
 };
 
-/// 计算浮点音频切片均方根（RMS）。
+/// Computes the root mean square (RMS) of a float audio slice.
 fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -27,15 +32,17 @@ fn rms(samples: &[f32]) -> f32 {
     (sum_sq / (samples.len() as f64)).sqrt() as f32
 }
 
-/// 验证 `StatefulResampler` 覆盖 `44100 / 48000 / 96000 Hz` 与 `1ch / 2ch / 6ch (5.1) / 8ch (7.1)`
-/// 全组合流式分块转换时帧数精确（零变调）、数值有限且无声道截断。
+/// Verifies `StatefulResampler` gives exact frame counts (zero pitch shift), finite values and no
+/// channel truncation for streaming chunked conversion over all combinations of
+/// `44100 / 48000 / 96000 Hz` and `1ch / 2ch / 6ch (5.1) / 8ch (7.1)`.
 #[test]
 fn stateful_resampler_matrix_covers_44k1_48k_96k_and_mono_stereo_5_1_7_1_without_pitch_shift() {
     let rates = [44_100_u32, 48_000, 96_000];
     let channels_list = [1_usize, 2, 6, 8];
     let irregular_chunks = [3_usize, 19, 128, 441, 480, 960, 37, 257];
 
-    // 1. 采集方向：任意真实 WASAPI 采样率与 1/2/5.1/7.1 声道 -> 48kHz 双声道（环回）及 48kHz 单声道（麦克风）
+    // 1. Capture direction: any real WASAPI sample rate and 1/2/5.1/7.1 channels -> 48kHz stereo
+    //    (loopback) and 48kHz mono (microphone)
     for &src_rate in &rates {
         for &src_ch in &channels_list {
             for &dst_ch in &[1_usize, 2] {
@@ -71,7 +78,9 @@ fn stateful_resampler_matrix_covers_44k1_48k_96k_and_mono_stereo_5_1_7_1_without
 
                 assert_eq!(out_total.len() % dst_ch, 0);
                 let out_frames = out_total.len() / dst_ch;
-                // 1.0 秒流式重采样输出帧数必须精确落在 48000 ± 1 帧以内（最后半步待下一块插值），彻底杜绝多声道变调。
+                // the output frame count of 1.0 second of streaming resampling must land exactly
+                // within 48000 +/- 1 frames (the last half step waits for interpolation with the
+                // next chunk), fully preventing multichannel pitch shift.
                 assert!(
                     (47_999..=48_001).contains(&out_frames),
                     "采集重采样 {src_rate}Hz/{src_ch}ch -> 48000Hz/{dst_ch}ch 1 秒输出帧数异常：{out_frames}"
@@ -84,7 +93,8 @@ fn stateful_resampler_matrix_covers_44k1_48k_96k_and_mono_stereo_5_1_7_1_without
         }
     }
 
-    // 2. 播放方向：48kHz 双声道 -> 44.1kHz / 48kHz / 96kHz × 1ch / 2ch / 6ch (5.1) / 8ch (7.1)
+    // 2. Playback direction: 48kHz stereo -> 44.1kHz / 48kHz / 96kHz x 1ch / 2ch / 6ch (5.1) / 8ch
+    //    (7.1)
     let play_src_frames = STREAM_AUDIO_SAMPLE_RATE as usize;
     let mut stereo_1s = Vec::with_capacity(play_src_frames * 2);
     for f in 0..play_src_frames {
@@ -109,14 +119,18 @@ fn stateful_resampler_matrix_covers_44k1_48k_96k_and_mono_stereo_5_1_7_1_without
     }
 }
 
-/// 验证 5.1（`6ch`）与 7.1（`8ch`）环绕声下混/上混遵循 ITU-R BS.775 矩阵：
-/// - 下混 `6ch/8ch -> 2ch` 保留中置 `FC`（人声对白）与后/侧环绕 `BL/BR/SL/SR`，且隔离 `LFE` 低音炮；
-/// - 上混 `2ch -> 6ch/8ch` 仅驱动前置 `FL/FR`，将 `FC/LFE/环绕` 严格置零（修复旧版左声道灌入低音炮 Bug）；
-/// - `AudioRenderReferenceTap` 对 7.1 环绕播放波形下混单声道时完整保留中置与环绕参考信号。
+/// Verifies 5.1 (`6ch`) and 7.1 (`8ch`) surround downmix/upmix follows the ITU-R BS.775 matrix:
+/// - downmixing `6ch/8ch -> 2ch` keeps the center `FC` (vocal dialogue) and rear/side surround
+///   `BL/BR/SL/SR`, while isolating the `LFE` subwoofer;
+/// - upmixing `2ch -> 6ch/8ch` only drives the front `FL/FR`, strictly zeroing `FC/LFE/surround`
+///   (fixing the old bug of pouring the left channel into the subwoofer);
+/// - `AudioRenderReferenceTap` fully keeps the center and surround reference signals when
+///   downmixing 7.1 surround playback waveforms to mono.
 #[test]
 fn surround_5_1_and_7_1_downmix_preserves_center_dialogue_and_upmix_zeros_lfe() {
-    // 5.1 WAVEFORMATEXTENSIBLE 通道序: [FL, FR, FC, LFE, BL, BR]
-    // 仅在中置 FC 放 0.8 人声，同时在 LFE 放 0.9 低频，验证 FC 等幅(-3dB)混入左右声道且 LFE 被隔离。
+    // 5.1 WAVEFORMATEXTENSIBLE channel order: [FL, FR, FC, LFE, BL, BR]
+    // Puts a 0.8 vocal only in the center FC and a 0.9 low frequency in LFE, verifying FC is mixed
+    // equally (-3dB) into the left and right channels and LFE is isolated.
     let mut downmix_5_1 = StatefulResampler::new(48_000, 6, 48_000, 2);
     let frame_5_1 = [0.0_f32, 0.0, 0.8, 0.9, 0.0, 0.0];
     let mut stereo_out = Vec::new();
@@ -129,8 +143,9 @@ fn surround_5_1_and_7_1_downmix_preserves_center_dialogue_and_upmix_zeros_lfe() 
         "5.1 中置人声 FC 必须按 -3dB 混入立体声且隔离 LFE，实得 {stereo_out:?}"
     );
 
-    // 7.1 WAVEFORMATEXTENSIBLE 通道序: [FL, FR, FC, LFE, BL, BR, SL, SR]
-    // 验证侧环绕 SL=0.5 仅混入左声道，右后环绕 BR=-0.6 仅混入右声道。
+    // 7.1 WAVEFORMATEXTENSIBLE channel order: [FL, FR, FC, LFE, BL, BR, SL, SR]
+    // Verifies side surround SL=0.5 is mixed only into the left channel, and right rear surround
+    // BR=-0.6 only into the right channel.
     let mut downmix_7_1 = StatefulResampler::new(96_000, 8, 48_000, 2);
     let two_frames_7_1 = [
         0.0_f32, 0.0, 0.0, 1.0, 0.0, -0.6, 0.5, 0.0, // frame 0
@@ -141,7 +156,8 @@ fn surround_5_1_and_7_1_downmix_preserves_center_dialogue_and_upmix_zeros_lfe() 
     assert!((stereo_out[0] - 0.5 * FRAC_1_SQRT_2).abs() < 1e-5);
     assert!((stereo_out[1] + 0.6 * FRAC_1_SQRT_2).abs() < 1e-5);
 
-    // 播放端上混 2ch -> 6ch (5.1) 与 2ch -> 8ch (7.1)：严禁把左声道复制到 FC/LFE/环绕声道！
+    // Playback side upmix 2ch -> 6ch (5.1) and 2ch -> 8ch (7.1): copying the left channel into
+    // FC/LFE/surround channels is strictly forbidden!
     let stereo_in = [0.75_f32, -0.35];
     for dst_ch in [6_usize, 8] {
         let mut upmix = StatefulResampler::new(48_000, 2, 48_000, dst_ch);
@@ -158,7 +174,8 @@ fn surround_5_1_and_7_1_downmix_preserves_center_dialogue_and_upmix_zeros_lfe() 
         }
     }
 
-    // 验证 AEC3 播放旁路 `AudioRenderReferenceTap` 接收 7.1 环绕帧（仅中置有声）时不会丢弃中置参考信号。
+    // Verifies the AEC3 playback tap `AudioRenderReferenceTap` does not drop the center reference
+    // signal when receiving 7.1 surround frames (with sound only in the center).
     let tap = AudioRenderReferenceTap::new();
     tap.set_subscriber_active(true);
     let mut reference_producer = tap.take_producer().expect("测试独占参考生产者");
@@ -175,12 +192,15 @@ fn surround_5_1_and_7_1_downmix_preserves_center_dialogue_and_upmix_zeros_lfe() 
     );
 }
 
-/// 验证选定 USB 耳机中途拔出时的热重绑回退策略：
-/// - 常规播放/环回/麦克风（`allow_default_fallback = true`）在选定设备失效时自动回退默认端点（`None`）并返回 `fell_back = true`；
-/// - 被控端虚拟麦克风渲染器（`allow_default_fallback = false`）严禁回退默认物理扬声器，杜绝外放泄露。
+/// Verifies the hot rebind fallback policy when the selected USB headset is unplugged mid-session:
+/// - regular playback/loopback/microphone (`allow_default_fallback = true`) automatically falls
+///   back to the default endpoint (`None`) when the selected device fails, returning
+///   `fell_back = true`;
+/// - the host virtual microphone renderer (`allow_default_fallback = false`) strictly forbids
+///   falling back to the default physical speaker, preventing leaks through the loudspeaker.
 #[test]
 fn usb_headset_unplug_falls_back_to_default_endpoint_while_virtual_mic_refuses_fallback() {
-    // 1. 选定设备正常在线：直接打开且不触发回退。
+    // 1. The selected device is online normally: it opens directly without triggering a fallback.
     let mut calls = Vec::new();
     let (handle, fell_back) =
         try_open_with_default_fallback(Some("usb-headset-01"), true, |target| {
@@ -192,7 +212,8 @@ fn usb_headset_unplug_falls_back_to_default_endpoint_while_virtual_mic_refuses_f
     assert!(!fell_back);
     assert_eq!(calls, vec![Some("usb-headset-01".to_owned())]);
 
-    // 2. 选定 USB 耳机中途拔出（返回 NotFound）：优雅回退至系统默认设备 `None` 并标记 `fell_back = true`。
+    // 2. The selected USB headset is unplugged mid-session (returning NotFound): it falls back
+    //    gracefully to the system default device `None` and marks `fell_back = true`.
     calls.clear();
     let (handle, fell_back) =
         try_open_with_default_fallback(Some("unplugged-usb-headset"), true, |target| {
@@ -211,7 +232,8 @@ fn usb_headset_unplug_falls_back_to_default_endpoint_while_virtual_mic_refuses_f
         "应先尝试原选定设备，失败后精确回退一次默认设备 None"
     );
 
-    // 3. 固定虚拟麦克风端点（`allow_default_fallback = false`）：设备不可用时严禁尝试打开 `None` 物理扬声器。
+    // 3. A fixed virtual microphone endpoint (`allow_default_fallback = false`): when the device is
+    //    unavailable, trying to open the `None` physical speaker is strictly forbidden.
     calls.clear();
     let err = try_open_with_default_fallback(Some("CABLE Input"), false, |target| {
         calls.push(target.map(str::to_owned));
@@ -222,9 +244,12 @@ fn usb_headset_unplug_falls_back_to_default_endpoint_while_virtual_mic_refuses_f
     assert_eq!(calls, vec![Some("CABLE Input".to_owned())]);
 }
 
-/// 验证热切换扬声器（如从 30ms 有线音箱切至 70ms 监控器/USB 耳机）时：
-/// `AudioRenderReferenceTap::notify_render_device_changed` 自动清空陈旧参考积压、重置 `MicrophoneAecProcessor`
-/// 延迟滤波器，并在新声学延迟路径上快速重收敛（稳态回声抑制 `>= 15 dB`）。
+/// Verifies that when hot switching speakers (such as from a 30ms wired speaker to a 70ms
+/// monitor/USB headset):
+/// `AudioRenderReferenceTap::notify_render_device_changed` automatically clears the stale reference
+/// backlog, resets the `MicrophoneAecProcessor`
+/// delay filter, and reconverges quickly on the new acoustic delay path (steady state echo
+/// suppression `>= 15 dB`).
 #[test]
 fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap() {
     let tap = Arc::new(AudioRenderReferenceTap::new());
@@ -248,7 +273,8 @@ fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap()
 
     let mut out = Vec::new();
 
-    // 阶段 A：旧扬声器声学延迟 30ms（1440 样本 @ 48kHz）收敛运行 1.2 秒。
+    // Phase A: the old speaker's acoustic delay of 30ms (1440 samples @ 48kHz) converges over 1.2
+    // seconds.
     let delay_a = 1_440_usize;
     for idx in 0..120 {
         let start = idx * OPUS_FRAME_SAMPLES_PER_CHANNEL;
@@ -267,7 +293,9 @@ fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap()
             .expect("阶段 A AEC3 处理成功");
     }
 
-    // 模拟旧声卡回调残留 80ms 陈旧参考数据，随后触发播放设备热切换至 44.1kHz -> 48kHz 新耳机（延迟跳变至 70ms = 3360 样本）。
+    // Simulates 80ms of stale reference data left over from the old sound card callback, then
+    // triggers a playback device hot switch to a new 44.1kHz -> 48kHz headset (with the delay
+    // jumping to 70ms = 3360 samples).
     reference_producer.push_downmixed_mono(&vec![0.9_f32; 3_840], 1);
     let epoch_before = tap.device_epoch();
     tap.notify_render_device_changed(48_000);
@@ -307,8 +335,10 @@ fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap()
     );
 }
 
-/// Windows 真机热切换冒烟：验证 `CpalAudioPlayer::select_device` 与 `CpalAudioCapturer::select_device`
-/// 拒绝非法设备时不破坏原流，且先关旧流再开新流完成真实端点热切换后持续无错运行。
+/// Windows real device hot switch smoke test: verifies `CpalAudioPlayer::select_device` and
+/// `CpalAudioCapturer::select_device`
+/// do not break the existing stream when rejecting an invalid device, and keep running without
+/// errors after closing the old stream before opening the new one for a real endpoint hot switch.
 #[cfg(windows)]
 #[test]
 fn windows_live_audio_hotswap_cleanly_rebinds_player_and_capturer_streams() {
@@ -332,7 +362,8 @@ fn windows_live_audio_hotswap_cleanly_rebinds_player_and_capturer_streams() {
     let tap = player.reference_tap().expect("默认播放器应绑定参考流");
     let epoch0 = tap.device_epoch();
 
-    // 选择不存在的拔出设备必须报错，且不得破坏当前流或误推 epoch。
+    // Selecting a nonexistent unplugged device must fail without breaking the current stream or
+    // wrongly advancing the epoch.
     assert!(
         player
             .select_device(Some("__unplugged_usb_audio_id__"))

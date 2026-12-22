@@ -1,9 +1,12 @@
-//! Windows DXGI HDR / WCG 显示输出查询辅助子模块：
-//! 负责按 GDI `DeviceName` 枚举最新 `IDXGIOutput6` 色彩空间及通过 Win32 CCD
-//! （`QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`）读取 `DISPLAYCONFIG_SDR_WHITE_LEVEL`。
+//! Windows DXGI HDR / WCG display output query helper submodule:
+//! responsible for enumerating the latest `IDXGIOutput6` color space by GDI `DeviceName` and
+//! reading `DISPLAYCONFIG_SDR_WHITE_LEVEL`
+//! through Win32 CCD (`QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`).
 //!
-//! 拆离自 `win_dxgi_hdr.rs` 以保持单文件 `<500` 行高内聚，并对空 `DeviceName` 显式设防，
-//! 避免 `output.GetDesc()` 瞬态失败产出全零数组时发生空串误匹配。
+//! Split out of `win_dxgi_hdr.rs` to keep the single file cohesive at `<500` lines, with an
+//! explicit guard against an empty `DeviceName`,
+//! avoiding false empty-string matches when a transient `output.GetDesc()` failure produces an
+//! all-zero array.
 //!
 //! @author kongweiguang
 
@@ -29,19 +32,21 @@ use windows::{
 
 use crate::capture::hdr_policy::{is_hdr10_dxgi_color_space, wide_device_name_eq};
 
-/// 通过 `IDXGIOutput6::GetDesc1()` 判定输出当前是否处于 HDR10（`G2084_NONE_P2020`）色彩空间。
+/// Decides through `IDXGIOutput6::GetDesc1()` whether the output is currently in the HDR10
+/// (`G2084_NONE_P2020`) color space.
 pub(super) fn output_is_hdr(output6: &IDXGIOutput6) -> Option<bool> {
-    // SAFETY: 只读查询 DXGI 1.6 输出描述符。
+    // SAFETY: a read-only query of the DXGI 1.6 output descriptor.
     let desc = unsafe { output6.GetDesc1().ok()? };
     Some(is_hdr10_dxgi_color_space(desc.ColorSpace.0))
 }
 
-/// 创建全新 `IDXGIFactory1` 并按非空 GDI `DeviceName` 重新枚举对应 `IDXGIOutput6`（避开陈旧工厂快照）。
+/// Creates a brand-new `IDXGIFactory1` and re-enumerates the matching `IDXGIOutput6` by non-empty
+/// GDI `DeviceName` (avoiding a stale factory snapshot).
 pub(super) fn enumerate_output6(device_name: &[u16; 32]) -> Option<(IDXGIFactory1, IDXGIOutput6)> {
     if !wide_device_name_eq(device_name, device_name) {
         return None;
     }
-    // SAFETY: 标准 DXGI 工厂与适配器/输出只读枚举。
+    // SAFETY: standard DXGI factory and read-only adapter/output enumeration.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut adapter_index = 0u32;
@@ -74,8 +79,9 @@ pub(super) fn enumerate_output6(device_name: &[u16; 32]) -> Option<(IDXGIFactory
     None
 }
 
-/// 通过 Win32 CCD（`QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`）读取指定非空 GDI 设备的
-/// `DISPLAYCONFIG_SDR_WHITE_LEVEL`（`1000 == 80 nits`）；查询失败或为 `0` 时返回 `None`。
+/// Reads `DISPLAYCONFIG_SDR_WHITE_LEVEL` (`1000 == 80 nits`) of a given non-empty GDI device
+/// through Win32 CCD (`QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`); returns `None` when the
+/// query fails or yields `0`.
 pub(super) fn query_sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
     if !wide_device_name_eq(device_name, device_name) {
         return None;
@@ -83,7 +89,7 @@ pub(super) fn query_sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
     for attempt in 0..3 {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
-        // SAFETY: 标准 Win32 CCD 活跃路径缓冲区尺寸只读查询。
+        // SAFETY: a standard read-only Win32 CCD active path buffer size query.
         let size_rc = unsafe {
             GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
@@ -92,7 +98,7 @@ pub(super) fn query_sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        // SAFETY: `paths` 与 `modes` 容量严格匹配 `path_count` / `mode_count`。
+        // SAFETY: the capacities of `paths` and `modes` exactly match `path_count` / `mode_count`.
         let query_rc = unsafe {
             QueryDisplayConfig(
                 QDC_ONLY_ACTIVE_PATHS,
@@ -120,7 +126,7 @@ pub(super) fn query_sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
                 },
                 ..Default::default()
             };
-            // SAFETY: `source.header` 类型与尺寸均已精确初始化。
+            // SAFETY: the type and size of `source.header` are both initialized exactly.
             let src_ok =
                 unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == ERROR_SUCCESS.0 as i32;
             if !src_ok || !wide_device_name_eq(&source.viewGdiDeviceName, device_name) {
@@ -136,7 +142,8 @@ pub(super) fn query_sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
                 },
                 SDRWhiteLevel: 0,
             };
-            // SAFETY: `white.header` 类型与尺寸均已精确初始化，指向当前匹配路径的显示目标。
+            // SAFETY: the type and size of `white.header` are both initialized exactly, pointing at
+            // the display target of the currently matched path.
             let white_ok =
                 unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == ERROR_SUCCESS.0 as i32;
             if white_ok && white.SDRWhiteLevel != 0 {

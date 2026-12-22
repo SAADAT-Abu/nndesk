@@ -1,10 +1,15 @@
-//! 双向虚拟文件剪贴板目录树枚举（跳过符号链接 + `1.5s` 预算防卡死 + 严格路径净化）与授权货架。
+//! Two-way virtual file clipboard directory tree enumeration (skipping symlinks + `1.5s` budget
+//! against hangs + strict path sanitization) and authorization shelf.
 //!
-//! 设计原因与约束：
-//! - 双组合根（`nndesk-desktop` 与 `nndesk-host`）共用同一份目录树枚举、路径净化与剪贴板货架授权逻辑；
-//! - 递归遍历统一使用 `symlink_metadata` / `DirEntry::file_type` 跳过符号链接及重解析点，防止符号链接逃逸读取；
-//! - 统计耗时严格受 `VIRTUAL_CLIP_ENUM_BUDGET`（`1.5s`）约束，超大目录到期即停，绝不卡死剪贴板轮询线程；
-//! - 严格路径净化拒绝 `..`、`.`、盘符 `:`、绝对根与全部 Windows 保留设备名。
+//! Design and constraints:
+//! - both composition roots (`nndesk-desktop` and `nndesk-host`) share the same directory tree
+//!   enumeration, path sanitization and clipboard shelf authorization logic;
+//! - recursive traversal always uses `symlink_metadata` / `DirEntry::file_type` to skip symlinks
+//!   and reparse points, preventing symlink escape reads;
+//! - enumeration time is strictly bounded by `VIRTUAL_CLIP_ENUM_BUDGET` (`1.5s`); huge directories
+//!   stop at expiry and never hang the clipboard polling thread;
+//! - strict path sanitization rejects `..`, `.`, drive letter `:`, absolute roots and every Windows
+//!   reserved device name.
 //!
 //! @author kongweiguang
 
@@ -24,11 +29,13 @@ use nndesk_protocol::{
 use crate::error::AppError;
 pub use crate::tools::virtual_clip_shelf::{MAX_VIRTUAL_CLIP_SHELF_SLOTS, VirtualClipboardShelf};
 
-/// 剪贴板目录树递归统计默认时间预算（1.5 秒），防止复制超大工程目录时卡死剪贴板轮询。
+/// Default time budget for recursive clipboard directory tree enumeration (1.5 seconds), so copying
+/// a huge project directory cannot hang clipboard polling.
 pub const VIRTUAL_CLIP_ENUM_BUDGET: Duration = Duration::from_millis(1500);
-/// 虚拟文件按需流式拉取单次请求窗口上限（8 MiB）。
+/// Window cap for a single on-demand virtual file stream request (8 MiB).
 pub const VIRTUAL_STREAM_WINDOW_BYTES: u64 = DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES;
-/// 虚拟文件流单帧分块大小（64 KiB），兼顾原生进度条刷新平滑度与 Plane 3 低延迟切片。
+/// Chunk size per frame of the virtual file stream (64 KiB), balancing smooth native progress bar
+/// updates with low-latency Plane 3 slicing.
 pub const VIRTUAL_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_TREE_RECURSION_DEPTH: usize = 96;
 const MAX_SEGMENT_UTF16_UNITS: usize = 240;
@@ -67,7 +74,7 @@ const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
     "LPT\u{00b3}",
 ];
 
-/// 单次本地剪贴板文件/文件夹枚举快照。
+/// Snapshot of one local clipboard file/folder enumeration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VirtualClipboardTreeSnapshot {
     pub offer_id: u64,
@@ -80,7 +87,8 @@ pub struct VirtualClipboardTreeSnapshot {
 }
 
 impl VirtualClipboardTreeSnapshot {
-    /// 按对端协商能力生成 `ClipboardVirtualFilesOffer` 或自动降级为旧版 `RemoteFilesOffered`。
+    /// Produces a `ClipboardVirtualFilesOffer` per the peer's negotiated capabilities, or
+    /// automatically downgrades to the legacy `RemoteFilesOffered`.
     pub fn to_control_message_for_peer(
         &self,
         peer_caps: &PeerCapabilitiesExtInfo,
@@ -98,9 +106,12 @@ impl VirtualClipboardTreeSnapshot {
     }
 }
 
-/// 严格校验并归一化虚拟剪贴板相对路径（拒绝 `..`、`.`、绝对根、盘符 `:`、非法字符与 Windows 保留设备名）。
+/// Strictly validates and normalizes a virtual clipboard relative path (rejecting `..`, `.`,
+/// absolute roots, drive letter `:`, illegal characters and Windows reserved device names).
 ///
-/// 设计约束：面向网络入站目录树与落盘前纵深校验；任何试图越界或命中保留设备名的路径均直接返回 `PermissionDenied`。
+/// Design constraint: in-depth validation for inbound network directory trees and before writing to
+/// disk; any path trying to escape or hitting a reserved device name returns `PermissionDenied`
+/// directly.
 pub fn sanitize_virtual_relative_path(raw: &str) -> Result<String, AppError> {
     if raw.is_empty()
         || raw.starts_with('/')
@@ -110,7 +121,7 @@ pub fn sanitize_virtual_relative_path(raw: &str) -> Result<String, AppError> {
         || raw.contains('\0')
     {
         return Err(AppError::PermissionDenied(format!(
-            "虚拟剪贴板相对路径不得为空或以路径分隔符开头/结尾：{raw}"
+            "Virtual clipboard relative paths must not be empty or start/end with a path separator: {raw}"
         )));
     }
 
@@ -118,13 +129,13 @@ pub fn sanitize_virtual_relative_path(raw: &str) -> Result<String, AppError> {
     for seg in raw.split(['/', '\\']) {
         if seg.is_empty() {
             return Err(AppError::PermissionDenied(format!(
-                "虚拟剪贴板相对路径包含空路径段：{raw}"
+                "The virtual clipboard relative path contains an empty path segment: {raw}"
             )));
         }
         let trimmed = seg.trim_end_matches([' ', '.']).trim_start();
         if trimmed.is_empty() || seg == "." || seg == ".." || trimmed == "." || trimmed == ".." {
             return Err(AppError::PermissionDenied(format!(
-                "虚拟剪贴板相对路径包含相对目录回溯段：{raw}"
+                "The virtual clipboard relative path contains a relative parent segment: {raw}"
             )));
         }
         if seg.chars().any(|ch| {
@@ -133,17 +144,17 @@ pub fn sanitize_virtual_relative_path(raw: &str) -> Result<String, AppError> {
                 || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')
         }) {
             return Err(AppError::PermissionDenied(format!(
-                "虚拟剪贴板相对路径包含盘符或跨平台非法字符：{raw}"
+                "The virtual clipboard relative path contains a drive letter or cross-platform illegal characters: {raw}"
             )));
         }
         if is_windows_reserved_device_segment(trimmed) {
             return Err(AppError::PermissionDenied(format!(
-                "虚拟剪贴板相对路径命中 Windows 保留设备名：{raw}"
+                "The virtual clipboard relative path is a Windows reserved device name: {raw}"
             )));
         }
         if trimmed.encode_utf16().count() > MAX_SEGMENT_UTF16_UNITS {
             return Err(AppError::PermissionDenied(format!(
-                "虚拟剪贴板单级名称超出 UTF-16 安全上限：{raw}"
+                "A virtual clipboard single-level name exceeds the UTF-16 safety limit: {raw}"
             )));
         }
         normalized_segments.push(trimmed.to_owned());
@@ -151,13 +162,14 @@ pub fn sanitize_virtual_relative_path(raw: &str) -> Result<String, AppError> {
 
     if normalized_segments.is_empty() {
         return Err(AppError::PermissionDenied(
-            "虚拟剪贴板相对路径为空".to_owned(),
+            "The virtual clipboard relative path is empty".to_owned(),
         ));
     }
     Ok(normalized_segments.join("/"))
 }
 
-/// 判断单级文件名（含或不含扩展名）是否命中 Windows 保留设备名。
+/// Returns whether a single-level file name (with or without extension) is a Windows reserved
+/// device name.
 pub fn is_windows_reserved_device_segment(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or(segment).trim();
     WINDOWS_RESERVED_DEVICE_NAMES
@@ -165,7 +177,8 @@ pub fn is_windows_reserved_device_segment(segment: &str) -> bool {
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
-/// 将本机复制的单级文件名转换为可跨平台导出的安全名称；非法或保留设备名返回 `None` 以跳过。
+/// Converts a locally copied single-level file name into a safe name exportable across platforms;
+/// illegal or reserved device names return `None` and are skipped.
 fn export_safe_local_segment(raw: &str) -> Option<String> {
     if raw.is_empty() || raw == "." || raw == ".." || raw.contains('\0') {
         return None;
@@ -209,7 +222,8 @@ fn export_safe_local_segment(raw: &str) -> Option<String> {
     .then_some(final_seg)
 }
 
-/// 在同一父级下为导出段名去重（如 `a.txt` -> `a (1).txt`），防止重名或净化折叠覆盖。
+/// Deduplicates exported segment names under the same parent (e.g. `a.txt` -> `a (1).txt`),
+/// preventing overwrites from duplicate names or sanitization collisions.
 fn deduplicate_segment(candidate: String, used_lower: &mut BTreeSet<String>) -> String {
     if used_lower.insert(candidate.to_lowercase()) {
         return candidate;
@@ -227,7 +241,8 @@ fn deduplicate_segment(candidate: String, used_lower: &mut BTreeSet<String>) -> 
     candidate
 }
 
-/// 使用默认 `1.5s` 时间预算递归枚举本地复制的文件与文件夹（严格跳过全部符号链接）。
+/// Recursively enumerates locally copied files and folders with the default `1.5s` time budget
+/// (strictly skipping every symlink).
 pub fn enumerate_virtual_clipboard_tree(
     offer_id: u64,
     roots: &[PathBuf],
@@ -235,7 +250,7 @@ pub fn enumerate_virtual_clipboard_tree(
     enumerate_virtual_clipboard_tree_with_budget(offer_id, roots, VIRTUAL_CLIP_ENUM_BUDGET)
 }
 
-/// 使用自定义时间预算递归枚举本地复制的文件与文件夹。
+/// Recursively enumerates locally copied files and folders with a custom time budget.
 pub fn enumerate_virtual_clipboard_tree_with_budget(
     offer_id: u64,
     roots: &[PathBuf],
@@ -245,7 +260,8 @@ pub fn enumerate_virtual_clipboard_tree_with_budget(
     enumerate_virtual_clipboard_tree_until(offer_id, roots, || started.elapsed() > budget)
 }
 
-/// 支持注入截止谓词的确定性目录树枚举器：方便单测在不睡眠的前提下精确覆盖超时预算截断分支。
+/// Deterministic directory tree enumerator with an injectable deadline predicate, so unit tests can
+/// precisely cover the timeout budget truncation branch without sleeping.
 pub fn enumerate_virtual_clipboard_tree_until(
     offer_id: u64,
     roots: &[PathBuf],
@@ -312,7 +328,8 @@ struct TreeWalkStats<'a> {
     total_bytes: &'a mut u64,
 }
 
-/// 在有界时间预算与最大递归深度内深度优先收集单个文件或文件夹节点（严格跳过符号链接）。
+/// Depth-first collection of a single file or folder node within a bounded time budget and maximum
+/// recursion depth (strictly skipping symlinks).
 fn walk_clipboard_node(
     path: &Path,
     rel_path: String,

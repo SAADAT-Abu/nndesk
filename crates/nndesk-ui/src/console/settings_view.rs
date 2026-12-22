@@ -48,22 +48,22 @@ impl SettingsTab {
         #[cfg(windows)]
         {
             &[
-                (Self::General, "settings-tab-general", "常规"),
-                (Self::Security, "settings-tab-security", "安全"),
-                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-                (Self::Network, "settings-tab-network", "网络"),
-                (Self::Drivers, "settings-tab-drivers", "驱动"),
-                (Self::About, "settings-tab-about", "关于"),
+                (Self::General, "settings-tab-general", "General"),
+                (Self::Security, "settings-tab-security", "Security"),
+                (Self::Keyboard, "settings-tab-keyboard", "Keyboard"),
+                (Self::Network, "settings-tab-network", "Network"),
+                (Self::Drivers, "settings-tab-drivers", "Drivers"),
+                (Self::About, "settings-tab-about", "About"),
             ]
         }
         #[cfg(not(windows))]
         {
             &[
-                (Self::General, "settings-tab-general", "常规"),
-                (Self::Security, "settings-tab-security", "安全"),
-                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-                (Self::Network, "settings-tab-network", "网络"),
-                (Self::About, "settings-tab-about", "关于"),
+                (Self::General, "settings-tab-general", "General"),
+                (Self::Security, "settings-tab-security", "Security"),
+                (Self::Keyboard, "settings-tab-keyboard", "Keyboard"),
+                (Self::Network, "settings-tab-network", "Network"),
+                (Self::About, "settings-tab-about", "About"),
             ]
         }
     }
@@ -71,12 +71,12 @@ impl SettingsTab {
     /// 按顺序返回全部分页定义及其展示名称（供跨平台单元测试枚举全部分页）。
     pub const fn all() -> [(Self, &'static str, &'static str); 6] {
         [
-            (Self::General, "settings-tab-general", "常规"),
-            (Self::Security, "settings-tab-security", "安全"),
-            (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-            (Self::Network, "settings-tab-network", "网络"),
-            (Self::Drivers, "settings-tab-drivers", "驱动"),
-            (Self::About, "settings-tab-about", "关于"),
+            (Self::General, "settings-tab-general", "General"),
+            (Self::Security, "settings-tab-security", "Security"),
+            (Self::Keyboard, "settings-tab-keyboard", "Keyboard"),
+            (Self::Network, "settings-tab-network", "Network"),
+            (Self::Drivers, "settings-tab-drivers", "Drivers"),
+            (Self::About, "settings-tab-about", "About"),
         ]
     }
 }
@@ -130,7 +130,7 @@ pub fn render(
                                 .flex_shrink_0()
                                 .text_size(theme.text_title)
                                 .font_weight(FontWeight::BOLD)
-                                .child("设置"),
+                                .child("Settings"),
                         )
                         .child(render_save_status_banner(view, theme)),
                 )
@@ -256,7 +256,7 @@ pub fn describe_settings_status_banner(
     if let Some(err) = save_error {
         return SettingsStatusBanner {
             tone: SettingsBannerTone::Danger,
-            text: format!("自动保存失败（已保留草稿）：{err}"),
+            text: format!("Auto save failed (draft kept): {err}"),
         };
     }
     if let Some(err) = sync_error {
@@ -273,7 +273,7 @@ pub fn describe_settings_status_banner(
     }
     SettingsStatusBanner {
         tone: SettingsBannerTone::Subtle,
-        text: format!("修订号 #{committed_revision} · 修改自动保存"),
+        text: format!("Revision #{committed_revision} · changes are saved automatically"),
     }
 }
 
@@ -323,9 +323,9 @@ pub fn auto_start_setting_description(host_service: &HostServiceStatusSnapshot) 
         && !host_service.stopping
         && host_service.delegated_active
     {
-        "随系统登录自动启动主控台界面（后台被控已由系统服务常驻托管）"
+        "Start the console automatically at system login (the background host is kept resident by the system service)"
     } else {
-        "随系统登录自动启动 nnDesk，保持设备在线可连"
+        "Start nnDesk automatically at system login, keeping the device online and reachable"
     }
 }
 
@@ -341,16 +341,16 @@ fn render_general_tab(
     let show_host_svc = view.host_service_status.supported;
 
     let local_device_name = if settings.device_name.trim().is_empty() {
-        "本机设备".to_owned()
+        "This device".to_owned()
     } else {
         settings.device_name.trim().to_owned()
     };
 
     let mut card = panel_card(theme)
-        .child(section_header(theme, "常规与系统集成", None))
+        .child(section_header(theme, "General & system integration", None))
         .child(setting_row(
-            "本机设备名称",
-            "在账号设备列表、局域网发现与远程协助中向其他设备展示的名称",
+            "This computer's device name",
+            "The name shown to other devices in the account device list, LAN discovery and remote assistance",
             true,
             theme,
             div()
@@ -367,7 +367,7 @@ fn render_general_tab(
                 .child(
                     Button::new("settings-rename-local-device")
                         .small()
-                        .label("修改…")
+                        .label("Change…")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_rename_local_modal(window, cx);
                         })),
@@ -375,8 +375,8 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "外观主题",
-            "即时切换浅色、深色或跟随操作系统明暗外观",
+            "Appearance theme",
+            "Switch instantly between light, dark or following the operating system appearance",
             true,
             theme,
             div()
@@ -385,7 +385,7 @@ fn render_general_tab(
                 .gap(px(6.0))
                 .child(choice_button(
                     "settings-theme-light",
-                    "浅色",
+                    "Light",
                     current_theme == ThemePreference::Light,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -398,7 +398,7 @@ fn render_general_tab(
                 ))
                 .child(choice_button(
                     "settings-theme-dark",
-                    "深色",
+                    "Dark",
                     current_theme == ThemePreference::Dark,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -411,7 +411,7 @@ fn render_general_tab(
                 ))
                 .child(choice_button(
                     "settings-theme-system",
-                    "跟随系统",
+                    "Follow system",
                     current_theme == ThemePreference::System,
                     theme,
                     cx.listener(|view, _, window, cx| {
@@ -425,8 +425,8 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "减少动态效果",
-            "禁用界面短过渡动效，提升静态视觉稳定性",
+            "Reduce motion",
+            "Disables short interface transition animations for a more stable static view",
             true,
             theme,
             Switch::new("settings-reduce-motion")
@@ -438,7 +438,7 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "开机自动启动",
+            "Start at login",
             auto_start_setting_description(&view.host_service_status),
             true,
             theme,
@@ -455,8 +455,8 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "防止电脑休眠",
-            "处于活跃远控或等待接入期间阻止系统自动休眠息屏",
+            "Prevent sleep",
+            "Prevents the system from sleeping or turning off the screen during active remote control or while waiting for connections",
             true,
             theme,
             Switch::new("settings-prevent-sleep")
@@ -468,8 +468,8 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "远程协助剪贴板口令自动识别",
-            "粘贴包含票据与验证码的完整分享口令时自动拆填目标与 PIN",
+            "Auto-detect remote assistance invites on the clipboard",
+            "When pasting a full share invite with a ticket and PIN, fills in the target and PIN automatically",
             true,
             theme,
             Switch::new("settings-clipboard-assist")

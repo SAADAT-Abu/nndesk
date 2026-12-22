@@ -1,6 +1,6 @@
 /**
  * @file crates/media/src/capture/mac_sck_display.m
- * @brief macOS CoreGraphics 多显示器物理/逻辑几何枚举、高刷帧间隔计算与全局防窥排除注册表。
+ * @brief macOS CoreGraphics multi-display physical/logical geometry enumeration, high refresh frame interval computation and the global privacy exclusion registry.
  *
  * @author kongweiguang
  */
@@ -17,7 +17,8 @@ static NSHashTable<id<NNDeskSckFilterTarget>> *g_nndesk_active_capturers = nil;
 static NSArray<NSNumber *> *g_nndesk_global_excluded_windows = nil;
 static uint64_t g_nndesk_global_active_epoch = 0;
 
-/// 初始化全局活跃采集器弱引用表与全局防窥排除窗口锁。
+/// Initializes the global weak reference table of active capturers and the global privacy excluded
+/// window lock.
 static void nndesk_ensure_global_registry(void) {
   static dispatch_once_t onceToken;
   dispatch_once(&onceToken, ^{
@@ -27,7 +28,8 @@ static void nndesk_ensure_global_registry(void) {
   });
 }
 
-/// 按逻辑点纵横方向对齐物理像素宽高，修正 90°/270° 旋转屏幕面板宽高未翻转问题。
+/// Aligns the physical pixel width and height to the logical point orientation, fixing panel width
+/// and height not being swapped on 90/270 degree rotated screens.
 static void nndesk_align_pixel_dimensions(uint32_t logical_w,
                                           uint32_t logical_h,
                                           uint32_t *pixel_w,
@@ -43,7 +45,8 @@ static void nndesk_align_pixel_dimensions(uint32_t logical_w,
   }
 }
 
-/// 查询指定 `CGDirectDisplayID` 当前的物理像素宽高（正偶数对齐）、逻辑矩形与物理刷新率。
+/// Queries the current physical pixel width and height (aligned to positive even numbers), logical
+/// rect and physical refresh rate of the given `CGDirectDisplayID`.
 void nndesk_query_display_metrics(CGDirectDisplayID display_id,
                                   CGRect *out_bounds,
                                   uint32_t *out_pixel_w,
@@ -79,7 +82,8 @@ void nndesk_query_display_metrics(CGDirectDisplayID display_id,
   if (out_hz) *out_hz = hz;
 }
 
-/// 根据目标帧率与物理刷新率计算 `minimumFrameInterval`（`displayHz/2 < fps < displayHz` 时设 `kCMTimeZero` 防折半）。
+/// Computes `minimumFrameInterval` from the target frame rate and physical refresh rate (setting
+/// `kCMTimeZero` when `displayHz/2 < fps < displayHz` to avoid halving).
 CMTime nndesk_compute_min_frame_interval(int32_t target_fps, uint16_t display_hz) {
   int32_t fps = target_fps > 0 ? target_fps : 60;
   if (display_hz > 0 && fps > ((int32_t)display_hz / 2) && fps < (int32_t)display_hz) {
@@ -88,7 +92,8 @@ CMTime nndesk_compute_min_frame_interval(int32_t target_fps, uint16_t display_hz
   return CMTimeMake(9, fps * 10);
 }
 
-/// 同步拉取最新 `SCShareableContent`，同时回传错误码（`-3801` 对应 TCC 屏幕录制权限拒绝）。
+/// Synchronously fetches the latest `SCShareableContent`, also passing back the error code (`-3801`
+/// means the TCC screen recording permission was denied).
 SCShareableContent *nndesk_copy_shareable_content(NSInteger *out_err) API_AVAILABLE(macos(12.3)) {
   __block SCShareableContent *captured = nil;
   __block NSInteger errCode = 0;
@@ -112,7 +117,7 @@ SCShareableContent *nndesk_copy_shareable_content(NSInteger *out_err) API_AVAILA
   return captured;
 }
 
-/// 构造排除指定 `CGWindowID` 集合的 `SCContentFilter` 并统计命中窗口数。
+/// Builds an `SCContentFilter` excluding the given set of `CGWindowID`s and counts the windows hit.
 SCContentFilter *nndesk_build_content_filter_excluding(SCDisplay *display,
                                                        SCShareableContent *content,
                                                        NSArray<NSNumber *> *win_nums,
@@ -133,7 +138,8 @@ SCContentFilter *nndesk_build_content_filter_excluding(SCDisplay *display,
   return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:matched];
 }
 
-/// 采样当前全局光标相对目标显示器的物理像素坐标与可见性并写入 `out_result`。
+/// Samples the current global cursor's physical pixel coordinates and visibility relative to the
+/// target display and writes them into `out_result`.
 void nndesk_fill_frame_cursor_metrics(CGDirectDisplayID display_id,
                                       NNDeskSckFrameResult *out_result) {
   if (!out_result) return;
@@ -161,7 +167,8 @@ void nndesk_fill_frame_cursor_metrics(CGDirectDisplayID display_id,
   }
 }
 
-/// 注册新建采集器并返回当前全局排除窗口副本与代数，保证新流与自动恢复流自动继承防窥过滤。
+/// Registers a newly created capturer and returns a copy of the current global excluded windows and
+/// generation, so new streams and auto recovered streams inherit the privacy filter automatically.
 NSArray<NSNumber *> *nndesk_register_capturer_and_copy_excluded(id<NNDeskSckFilterTarget> capturer,
                                                                 uint64_t *out_epoch) {
   nndesk_ensure_global_registry();
@@ -177,14 +184,14 @@ NSArray<NSNumber *> *nndesk_register_capturer_and_copy_excluded(id<NNDeskSckFilt
   return copied;
 }
 
-/// 原子分配单调递增的非零过滤器生效代数。
+/// Atomically allocates a monotonically increasing non-zero filter effective generation.
 uint64_t nndesk_next_filter_epoch(void) {
   uint64_t next =
       atomic_fetch_add_explicit(&g_nndesk_filter_epoch_counter, 1, memory_order_relaxed);
   return next == 0 ? 1 : next;
 }
 
-/// 返回全局最新生效的防窥排除窗口代数。
+/// Returns the globally latest effective privacy exclusion window generation.
 uint64_t nndesk_global_active_filter_epoch(void) {
   nndesk_ensure_global_registry();
   [g_nndesk_registry_lock lock];
@@ -193,13 +200,14 @@ uint64_t nndesk_global_active_filter_epoch(void) {
   return ep;
 }
 
-/// 检测当前 macOS 版本是否支持 ScreenCaptureKit（macOS 12.3+）。
+/// Detects whether the current macOS version supports ScreenCaptureKit (macOS 12.3+).
 bool nndesk_sck_is_available(void) {
   if (@available(macOS 12.3, *)) return true;
   return false;
 }
 
-/// 枚举当前主机所有活跃显示器的物理分辨率、逻辑原点、刷新率与缩放百分比。
+/// Enumerates the physical resolution, logical origin, refresh rate and scale percentage of every
+/// active display on this host.
 uint32_t nndesk_sck_enumerate_displays(NNDeskMacDisplayInfo *out_displays, uint32_t max_count) {
   if (!out_displays || max_count == 0) return 0;
   uint32_t result_count = 0;
@@ -216,7 +224,8 @@ uint32_t nndesk_sck_enumerate_displays(NNDeskMacDisplayInfo *out_displays, uint3
         nndesk_query_display_metrics(did, &bounds, &info->pixel_width, &info->pixel_height,
                                      &info->refresh_hz);
         info->cg_display_id = did;
-        // 厂商号是虚拟屏唯一的可靠身份来源：不允许按枚举序号或“外接即虚拟”猜测。
+        // The vendor ID is the only reliable identity source for virtual displays: guessing by
+        // enumeration index or "external means virtual" is not allowed.
         info->vendor_id = CGDisplayVendorNumber(did);
         info->logical_x = (int32_t)llround(bounds.origin.x);
         info->logical_y = (int32_t)llround(bounds.origin.y);
@@ -237,7 +246,8 @@ uint32_t nndesk_sck_enumerate_displays(NNDeskMacDisplayInfo *out_displays, uint3
   return result_count;
 }
 
-/// 全局设置所有活跃及新建 ScreenCaptureKit 采集流需排除的 `CGWindowID` 列表，返回单调确认 `filter_epoch`。
+/// Globally sets the `CGWindowID` list that every active and new ScreenCaptureKit capture stream
+/// must exclude, returning the monotonic confirmed `filter_epoch`.
 uint64_t nndesk_sck_set_global_excluded_windows(const uint32_t *window_ids, uint32_t count) {
   if (@available(macOS 12.3, *)) {
     @autoreleasepool {

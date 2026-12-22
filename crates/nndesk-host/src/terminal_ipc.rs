@@ -38,7 +38,7 @@ pub enum RemoteTerminalBackend {
 impl Default for RemoteTerminalBackend {
     fn default() -> Self {
         Self::Disabled {
-            reason: "当前被控端未启用持久化远程终端或尚无交互登录用户".to_owned(),
+            reason: "This host has not enabled the persistent remote terminal or has no interactive signed-in user yet".to_owned(),
         }
     }
 }
@@ -58,7 +58,7 @@ pub async fn run_terminal_helper_pipe_server(
                 _ = cancel.cancelled() => break,
                 res = next_server.connect() => {
                     if let Err(err) = res {
-                        warn!("--terminal-helper 等待命名管道客户端连接异常：{err}");
+                        warn!("--terminal-helper failed while waiting for a named pipe client connection: {err}");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         next_server = create_dacl_named_pipe_server(pipe_name, user_sid)?;
                         continue;
@@ -79,7 +79,8 @@ pub async fn run_terminal_helper_pipe_server(
     {
         let _ = (pipe_name, user_sid, port, cancel);
         Err(AppError::InvalidState(
-            "当前平台非 Windows，不支持命名管道 --terminal-helper".to_owned(),
+            "This platform is not Windows, so the named pipe --terminal-helper is not supported"
+                .to_owned(),
         ))
     }
 }
@@ -109,7 +110,7 @@ pub async fn handle_remote_terminal_bulk_stream(
                 None => {
                     reject_remote_terminal_stream(
                         &*stream,
-                        "被控端当前无已登录交互式用户会话（锁屏/SYSTEM 安全态严禁创建终端）",
+                        "The host currently has no signed-in interactive user session (creating a terminal is strictly forbidden on the lock screen/SYSTEM secure state)",
                     )
                     .await;
                     let _ = stream.close().await;
@@ -183,7 +184,7 @@ fn create_dacl_named_pipe_server(
     };
     if sd_ok == 0 || sd_ptr.is_null() {
         return Err(AppError::PermissionDenied(
-            "编译终端命名管道 SDDL 安全描述符失败".to_owned(),
+            "Failed to compile the terminal named pipe SDDL security descriptor".to_owned(),
         ));
     }
 
@@ -213,7 +214,7 @@ fn create_dacl_named_pipe_server(
 
     if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
         return Err(AppError::Transport(format!(
-            "创建受保护终端命名管道 {pipe_name} 失败"
+            "Failed to create the protected terminal named pipe {pipe_name}"
         )));
     }
 
@@ -221,7 +222,9 @@ fn create_dacl_named_pipe_server(
     unsafe {
         tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(raw_handle.cast())
             .map_err(|err| {
-                AppError::Transport(format!("绑定异步命名管道服务端到 IOCP 失败：{err}"))
+                AppError::Transport(format!(
+                    "Failed to bind the async named pipe server to IOCP: {err}"
+                ))
             })
     }
 }
@@ -246,7 +249,7 @@ async fn bridge_bulk_to_named_pipe(
         let Some(pipe_client) = client_opt else {
             reject_remote_terminal_stream(
                 &*stream,
-                "无法连接登录用户会话的持久化终端守护管道（用户可能已注销）",
+                "Cannot connect to the persistent terminal daemon pipe of the signed-in user session (the user may have signed out)",
             )
             .await;
             let _ = stream.close().await;
@@ -305,7 +308,11 @@ async fn bridge_bulk_to_named_pipe(
     #[cfg(not(windows))]
     {
         let _ = (pipe_name, cancel);
-        reject_remote_terminal_stream(&*stream, "当前平台不支持 Windows 命名管道终端桥接").await;
+        reject_remote_terminal_stream(
+            &*stream,
+            "This platform does not support the Windows named pipe terminal bridge",
+        )
+        .await;
         let _ = stream.close().await;
     }
 }
@@ -387,25 +394,30 @@ async fn write_ipc_frame<W: AsyncWrite + Unpin>(
     frame: &RemoteTerminalFrame,
 ) -> Result<(), AppError> {
     let payload = serde_json::to_vec(frame).map_err(|e| {
-        AppError::Protocol(ProtocolError::Codec(format!("编码终端 IPC 帧失败：{e}")))
+        AppError::Protocol(ProtocolError::Codec(format!(
+            "Failed to encode the terminal IPC frame: {e}"
+        )))
     })?;
     if payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(AppError::Protocol(ProtocolError::Codec(
-            "终端 IPC 帧超出 4MiB 安全上限".to_owned(),
+            "The terminal IPC frame exceeds the 4MiB safety limit".to_owned(),
         )));
     }
     writer
         .write_u32_le(payload.len() as u32)
         .await
-        .map_err(|e| AppError::Transport(format!("写入终端 IPC 帧长失败：{e}")))?;
-    writer
-        .write_all(&payload)
-        .await
-        .map_err(|e| AppError::Transport(format!("写入终端 IPC 载荷失败：{e}")))?;
+        .map_err(|e| {
+            AppError::Transport(format!(
+                "Failed to write the terminal IPC frame length: {e}"
+            ))
+        })?;
+    writer.write_all(&payload).await.map_err(|e| {
+        AppError::Transport(format!("Failed to write the terminal IPC payload: {e}"))
+    })?;
     writer
         .flush()
         .await
-        .map_err(|e| AppError::Transport(format!("刷新终端 IPC 管道失败：{e}")))
+        .map_err(|e| AppError::Transport(format!("Failed to flush the terminal IPC pipe: {e}")))
 }
 
 #[cfg(windows)]
@@ -415,19 +427,24 @@ async fn read_ipc_frame<R: AsyncRead + Unpin>(
     let len = match reader.read_u32_le().await {
         Ok(n) => n as usize,
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(AppError::Transport(format!("读取终端 IPC 帧头结束：{err}"))),
+        Err(err) => {
+            return Err(AppError::Transport(format!(
+                "Reading the terminal IPC frame header ended: {err}"
+            )));
+        }
     };
     if len == 0 || len > MAX_IPC_FRAME_BYTES {
         return Err(AppError::Protocol(ProtocolError::Codec(format!(
-            "非法终端 IPC 帧长度：{len}"
+            "Illegal terminal IPC frame length: {len}"
         ))));
     }
     let mut buf = vec![0u8; len];
-    reader
-        .read_exact(&mut buf)
-        .await
-        .map_err(|e| AppError::Transport(format!("读取终端 IPC 载荷失败：{e}")))?;
-    serde_json::from_slice(&buf)
-        .map(Some)
-        .map_err(|e| AppError::Protocol(ProtocolError::Codec(format!("解码终端 IPC 帧失败：{e}"))))
+    reader.read_exact(&mut buf).await.map_err(|e| {
+        AppError::Transport(format!("Failed to read the terminal IPC payload: {e}"))
+    })?;
+    serde_json::from_slice(&buf).map(Some).map_err(|e| {
+        AppError::Protocol(ProtocolError::Codec(format!(
+            "Failed to decode the terminal IPC frame: {e}"
+        )))
+    })
 }

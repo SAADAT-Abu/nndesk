@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// 键鼠使用相同的提交边界，失败时不制造虚假按下或遗失待释放项。
+/// Keyboard and mouse use the same commit boundary, so a failure neither fakes a press nor loses a
+/// pending release.
 pub(in crate::input) fn commit<Item: Eq + std::hash::Hash>(
     held: &mut HashSet<Item>,
     item: Item,
@@ -18,7 +19,8 @@ pub(in crate::input) fn commit<Item: Eq + std::hash::Hash>(
     Ok(())
 }
 
-/// 从不可变快照构建完整批次，允许部分投递后幂等重试所有抬起事件。
+/// Builds a complete batch from an immutable snapshot, allowing every release event to be retried
+/// idempotently after a partial delivery.
 pub(in crate::input) fn release(
     keys: &mut HashSet<ResolvedWinKey>,
     buttons: &mut HashSet<MouseButton>,

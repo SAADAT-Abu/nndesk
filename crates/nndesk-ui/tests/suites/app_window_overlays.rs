@@ -19,8 +19,8 @@ fn ended_session_only_offers_close() {
         message: "远端已结束连接，请从设备列表重新打开".into(),
     };
     let rows = actions(&status);
-    assert!(matches!(rows.as_slice(), [(Action::Close, label)] if label == "关闭此窗口"));
-    assert_eq!(message(&status).0, "会话已结束");
+    assert!(matches!(rows.as_slice(), [(Action::Close, label)] if label == "Close this window"));
+    assert_eq!(message(&status).0, "Session ended");
 }
 
 /// 打开失败只能重启该应用，重连期间必须提供取消。
@@ -29,12 +29,12 @@ fn launch_failure_and_reconnecting_offer_correct_actions() {
     let rows = actions(&Status::LaunchFailed {
         message: "失败".into(),
     });
-    assert!(matches!(rows.as_slice(), [(Action::Relaunch, label)] if label == "重试"));
+    assert!(matches!(rows.as_slice(), [(Action::Relaunch, label)] if label == "Retry"));
     let rows = actions(&Status::Reconnecting {
         attempt: 1,
         max_attempts: 3,
     });
-    assert!(matches!(rows.as_slice(), [(Action::Cancel, label)] if label == "取消"));
+    assert!(matches!(rows.as_slice(), [(Action::Cancel, label)] if label == "Cancel"));
 }
 
 /// 同名候选必须保留窗口标识，点击和键盘都指向相同候选。
@@ -119,22 +119,22 @@ fn soft_recovery_pill_colors_meet_wcag_contrast_in_both_themes() {
 /// 软阻塞胶囊文案与动作逐类对齐设计规范，Enter/Space 恢复动作保持可访问。
 #[test]
 fn soft_recovery_copy_and_keyboard_activation_match_contract() {
-    assert_eq!(soft_pill_copy(None), ("正在激活…", None));
+    assert_eq!(soft_pill_copy(None), ("Activating…", None));
     assert_eq!(
         soft_pill_copy(Some(AppWindowInputBlock::FocusLost)),
-        ("远端窗口未激活", Some("继续控制"))
+        ("Remote window is not active", Some("Continue control"))
     );
     assert_eq!(
         soft_recovery_copy(AppWindowInputBlock::FocusLost),
-        ("远端窗口未激活", "继续控制")
+        ("Remote window is not active", "Continue control")
     );
     assert_eq!(
         soft_recovery_copy(AppWindowInputBlock::Occluded),
-        ("远端窗口被遮挡", "继续控制")
+        ("Remote window is covered", "Continue control")
     );
     assert_eq!(
         soft_recovery_copy(AppWindowInputBlock::ObstructionPersistent),
-        ("请在远端移开遮挡窗口", "重试")
+        ("Move the covering window away on the remote side", "Retry")
     );
     for block in [
         AppWindowInputBlock::FocusLost,

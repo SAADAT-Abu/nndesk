@@ -1,5 +1,6 @@
-//! `PeerAddress` 与 Iroh `EndpointAddr` 互转、mDNS `UserData` 编解码、分享票据（`nnd1:`）
-//! 及自定义 HTTP 中继缺省路由补全辅助模块。
+//! Helper module for `PeerAddress` <-> Iroh `EndpointAddr` conversion, mDNS `UserData` encoding,
+//! share tickets (`nnd1:`)
+//! and default route completion for custom HTTP relays.
 //!
 //! @author kongweiguang
 
@@ -21,12 +22,13 @@ use crate::{
 
 const USER_DATA_PREFIX: &str = "nnd1|";
 
-/// 将设备名与操作系统编码为满足 `UserData::MAX_LENGTH`（245 字节）上限的紧凑 TXT 字符串。
+/// Encodes the device name and OS into a compact TXT string within the `UserData::MAX_LENGTH` (245
+/// bytes) limit.
 pub fn encode_mdns_user_data(device_name: &str, os: DeviceOs) -> Result<UserData, AppError> {
     let trimmed = device_name.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidState(
-            "局域网广播设备名称不能为空".to_owned(),
+            "The LAN broadcast device name cannot be empty".to_owned(),
         ));
     }
     let os_tag = match os {
@@ -44,10 +46,11 @@ pub fn encode_mdns_user_data(device_name: &str, os: DeviceOs) -> Result<UserData
     let truncated_name = truncate_utf8_str(&sanitized, max_name_bytes);
     let encoded = format!("{prefix}{truncated_name}");
     UserData::from_str(&encoded)
-        .map_err(|err| AppError::InvalidState(format!("构造 mDNS UserData 失败：{err}")))
+        .map_err(|err| AppError::InvalidState(format!("Failed to build the mDNS UserData: {err}")))
 }
 
-/// 从 mDNS `UserData` 解析设备名称与操作系统类型；不匹配 NNDesk 前缀时返回 `None`。
+/// Parses the device name and OS type from mDNS `UserData`; returns `None` when the NNDesk prefix
+/// does not match.
 pub fn decode_mdns_user_data(raw: &str) -> Option<(String, DeviceOs)> {
     let rest = raw.strip_prefix(USER_DATA_PREFIX)?;
     let (os_tag, name) = rest.split_once('|')?;
@@ -64,11 +67,15 @@ pub fn decode_mdns_user_data(raw: &str) -> Option<(String, DeviceOs)> {
     Some((trimmed.to_owned(), os))
 }
 
-/// 从运行中的 `iroh::Endpoint` 提取当前完整直连地址与 Home Relay，构造标准 `PeerAddress`。
+/// Extracts the current full direct addresses and Home Relay from a running `iroh::Endpoint`,
+/// building a standard `PeerAddress`.
 ///
-/// 根因修复（Bug 1A）：在未开放 UDP 7842 QUIC QAD 的纯 HTTP 自建 `iroh-relay` 部署下，
-/// `endpoint.addr().relay_urls()` 为空，但 `endpoint.home_relay_status().get()` 已连通中继；
-/// 因此依次回退至 `home_relay_status` 中已连通项与候选首项，杜绝生成 `relay_url: null` 票据与心跳。
+/// Root-cause fix (Bug 1A): with a plain HTTP self-hosted `iroh-relay` deployment that does not
+/// open UDP 7842 QUIC QAD,
+/// `endpoint.addr().relay_urls()` is empty while `endpoint.home_relay_status().get()` is already
+/// connected to the relay;
+/// so it falls back in turn to the connected entry in `home_relay_status` and then the first
+/// candidate, never producing tickets or heartbeats with `relay_url: null`.
 pub fn build_peer_address_from_endpoint(endpoint: &Endpoint) -> Result<PeerAddress, AppError> {
     let addr = endpoint.addr();
     let endpoint_id = EndpointIdentity::parse(addr.id.to_string())?;
@@ -98,9 +105,11 @@ pub fn build_peer_address_from_endpoint(endpoint: &Endpoint) -> Result<PeerAddre
     })
 }
 
-/// 解析拨号实际生效的目标地址与中继开关：
-/// 当 `RelayPolicy::Custom(urls)` 生效且目标 `relay_url` 缺失时（如仅存 `EndpointId` 的受信任设备或旧版无中继票据），
-/// 自动回填首个合法自定义中继 URL，解决 `presets::Minimal` 无 Pkarr DNS 导致无法跨网寻址的问题。
+/// Resolves the target address and relay switch actually used for dialing:
+/// when `RelayPolicy::Custom(urls)` is in effect and the target has no `relay_url` (e.g. a trusted
+/// device with only an `EndpointId`, or an old ticket without a relay),
+/// the first valid custom relay URL is backfilled automatically, fixing cross-network addressing
+/// failing because `presets::Minimal` has no Pkarr DNS.
 pub fn resolve_effective_dial_target(
     target: &PeerAddress,
     policy: &RelayPolicy,
@@ -123,14 +132,15 @@ pub fn resolve_effective_dial_target(
     Ok((effective, allow_relay))
 }
 
-/// 将领域/应用层 `PeerAddress` 严格转换为 Iroh 1.x `EndpointAddr`；按中继策略决定是否注入 `RelayUrl`。
+/// Strictly converts a domain/application layer `PeerAddress` to an Iroh 1.x `EndpointAddr`;
+/// whether to inject `RelayUrl` depends on the relay policy.
 pub fn peer_address_to_endpoint_addr(
     peer: &PeerAddress,
     allow_relay: bool,
 ) -> Result<EndpointAddr, AppError> {
     let id = EndpointId::from_str(peer.endpoint_id.as_str()).map_err(|err| {
         AppError::InvalidState(format!(
-            "非法 Iroh EndpointId `{}`：{err}",
+            "Invalid Iroh EndpointId `{}`: {err}",
             peer.endpoint_id.as_str()
         ))
     })?;
@@ -141,7 +151,7 @@ pub fn peer_address_to_endpoint_addr(
             continue;
         }
         let socket_addr = SocketAddr::from_str(trimmed).map_err(|err| {
-            AppError::InvalidState(format!("非法直连套接字地址 `{trimmed}`：{err}"))
+            AppError::InvalidState(format!("Invalid direct socket address `{trimmed}`: {err}"))
         })?;
         if is_unusable_direct_ip(socket_addr.ip()) {
             continue;
@@ -152,7 +162,7 @@ pub fn peer_address_to_endpoint_addr(
         let trimmed = raw_relay.trim();
         if !trimmed.is_empty() {
             let relay_url = RelayUrl::from_str(trimmed).map_err(|err| {
-                AppError::InvalidState(format!("非法中继地址 `{trimmed}`：{err}"))
+                AppError::InvalidState(format!("Invalid relay address `{trimmed}`: {err}"))
             })?;
             endpoint_addr = endpoint_addr.with_relay_url(relay_url);
         }
@@ -160,7 +170,8 @@ pub fn peer_address_to_endpoint_addr(
     Ok(endpoint_addr)
 }
 
-/// 构建与 `application::directory::ShareTicket` 100% 互通的 `nnd1:` 分享票据，编码前严格校验并清洗 TUN Fake-IP。
+/// Builds an `nnd1:` share ticket 100% interoperable with `application::directory::ShareTicket`,
+/// strictly validating and cleaning TUN Fake-IPs before encoding.
 pub fn build_share_ticket(
     mut address: PeerAddress,
     device_name: Option<String>,
@@ -179,7 +190,8 @@ pub fn build_share_ticket(
     .encode()
 }
 
-/// 解析 `nnd1:` 分享票据或裸 `EndpointId`，并用 Iroh 原生解析器验证全部节点与地址字段合法性（自动剥离污染的 TUN Fake-IP）。
+/// Parses an `nnd1:` share ticket or a bare `EndpointId`, validating every node and address field
+/// with Iroh's native parser (stripping polluting TUN Fake-IPs automatically).
 pub fn parse_share_ticket(raw: &str) -> Result<ShareTicket, AppError> {
     let trimmed = raw.trim();
     let mut ticket = if trimmed.starts_with(SHARE_TICKET_PREFIX) {
@@ -200,7 +212,8 @@ pub fn parse_share_ticket(raw: &str) -> Result<ShareTicket, AppError> {
     Ok(ticket)
 }
 
-/// 按 UTF-8 字符边界安全截断字符串，避免多字节中文设备名被从中间切断。
+/// Safely truncates a string on a UTF-8 character boundary, so multi-byte device names are never
+/// cut in the middle of a character.
 fn truncate_utf8_str(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;

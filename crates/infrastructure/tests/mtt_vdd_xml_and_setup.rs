@@ -585,7 +585,7 @@ fn xml_pipe_access_denied_remains_authoritative_over_pnp_ready() {
             && driver
                 .detail
                 .as_deref()
-                .is_some_and(|detail| detail.contains("拒绝访问"))
+                .is_some_and(|detail| detail.contains("denied access"))
     }));
 
     let query_failed = OnlineIddInterfaces {
@@ -612,7 +612,7 @@ fn xml_pipe_access_denied_remains_authoritative_over_pnp_ready() {
                     && driver
                         .detail
                         .as_deref()
-                        .is_some_and(|detail| detail.contains("查询失败"))
+                        .is_some_and(|detail| detail.contains("state failed"))
             })
     );
 }

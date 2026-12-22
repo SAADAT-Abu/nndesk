@@ -1,5 +1,6 @@
-//! Windows 原生 NVIDIA NVENC DirectX 11 会话 RAII 守卫、能力探测、NVIDIA 适配器初始化
-//! 与 `ULTRA_LOW_LATENCY` / 4:4:4 / 10-bit 配置构造辅助模块。
+//! Windows helper module for native NVIDIA NVENC DirectX 11 session RAII guards, capability
+//! probing, NVIDIA adapter initialization
+//! and `ULTRA_LOW_LATENCY` / 4:4:4 / 10-bit config construction.
 //!
 //! @author kongweiguang
 
@@ -56,10 +57,12 @@ use crate::codec::{
     },
 };
 
-/// NVIDIA PCI VendorId（仅在真实 NVIDIA GPU 上激活原生 NVENC，非 NVIDIA 显卡自动透明回退）。
+/// NVIDIA PCI VendorId (native NVENC is only activated on real NVIDIA GPUs; non-NVIDIA GPUs fall
+/// back transparently and automatically).
 const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
 
-/// NVIDIA NVENC H.264 Baseline Profile GUID（`0727bcaa-78c4-4c83-8c2f-ef3dff267c6a`，无 B 帧、无 8x8 DCT、无 CABAC）。
+/// NVIDIA NVENC H.264 Baseline Profile GUID (`0727bcaa-78c4-4c83-8c2f-ef3dff267c6a`, no B-frames,
+/// no 8x8 DCT, no CABAC).
 pub const NV_ENC_H264_PROFILE_BASELINE_GUID: GUID = GUID::from_values(
     0x0727_bcaa,
     0x78c4,
@@ -67,10 +70,12 @@ pub const NV_ENC_H264_PROFILE_BASELINE_GUID: GUID = GUID::from_values(
     [0x8c, 0x2f, 0xef, 0x3d, 0xff, 0x26, 0x7c, 0x6a],
 );
 
-/// NVIDIA NVENC H.264 CAVLC 熵编码模式枚举值（与 `nvEncodeAPI.h` `NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC` 一致）。
+/// NVIDIA NVENC H.264 CAVLC entropy coding mode enum value (matching `nvEncodeAPI.h`
+/// `NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC`).
 pub const NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC: u32 = 2;
 
-/// NVENC H.264 档次与熵编码策略解析结果（供编码会话配置与外置回归测试共享校验）。
+/// NVENC H.264 profile and entropy coding policy resolution result (shared by encode session
+/// configuration and external regression tests for checking).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NvencH264ProfilePolicy {
     pub profile_guid: GUID,
@@ -78,10 +83,12 @@ pub struct NvencH264ProfilePolicy {
     pub allow_yuv444: bool,
 }
 
-/// 按对端 `H264ProfileHint` 与硬件能力推导 NVENC H.264 Profile GUID 与熵编码模式：
-/// - `ConstrainedBaseline` 强制采用 Baseline Profile + CAVLC（自动禁用 8x8 DCT、CABAC 与 4:4:4），
-///   确保 macOS/Linux OpenH264 软解端稳定解码；
-/// - `High` 保持 `HIGH` / `HIGH_444` + `CABAC` 高锐度模式。
+/// Derives the NVENC H.264 Profile GUID and entropy coding mode from the peer's `H264ProfileHint`
+/// and the hardware capability:
+/// - `ConstrainedBaseline` forces the Baseline Profile + CAVLC (disabling 8x8 DCT, CABAC and 4:4:4
+///   automatically),
+///   ensuring macOS/Linux OpenH264 software decoders decode stably;
+/// - `High` keeps the `HIGH` / `HIGH_444` + `CABAC` high sharpness mode.
 pub fn resolve_nvenc_h264_profile_policy(
     hint: H264ProfileHint,
     is_chroma_444: bool,
@@ -109,7 +116,8 @@ pub fn resolve_nvenc_h264_profile_policy(
     }
 }
 
-/// 原生 NVENC 硬件能力查询结果（支持 H.264 / HEVC 的 4:4:4 与 10-bit 真实探测）。
+/// Native NVENC hardware capability query result (real probing of 4:4:4 and 10-bit support for
+/// H.264 / HEVC).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NativeNvencCapabilities {
     pub supports_h264: bool,
@@ -120,7 +128,8 @@ pub struct NativeNvencCapabilities {
     pub driver_max_version: u32,
 }
 
-/// 已打开 NVENC 硬件会话与全部注册资源的 RAII 句柄（保证任何初始化错误或退出均按序归还 GPU 槽位）。
+/// RAII handle of an open NVENC hardware session and all its registered resources (guaranteeing GPU
+/// slots are returned in order on any initialization error or exit).
 pub(crate) struct NvencSessionHandle {
     pub(crate) api: &'static NvEncodeApi,
     pub(crate) session: *mut c_void,
@@ -129,7 +138,8 @@ pub(crate) struct NvencSessionHandle {
 }
 
 impl NvencSessionHandle {
-    /// 创建仅持有刚打开 `session` 的 RAII 守卫，后续资源逐项绑定。
+    /// Creates an RAII guard holding only the just opened `session`, with later resources bound one
+    /// by one.
     pub(crate) fn new(api: &'static NvEncodeApi, session: *mut c_void) -> Self {
         Self {
             api,
@@ -145,7 +155,8 @@ impl Drop for NvencSessionHandle {
         if self.session.is_null() {
             return;
         }
-        // SAFETY: 严格按照 NVENC 资源依赖逆序释放：先销毁码流缓冲与反注册纹理，最后销毁编码器会话。
+        // SAFETY: releases strictly in reverse NVENC resource dependency order: destroys bitstream
+        // buffers and unregisters textures first, destroying the encoder session last.
         unsafe {
             if !self.bitstream.is_null() {
                 let _ = (self.api.destroy_bitstream_buffer)(self.session, self.bitstream);
@@ -161,17 +172,22 @@ impl Drop for NvencSessionHandle {
     }
 }
 
-/// 原生 NVENC 预设调优档位：优先启用 P3 + ULTRA_LOW_LATENCY 单遍码控 + Spatial AQ（兼顾极致交互低延迟与细文字锐度），
-/// 若老旧显卡（Maxwell/Pascal/MX 或 Baseline 驱动组合）拒绝初始化，则自动回退通用 P1 单遍超低延迟无 AQ 档位。
+/// Native NVENC preset tuning tier: prefers P3 + ULTRA_LOW_LATENCY single-pass rate control +
+/// Spatial AQ (balancing extreme interactive low latency with fine text sharpness),
+/// and if older GPUs (Maxwell/Pascal/MX or Baseline driver combinations) refuse to initialize,
+/// falls back automatically to the generic P1 single-pass ultra-low-latency tier without AQ.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NvencTuningProfile {
-    /// 首选档位：P3 + ULTRA_LOW_LATENCY + Single-Pass + Spatial AQ（消除双遍四分之一分辨率额外耗时，降低单帧编码延迟）。
+    /// Preferred tier: P3 + ULTRA_LOW_LATENCY + Single-Pass + Spatial AQ (removing the extra
+    /// quarter-resolution two-pass time, lowering per-frame encode latency).
     PrimarySharpLowLatency,
-    /// 通用兼容兜底档位：P1 + ULTRA_LOW_LATENCY + Single-Pass（兼容老旧 NVENC 硬件与受限驱动）。
+    /// Generic compatibility fallback tier: P1 + ULTRA_LOW_LATENCY + Single-Pass (compatible with
+    /// old NVENC hardware and restricted drivers).
     UniversalCompatUltraLowLatency,
 }
 
-/// 解析给定 `NvencTuningProfile` 对应的 `(preset_guid, tuning_info, multi_pass_mode)` 组合。
+/// Resolves the `(preset_guid, tuning_info, multi_pass_mode)` combination for the given
+/// `NvencTuningProfile`.
 pub const fn resolve_nvenc_tuning_params(profile: NvencTuningProfile) -> (GUID, u32, u32) {
     match profile {
         NvencTuningProfile::PrimarySharpLowLatency => (
@@ -187,7 +203,7 @@ pub const fn resolve_nvenc_tuning_params(profile: NvencTuningProfile) -> (GUID, 
     }
 }
 
-/// 构建 NVENC 初始化配置所需的参数包。
+/// Builds the parameter bundle needed for the NVENC initialization config.
 pub(crate) struct NvencBuildSpec<'a> {
     pub(crate) codec: VideoCodecKind,
     pub(crate) encode_guid: GUID,
@@ -201,12 +217,14 @@ pub(crate) struct NvencBuildSpec<'a> {
 
 static CACHED_NVENC_CAPS: OnceLock<Option<NativeNvencCapabilities>> = OnceLock::new();
 
-/// 探测本机 NVIDIA GPU 原生 NVENC 对 H.264 / HEVC、真 4:4:4 与 10-bit 的真实硬件能力（进程级缓存，即时释放会话）。
+/// Probes the real hardware capability of the local NVIDIA GPU's native NVENC for H.264 / HEVC,
+/// real 4:4:4 and 10-bit (cached per process, releasing the session immediately).
 pub fn probe_native_nvenc_capabilities() -> Option<NativeNvencCapabilities> {
     *CACHED_NVENC_CAPS.get_or_init(probe_native_nvenc_capabilities_uncached)
 }
 
-/// 执行单次真实硬件会话查询以获取原生 NVENC 能力，完成后立即由 RAII 守卫释放 GPU 槽位。
+/// Runs a single real hardware session query to get the native NVENC capabilities, with the RAII
+/// guard releasing the GPU slot right after.
 fn probe_native_nvenc_capabilities_uncached() -> Option<NativeNvencCapabilities> {
     let api = load_nvenc_api().ok()?;
     let (device, _context) = create_nvidia_d3d11_device().ok()?;
@@ -249,13 +267,14 @@ fn probe_native_nvenc_capabilities_uncached() -> Option<NativeNvencCapabilities>
     })
 }
 
-/// 在 NVIDIA 硬件适配器（PCI VendorId `0x10DE`）上创建开启视频与多线程保护的 D3D11 设备。
+/// Creates a D3D11 device with video and multithread protection on an NVIDIA hardware adapter (PCI
+/// VendorId `0x10DE`).
 pub(crate) fn create_nvidia_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), AppError>
 {
-    // SAFETY: 仅枚举 DXGI 硬件适配器并精准匹配 NVIDIA VendorId。
+    // SAFETY: only enumerates DXGI hardware adapters and matches the NVIDIA VendorId precisely.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()
-            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 failed: {err}")))?;
         let mut idx = 0u32;
         let mut nvidia_adapter: Option<IDXGIAdapter1> = None;
         loop {
@@ -273,8 +292,9 @@ pub(crate) fn create_nvidia_d3d11_device() -> Result<(ID3D11Device, ID3D11Device
             }
             idx += 1;
         }
-        let adapter = nvidia_adapter
-            .ok_or_else(|| AppError::Media("未检测到 NVIDIA 硬件 DXGI 适配器".to_owned()))?;
+        let adapter = nvidia_adapter.ok_or_else(|| {
+            AppError::Media("No NVIDIA hardware DXGI adapter detected".to_owned())
+        })?;
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
@@ -295,12 +315,14 @@ pub(crate) fn create_nvidia_d3d11_device() -> Result<(ID3D11Device, ID3D11Device
             Some(&mut context),
         )
         .map_err(|err| {
-            AppError::Media(format!("为原生 NVENC 创建 NVIDIA D3D11 设备失败：{err}"))
+            AppError::Media(format!(
+                "Failed to create the NVIDIA D3D11 device for native NVENC: {err}"
+            ))
         })?;
-        let device =
-            device.ok_or_else(|| AppError::Media("D3D11CreateDevice 未返回设备".to_owned()))?;
-        let context =
-            context.ok_or_else(|| AppError::Media("D3D11CreateDevice 未返回上下文".to_owned()))?;
+        let device = device
+            .ok_or_else(|| AppError::Media("D3D11CreateDevice returned no device".to_owned()))?;
+        let context = context
+            .ok_or_else(|| AppError::Media("D3D11CreateDevice returned no context".to_owned()))?;
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
@@ -308,7 +330,7 @@ pub(crate) fn create_nvidia_d3d11_device() -> Result<(ID3D11Device, ID3D11Device
     }
 }
 
-/// 打开绑定至 NVIDIA `ID3D11Device` 的原生 NVENC 编码会话。
+/// Opens a native NVENC encode session bound to an NVIDIA `ID3D11Device`.
 pub(crate) fn open_nvenc_session(
     api: &NvEncodeApi,
     device: &ID3D11Device,
@@ -318,7 +340,9 @@ pub(crate) fn open_nvenc_session(
     open.write_ptr(8, device.as_raw());
     open.write_u32(24, NVENCAPI_VERSION);
     let mut session = ptr::null_mut();
-    // SAFETY: 传入有效 NVIDIA `ID3D11Device` 与精确 ABI 尺寸/版本；若被同进程 NVIDIA MFT 覆写过 DLL 版本状态则自动重刷 v12.0 重试。
+    // SAFETY: passes a valid NVIDIA `ID3D11Device` and exact ABI size/version; if an NVIDIA MFT in
+    // the same process overwrote the DLL version state, it refreshes v12.0 automatically and
+    // retries.
     let mut status = unsafe { (api.open_encode_session_ex)(open.as_mut_ptr(), &mut session) };
     if status == 15 {
         api.refresh_v12_instance();
@@ -336,14 +360,14 @@ pub(crate) fn open_nvenc_session(
     Ok(session)
 }
 
-/// 检查当前 NVENC 会话是否支持给定编码标准 GUID。
+/// Checks whether the current NVENC session supports the given codec GUID.
 pub(crate) fn session_supports_codec_guid(
     api: &NvEncodeApi,
     session: *mut c_void,
     target: GUID,
 ) -> Result<bool, AppError> {
     let mut count = 0u32;
-    // SAFETY: 查询编码 GUID 数量并读取列表。
+    // SAFETY: queries the codec GUID count and reads the list.
     let s1 = unsafe { (api.get_encode_guid_count)(session, &mut count) };
     if s1 != NV_ENC_SUCCESS || count == 0 {
         return Ok(false);
@@ -357,7 +381,7 @@ pub(crate) fn session_supports_codec_guid(
     Ok(guids[..returned as usize].contains(&target))
 }
 
-/// 查询指定编码标准与能力键的整型返回值。
+/// Queries the integer return value for the given codec and capability key.
 pub(crate) fn query_encode_cap(
     api: &NvEncodeApi,
     session: *mut c_void,
@@ -367,13 +391,14 @@ pub(crate) fn query_encode_cap(
     let mut param = NvEncBuf::<256>::with_version(NV_ENC_CAPS_PARAM_VER);
     param.write_u32(4, cap);
     let mut val: c_int = 0;
-    // SAFETY: 只读查询编码器能力。
+    // SAFETY: a read-only query of encoder capabilities.
     let status =
         unsafe { (api.get_encode_caps)(session, codec_guid, param.as_mut_ptr(), &mut val) };
     if status == NV_ENC_SUCCESS { val } else { 0 }
 }
 
-/// 按请求色度/色深、H.264 档次约束与真实硬件能力协商最终 NVENC D3D11 表面格式（不虚报、不崩溃）。
+/// Negotiates the final NVENC D3D11 surface format by the requested chroma/bit depth, H.264 profile
+/// constraint and real hardware capability (no false reports, no crashes).
 pub(crate) fn negotiate_nvenc_format(
     codec: VideoCodecKind,
     cfg: &EncoderConfig,
@@ -381,7 +406,8 @@ pub(crate) fn negotiate_nvenc_format(
     caps_444: bool,
     caps_10bit: bool,
 ) -> (NegotiatedInputFormat, u32) {
-    // H.264 Constrained Baseline 仅支持 8-bit 4:2:0，强制回落 NV12 防止对端 OpenH264 软解黑屏。
+    // H.264 Constrained Baseline only supports 8-bit 4:2:0, so it is forced back to NV12 to prevent
+    // the peer's OpenH264 software decoder from going black.
     if codec == VideoCodecKind::H264 && h264_profile_hint == H264ProfileHint::ConstrainedBaseline {
         return (NegotiatedInputFormat::nv12(), NV_ENC_BUFFER_FORMAT_NV12);
     }
@@ -408,13 +434,17 @@ pub(crate) fn negotiate_nvenc_format(
     (NegotiatedInputFormat::nv12(), NV_ENC_BUFFER_FORMAT_NV12)
 }
 
-/// NVENC SDK 官方无限 GOP 常量：远控在按需 `RequestIdr` 保障下不插周期大 I 帧，彻底消除每 2 秒呼吸糊屏。
+/// NVENC SDK official infinite GOP constant: backed by on-demand `RequestIdr`, remote control does
+/// not insert periodic large I-frames, fully removing the 2-second breathing blur.
 const NVENC_INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
 
-/// 兼容旧调用方的 NVENC 码率预算三元组 `(mean_bps, max_bps, vbv_bits)`（32 kbps／8 KiB 口径）。
+/// The NVENC bitrate budget triple `(mean_bps, max_bps, vbv_bits)` for compatibility with old
+/// callers (32 kbps / 8 KiB semantics).
 ///
-/// 约束：该公共 helper 仅保持存量 API 行为；实际 NVENC 会话构建必须调用
-/// `compute_canonical_rate_control_budget`，不得把兼容口径混入生产配置。
+/// Constraint: this public helper only keeps the existing API behaviour; actual NVENC session
+/// construction must call
+/// `compute_canonical_rate_control_budget`, and the compatibility semantics must not leak into the
+/// production config.
 pub fn resolve_nvenc_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     (
         resolve_encoder_bitrate_bps(bitrate_kbps),
@@ -423,15 +453,19 @@ pub fn resolve_nvenc_rate_control_budget(bitrate_kbps: u32) -> (u32, u32, u32) {
     )
 }
 
-/// 兼容旧测试与存量调用方的 NVENC 预算入口，明确保留 32 kbps／8 KiB 行为。
+/// NVENC budget entry for compatibility with old tests and existing callers, explicitly keeping the
+/// 32 kbps / 8 KiB behaviour.
 pub fn compute_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32) {
     resolve_nvenc_rate_control_budget(cfg.bitrate_kbps)
 }
 
-/// 计算实际 NVENC 会话使用的平均码率、1.5x 突发上限及 0.5 秒 VBV（bits）。
+/// Computes the average bitrate, 1.5x burst cap and 0.5 second VBV (bits) the actual NVENC session
+/// uses.
 ///
-/// 设计原因：生产路径统一使用 64 kbps／16 KiB canonical 真源，避免公共兼容 wrapper
-/// 把低预算多屏份额抬高或把 VBV 地板改回 8 KiB；初始化与热重配均只消费此函数。
+/// Design: the production path uniformly uses the 64 kbps / 16 KiB canonical source of truth, so
+/// the public compatibility wrapper cannot
+/// raise low-budget multi-display shares or change the VBV floor back to 8 KiB; initialization and
+/// hot reconfiguration consume only this function.
 pub(crate) fn compute_canonical_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32) {
     let mean_bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let max_bps = clamp_encoder_max_bitrate_bps(cfg.bitrate_kbps);
@@ -439,7 +473,8 @@ pub(crate) fn compute_canonical_rate_control_budget(cfg: &EncoderConfig) -> (u32
     (mean_bps, max_bps, vbv_bits)
 }
 
-/// 拉取官方预设基线并构建超低延迟零 B 帧 `NV_ENC_CONFIG` + `NV_ENC_INITIALIZE_PARAMS`。
+/// Pulls the official preset baseline and builds the ultra-low-latency zero B-frame
+/// `NV_ENC_CONFIG` + `NV_ENC_INITIALIZE_PARAMS`.
 pub(crate) fn build_nvenc_configs(
     api: &NvEncodeApi,
     session: *mut c_void,
@@ -459,7 +494,8 @@ pub(crate) fn build_nvenc_configs(
 
     let mut preset_cfg = NvEncBuf::<5128>::with_version(NV_ENC_PRESET_CONFIG_VER);
     preset_cfg.write_u32(8, NV_ENC_CONFIG_VER);
-    // SAFETY: 从驱动拉取该编解码器 + 预设 + `ULTRA_LOW_LATENCY` 推荐基线配置。
+    // SAFETY: pulls the recommended baseline config for this codec + preset + `ULTRA_LOW_LATENCY`
+    // from the driver.
     let p_status = unsafe {
         (api.get_encode_preset_config_ex)(
             session,
@@ -504,8 +540,10 @@ pub(crate) fn build_nvenc_configs(
     enc_cfg.write_u32(20, gop_length);
     enc_cfg.write_i32(24, 1);
 
-    // 首选档位采用 CBR + 0.5s VBV 水库 + 单遍超低延迟 + 空间自适应量化（消除双遍分析额外延迟同时维持细文字锐度）；
-    // 通用兼容档位切为 P1 单遍无 AQ，兼容老旧 Maxwell/Pascal/MX 显卡与受限 Baseline 驱动，始终锁定零重排。
+    // The preferred tier uses CBR + a 0.5s VBV reservoir + single-pass ultra low latency + spatial
+    // adaptive quantization (removing two-pass analysis latency while keeping fine text sharp);
+    // the generic compatibility tier switches to P1 single-pass without AQ, compatible with old
+    // Maxwell/Pascal/MX GPUs and restricted Baseline drivers, always locking zero reordering.
     let _ = NV_ENC_PARAMS_RC_VBR;
     enc_cfg.write_u32(44, NV_ENC_PARAMS_RC_CBR);
     enc_cfg.write_u32(60, mean_bps);
@@ -516,15 +554,16 @@ pub(crate) fn build_nvenc_configs(
     }
     match tuning_profile {
         NvencTuningProfile::PrimarySharpLowLatency => {
-            // `NV_ENC_RC_PARAMS` 位域字（偏移 76）：
+            // `NV_ENC_RC_PARAMS` bitfield word (offset 76):
             // bit 3 (0x0008)=enableAQ=1, bit 5 (0x0020)=enableLookahead=0,
-            // bit 9 (0x0200)=zeroReorderDelay=1, bits 12..15 (0xF000)=aqStrength=8。
+            // bit 9 (0x0200)=zeroReorderDelay=1, bits 12..15 (0xF000)=aqStrength=8.
             enc_cfg.update_bits_u32(76, 0x0000_F228, 0x0000_8208);
             enc_cfg.write_u8(132, 0);
             enc_cfg.write_u32(140, multi_pass_mode);
         }
         NvencTuningProfile::UniversalCompatUltraLowLatency => {
-            // 关闭 AQ 与 Lookahead，仅保留 zeroReorderDelay=1，单遍码控最大程度兼容全代 NVIDIA 显卡。
+            // Turns off AQ and Lookahead, keeping only zeroReorderDelay=1, so single-pass rate
+            // control is as compatible as possible across every NVIDIA GPU generation.
             enc_cfg.update_bits_u32(76, 0x0000_F228, 0x0000_0200);
             enc_cfg.write_u8(132, 0);
             enc_cfg.write_u32(140, multi_pass_mode);
@@ -592,7 +631,8 @@ pub(crate) fn build_nvenc_configs(
     Ok((enc_cfg, init_params))
 }
 
-/// 创建用于注册给 NVENC 的目标显存纹理（AYUV 额外创建 `R8G8B8A8_UINT` RTV 供着色器直写）。
+/// Creates the target VRAM texture to register with NVENC (AYUV additionally gets an
+/// `R8G8B8A8_UINT` RTV for the shader to write directly).
 pub(crate) fn create_registered_input_texture(
     device: &ID3D11Device,
     width: u32,
@@ -620,12 +660,18 @@ pub(crate) fn create_registered_input_texture(
         MiscFlags: 0,
     };
     let mut created = None;
-    // SAFETY: 在所属 NVIDIA 设备上创建默认显存纹理供 NVENC 注册。
+    // SAFETY: creates a default VRAM texture on the owning NVIDIA device for NVENC registration.
     unsafe {
         device
             .CreateTexture2D(&desc, None, Some(&mut created))
-            .map_err(|err| AppError::Media(format!("创建 NVENC {format:?} 注册纹理失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to create the NVENC {format:?} registered texture: {err}"
+                ))
+            })?;
     }
-    let tex = created.ok_or_else(|| AppError::Media("创建 NVENC 注册纹理返回空".to_owned()))?;
+    let tex = created.ok_or_else(|| {
+        AppError::Media("Creating the NVENC registered texture returned null".to_owned())
+    })?;
     Ok((tex, None))
 }

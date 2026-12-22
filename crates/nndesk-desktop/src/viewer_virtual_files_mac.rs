@@ -97,6 +97,8 @@ pub(super) fn submit_to_mac_clipboard_for_owner(
                 .unwrap_or_else(|p| p.into_inner()) = Some(owner_token);
             on_placed(seq);
         }
-        Err(err) => warn!("挂载 macOS NSPasteboard 延迟虚拟文件承诺失败：{err}"),
+        Err(err) => {
+            warn!("Failed to mount the macOS NSPasteboard deferred virtual file promise: {err}")
+        }
     }
 }

@@ -1,7 +1,10 @@
-//! 剪贴板专用长生命周期单线程工作者：唯一驱动实例常驻同一线程，读写与隐私探测串行执行。
+//! Dedicated long-lived single-thread clipboard worker: the only driver instance lives on the same
+//! thread, and reads, writes and privacy probes run serially.
 //!
-//! 治本要点：Linux X11/Wayland 的 selection owner 必须由同一长生命周期实例持有，
-//! Windows 剪贴板句柄须在已附着活动输入桌面的同一线程上访问；因此所有命令经通道投递到单一后台线程。
+//! Root-cause point: the Linux X11/Wayland selection owner must be held by the same long-lived
+//! instance,
+//! and the Windows clipboard handle must be accessed on the same thread attached to the active
+//! input desktop, so every command is delivered through a channel to a single background thread.
 //!
 //! @author kongweiguang
 
@@ -37,7 +40,8 @@ struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// 发送关闭指令并等待后台线程退出，保证驱动在其所属线程内析构。
+    /// Sends the shutdown instruction and waits for the background thread to exit, so the driver is
+    /// dropped on its own thread.
     fn shutdown(&mut self) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(WorkerCommand::Shutdown);
@@ -57,7 +61,7 @@ impl Drop for WorkerHandle {
 type DriverFactory<D> = Box<dyn FnMut() -> Result<D, InfraError> + Send + 'static>;
 type WorkerStarter = Box<dyn FnOnce() -> Result<WorkerHandle, InfraError> + Send>;
 
-/// 通用长生命周期单线程剪贴板后端。
+/// Generic long-lived single-thread clipboard backend.
 pub struct PersistentClipboardWorkerBackend {
     state: Mutex<WorkerSlot>,
 }
@@ -69,7 +73,8 @@ enum WorkerSlot {
 }
 
 impl PersistentClipboardWorkerBackend {
-    /// 使用自定义单线程驱动工厂构造惰性持久后台工作后端（首次读写才启动线程与驱动）。
+    /// Builds a lazy persistent background worker backend with a custom single-thread driver
+    /// factory (the thread and driver start only on the first read or write).
     pub fn from_factory<D, F>(factory: F) -> Self
     where
         D: SingleThreadClipboardDriver + 'static,
@@ -84,41 +89,45 @@ impl PersistentClipboardWorkerBackend {
         }
     }
 
-    /// 在专用线程上探测隐私豁免标记；线程不可用时按「已标记」保守处理，宁可漏同步也不外泄。
+    /// Probes the privacy exemption marker on the dedicated thread; when the thread is unavailable
+    /// it is conservatively treated as "marked", better to miss a sync than to leak.
     pub fn probe_privacy_marked(&self) -> bool {
         self.dispatch(|reply| WorkerCommand::ProbePrivacy { reply })
             .unwrap_or(true)
     }
 
-    /// 惰性启动后台线程并同步等待一条命令的结果。
+    /// Lazily starts the background thread and waits synchronously for the result of one command.
     fn dispatch<T>(
         &self,
         build_command: impl FnOnce(mpsc::Sender<Result<T, InfraError>>) -> WorkerCommand,
     ) -> Result<T, InfraError> {
         let tx = {
             let mut slot = self.state.lock().map_err(|_| InfraError::Clipboard {
-                reason: "剪贴板后台线程状态锁已中毒".to_owned(),
+                reason: "The clipboard background thread state lock is poisoned".to_owned(),
             })?;
             match &mut *slot {
                 WorkerSlot::Uninitialized(starter_opt) => {
                     let starter = starter_opt.take().ok_or_else(|| InfraError::Clipboard {
-                        reason: "剪贴板后台线程初始化工厂已失效".to_owned(),
+                        reason: "The clipboard background thread init factory is no longer valid"
+                            .to_owned(),
                     })?;
                     let handle = starter()?;
                     let sender = handle.tx.clone().ok_or_else(|| InfraError::Clipboard {
-                        reason: "剪贴板后台线程通道未就绪".to_owned(),
+                        reason: "The clipboard background thread channel is not ready".to_owned(),
                     })?;
                     *slot = WorkerSlot::Running(handle);
                     sender
                 }
                 WorkerSlot::Running(handle) => {
                     handle.tx.clone().ok_or_else(|| InfraError::Clipboard {
-                        reason: "剪贴板后台线程已关闭".to_owned(),
+                        reason: "The clipboard background thread is closed".to_owned(),
                     })?
                 }
                 WorkerSlot::Stopped => {
                     return Err(InfraError::Clipboard {
-                        reason: "剪贴板后台线程已停止，拒绝新请求".to_owned(),
+                        reason:
+                            "The clipboard background thread has stopped; new requests are refused"
+                                .to_owned(),
                     });
                 }
             }
@@ -127,10 +136,10 @@ impl PersistentClipboardWorkerBackend {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(build_command(reply_tx))
             .map_err(|_| InfraError::Clipboard {
-                reason: "剪贴板后台工作线程已意外退出".to_owned(),
+                reason: "The clipboard background worker thread exited unexpectedly".to_owned(),
             })?;
         reply_rx.recv().map_err(|_| InfraError::Clipboard {
-            reason: "等待剪贴板后台工作线程响应失败".to_owned(),
+            reason: "Failed to wait for the clipboard background worker thread response".to_owned(),
         })?
     }
 }
@@ -164,7 +173,8 @@ impl Drop for PersistentClipboardWorkerBackend {
     }
 }
 
-/// 启动命名后台线程：驱动在线程内惰性创建、复用并最终析构。
+/// Starts the named background thread: the driver is lazily created, reused and finally dropped
+/// inside the thread.
 fn spawn_clipboard_worker_thread<D>(
     mut factory: DriverFactory<D>,
 ) -> Result<WorkerHandle, InfraError>
@@ -199,7 +209,7 @@ where
             drop(driver);
         })
         .map_err(|err| InfraError::Clipboard {
-            reason: format!("启动专用剪贴板后台线程失败：{err}"),
+            reason: format!("Failed to start the dedicated clipboard background thread: {err}"),
         })?;
     Ok(WorkerHandle {
         tx: Some(tx),
@@ -207,7 +217,8 @@ where
     })
 }
 
-/// 确保线程内驱动实例存在（失败时下次命令重试创建）。
+/// Makes sure the driver instance exists in the thread (a failure retries creation on the next
+/// command).
 fn ensure_driver<'a, D>(
     slot: &'a mut Option<D>,
     factory: &mut DriverFactory<D>,
@@ -216,6 +227,6 @@ fn ensure_driver<'a, D>(
         *slot = Some(factory()?);
     }
     slot.as_mut().ok_or_else(|| InfraError::Clipboard {
-        reason: "剪贴板驱动实例不可用".to_owned(),
+        reason: "The clipboard driver instance is unavailable".to_owned(),
     })
 }

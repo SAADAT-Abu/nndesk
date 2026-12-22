@@ -233,7 +233,11 @@ fn failed_unlock_then_new_owner_lock_then_old_owner_retry_preserves_new_holder()
     let retry_err = service
         .unlock_owner("session-a")
         .expect_err("B 仍有效持有时，A 的恢复重试必须延后且不得解锁当前持有者");
-    assert!(retry_err.to_string().contains("仍有有效物理输入锁持有者"));
+    assert!(
+        retry_err
+            .to_string()
+            .contains("A valid physical input lock holder still exists")
+    );
     assert_eq!(os.calls().len(), calls_before);
     let ledger = service.snapshot_synchronized();
     assert!(ledger.held && ledger.owners.contains("session-b"));

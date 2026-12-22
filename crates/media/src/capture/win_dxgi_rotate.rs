@@ -1,7 +1,11 @@
-//! Windows D3D11 DXGI 桌面旋转转换器。
+//! Windows D3D11 DXGI desktop rotation converter.
 //!
-//! SRGB 源先位拷贝到同 typeless 组的自有纹理，以 UNORM SRV/RTV 旋转到 TYPELESS 目标，再位拷贝回同源格式纹理，同时保证字节和 `desc.Format` 不漂移。
-//! 每帧 SRV 仅在 Draw 期间存在，返回前解绑 SRV/CB/RTV 并恢复其他管线状态；转换器只持有自有纹理，绝不跨 `ReleaseFrame` 持有 DWM 表面。
+//! SRGB sources are first bit-copied into an owned texture of the same typeless group, rotated with
+//! UNORM SRV/RTV into a TYPELESS target, then bit-copied back into a texture of the source format,
+//! keeping both the bytes and `desc.Format` from drifting.
+//! The per-frame SRV exists only during Draw, and SRV/CB/RTV are unbound with the other pipeline
+//! state restored before returning; the converter only holds owned textures and never holds the DWM
+//! surface across `ReleaseFrame`.
 //!
 //! @author kongweiguang
 
@@ -37,7 +41,7 @@ use crate::{
     win_d3dcompiler::{CompiledShaderPair, compile_hlsl},
 };
 
-/// 零顶点缓冲全屏三角形，避免旋转引入额外顶点输入状态。
+/// Fullscreen triangle with zero vertex buffers, so rotation adds no extra vertex input state.
 const HLSL_ROTATION_VS: &str = r#"
 float4 main(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -45,7 +49,8 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 }
 "#;
 
-/// 与 `map_dst_pixel_to_src` 逐像素等价的最近邻反向映射；`Load` 禁止采样器引入插值或色彩转换。
+/// Nearest-neighbour reverse mapping equivalent per pixel to `map_dst_pixel_to_src`; `Load`
+/// prevents the sampler from introducing interpolation or color conversion.
 const HLSL_ROTATION_PS: &str = r#"
 Texture2D<float4> src : register(t0);
 cbuffer Params : register(b0) { uint mode; uint src_w; uint src_h; uint pad; };
@@ -67,7 +72,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 
 static COMPILED_ROTATION_SHADERS: OnceLock<Result<CompiledShaderPair, String>> = OnceLock::new();
 
-/// 返回缓存的旋转 VS/PS DXBC，供外置 WARP 测试直接验证真实编译产物。
+/// Returns the cached rotation VS/PS DXBC, for external WARP tests to verify the real compiled
+/// output directly.
 pub fn dxgi_rotation_shader_bytecode() -> Result<(&'static [u8], &'static [u8]), AppError> {
     let cached = COMPILED_ROTATION_SHADERS.get_or_init(|| {
         let vs = compile_hlsl(HLSL_ROTATION_VS, c"main", c"vs_4_0")?;
@@ -97,7 +103,8 @@ struct OutputTarget {
     format: DXGI_FORMAT,
 }
 
-/// 可复用的 D3D11 旋转管线；内部目标纹理不得直接交给异步编码器或静帧缓存。
+/// Reusable D3D11 rotation pipeline; its internal target texture must never be handed directly to
+/// the async encoder or still frame cache.
 pub struct DxgiRotationConverter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -114,24 +121,32 @@ pub struct DxgiRotationConverter {
 }
 
 impl DxgiRotationConverter {
-    /// 在采集设备上创建旋转着色器和 16 字节常量缓冲；编译失败由调用方透明切入 CPU 路径。
+    /// Creates the rotation shaders and a 16-byte constant buffer on the capture device;
+    /// compilation failure lets the caller switch transparently to the CPU path.
     pub fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self, AppError> {
         let (vs_bytes, ps_bytes) = dxgi_rotation_shader_bytecode()?;
         let mut vertex_shader = None;
         let mut pixel_shader = None;
-        // SAFETY: DXBC 来自受信任的 System32 编译器，设备句柄由调用方保证有效。
+        // SAFETY: the DXBC comes from the trusted System32 compiler, and the caller guarantees the
+        // device handle is valid.
         unsafe {
             device
                 .CreateVertexShader(vs_bytes, None, Some(&mut vertex_shader))
-                .map_err(|err| AppError::Media(format!("CreateVertexShader(旋转) 失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!("CreateVertexShader(rotation) failed: {err}"))
+                })?;
             device
                 .CreatePixelShader(ps_bytes, None, Some(&mut pixel_shader))
-                .map_err(|err| AppError::Media(format!("CreatePixelShader(旋转) 失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!("CreatePixelShader(rotation) failed: {err}"))
+                })?;
         }
-        let vertex_shader = vertex_shader
-            .ok_or_else(|| AppError::Media("CreateVertexShader(旋转) 返回空句柄".to_owned()))?;
-        let pixel_shader = pixel_shader
-            .ok_or_else(|| AppError::Media("CreatePixelShader(旋转) 返回空句柄".to_owned()))?;
+        let vertex_shader = vertex_shader.ok_or_else(|| {
+            AppError::Media("CreateVertexShader(rotation) returned a null handle".to_owned())
+        })?;
+        let pixel_shader = pixel_shader.ok_or_else(|| {
+            AppError::Media("CreatePixelShader(rotation) returned a null handle".to_owned())
+        })?;
 
         let init_params = RotationParams::default();
         let buffer_desc = D3D11_BUFFER_DESC {
@@ -148,14 +163,18 @@ impl DxgiRotationConverter {
             SysMemSlicePitch: 0,
         };
         let mut params_buffer = None;
-        // SAFETY: 初始数据至少 16 字节且在 CreateBuffer 调用期间保持有效。
+        // SAFETY: the initial data is at least 16 bytes and stays valid during the CreateBuffer
+        // call.
         unsafe {
             device
                 .CreateBuffer(&buffer_desc, Some(&init_data), Some(&mut params_buffer))
-                .map_err(|err| AppError::Media(format!("CreateBuffer(旋转参数) 失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!("CreateBuffer(rotation params) failed: {err}"))
+                })?;
         }
-        let params_buffer = params_buffer
-            .ok_or_else(|| AppError::Media("CreateBuffer(旋转参数) 返回空句柄".to_owned()))?;
+        let params_buffer = params_buffer.ok_or_else(|| {
+            AppError::Media("CreateBuffer(rotation params) returned a null handle".to_owned())
+        })?;
 
         Ok(Self {
             device,
@@ -173,9 +192,11 @@ impl DxgiRotationConverter {
         })
     }
 
-    /// 将 BGRA8 源纹理旋转为自有的同格式目标纹理，并返回可供后续环形缓存拷贝的描述。
+    /// Rotates a BGRA8 source texture into an owned target texture of the same format, returning a
+    /// description usable for the later ring cache copy.
     ///
-    /// Identity 直接借用源纹理且不触碰上下文；非 Identity 会解绑资源槽并恢复其余绘制状态。
+    /// Identity borrows the source texture directly without touching the context; non-Identity
+    /// unbinds resource slots and restores the rest of the draw state.
     pub fn rotate(
         &mut self,
         source: &ID3D11Texture2D,
@@ -186,7 +207,7 @@ impl DxgiRotationConverter {
             && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
         {
             return Err(AppError::Media(format!(
-                "DXGI 旋转仅支持 BGRA8，实际格式 {:?}",
+                "DXGI rotation only supports BGRA8, actual format {:?}",
                 desc.Format
             )));
         }
@@ -195,7 +216,8 @@ impl DxgiRotationConverter {
         }
         if desc.Width == 0 || desc.Height == 0 || desc.MipLevels != 1 || desc.ArraySize != 1 {
             return Err(AppError::Media(
-                "DXGI 旋转仅支持非零单层单 Mip 桌面纹理".to_owned(),
+                "DXGI rotation only supports non-zero single-layer single-mip desktop textures"
+                    .to_owned(),
             ));
         }
 
@@ -211,7 +233,11 @@ impl DxgiRotationConverter {
         let srv = self.create_source_srv(source, desc)?;
         let (mut target_tex, target_rtv) = match &self.target {
             Some(target) => (target.texture.clone(), target.rtv.clone()),
-            None => return Err(AppError::Media("DXGI 旋转目标纹理缺失".to_owned())),
+            None => {
+                return Err(AppError::Media(
+                    "The DXGI rotation target texture is missing".to_owned(),
+                ));
+            }
         };
         let params = RotationParams {
             mode: rotation_mode(rotation),
@@ -228,12 +254,14 @@ impl DxgiRotationConverter {
             MaxDepth: 1.0,
         };
 
-        // SAFETY: 常量更新失败发生在状态捕获前；Draw 后先清空资源槽，再恢复其他状态，全程不调用 ClearState。
+        // SAFETY: a failed constant update happens before state capture; after Draw the resource
+        // slots are cleared first, then the rest restored, never calling ClearState.
         unsafe {
-            let params_res: ID3D11Resource = self
-                .params_buffer
-                .cast()
-                .map_err(|err| AppError::Media(format!("旋转常量缓冲转换 Resource 失败：{err}")))?;
+            let params_res: ID3D11Resource = self.params_buffer.cast().map_err(|err| {
+                AppError::Media(format!(
+                    "Converting the rotation constant buffer to Resource failed: {err}"
+                ))
+            })?;
             self.context.UpdateSubresource(
                 &params_res,
                 0,
@@ -268,13 +296,18 @@ impl DxgiRotationConverter {
             self.context.OMSetRenderTargets(Some(&null_rtvs), None);
             draw_state.restore(&self.context);
 
-            // TYPELESS 渲染目标不能直接冒充 SRGB 资源；同组位拷贝到类型化输出可同时保住字节与格式。
+            // A TYPELESS render target cannot pose directly as an SRGB resource; a same-group bit
+            // copy into a typed output keeps both the bytes and the format.
             if let Some(output) = srgb_output {
                 let dst: ID3D11Resource = output.cast().map_err(|err| {
-                    AppError::Media(format!("SRGB 输出纹理转换 Resource 失败：{err}"))
+                    AppError::Media(format!(
+                        "Converting the SRGB output texture to Resource failed: {err}"
+                    ))
                 })?;
                 let src: ID3D11Resource = target_tex.cast().map_err(|err| {
-                    AppError::Media(format!("旋转目标纹理转换 Resource 失败：{err}"))
+                    AppError::Media(format!(
+                        "Converting the rotation target texture to Resource failed: {err}"
+                    ))
                 })?;
                 self.context.CopyResource(&dst, &src);
                 target_tex = output;
@@ -282,12 +315,14 @@ impl DxgiRotationConverter {
         }
 
         let mut out_desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: 返回纹理为转换器刚绘制完成的自有单层纹理，格式与输入严格一致。
+        // SAFETY: the returned texture is an owned single-layer texture the converter has just
+        // finished drawing, with a format strictly identical to the input.
         unsafe { target_tex.GetDesc(&mut out_desc) };
         Ok((target_tex, out_desc))
     }
 
-    /// 按目标尺寸和源格式重建渲染目标；SRGB 使用 TYPELESS 纹理配 UNORM RTV，避免伽马往返。
+    /// Rebuilds the render target by target size and source format; SRGB uses a TYPELESS texture
+    /// with a UNORM RTV, avoiding a gamma round trip.
     fn ensure_target(
         &mut self,
         src_desc: &D3D11_TEXTURE2D_DESC,
@@ -321,7 +356,7 @@ impl DxgiRotationConverter {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let texture = self.create_texture(&desc, "旋转目标")?;
+        let texture = self.create_texture(&desc, "rotation target")?;
         let rtv_desc =
             (format == DXGI_FORMAT_B8G8R8A8_TYPELESS).then_some(D3D11_RENDER_TARGET_VIEW_DESC {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -331,11 +366,14 @@ impl DxgiRotationConverter {
                 },
             });
         let mut rtv = None;
-        // SAFETY: TYPELESS 目标显式使用 UNORM RTV；普通 UNORM 目标使用默认同格式视图。
+        // SAFETY: the TYPELESS target explicitly uses a UNORM RTV; an ordinary UNORM target uses
+        // the default same-format view.
         unsafe {
-            let resource: ID3D11Resource = texture
-                .cast()
-                .map_err(|err| AppError::Media(format!("旋转目标转换 Resource 失败：{err}")))?;
+            let resource: ID3D11Resource = texture.cast().map_err(|err| {
+                AppError::Media(format!(
+                    "Converting the rotation target to Resource failed: {err}"
+                ))
+            })?;
             self.device
                 .CreateRenderTargetView(
                     &resource,
@@ -343,11 +381,12 @@ impl DxgiRotationConverter {
                     Some(&mut rtv),
                 )
                 .map_err(|err| {
-                    AppError::Media(format!("CreateRenderTargetView(旋转) 失败：{err}"))
+                    AppError::Media(format!("CreateRenderTargetView(rotation) failed: {err}"))
                 })?;
         }
-        let rtv = rtv
-            .ok_or_else(|| AppError::Media("CreateRenderTargetView(旋转) 返回空句柄".to_owned()))?;
+        let rtv = rtv.ok_or_else(|| {
+            AppError::Media("CreateRenderTargetView(rotation) returned a null handle".to_owned())
+        })?;
         self.target = Some(OutputTarget {
             texture,
             rtv,
@@ -358,23 +397,30 @@ impl DxgiRotationConverter {
         Ok((width, height))
     }
 
-    /// 创建调用方自有纹理但不改转换器状态，失败时旧缓存保持可重试且不会返回半初始化对象。
+    /// Creates a caller-owned texture without changing converter state; on failure the old cache
+    /// stays retryable and no half-initialized object is returned.
     fn create_texture(
         &self,
         desc: &D3D11_TEXTURE2D_DESC,
         label: &str,
     ) -> Result<ID3D11Texture2D, AppError> {
         let mut texture = None;
-        // SAFETY: 描述由各缓存构造为合法单层纹理，返回对象立即移交 RAII。
+        // SAFETY: each cache builds the description as a legal single-layer texture, and the
+        // returned object is handed to RAII immediately.
         unsafe {
             self.device
                 .CreateTexture2D(desc, None, Some(&mut texture))
-                .map_err(|err| AppError::Media(format!("CreateTexture2D({label}) 失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Media(format!("CreateTexture2D({label}) failed: {err}"))
+                })?;
         }
-        texture.ok_or_else(|| AppError::Media(format!("CreateTexture2D({label}) 返回空句柄")))
+        texture.ok_or_else(|| {
+            AppError::Media(format!("CreateTexture2D({label}) returned a null handle"))
+        })
     }
 
-    /// 确保 SRGB 最终输出为类型化同源格式纹理；它只保存自有像素，不持有 DWM 源表面。
+    /// Ensures the final SRGB output is a typed texture of the source format; it only stores owned
+    /// pixels and does not hold the DWM source surface.
     fn ensure_srgb_output(&mut self, width: u32, height: u32) -> Result<ID3D11Texture2D, AppError> {
         if let Some(existing) = &self.srgb_output
             && self.srgb_output_width == width
@@ -397,14 +443,15 @@ impl DxgiRotationConverter {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let texture = self.create_texture(&desc, "SRGB 输出")?;
+        let texture = self.create_texture(&desc, "SRGB output")?;
         self.srgb_output = Some(texture.clone());
         self.srgb_output_width = width;
         self.srgb_output_height = height;
         Ok(texture)
     }
 
-    /// 创建当帧临时 UNORM SRV；SRGB 源先位拷贝到转换器自有的 TYPELESS 纹理再建立视图。
+    /// Creates the current frame's temporary UNORM SRV; SRGB sources are first bit-copied into a
+    /// converter-owned TYPELESS texture before creating the view.
     fn create_source_srv(
         &mut self,
         source: &ID3D11Texture2D,
@@ -413,13 +460,18 @@ impl DxgiRotationConverter {
         let mut view_desc = None;
         let byte_source = if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
             let copy = self.ensure_srgb_byte_copy(desc)?;
-            // SAFETY: 源与自有 TYPELESS目标同属 BGRA8 typeless 组、尺寸和采样描述一致，CopyResource 只搬运字节。
+            // SAFETY: the source and the owned TYPELESS target both belong to the BGRA8 typeless
+            // group with the same size and sample description, so CopyResource only moves bytes.
             unsafe {
                 let src_res: ID3D11Resource = source.cast().map_err(|err| {
-                    AppError::Media(format!("SRGB 源纹理转换 Resource 失败：{err}"))
+                    AppError::Media(format!(
+                        "Converting the SRGB source texture to Resource failed: {err}"
+                    ))
                 })?;
                 let dst_res: ID3D11Resource = copy.cast().map_err(|err| {
-                    AppError::Media(format!("SRGB 中间纹理转换 Resource 失败：{err}"))
+                    AppError::Media(format!(
+                        "Converting the SRGB intermediate texture to Resource failed: {err}"
+                    ))
                 })?;
                 self.context.CopyResource(&dst_res, &src_res);
             }
@@ -439,11 +491,14 @@ impl DxgiRotationConverter {
             source.clone()
         };
 
-        let resource: ID3D11Resource = byte_source
-            .cast()
-            .map_err(|err| AppError::Media(format!("旋转源纹理转换 Resource 失败：{err}")))?;
+        let resource: ID3D11Resource = byte_source.cast().map_err(|err| {
+            AppError::Media(format!(
+                "Converting the rotation source texture to Resource failed: {err}"
+            ))
+        })?;
         let mut srv = None;
-        // SAFETY: 视图描述仅在调用期间使用；临时 SRV 由调用方在 Draw 后解绑并释放。
+        // SAFETY: the view description is only used during the call; the temporary SRV is unbound
+        // and released by the caller after Draw.
         unsafe {
             self.device
                 .CreateShaderResourceView(
@@ -452,13 +507,16 @@ impl DxgiRotationConverter {
                     Some(&mut srv),
                 )
                 .map_err(|err| {
-                    AppError::Media(format!("CreateShaderResourceView(旋转) 失败：{err}"))
+                    AppError::Media(format!("CreateShaderResourceView(rotation) failed: {err}"))
                 })?;
         }
-        srv.ok_or_else(|| AppError::Media("CreateShaderResourceView(旋转) 返回空句柄".to_owned()))
+        srv.ok_or_else(|| {
+            AppError::Media("CreateShaderResourceView(rotation) returned a null handle".to_owned())
+        })
     }
 
-    /// 确保 SRGB 字节中转纹理与源尺寸一致；它不是 DWM 表面，可以安全跨帧复用。
+    /// Ensures the SRGB byte staging texture matches the source size; it is not a DWM surface and
+    /// can safely be reused across frames.
     fn ensure_srgb_byte_copy(
         &mut self,
         src_desc: &D3D11_TEXTURE2D_DESC,
@@ -481,7 +539,7 @@ impl DxgiRotationConverter {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let texture = self.create_texture(&desc, "SRGB 字节中转")?;
+        let texture = self.create_texture(&desc, "SRGB byte relay")?;
         self.srgb_byte_copy = Some(texture.clone());
         self.srgb_copy_width = src_desc.Width;
         self.srgb_copy_height = src_desc.Height;
@@ -489,7 +547,8 @@ impl DxgiRotationConverter {
     }
 }
 
-/// 将领域枚举映射为 HLSL 分支值，保持 CPU/GPU 两套坐标契约可肉眼交叉核对。
+/// Maps the domain enum to HLSL branch values, keeping the CPU and GPU coordinate contracts easy to
+/// cross-check by eye.
 const fn rotation_mode(rotation: DisplayRotation) -> u32 {
     match rotation {
         DisplayRotation::Identity => 0,

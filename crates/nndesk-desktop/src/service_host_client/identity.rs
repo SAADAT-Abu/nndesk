@@ -20,7 +20,7 @@ impl ServiceHostClient {
         } else {
             if !self.has_pending_adopt() {
                 self.mark_identity_failed();
-                return Err("后台系统服务尚未确认本机身份移交".to_owned());
+                return Err("The background system service has not confirmed this computer's identity handover yet".to_owned());
             }
             match self.adopt_pending_if_needed_locked(current).await {
                 AdoptFlow::NotNeeded => {}
@@ -37,7 +37,7 @@ impl ServiceHostClient {
                     .await;
                     let Some(waited) = waited else {
                         self.mark_restart_failed();
-                        return Err("等待系统服务身份移交重启超时，尚未进入 Ready".to_owned());
+                        return Err("Timed out waiting for the system service identity handover restart; not in Ready yet".to_owned());
                     };
                     *current = self.apply_identity_snapshot(waited)?;
                 }
@@ -50,7 +50,7 @@ impl ServiceHostClient {
         self.validate_endpoint(current)?;
         if !current.identity_adopted {
             self.mark_identity_failed();
-            return Err("后台系统服务身份仍未确认，拒绝进入 Ready".to_owned());
+            return Err("The background system service identity is still not confirmed; refusing to enter Ready".to_owned());
         }
         self.clear_pending_adopt();
         let mut connection = lock_unpoison(&self.connected_online);
@@ -113,7 +113,7 @@ impl ServiceHostClient {
     /// 构造 Endpoint 错误文本，统一使用短标签避免日志泄漏完整身份。
     pub(super) fn endpoint_mismatch_error(&self, snapshot: &HostServiceSnapshot) -> String {
         format!(
-            "服务 Endpoint {} 与目标 {} 不一致，拒绝认定在线",
+            "Service Endpoint {} does not match target {}; refusing to treat it as online",
             snapshot.endpoint_id.short_label(),
             self.expected_endpoint_id.short_label()
         )

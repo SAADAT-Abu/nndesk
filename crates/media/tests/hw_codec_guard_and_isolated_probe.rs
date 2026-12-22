@@ -1,4 +1,6 @@
-//! 硬件编解码熔断护盾、跨进程隔离探针（模拟 `0xC0000094` 驱动崩溃/超时/指纹自愈）与 DXGI 虚拟适配器过滤回归测试。
+//! Regression tests for the hardware codec circuit breaker shield, the cross-process isolated probe
+//! (simulating `0xC0000094` driver crashes/timeouts/fingerprint self-healing) and DXGI virtual
+//! adapter filtering.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -30,8 +32,10 @@ use nndesk_media::{
 
 static GLOBAL_GUARD_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// 伪子进程测试显式模拟「平台支持硬件」，让 POSIX 崩溃、超时和管道排空用例在 Linux 上仍真实执行。
-/// 真实 Linux 的平台短路由 `platform_hw_codec_support.rs` 单独验证，不能在这里被测试替身绕过。
+/// The fake child process tests explicitly simulate "the platform supports hardware", so the POSIX
+/// crash, timeout and pipe drain cases still really run on Linux.
+/// The real Linux platform short circuit is verified separately by `platform_hw_codec_support.rs`,
+/// and must not be bypassed here by a test double.
 fn probe_local_codecs_isolated_with_executable(
     executable: Option<&Path>,
     probe_args: &[&str],
@@ -49,7 +53,8 @@ fn probe_local_codecs_isolated_with_executable(
     )
 }
 
-/// 按真实平台求可见状态；底层诊断的纯优先级由同一 resolver 验证，不把 Linux 误判为驱动故障。
+/// Computes the visible state for the real platform; the pure priority of the underlying diagnosis
+/// is verified by the same resolver, so Linux is not misjudged as a driver fault.
 fn visible_guard_state(state: HardwareCodecGuardState) -> HardwareCodecGuardState {
     nndesk_media::resolve_effective_guard_state(
         false,
@@ -60,7 +65,8 @@ fn visible_guard_state(state: HardwareCodecGuardState) -> HardwareCodecGuardStat
     )
 }
 
-/// 确保全局静态护盾状态在每次测试退出（含 panic）后可靠复位，避免跨用例污染。
+/// Ensures the global static shield state is reset reliably after every test exits (including
+/// panics), avoiding cross-case pollution.
 struct GuardResetOnDrop;
 
 impl Drop for GuardResetOnDrop {
@@ -73,10 +79,11 @@ impl Drop for GuardResetOnDrop {
     }
 }
 
-/// 验证 DXGI 硬件适配器打分函数严格剔除软件光栅化、Basic Render 与虚拟显示适配器，并正确择优真实 GPU。
+/// Verifies the DXGI hardware adapter scoring function strictly excludes software rasterizers,
+/// Basic Render and virtual display adapters, and correctly prefers real GPUs.
 #[test]
 fn dxgi_adapter_scoring_rejects_software_basic_render_and_virtual_displays() {
-    // 软件渲染器与 Microsoft Basic Render 必须剔除
+    // Software renderers and Microsoft Basic Render must be excluded
     assert_eq!(
         score_dxgi_hardware_adapter_candidate(
             0x1414,
@@ -99,7 +106,7 @@ fn dxgi_adapter_scoring_rejects_software_basic_render_and_virtual_displays() {
         ),
         None
     );
-    // 虚拟显示器适配器与零 VendorId 占位适配器必须剔除
+    // Virtual display adapters and placeholder adapters with a zero VendorId must be excluded
     assert_eq!(
         score_dxgi_hardware_adapter_candidate(
             0x0000,
@@ -174,16 +181,17 @@ fn dxgi_adapter_scoring_rejects_software_basic_render_and_virtual_displays() {
     );
 }
 
-/// 验证退出码十六进制格式化、阶段提取、探针参数识别与布尔环境变量解析的精确性。
+/// Verifies the exactness of exit code hex formatting, stage extraction, probe argument recognition
+/// and boolean environment variable parsing.
 #[test]
 fn exit_code_hex_stage_parsing_and_flags_are_exact() {
     let div_zero = 0xC000_0094u32 as i32;
     assert_eq!(format_exit_code_hex(div_zero), "0xC0000094");
-    assert!(describe_probe_exit_code(div_zero).contains("整数除零"));
+    assert!(describe_probe_exit_code(div_zero).contains("integer divide-by-zero"));
 
     let access_violation = 0xC000_0005u32 as i32;
     assert_eq!(format_exit_code_hex(access_violation), "0xC0000005");
-    assert!(describe_probe_exit_code(access_violation).contains("非法内存访问"));
+    assert!(describe_probe_exit_code(access_violation).contains("illegal memory access"));
 
     let stderr = format!(
         "noise line\n{CODEC_PROBE_STAGE_PREFIX}mf_enumerate\n{CODEC_PROBE_STAGE_PREFIX}host_encoder_format_probe\n"
@@ -206,8 +214,10 @@ fn exit_code_hex_stage_parsing_and_flags_are_exact() {
     assert!(!parse_truthy_env_flag(""));
 }
 
-/// M7 回归：通用负退出码、缺 DLL、DLL 初始化失败、Ctrl-C 与普通退出码不得误判为原生崩溃；
-/// 仅明确 Windows 硬件/运行时异常码（Unix 仅负值信号）视为真实崩溃。
+/// M7 regression: generic negative exit codes, missing DLLs, DLL initialization failures, Ctrl-C
+/// and ordinary exit codes must not be misjudged as native crashes;
+/// only explicit Windows hardware/runtime exception codes (on Unix only negative signals) count as
+/// real crashes.
 #[test]
 fn genuine_crash_classifier_rejects_generic_negative_loader_and_ctrl_c_exits() {
     assert!(!is_genuine_native_crash_exit_code(None));
@@ -262,7 +272,8 @@ fn genuine_crash_classifier_rejects_generic_negative_loader_and_ctrl_c_exits() {
     }
 }
 
-/// S2 回归：用户/CLI 策略覆盖切换不得抹除底层探测不可用或内存驱动熔断诊断。
+/// S2 regression: switching user/CLI policy overrides must not erase underlying probe
+/// unavailability or in-memory driver circuit breaker diagnostics.
 #[test]
 fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -329,7 +340,8 @@ fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
     );
 }
 
-/// M7/S2 回归：缺失可执行文件路径走与临时失败一致的路径，且强制重测时保留磁盘或内存有效崩溃熔断。
+/// M7/S2 regression: a missing executable path takes the same path as a transient failure, and a
+/// forced reprobe keeps valid on-disk or in-memory crash circuit breakers.
 #[test]
 fn missing_executable_uses_transient_guard_and_preserves_prior_crash_guard() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -375,7 +387,8 @@ fn missing_executable_uses_transient_guard_and_preserves_prior_crash_guard() {
         &prior,
         &current_gpu_driver_fingerprint()
     ));
-    // 仅内存生效、磁盘尚未落盘的真实崩溃保护在强制重测缺可执行文件时也必须保留。
+    // A real crash protection effective only in memory and not yet persisted must also be kept when
+    // a forced reprobe lacks the executable.
     set_hardware_codec_driver_fault(Some(prior.clone()));
     let preserved_memory = probe_local_codecs_isolated_with_executable(
         None,
@@ -391,7 +404,7 @@ fn missing_executable_uses_transient_guard_and_preserves_prior_crash_guard() {
     );
     assert!(!driver_fault_guard_path(state_dir).exists());
 
-    // 磁盘已有有效崩溃记录时同样原样保留。
+    // A valid crash record already on disk is likewise kept as-is.
     set_hardware_codec_driver_fault(None);
     save_driver_fault_record(state_dir, &prior).expect("write prior guard");
     let preserved_disk = probe_local_codecs_isolated_with_executable(
@@ -409,7 +422,8 @@ fn missing_executable_uses_transient_guard_and_preserves_prior_crash_guard() {
     assert!(driver_fault_guard_path(state_dir).is_file());
 }
 
-/// S4 回归：子进程派生继承 stdout/stderr 管道的长寿命后代时，超时仍须在有界宽限内返回。
+/// S4 regression: when the child process spawns long-lived descendants inheriting the stdout/stderr
+/// pipes, a timeout must still return within a bounded grace period.
 #[test]
 fn timeout_completes_within_bound_even_with_inherited_pipe_descendant() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -457,7 +471,8 @@ fn timeout_completes_within_bound_even_with_inherited_pipe_descendant() {
     assert!(!driver_fault_guard_path(state_dir).exists());
 }
 
-/// 构造带 `PreprobedFormatSupport` 的模拟硬件报告 JSON（供子进程成功路径测试使用）。
+/// Builds a simulated hardware report JSON with `PreprobedFormatSupport` (for the child process
+/// success path tests).
 fn sample_hardware_probe_report() -> CodecProbeReport {
     let hw_enc = CodecDescriptor {
         codec: VideoCodecKind::Hevc,
@@ -503,9 +518,11 @@ fn sample_hardware_probe_report() -> CodecProbeReport {
     }
 }
 
-/// 跨进程完整闭环验证：模拟 `0xC0000094` 崩溃 -> 自动熔断落盘并拦截工厂二次崩溃 ->
-/// 同 GPU 指纹 0ms 跳过探针 -> 驱动指纹变更自动自愈 -> 超时强杀熔断 -> `force_reprobe` 恢复。
-/// 测试用 RAII 临时目录，测试结束自动清理。
+/// Full cross-process closed loop verification: simulated `0xC0000094` crash -> automatic circuit
+/// break persisted and the factory blocked from a second crash ->
+/// same GPU fingerprint skips the probe in 0ms -> driver fingerprint change self-heals
+/// automatically -> timeout kill circuit break -> `force_reprobe` recovery.
+/// Test RAII temporary directory, cleaned up automatically when the test ends.
 struct TempTestDir(PathBuf);
 
 impl TempTestDir {
@@ -539,7 +556,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     let temp = TempTestDir::create("hw_codec_guard");
     let state_dir = temp.path();
 
-    // 准备一个写入了合法 JSON 报告的临时文件供“健康探针子进程”输出到 stdout。
+    // Prepares a temporary file with a legal JSON report written, for the "healthy probe child
+    // process" to output to stdout.
     let ok_report = sample_hardware_probe_report();
     let ok_json_path = state_dir.join("ok_report.json");
     std::fs::write(
@@ -548,7 +566,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     )
     .expect("write ok report");
 
-    // 1. 模拟子进程在 `host_encoder_format_probe` 阶段以 `0xC0000094`（整数除零）崩溃
+    // 1. Simulates the child process crashing with `0xC0000094` (integer divide by zero) in the
+    //    `host_encoder_format_probe` stage
     let crash_outcome = run_simulated_crash_probe(state_dir);
     assert!(crash_outcome.freshly_tripped_fault);
     assert!(!crash_outcome.report.has_hardware_encoder());
@@ -556,9 +575,9 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     assert!(!is_hardware_codec_allowed());
     let fault_block_reason = hardware_codec_block_reason().expect("熔断态应返回明确拒绝原因");
     if nndesk_media::platform_supports_hardware_codecs() {
-        assert!(fault_block_reason.contains("防崩溃保护"));
+        assert!(fault_block_reason.contains("crash protection"));
     } else {
-        assert!(fault_block_reason.contains("平台暂不支持"));
+        assert!(fault_block_reason.contains("platform does not support"));
     }
     let fault = match &crash_outcome.guard_state {
         HardwareCodecGuardState::TrippedByDriverFault(record) => record.clone(),
@@ -575,7 +594,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
         &current_gpu_driver_fingerprint()
     ));
 
-    // 2. 熔断生效期间，工厂层必须强制屏蔽硬件编解码并安全返回 OpenH264（绝不二次崩溃）
+    // 2. While the circuit break is in effect, the factory layer must force-block hardware codecs
+    //    and safely return OpenH264 (never crashing a second time)
     let sw_cfg = EncoderConfig {
         width: 320,
         height: 240,
@@ -592,13 +612,16 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     assert_eq!(enc_backend, CodecBackendKind::OpenH264Software);
     assert_eq!(dec_backend, CodecBackendKind::OpenH264Software);
 
-    // 3. 同 GPU 指纹再次启动（`force_reprobe = false`）：0ms 短路复用熔断，不运行健康探针
+    // 3. Starting again with the same GPU fingerprint (`force_reprobe = false`): the circuit break
+    //    is reused through a 0ms short circuit, without running the health probe
     let reused = run_simulated_ok_probe(&ok_json_path, state_dir, false);
     assert!(!reused.freshly_tripped_fault);
     assert!(reused.guard_state.is_driver_fault_tripped());
     assert!(!reused.report.has_hardware_encoder());
 
-    // 4. 模拟用户更新了显卡驱动（历史记录指纹与当前本机指纹不一致）：自动解除熔断并探测恢复
+    // 4. Simulates the user updating the graphics driver (the historical record fingerprint differs
+    //    from the current local fingerprint): the circuit break is lifted automatically and probing
+    //    recovers
     let mut stale_fault = loaded;
     stale_fault.gpu_fingerprint = "windows:OldDriver@32.0.11039.6002".to_owned();
     save_driver_fault_record(state_dir, &stale_fault).expect("write stale fingerprint");
@@ -621,7 +644,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
         !driver_fault_guard_path(state_dir).exists(),
         "探测恢复后必须清理历史驱动熔断文件"
     );
-    // 验证预探测格式支持缓存直接生效，不触发父进程二次 MFT 激活
+    // Verifies the preprobed format support cache takes effect directly, without triggering a
+    // second MFT activation in the parent process
     assert!(
         healed
             .report
@@ -641,10 +665,10 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
             .supports_yuv444
     );
 
-    // 5. CLI / 用户禁用开关优先级与软编解报告一致性
+    // 5. CLI / user disable switch priority and software codec report consistency
     set_hardware_codec_user_enabled(false);
     let user_block_reason = hardware_codec_block_reason().expect("用户关闭态应返回明确拒绝原因");
-    assert!(user_block_reason.contains("设置 → 常规"));
+    assert!(user_block_reason.contains("Settings → General"));
     let user_disabled = run_simulated_ok_probe(&ok_json_path, state_dir, true);
     assert_eq!(
         user_disabled.guard_state,
@@ -664,7 +688,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     assert!(cli_disabled.guard_state.is_externally_forced_disabled());
     set_hardware_codec_disabled_by_cli(false);
 
-    // 6. 模拟驱动探测临时超时：不得落盘永久熔断，仅置位进程内临时门控；下次启动自动重试恢复
+    // 6. Simulates a transient driver probe timeout: no permanent circuit break may be persisted,
+    //    only an in-process temporary gate set; the next startup retries and recovers automatically
     let hung_outcome = run_simulated_hang_probe(state_dir);
     assert!(!hung_outcome.freshly_tripped_fault);
     assert!(!hung_outcome.guard_state.is_driver_fault_tripped());
@@ -677,22 +702,24 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     let transient_block_reason =
         hardware_codec_block_reason().expect("临时探测未完成态应返回明确拒绝原因");
     if nndesk_media::platform_supports_hardware_codecs() {
-        assert!(transient_block_reason.contains("重新检测"));
+        assert!(transient_block_reason.contains("Detect again"));
     } else {
-        assert!(transient_block_reason.contains("平台暂不支持"));
+        assert!(transient_block_reason.contains("platform does not support"));
     }
-    assert!(!transient_block_reason.contains("驱动异常"));
+    assert!(!transient_block_reason.contains("driver has a fault"));
     assert!(
         !driver_fault_guard_path(state_dir).exists(),
         "超时等临时探测失败绝不能写入持久化驱动异常熔断文件"
     );
-    // 无持久化记录时，下次启动（非强制重测）自动重试并恢复硬件编解码
+    // Without a persisted record, the next startup (not a forced reprobe) retries automatically and
+    // recovers hardware codecs
     let recovered = run_simulated_ok_probe(&ok_json_path, state_dir, false);
     assert!(!recovered.freshly_tripped_fault);
     assert!(recovered.report.has_hardware_encoder());
     assert!(is_hardware_codec_allowed());
 
-    // 7. 验证 `software_only_codec_probe_report` 结构与 `HardwareCodecFaultRecord` 反序列化完备
+    // 7. Verifies the `software_only_codec_probe_report` structure and complete
+    //    `HardwareCodecFaultRecord` deserialization
     let sw = software_only_codec_probe_report();
     assert!(!sw.has_hardware_encoder());
     assert!(!sw.has_hardware_decoder());
@@ -706,7 +733,9 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     ));
 }
 
-/// 回归：历史旧版本将超时以 `exit_code: null` 落盘为永久熔断；同指纹新版本启动必须自动删除旧文件并正常探测成功。
+/// Regression: historical old versions persisted timeouts with `exit_code: null` as permanent
+/// circuit breaks; a new version starting with the same fingerprint must delete the old file
+/// automatically and probe successfully.
 #[test]
 fn legacy_null_exit_code_self_heals() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -748,7 +777,8 @@ fn legacy_null_exit_code_self_heals() {
     );
 }
 
-/// 回归：历史旧版本将异常退出码 `Some(0)` 落盘为熔断时，也必须自动清理并恢复探测。
+/// Regression: when historical old versions persisted the abnormal exit code `Some(0)` as a circuit
+/// break, it must also be cleaned up automatically and probing recovered.
 #[test]
 fn legacy_zero_exit_code_self_heals() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -786,7 +816,8 @@ fn legacy_zero_exit_code_self_heals() {
     assert!(!driver_fault_guard_path(state_dir).exists());
 }
 
-/// 回归：子进程返回非 JSON 垃圾输出属于临时失败，只能置位进程内临时门控，绝不写熔断文件。
+/// Regression: a child process returning non-JSON garbage output is a transient failure, which may
+/// only set the in-process temporary gate and never writes a circuit break file.
 #[test]
 fn invalid_json_does_not_trip_guard() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -823,7 +854,8 @@ fn invalid_json_does_not_trip_guard() {
     assert!(!driver_fault_guard_path(state_dir).exists());
 }
 
-/// 回归：探针可执行文件启动失败（spawn error）属于临时失败，不落盘熔断且进程内阻止工厂重试。
+/// Regression: a failure to start the probe executable (spawn error) is a transient failure, not
+/// persisted as a circuit break, and blocks factory retries in-process.
 #[test]
 fn spawn_failure_is_transient() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -850,8 +882,9 @@ fn spawn_failure_is_transient() {
     assert!(!driver_fault_guard_path(state_dir).exists());
 }
 
-/// 回归：强制重测遇到超时等临时失败时，必须原样保留此前已落盘的有效原生崩溃熔断记录；
-/// 只有后续替换探针成功才允许清理旧记录。
+/// Regression: when a forced reprobe hits a transient failure such as a timeout, the previously
+/// persisted valid native crash circuit break record must be kept as-is;
+/// only a later successful replacement probe may clean up the old record.
 #[test]
 fn failed_reprobe_preserves_previous_native_crash_guard() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
@@ -1030,7 +1063,10 @@ fn runtime_session_exhaustion_does_not_trip_driver_fault_guard() {
     let err = select_encoder(&request, Some(&ctor), None)
         .err()
         .expect("temporary exhaustion must fail this selection");
-    assert!(err.to_string().contains("当前环境无可用视频编码器"));
+    assert!(
+        err.to_string()
+            .contains("No usable video encoder in this environment")
+    );
     assert!(
         is_hardware_codec_allowed(),
         "临时硬件会话耗尽不得触发驱动熔断护盾"
@@ -1040,7 +1076,7 @@ fn runtime_session_exhaustion_does_not_trip_driver_fault_guard() {
         assert!(block_reason.is_none());
     } else {
         assert!(
-            block_reason.is_some_and(|reason| reason.contains("平台暂不支持")),
+            block_reason.is_some_and(|reason| reason.contains("platform does not support")),
             "不支持平台必须返回平台原因，而不得把临时会话耗尽误报为驱动熔断"
         );
     }

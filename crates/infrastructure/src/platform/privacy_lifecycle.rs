@@ -384,9 +384,9 @@ impl PrivacyLifecycleController {
             self.ledger.begin_all_recovery();
             self.phase = PrivacyLifecyclePhase::RecoveryPending;
             let reason = if stale_generation {
-                "隐私屏命令代次已过期，立即补偿关闭"
+                "The privacy screen command generation has expired; closing immediately as compensation"
             } else {
-                "隐私屏目标已切换为 Off，立即补偿关闭"
+                "The privacy screen target switched to Off; closing immediately as compensation"
             };
             self.last_error = Some(reason.to_owned());
             return PrivacyCompletionDecision::CompensateOff {
@@ -477,7 +477,9 @@ impl PrivacyLifecycleController {
             }
             Ok(()) => {
                 self.phase = PrivacyLifecyclePhase::RecoveryPending;
-                self.last_error = Some("部分隐私屏资源尚未确认恢复".to_owned());
+                self.last_error = Some(
+                    "Some privacy screen resources have not been confirmed as restored".to_owned(),
+                );
             }
             Err(error) => {
                 self.phase = PrivacyLifecyclePhase::RecoveryPending;

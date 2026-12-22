@@ -29,7 +29,7 @@ pub fn evaluate_windows_permissions(is_elevated: bool) -> PlatformPermissionStat
         None
     } else {
         Some(
-            "当前以标准用户运行：支持常规远程协助；如需操作 UAC 提权窗口、发送 Ctrl+Alt+Del 或锁定物理键鼠，请以管理员或系统服务运行。"
+            "Running as a standard user: regular remote assistance is supported. To operate UAC elevation windows, send Ctrl+Alt+Del or lock the physical keyboard and mouse, run as administrator or as the system service."
                 .to_owned(),
         )
     };
@@ -48,12 +48,15 @@ pub fn build_windows_autostart_command(
     args: &[String],
 ) -> Result<String, InfraError> {
     let exe_str = executable_path.to_str().ok_or_else(|| {
-        InfraError::invalid_input("executable_path", "可执行文件路径包含非 UTF-8 字符")
+        InfraError::invalid_input(
+            "executable_path",
+            "The executable path contains non-UTF-8 characters",
+        )
     })?;
     if exe_str.trim().is_empty() {
         return Err(InfraError::invalid_input(
             "executable_path",
-            "可执行文件路径不能为空",
+            "The executable path cannot be empty",
         ));
     }
 
@@ -106,8 +109,9 @@ impl WindowsAutoStart {
     pub fn resolve_command_line(&self) -> Result<String, InfraError> {
         let exe = match &self.executable_path_override {
             Some(path) => path.clone(),
-            None => std::env::current_exe()
-                .map_err(|err| InfraError::storage_io("获取当前可执行文件路径", err))?,
+            None => std::env::current_exe().map_err(|err| {
+                InfraError::storage_io("Getting the current executable path", err)
+            })?,
         };
         build_windows_autostart_command(&exe, &self.args)
     }
@@ -124,7 +128,9 @@ impl AutoStartPort for WindowsAutoStart {
             let _ = &self.value_name;
             Err(AppError::from(InfraError::Unsupported {
                 feature: "windows_autostart",
-                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
+                reason:
+                    "This is not Windows, so HKCU Run registry launch at startup is not supported"
+                        .to_owned(),
             }))
         }
     }
@@ -145,7 +151,9 @@ impl AutoStartPort for WindowsAutoStart {
             let _ = (enabled, &self.value_name);
             Err(AppError::from(InfraError::Unsupported {
                 feature: "windows_autostart",
-                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
+                reason:
+                    "This is not Windows, so HKCU Run registry launch at startup is not supported"
+                        .to_owned(),
             }))
         }
     }
@@ -178,12 +186,14 @@ impl ExecutionStateHolder {
             })
             .map_err(|err| InfraError::SystemControl {
                 action: "windows_sleep_inhibit",
-                reason: format!("启动 Windows 防休眠持锁线程失败：{err}"),
+                reason: format!("Failed to start the Windows sleep-prevention lock thread: {err}"),
             })?;
 
         ready_rx.recv().map_err(|_| InfraError::SystemControl {
             action: "windows_sleep_inhibit",
-            reason: "Windows 防休眠持锁线程初始化前异常退出".to_owned(),
+            reason:
+                "The Windows sleep-prevention lock thread exited abnormally before initialization"
+                    .to_owned(),
         })??;
 
         Ok(Self {
@@ -225,7 +235,7 @@ impl SleepInhibitPort for WindowsSleepInhibitor {
             let mut guard = self.holder.lock().map_err(|_| {
                 AppError::from(InfraError::SystemControl {
                     action: "windows_sleep_inhibit",
-                    reason: "Windows 防休眠状态锁已中毒".to_owned(),
+                    reason: "The Windows sleep-prevention state lock is poisoned".to_owned(),
                 })
             })?;
             if inhibited {
@@ -243,7 +253,7 @@ impl SleepInhibitPort for WindowsSleepInhibitor {
             let _ = (&self.inhibited, inhibited);
             Err(AppError::from(InfraError::Unsupported {
                 feature: "windows_sleep_inhibit",
-                reason: "当前非 Windows 平台，不支持 SetThreadExecutionState 防休眠".to_owned(),
+                reason: "This is not Windows, so SetThreadExecutionState sleep prevention is not supported".to_owned(),
             }))
         }
     }
@@ -302,7 +312,10 @@ impl PlatformPermissionPort for WindowsPermissionChecker {
                 input_injection: PermissionStatus::Unsupported,
                 audio_capture: PermissionStatus::Unsupported,
                 missing_permissions: Vec::new(),
-                guidance: Some("当前非 Windows 平台，Windows 权限探针不适用".to_owned()),
+                guidance: Some(
+                    "This is not Windows, so the Windows permission probe does not apply"
+                        .to_owned(),
+                ),
             }
         }
     }
@@ -461,7 +474,7 @@ mod win_reg {
         if open_rc != 0 {
             return Err(InfraError::SystemControl {
                 action: "windows_autostart",
-                reason: format!("打开 HKCU\\{WINDOWS_RUN_SUBKEY} 失败（错误码 {open_rc}）"),
+                reason: format!("Failed to open HKCU\\{WINDOWS_RUN_SUBKEY} (error code {open_rc})"),
             });
         }
         let _key_guard = OwnedHkey(hkey);
@@ -483,7 +496,9 @@ mod win_reg {
         if query_rc != 0 {
             return Err(InfraError::SystemControl {
                 action: "windows_autostart",
-                reason: format!("查询注册表值 {value_name} 失败（错误码 {query_rc}）"),
+                reason: format!(
+                    "Failed to query registry value {value_name} (error code {query_rc})"
+                ),
             });
         }
         if !matches!(value_type, REG_SZ | REG_EXPAND_SZ) || data_len < size_of::<u16>() as u32 {
@@ -498,7 +513,7 @@ mod win_reg {
             let mut cap_bytes = u32::try_from(buf.len() * size_of::<u16>()).map_err(|_| {
                 InfraError::SystemControl {
                     action: "windows_autostart",
-                    reason: format!("注册表值 {value_name} 长度超出上限"),
+                    reason: format!("Registry value {value_name} exceeds the length limit"),
                 }
             })?;
             // SAFETY: `hkey` 有效且 `buf` 已按字节容量对齐分配。
@@ -523,7 +538,9 @@ mod win_reg {
         if read_rc != 0 {
             return Err(InfraError::SystemControl {
                 action: "windows_autostart",
-                reason: format!("读取注册表值 {value_name} 内容失败（错误码 {read_rc}）"),
+                reason: format!(
+                    "Failed to read the contents of registry value {value_name} (error code {read_rc})"
+                ),
             });
         }
         if !matches!(value_type, REG_SZ | REG_EXPAND_SZ) {
@@ -571,14 +588,17 @@ mod win_reg {
                 return Err(InfraError::SystemControl {
                     action: "windows_autostart",
                     reason: format!(
-                        "创建或打开 HKCU\\{WINDOWS_RUN_SUBKEY} 失败（错误码 {create_rc}）"
+                        "Failed to create or open HKCU\\{WINDOWS_RUN_SUBKEY} (error code {create_rc})"
                     ),
                 });
             }
             let _key_guard = OwnedHkey(hkey);
             let cmd_w = to_wide_null(cmd);
             let byte_len = u32::try_from(cmd_w.len() * size_of::<u16>()).map_err(|_| {
-                InfraError::invalid_input("command_line", "开机自启命令行长度超出上限")
+                InfraError::invalid_input(
+                    "command_line",
+                    "The launch-at-startup command line exceeds the length limit",
+                )
             })?;
             // SAFETY: `hkey` 为有效注册表键句柄，`value_w` 与 `cmd_w` 均以 NUL 结尾且 `byte_len` 已校验不溢出 `u32`。
             let set_rc = unsafe {
@@ -594,7 +614,9 @@ mod win_reg {
             if set_rc != 0 {
                 return Err(InfraError::SystemControl {
                     action: "windows_autostart",
-                    reason: format!("写入注册表值 {value_name} 失败（错误码 {set_rc}）"),
+                    reason: format!(
+                        "Failed to write registry value {value_name} (error code {set_rc})"
+                    ),
                 });
             }
         } else {
@@ -614,7 +636,9 @@ mod win_reg {
             if open_rc != 0 {
                 return Err(InfraError::SystemControl {
                     action: "windows_autostart",
-                    reason: format!("打开 HKCU\\{WINDOWS_RUN_SUBKEY} 失败（错误码 {open_rc}）"),
+                    reason: format!(
+                        "Failed to open HKCU\\{WINDOWS_RUN_SUBKEY} (error code {open_rc})"
+                    ),
                 });
             }
             let _key_guard = OwnedHkey(hkey);
@@ -623,7 +647,9 @@ mod win_reg {
             if del_rc != 0 && del_rc != ERROR_FILE_NOT_FOUND_CODE as i32 {
                 return Err(InfraError::SystemControl {
                     action: "windows_autostart",
-                    reason: format!("删除注册表值 {value_name} 失败（错误码 {del_rc}）"),
+                    reason: format!(
+                        "Failed to delete registry value {value_name} (error code {del_rc})"
+                    ),
                 });
             }
         }

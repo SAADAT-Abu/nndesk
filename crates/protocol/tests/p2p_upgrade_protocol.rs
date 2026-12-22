@@ -1,4 +1,5 @@
-//! 冻结带外升级控制帧的标签、协商能力位与双向字节数约束。
+//! Freezes the tags, negotiated capability bits and two-way byte limits of out-of-band upgrade
+//! control frames.
 //!
 //! @author kongweiguang
 
@@ -8,7 +9,8 @@ use nndesk_protocol::{
     PunchMode, decode_control_frame, encode_control_frame, try_decode_control_frame_tolerant,
 };
 
-/// 用同一组候选覆盖请求和应答，防止任一方向遗漏长度校验。
+/// Uses the same set of candidates for the request and the answer, so neither direction misses the
+/// length check.
 fn proposals(candidates: Vec<String>) -> [P2pUpgradeMessage; 2] {
     [
         P2pUpgradeMessage::Offer {
@@ -30,7 +32,8 @@ fn proposals(candidates: Vec<String>) -> [P2pUpgradeMessage; 2] {
     ]
 }
 
-/// 验证外层与内层的实际线缆字节，并确认恰好达到限制的帧仍能双向传递。
+/// Verifies the actual outer and inner wire bytes, and that a frame exactly at the limit still
+/// passes both ways.
 #[test]
 fn round_trips_with_frozen_tags_and_feature_bit() {
     assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 75);
@@ -58,7 +61,8 @@ fn round_trips_with_frozen_tags_and_feature_bit() {
     }
 }
 
-/// 绕过发送端校验构造线缆帧，确认严格与容错接收端都会拒绝超限的已知消息。
+/// Builds wire frames bypassing sender validation, confirming both the strict and tolerant
+/// receivers reject oversized known messages.
 #[test]
 fn rejects_invalid_candidates_and_reasons_on_both_sides() {
     let invalid = [
@@ -84,7 +88,8 @@ fn rejects_invalid_candidates_and_reasons_on_both_sides() {
     }
 }
 
-/// Traversal V2 在追加标签上保持双向线缆兼容，并要求 OOB 与 V2 两个能力位。
+/// Traversal V2 stays wire-compatible both ways on the appended tags and requires both the OOB and
+/// V2 capability bits.
 #[test]
 fn traversal_v2_roundtrips_and_requires_both_feature_bits() {
     use nndesk_domain::{NatProfile, PunchRole, TraversalPlan, TraversalStrategy};
@@ -165,7 +170,8 @@ fn traversal_v2_roundtrips_and_requires_both_feature_bits() {
     }
 }
 
-/// 将未来的未知帧紧贴已知帧，确保跳过的长度不会吞掉下一帧。
+/// Places a future unknown frame right next to a known one, ensuring the skipped length never
+/// swallows the next frame.
 #[test]
 fn unknown_tag_preserves_next_frame() {
     let next = ControlMessage::P2pUpgradeSignal(P2pUpgradeMessage::Ready { session_nonce: 1 });
@@ -177,7 +183,8 @@ fn unknown_tag_preserves_next_frame() {
     assert_eq!(decode_control_frame(&stream[consumed..]).unwrap(), next);
 }
 
-/// 只提供数量与无效元素，区分数量即时拒绝与尝试解码元素后的错误。
+/// Provides only a count and invalid elements, distinguishing an immediate count rejection from an
+/// error after attempting to decode elements.
 #[test]
 fn rejects_declared_candidate_count_before_reading_first_string() {
     for signal in proposals(Vec::new()) {

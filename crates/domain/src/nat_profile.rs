@@ -1,4 +1,5 @@
-//! 证据驱动的 NAT 映射/过滤/端口分配模型：只描述观测事实与纯预测规则，零 I/O。
+//! Evidence-driven NAT mapping/filtering/port allocation model: only describes observed facts and
+//! pure prediction rules, zero I/O.
 //!
 //! @author kongweiguang
 
@@ -6,22 +7,26 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
-/// 映射行为（RFC 4787 语义），与入站过滤行为相互独立。
+/// Mapping behaviour (RFC 4787 semantics), independent of inbound filtering behaviour.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum MappingBehavior {
-    /// 观测不足或存在相互矛盾的多出口证据，不能据此选择激进策略。
+    /// Not enough observations, or contradictory multi-egress evidence; an aggressive strategy
+    /// cannot be chosen from this.
     #[default]
     Unknown,
-    /// 端点无关映射（EIM）：同一套接字访问任意目标得到相同外部地址。
+    /// Endpoint-independent mapping (EIM): the same socket gets the same external address for any
+    /// destination.
     EndpointIndependent,
-    /// 地址相关映射（ADM）：仅按目的 IP 分配，同 IP 不同端口复用映射。
+    /// Address-dependent mapping (ADM): allocated per destination IP only; different ports on the
+    /// same IP reuse the mapping.
     AddressDependent,
-    /// 地址与端口相关映射（APDM）：目的 IP 或端口变化都会产生新映射。
+    /// Address- and port-dependent mapping (APDM): a change of destination IP or port creates a new
+    /// mapping.
     AddressPortDependent,
 }
 
 impl MappingBehavior {
-    /// 返回面向日志与诊断的稳定小写分类码。
+    /// Returns a stable lowercase category code for logs and diagnostics.
     pub const fn as_code(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -32,7 +37,8 @@ impl MappingBehavior {
     }
 }
 
-/// 入站过滤行为；基础 STUN Binding 无法观测过滤规则时保持 `Unknown`。
+/// Inbound filtering behaviour; stays `Unknown` when basic STUN Binding cannot observe the
+/// filtering rules.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum FilteringBehavior {
     #[default]
@@ -42,28 +48,31 @@ pub enum FilteringBehavior {
     AddressPortDependent,
 }
 
-/// 对称 NAT 的端口分配模型。
+/// Port allocation model for symmetric NAT.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PortAllocation {
     #[default]
     Unknown,
-    /// 内外端口一致，可直接复用本机端口作为候选。
+    /// Internal and external ports match, so the local port can be reused directly as a candidate.
     Preserved,
-    /// 可预测步长分配；`deviation` 记录观测序列相对主步长的最大偏移，用于决定邻居容差。
+    /// Predictable stride allocation; `deviation` records the maximum offset of the observed
+    /// sequence from the main stride, used to choose neighbour tolerance.
     Sequential {
         stride: i32,
         confidence: u8,
         deviation: u16,
     },
-    /// 多目标观测显示端口跳变不可用统一线性步长解释。
+    /// Multi-destination observations show port jumps that no single linear stride explains.
     Randomized,
 }
 
 impl PortAllocation {
-    /// 基于末尾观测端口与主步长推导后续预测端口，按“步进优先、邻居容差其次”排序并去重。
+    /// Derives the next predicted ports from the last observed port and the main stride, ordered
+    /// "stride first, neighbour tolerance second" and deduplicated.
     ///
-    /// 设计约束：预测必须落在合法单播端口范围 `[1024, 65535]` 内，且总数不超过预算，
-    /// 防止单个远端 IP 的预测扩张挤占整轮探测预算。
+    /// Design constraint: predictions must fall within the legal unicast port range `[1024, 65535]`
+    /// and stay within the budget,
+    /// so prediction growth for a single remote IP cannot crowd out the whole round's probe budget.
     pub fn predicted_ports(
         &self,
         last_observed_port: u16,
@@ -83,7 +92,8 @@ impl PortAllocation {
         for step in 1..=steps {
             let center = base + step as i64 * i64::from(stride);
             if !(1024..=65535).contains(&center) {
-                // 单向步长越界后继续推进只会离合法域更远；负向步长同样立即停止。
+                // Once a one-way stride leaves the range, continuing only moves further away;
+                // negative strides likewise stop immediately.
                 break;
             }
             let mut offsets = Vec::with_capacity(1 + tolerance as usize * 2);
@@ -109,7 +119,8 @@ impl PortAllocation {
     }
 }
 
-/// 单端 NAT 观测档案：候选、分配与过滤行为分离记录，避免把同 IP 双端口误认为 EIM。
+/// Single-ended NAT observation profile: candidates, allocation and filtering are recorded
+/// separately, so the same IP with two ports is not mistaken for EIM.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct NatProfile {
     #[serde(default)]
@@ -120,7 +131,8 @@ pub struct NatProfile {
     pub filtering: FilteringBehavior,
     #[serde(default)]
     pub allocation: PortAllocation,
-    /// 从实际打洞套接字观测到的公网映射端点（按观测强度截断为最多 4 个）。
+    /// Public mapped endpoints observed from the actual hole-punching socket (truncated by
+    /// observation strength to at most 4).
     #[serde(default)]
     pub observed_public_addrs: Vec<SocketAddr>,
     #[serde(default)]
@@ -135,14 +147,17 @@ pub struct NatProfile {
     pub confidence: u8,
 }
 
-/// 最大对外观测公网地址数，限制协议帧大小与后续策略循环。
+/// Maximum observed public addresses, bounding the protocol frame size and later strategy loops.
 pub const MAX_OBSERVED_PUBLIC_ADDRS: usize = 4;
 
 impl NatProfile {
-    /// 规范化协议输入：剔除非法端口/全零地址，去重后**保留最近** `MAX_OBSERVED_PUBLIC_ADDRS` 个。
+    /// Normalizes protocol input: drops illegal ports/all-zero addresses and, after deduplication,
+    /// **keeps the most recent** `MAX_OBSERVED_PUBLIC_ADDRS`.
     ///
-    /// 设计原因：端口步长预测以最后一条观测为基准，若截断保留最早四条，
-    /// 多站点探测下 `next_port` 会落后于实际分配好几个序号，预测窗口全数落空（审计 P1-02）。
+    /// Design: port stride prediction is based on the last observation; truncating to keep the
+    /// earliest four
+    /// would leave `next_port` several allocations behind under multi-site probing, so the whole
+    /// prediction window misses (audit P1-02).
     pub fn sanitize(&mut self) {
         let mut clean: std::collections::VecDeque<SocketAddr> =
             std::collections::VecDeque::with_capacity(MAX_OBSERVED_PUBLIC_ADDRS);
@@ -168,12 +183,14 @@ impl NatProfile {
         }
     }
 
-    /// 判断端点是否提供稳定映射：只有经多异源确认的 EIM 才可直接作为稳定发射端。
+    /// Returns whether the endpoint provides a stable mapping: only EIM confirmed by multiple
+    /// sources can be used directly as a stable sender.
     pub fn is_stable(&self) -> bool {
         self.mapping == MappingBehavior::EndpointIndependent
     }
 
-    /// 判断端点是否属于目的相关映射（对称 NAT 类），需要稳定端或预测协同。
+    /// Returns whether the endpoint uses destination-dependent mapping (symmetric NAT class),
+    /// needing a stable end or predictive cooperation.
     pub fn is_difficult(&self) -> bool {
         matches!(
             self.mapping,
@@ -181,7 +198,7 @@ impl NatProfile {
         )
     }
 
-    /// 判断端口分配是否存在可用于预测的确定性步长证据。
+    /// Returns whether port allocation has deterministic stride evidence usable for prediction.
     pub fn has_predictable_allocation(&self) -> bool {
         matches!(
             self.allocation,
@@ -193,7 +210,8 @@ impl NatProfile {
         )
     }
 
-    /// 提取可用于端口扩张的唯一公网 IPv4 列表（永远不包含 LAN/IPv6 候选）。
+    /// Extracts the unique public IPv4 list usable for port expansion (never includes LAN/IPv6
+    /// candidates).
     pub fn public_ipv4_ips(&self) -> Vec<Ipv4Addr> {
         let mut ips = Vec::with_capacity(MAX_OBSERVED_PUBLIC_ADDRS);
         for addr in &self.observed_public_addrs {
@@ -209,7 +227,8 @@ impl NatProfile {
         ips
     }
 
-    /// 基于末尾观测映射推导预测端口窗口；调用方只对公共 IPv4 目标开展扩张。
+    /// Derives the predicted port window from the last observed mapping; callers only expand toward
+    /// public IPv4 targets.
     pub fn predicted_ports(
         &self,
         steps: usize,
@@ -224,7 +243,7 @@ impl NatProfile {
         )
     }
 
-    /// 返回最近一次观测到的公网 IPv4 端口（步长预测的唯一基准）。
+    /// Returns the most recently observed public IPv4 port (the sole basis for stride prediction).
     pub fn latest_ipv4_port(&self) -> Option<u16> {
         self.observed_public_addrs
             .iter()

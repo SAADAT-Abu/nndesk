@@ -1,5 +1,8 @@
-//! 操作系统与局域网外围适配模块：跨平台持久剪贴板、Wake-on-LAN、多槽位虚拟显示器（Windows IddCx / macOS CGVirtualDisplay）、
-//! CCD 三级保底拓扑还原、双端真熄屏与防窥保护幕、进程强杀毫秒级自愈看门狗、虚拟麦克风路由与持久化 PTY 池。
+//! OS and LAN peripheral adapter module: cross-platform persistent clipboard, Wake-on-LAN,
+//! multi-slot virtual displays (Windows IddCx / macOS CGVirtualDisplay),
+//! three-tier CCD fallback topology restore, real screen-off and the privacy curtain on both sides,
+//! a millisecond self-healing watchdog for force-killed processes, virtual microphone routing and a
+//! persistent PTY pool.
 //!
 //! @author kongweiguang
 
@@ -322,7 +325,8 @@ pub use win_window_discovery::WinWindowDiscoveryAdapter;
 pub use win_window_fit::{WindowsWindowFitBackend, rect_from_ltrb, validate_hwnd_id};
 pub use wol::{MAGIC_PACKET_LEN, UdpWakeOnLanPort, build_magic_packet};
 
-/// 按当前目标操作系统与特性门控构造统一的宿主机电源与安全控制端口适配器。
+/// Builds the unified host power and security control port adapter per the current target OS and
+/// feature gates.
 pub fn create_host_power_control() -> Arc<dyn HostPowerControlPort> {
     #[cfg(all(feature = "desktop", windows))]
     {
@@ -345,7 +349,8 @@ pub fn create_host_power_control() -> Arc<dyn HostPowerControlPort> {
     }
 }
 
-/// 按当前目标操作系统与特性门控构造统一的开机自启配置端口适配器。
+/// Builds the unified start-at-login config port adapter per the current target OS and feature
+/// gates.
 pub fn create_auto_start() -> Arc<dyn AutoStartPort> {
     #[cfg(all(feature = "desktop", windows))]
     {
@@ -368,7 +373,8 @@ pub fn create_auto_start() -> Arc<dyn AutoStartPort> {
     }
 }
 
-/// 按当前目标操作系统与特性门控构造统一的防休眠/防息屏抑制端口适配器。
+/// Builds the unified sleep/screen-off inhibition port adapter per the current target OS and
+/// feature gates.
 pub fn create_sleep_inhibitor() -> Arc<dyn SleepInhibitPort> {
     #[cfg(all(feature = "desktop", windows))]
     {
@@ -391,7 +397,8 @@ pub fn create_sleep_inhibitor() -> Arc<dyn SleepInhibitPort> {
     }
 }
 
-/// 按当前目标操作系统与特性门控构造统一的平台系统权限探针端口适配器。
+/// Builds the unified platform system permission probe port adapter per the current target OS and
+/// feature gates.
 pub fn create_permission_checker() -> Arc<dyn PlatformPermissionPort> {
     #[cfg(all(feature = "desktop", windows))]
     {
@@ -414,7 +421,8 @@ pub fn create_permission_checker() -> Arc<dyn PlatformPermissionPort> {
     }
 }
 
-/// 构造绑定 `audio_endpoint_state.json` 崩溃安全持久化的桌面系统音频端点路由适配器。
+/// Builds the desktop system audio endpoint routing adapter bound to crash-safe persistence in
+/// `audio_endpoint_state.json`.
 pub fn create_audio_endpoint_port(config_root: &Path) -> Arc<dyn AudioEndpointPort> {
     #[cfg(all(
         feature = "desktop",
@@ -435,7 +443,7 @@ pub fn create_audio_endpoint_port(config_root: &Path) -> Arc<dyn AudioEndpointPo
     }
 }
 
-/// 构造基于 `portable-pty` 的命名持久化终端会话池适配器。
+/// Builds the named persistent terminal session pool adapter based on `portable-pty`.
 #[cfg(feature = "desktop")]
 pub fn create_persistent_terminal_port() -> Arc<dyn PersistentTerminalPort> {
     Arc::new(PersistentPtyManager::new())

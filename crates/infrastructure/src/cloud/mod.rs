@@ -1,4 +1,5 @@
-//! 自建云端目录与账号同步 HTTP/JSON 客户端模块（供桌面端与系统服务宿主共同复用）。
+//! HTTP/JSON client module for self-hosted cloud directory and account sync (shared by the desktop
+//! app and the system service host).
 //!
 //! @author kongweiguang
 

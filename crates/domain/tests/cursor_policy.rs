@@ -1,4 +1,5 @@
-//! 光标领域契约回归测试：覆盖 Issue #31、模式降级及单光标不变量。
+//! Cursor domain contract regression tests: covers Issue #31, mode fallbacks and the single-cursor
+//! invariant.
 //!
 //! @author kongweiguang
 
@@ -8,7 +9,8 @@ use nndesk_domain::{
     resolve_host_cursor_capture, resolve_viewer_cursor_decision,
 };
 
-/// 返回已进入远端画布的全控制输入，避免每个用例重复配置无关字段。
+/// Returns full-control input already inside the remote canvas, so each case need not repeat
+/// unrelated fields.
 fn active_input(mode: CursorMode, capture: CursorCaptureMode) -> ViewerCursorDecisionInput {
     ViewerCursorDecisionInput {
         is_streaming: true,
@@ -21,7 +23,8 @@ fn active_input(mode: CursorMode, capture: CursorCaptureMode) -> ViewerCursorDec
     }
 }
 
-/// 锁定各后端能力映射与旧端推断，未知标签不得获得额外能力。
+/// Locks the capability mapping of each backend and legacy inference; unknown labels must not gain
+/// extra capabilities.
 #[test]
 fn backend_capabilities_and_legacy_modes_are_conservative() {
     let sck = CursorBackendCapabilities::for_backend_label("SCK");
@@ -49,7 +52,8 @@ fn backend_capabilities_and_legacy_modes_are_conservative() {
     );
 }
 
-/// macOS SCK 的本地模式必须使用无光标视频加原生指针，根除 Issue #31 双光标。
+/// macOS SCK local mode must use cursor-less video plus the native pointer, eliminating the Issue
+/// #31 double cursor.
 #[test]
 fn sck_desktop_local_uses_excluded_video_and_native_cursor() {
     for mode in [CursorMode::DesktopLocal, CursorMode::Smart] {
@@ -65,7 +69,8 @@ fn sck_desktop_local_uses_excluded_video_and_native_cursor() {
     }
 }
 
-/// 游戏锁鼠优先无光标采集，只有被迫使用内嵌视频时才记录后端降级。
+/// Game mouse lock prefers cursor-less capture and only records a backend fallback when forced to
+/// use embedded video.
 #[test]
 fn game_lock_prefers_cursor_free_capture() {
     let dxgi = CursorBackendCapabilities::for_backend_label("DXGI");
@@ -88,7 +93,8 @@ fn game_lock_prefers_cursor_free_capture() {
     );
 }
 
-/// 远端渲染与观看模式按能力链降级，原因必须描述真实发生的回退。
+/// Remote rendering and view mode fall back along the capability chain, and the reason must
+/// describe the fallback that actually happened.
 #[test]
 fn remote_and_view_only_resolution_follow_backend_capabilities() {
     let dxgi = CursorBackendCapabilities::for_backend_label("DXGI");
@@ -113,7 +119,8 @@ fn remote_and_view_only_resolution_follow_backend_capabilities() {
     );
 }
 
-/// 隐私态仅在真正改用排除采集时记录原因，无替代能力时不破坏交互。
+/// Privacy state only records a reason when it really switches to excluded capture, and does not
+/// break interaction without an alternative.
 #[test]
 fn privacy_reason_is_emitted_only_for_an_actual_fallback() {
     let dxgi = CursorBackendCapabilities::for_backend_label("DXGI");
@@ -139,7 +146,8 @@ fn privacy_reason_is_emitted_only_for_an_actual_fallback() {
     );
 }
 
-/// 本地 UI、失活窗口和画布外始终恢复原生指针，优先级高于锁鼠与叠加状态。
+/// Local UI, inactive windows and outside the canvas always restore the native pointer, taking
+/// priority over mouse lock and overlay state.
 #[test]
 fn local_ui_and_inactive_windows_always_restore_native_cursor() {
     let base = ViewerCursorDecisionInput {
@@ -175,7 +183,8 @@ fn local_ui_and_inactive_windows_always_restore_native_cursor() {
     }
 }
 
-/// 内嵌视频在全控制时独立于形状缓存隐藏原生指针；观看模式保留本地原生指针。
+/// Embedded video under full control hides the native pointer independently of the shape cache;
+/// view mode keeps the local native pointer.
 #[test]
 fn embedded_video_never_depends_on_shape_cache() {
     let full = resolve_viewer_cursor_decision(active_input(
@@ -194,7 +203,8 @@ fn embedded_video_never_depends_on_shape_cache() {
     assert!(!view.hide_native);
 }
 
-/// 宿主明确隐藏远端光标时不得重新显示或叠加本地自定义光标（RC-10）。
+/// When the host explicitly hides the remote cursor, no local custom cursor may be re-shown or
+/// overlaid (RC-10).
 #[test]
 fn explicit_remote_hide_never_unhidden_or_overlays() {
     let decision = resolve_viewer_cursor_decision(ViewerCursorDecisionInput {
@@ -208,7 +218,8 @@ fn explicit_remote_hide_never_unhidden_or_overlays() {
     assert_eq!(decision.overlay, None);
 }
 
-/// 遠端模式优先使用权威归一化坐标；缺坐标时才允许本地指针叠加。
+/// Remote mode prefers authoritative normalized coordinates; only without coordinates may the local
+/// pointer be overlaid.
 #[test]
 fn remote_rendered_uses_authoritative_position_when_available() {
     let remote = resolve_viewer_cursor_decision(ViewerCursorDecisionInput {
@@ -233,7 +244,8 @@ fn remote_rendered_uses_authoritative_position_when_available() {
     assert_eq!(local.overlay, Some(CursorOverlayPlacement::LocalPointer));
 }
 
-/// FullControl 下原生隐藏不支持或明确失败时，所有自定义叠加都必须回退到原生指针。
+/// Under FullControl, when native hiding is unsupported or explicitly fails, every custom overlay
+/// must fall back to the native pointer.
 #[test]
 fn native_hide_failure_forbids_every_custom_overlay() {
     for mode in [
@@ -256,7 +268,8 @@ fn native_hide_failure_forbids_every_custom_overlay() {
     }
 }
 
-/// 排除采集没有可靠形状，本地/智能模式必须使用零延迟原生指针。
+/// Excluded capture has no reliable shape, so local/smart mode must use the zero-latency native
+/// pointer.
 #[test]
 fn excluded_capture_uses_native_local_even_with_stale_shape() {
     for mode in [
@@ -275,7 +288,8 @@ fn excluded_capture_uses_native_local_even_with_stale_shape() {
     }
 }
 
-/// view-only 是观察叠加：本地导航原生指针保留，远端形状只使用宿主权威坐标。
+/// View-only is an observation overlay: the local navigation native pointer stays and the remote
+/// shape only uses host-authoritative coordinates.
 #[test]
 fn view_only_remote_overlay_is_observation_not_pointer_replacement() {
     let observation = ViewerCursorDecisionInput {
@@ -298,7 +312,8 @@ fn view_only_remote_overlay_is_observation_not_pointer_replacement() {
         })
     );
 
-    // 相同输入切回 FullControl 后，原生隐藏失败仍然禁止任何自定义叠加。
+    // After switching the same input back to FullControl, a failed native hide still forbids any
+    // custom overlay.
     let full_control = resolve_viewer_cursor_decision(ViewerCursorDecisionInput {
         view_only: false,
         pointer_in_video: true,
@@ -309,7 +324,8 @@ fn view_only_remote_overlay_is_observation_not_pointer_replacement() {
     assert_eq!(full_control.overlay, None);
 }
 
-/// view-only 的本地UI/失活窗口仍独占原生指针，远端隐藏及缺坐标也不得绘制叠加。
+/// In view-only, local UI and inactive windows still own the native pointer exclusively; remote
+/// hide and missing coordinates must not draw an overlay either.
 #[test]
 fn view_only_local_ui_and_unavailable_remote_state_fall_back_safely() {
     let base = ViewerCursorDecisionInput {

@@ -1,4 +1,5 @@
-//! 零每帧堆分配的帧缓冲池、深度为 1 的最新帧覆写槽与跨平台帧表面抽象。
+//! Frame buffer pool with zero per-frame heap allocation, a depth-1 latest-frame overwrite slot and
+//! the cross-platform frame surface abstraction.
 //!
 //! @author kongweiguang
 
@@ -15,19 +16,26 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 use nndesk_application::ports::media::PixelFormat;
 
-/// 默认单块缓冲区回收池允许保留的最大容量上限（64 MiB），防止极端分辨率切换后常驻内存膨胀。
+/// Maximum capacity a single reclaimed buffer may keep in the default pool (64 MiB), preventing
+/// resident memory bloat after extreme resolution switches.
 const DEFAULT_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
-/// 生产管线统一的 4K BGRA8（3840x2160x4 ≈ 33.2 MiB + 对齐余量）帧缓冲池单块回收上限（40 MiB），
-/// 彻底避免 4K 画面在宿主采集与主控解码路径因 16/32 MiB 过小上限被每帧丢弃并反复堆分配。
+/// Single-buffer reclaim cap (40 MiB) of the frame buffer pool unified across production pipelines
+/// for 4K BGRA8 (3840x2160x4 ~ 33.2 MiB + alignment headroom),
+/// fully preventing 4K pictures on the host capture and controller decode paths from being dropped
+/// every frame and reallocated repeatedly under a too small 16/32 MiB cap.
 pub const DEFAULT_FRAME_POOL_MAX_BYTES: usize = 40 * 1024 * 1024;
 
-/// 复用帧缓冲池，通过有界无锁队列循环回收 `Vec<u8>`。
+/// Reusable frame buffer pool, recycling `Vec<u8>` through a bounded lock-free queue.
 ///
-/// 适用范围说明：
-/// - 被控端采屏路径（`HostMediaRunner`）与编码侧在稳态推流阶段可持续零分配复用池内 `Vec<u8>`；
-/// - 主控端解码路径（`ViewerMediaRunner`）因 `gpui::RenderImage` 内部私有持有 `SmallVec<[image::Frame; 1]>`
-///   且未公开回吐底层 `Vec<u8>` 的 API，已进入渲染层的稳态画面缓冲归 `RenderImage` 持有并随 `drop_image` 释放，
-///   缓冲池重点负责回收突发推帧/窗口后台化期间在 `AtomicLatestFrameSlot` 被覆写或 `Flush` 冲刷淘汰的中间帧缓冲。
+/// Scope notes:
+/// - the host capture path (`HostMediaRunner`) and the encode side can keep reusing pooled
+///   `Vec<u8>` with zero allocation during steady state streaming;
+/// - on the controller decode path (`ViewerMediaRunner`), `gpui::RenderImage` privately holds a
+///   `SmallVec<[image::Frame; 1]>` internally
+///   and exposes no API to hand back the underlying `Vec<u8>`, so steady state picture buffers that
+///   have entered the render layer belong to `RenderImage` and are released with `drop_image`;
+///   the pool mainly reclaims intermediate frame buffers that are overwritten in
+///   `AtomicLatestFrameSlot` or evicted by a `Flush` during frame bursts/window backgrounding.
 #[derive(Clone, Debug)]
 pub struct FrameBufferPool {
     inner: Arc<FrameBufferPoolInner>,
@@ -43,7 +51,8 @@ struct FrameBufferPoolInner {
     recycles: AtomicU64,
 }
 
-/// 缓冲池统计快照，用于诊断稳态热路径是否存在意外堆分配。
+/// Buffer pool statistics snapshot, for diagnosing whether the steady state hot path has unexpected
+/// heap allocations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FramePoolStats {
     pub allocations: u64,
@@ -53,7 +62,7 @@ pub struct FramePoolStats {
 }
 
 impl FrameBufferPool {
-    /// 创建指定池深度与单块回收上限的复用缓冲池。
+    /// Creates a reusable buffer pool with the given pool depth and single-buffer reclaim cap.
     pub fn new(pool_depth: usize, max_retained_bytes: usize) -> Self {
         let depth = pool_depth.max(1);
         let (tx, rx) = bounded(depth);
@@ -69,7 +78,8 @@ impl FrameBufferPool {
         }
     }
 
-    /// 使用默认回收上限（64 MiB）创建缓冲池，并按给定初始字节数预热 `prewarm_count` 块缓冲。
+    /// Creates a buffer pool with the default reclaim cap (64 MiB), prewarming `prewarm_count`
+    /// buffers with the given initial byte count.
     pub fn with_prewarm(pool_depth: usize, prewarm_count: usize, initial_bytes: usize) -> Self {
         let pool = Self::new(pool_depth, DEFAULT_MAX_RETAINED_BYTES);
         let count = prewarm_count.min(pool_depth.max(1));
@@ -82,7 +92,8 @@ impl FrameBufferPool {
         pool
     }
 
-    /// 获取一块长度恰好为 `len` 的可写缓冲区；优先复用池中既有内存，不足时仅扩展容量。
+    /// Gets a writable buffer of exactly `len` bytes; it prefers reusing existing memory from the
+    /// pool, only growing capacity when short.
     pub fn acquire_sized(&self, len: usize) -> PooledBuffer {
         let mut data = match self.inner.rx.try_recv() {
             Ok(mut reused) => {
@@ -105,7 +116,8 @@ impl FrameBufferPool {
         }
     }
 
-    /// 获取一块已清空但至少具备 `min_capacity` 容量的可写缓冲区，适合编码器复用输出切片。
+    /// Gets a cleared writable buffer with at least `min_capacity` capacity, suitable for encoders
+    /// reusing output slices.
     pub fn acquire_with_capacity(&self, min_capacity: usize) -> PooledBuffer {
         let data = match self.inner.rx.try_recv() {
             Ok(mut reused) => {
@@ -127,8 +139,10 @@ impl FrameBufferPool {
         }
     }
 
-    /// 获取一块保留既已初始化长度的可覆写缓冲区（不清空旧 `len`），供色彩转换与解码器整帧覆写路径复用：
-    /// 当目标帧尺寸不变时，`dst.len() == target_len` 使得后续 `resize` 成为 O(1) 无操作，免除每帧 8~33 MiB 清零写穿。
+    /// Gets an overwritable buffer that keeps its already initialized length (without clearing the
+    /// old `len`), reused by color conversion and decoder whole-frame overwrite paths:
+    /// when the target frame size is unchanged, `dst.len() == target_len` makes the later `resize`
+    /// an O(1) no-op, avoiding an 8~33 MiB zeroing write-through every frame.
     pub fn acquire_reusable_len(&self, min_capacity: usize) -> PooledBuffer {
         let data = match self.inner.rx.try_recv() {
             Ok(mut reused) => {
@@ -149,8 +163,10 @@ impl FrameBufferPool {
         }
     }
 
-    /// 显式归还一块外部所有权 `Vec<u8>` 到缓冲池，供桥接 `CapturedFrame`/`DecodedFrame` 复用内存。
-    /// 保留已初始化长度（由 `acquire_sized` / `acquire_with_capacity` 按需清空），让 `acquire_reusable_len` 零清零复用。
+    /// Explicitly returns an externally owned `Vec<u8>` to the buffer pool, for bridging
+    /// `CapturedFrame`/`DecodedFrame` memory reuse.
+    /// Keeps the initialized length (cleared on demand by `acquire_sized` /
+    /// `acquire_with_capacity`), so `acquire_reusable_len` can reuse it without zeroing.
     pub fn recycle(&self, buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > self.inner.max_retained_bytes {
             return;
@@ -160,7 +176,7 @@ impl FrameBufferPool {
         }
     }
 
-    /// 返回当前缓冲池分配、复用与空闲计数快照。
+    /// Returns a snapshot of the current pool allocation, reuse and idle counts.
     pub fn stats(&self) -> FramePoolStats {
         FramePoolStats {
             allocations: self.inner.allocations.load(Ordering::Relaxed),
@@ -171,7 +187,8 @@ impl FrameBufferPool {
     }
 }
 
-/// 受池托管的 RAII 字节缓冲句柄：`Drop` 时自动归还到 `FrameBufferPool`，避免热路径频繁分配释放。
+/// Pool-managed RAII byte buffer handle: returned to `FrameBufferPool` automatically on `Drop`,
+/// avoiding frequent allocation and release on the hot path.
 #[derive(Debug)]
 pub struct PooledBuffer {
     data: Option<Vec<u8>>,
@@ -179,22 +196,23 @@ pub struct PooledBuffer {
 }
 
 impl PooledBuffer {
-    /// 返回底层字节切片。
+    /// Returns the underlying byte slice.
     pub fn as_slice(&self) -> &[u8] {
         self.data.as_deref().unwrap_or(&[])
     }
 
-    /// 返回底层可变 `Vec<u8>` 引用。
+    /// Returns a reference to the underlying mutable `Vec<u8>`.
     pub fn as_vec_mut(&mut self) -> &mut Vec<u8> {
         self.data.get_or_insert_with(Vec::new)
     }
 
-    /// 返回当前已分配容量，便于测试验证零重复扩容。
+    /// Returns the currently allocated capacity, letting tests verify there is no repeated growth.
     pub fn capacity(&self) -> usize {
         self.data.as_ref().map_or(0, Vec::capacity)
     }
 
-    /// 脱离缓冲池托管并移交底层 `Vec<u8>` 所有权（用于交付给端口层 DTO）。
+    /// Leaves pool management and hands over ownership of the underlying `Vec<u8>` (for delivery to
+    /// port layer DTOs).
     pub fn into_vec(mut self) -> Vec<u8> {
         self.data.take().unwrap_or_default()
     }
@@ -226,7 +244,8 @@ impl Drop for PooledBuffer {
     }
 }
 
-/// 跨平台 GPU 表面后端标识，为 M3 D3D11/CVPixelBuffer/DMA-BUF 零拷贝管线预留稳定契约。
+/// Cross-platform GPU surface backend identifier, reserving a stable contract for the M3
+/// D3D11/CVPixelBuffer/DMA-BUF zero-copy pipelines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum GpuSurfaceBackend {
     D3D11Texture2D,
@@ -234,7 +253,8 @@ pub enum GpuSurfaceBackend {
     DmaBuf,
 }
 
-/// 跨平台视频帧表面抽象：当前阶段承载池化 CPU BGRA/NV12/I420 帧，并保留未来 GPU 零拷贝句柄分支。
+/// Cross-platform video frame surface abstraction: currently carries pooled CPU BGRA/NV12/I420
+/// frames, keeping a branch for future GPU zero-copy handles.
 #[derive(Debug)]
 pub enum FrameSurface {
     Cpu {
@@ -254,28 +274,28 @@ pub enum FrameSurface {
 }
 
 impl FrameSurface {
-    /// 返回表面像素宽度。
+    /// Returns the surface pixel width.
     pub fn width(&self) -> u32 {
         match self {
             Self::Cpu { width, .. } | Self::GpuHandle { width, .. } => *width,
         }
     }
 
-    /// 返回表面像素高度。
+    /// Returns the surface pixel height.
     pub fn height(&self) -> u32 {
         match self {
             Self::Cpu { height, .. } | Self::GpuHandle { height, .. } => *height,
         }
     }
 
-    /// 返回表面像素格式。
+    /// Returns the surface pixel format.
     pub fn pixel_format(&self) -> PixelFormat {
         match self {
             Self::Cpu { pixel_format, .. } | Self::GpuHandle { pixel_format, .. } => *pixel_format,
         }
     }
 
-    /// 判断当前表面是否位于 GPU 显存零拷贝路径。
+    /// Returns whether the current surface is on the GPU VRAM zero-copy path.
     pub fn is_gpu_surface(&self) -> bool {
         matches!(self, Self::GpuHandle { .. })
     }
@@ -289,10 +309,13 @@ struct LatestSlotState<T> {
 
 type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// 深度为 1 的最新帧覆写槽：写入新帧时直接淘汰尚未消费的旧帧，彻底消除帧队列积压延迟。
-/// 将 `frame` 与 `closed` 纳入同一把互斥锁保护，从根因消除 `Condvar` 关闭唤醒丢失竞态；
-/// 同时支持注册非阻塞事件唤醒回调（`set_wakeup_callback`），让 GPUI 渲染层在解码落槽瞬间立即渲染，
-/// 彻底摆脱 16ms 定时轮询带来的高刷掉帧与延迟抖动。
+/// Depth-1 latest-frame overwrite slot: writing a new frame evicts the not yet consumed old frame
+/// directly, fully removing frame queue backlog latency.
+/// Puts `frame` and `closed` under the same mutex, removing the `Condvar` lost-wakeup race on close
+/// at the root;
+/// it also supports registering a non-blocking event wakeup callback (`set_wakeup_callback`), so
+/// the GPUI render layer renders the instant a decoded frame lands in the slot,
+/// fully getting rid of the high refresh frame drops and latency jitter from 16ms timer polling.
 pub struct AtomicLatestFrameSlot<T> {
     state: Mutex<LatestSlotState<T>>,
     ready: Condvar,
@@ -310,7 +333,7 @@ impl<T: fmt::Debug> fmt::Debug for AtomicLatestFrameSlot<T> {
     }
 }
 
-/// 最新帧槽的投递与丢弃统计。
+/// Delivery and drop statistics of the latest-frame slot.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LatestSlotStats {
     pub pushed: u64,
@@ -320,7 +343,7 @@ pub struct LatestSlotStats {
 }
 
 impl<T> AtomicLatestFrameSlot<T> {
-    /// 创建空的深度=1 最新帧槽。
+    /// Creates an empty depth=1 latest-frame slot.
     pub fn new() -> Self {
         Self {
             state: Mutex::new(LatestSlotState {
@@ -334,8 +357,10 @@ impl<T> AtomicLatestFrameSlot<T> {
         }
     }
 
-    /// 注册/替换事件驱动唤醒回调：每次 `push()` 写入新帧或 `close()` 关闭槽后在释放状态锁后调用，
-    /// 供 GPUI 异步渲染泵零轮询即时响应（回调实现必须非阻塞且极快）。
+    /// Registers/replaces the event-driven wakeup callback: called after each `push()` writes a new
+    /// frame or `close()` closes the slot, once the state lock is released,
+    /// so the GPUI async render pump responds instantly with zero polling (the callback
+    /// implementation must be non-blocking and very fast).
     pub fn set_wakeup_callback(&self, callback: Option<WakeupCallback>) {
         let mut guard = match self.wakeup.lock() {
             Ok(g) => g,
@@ -344,7 +369,7 @@ impl<T> AtomicLatestFrameSlot<T> {
         *guard = callback;
     }
 
-    /// 触发已注册的非阻塞外部事件唤醒回调。
+    /// Fires the registered non-blocking external event wakeup callback.
     fn fire_wakeup(&self) {
         let cb = {
             let guard = match self.wakeup.lock() {
@@ -358,8 +383,10 @@ impl<T> AtomicLatestFrameSlot<T> {
         }
     }
 
-    /// 推入最新一帧；若槽已关闭则直接退回 `Some(frame)` 不再入槽；
-    /// 若槽中仍有未被消费的旧帧，则直接覆盖并返回被淘汰的旧帧（供调用方回收内存）。
+    /// Pushes the latest frame; if the slot is closed it returns `Some(frame)` directly without
+    /// entering the slot;
+    /// if the slot still holds an unconsumed old frame, it overwrites it directly and returns the
+    /// evicted old frame (for the caller to reclaim memory).
     pub fn push(&self, frame: T) -> Option<T> {
         let mut guard = self.lock_state();
         if guard.closed {
@@ -376,12 +403,13 @@ impl<T> AtomicLatestFrameSlot<T> {
         replaced
     }
 
-    /// 非阻塞取走当前最新帧；若槽为空返回 `None`。
+    /// Takes the current latest frame without blocking; returns `None` when the slot is empty.
     pub fn take_latest(&self) -> Option<T> {
         self.lock_state().frame.take()
     }
 
-    /// 阻塞等待直到有新帧到达、槽被关闭或超过 `timeout`；超时或已关闭且无残留帧时返回 `None`。
+    /// Blocks until a new frame arrives, the slot is closed or `timeout` passes; returns `None` on
+    /// timeout or when closed with no leftover frame.
     pub fn wait_latest(&self, timeout: Duration) -> Option<T> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.lock_state();
@@ -408,12 +436,14 @@ impl<T> AtomicLatestFrameSlot<T> {
         }
     }
 
-    /// 清空当前尚未消费的帧并返回之，常用于切屏或重连冲刷旧画面。
+    /// Clears the currently unconsumed frame and returns it, commonly used to flush old pictures on
+    /// a display switch or reconnect.
     pub fn clear(&self) -> Option<T> {
         self.lock_state().frame.take()
     }
 
-    /// 在持锁状态下标记槽已关闭再唤醒全部等待消费者，彻底杜绝条件变量丢失唤醒。
+    /// Marks the slot closed while holding the lock, then wakes every waiting consumer, fully
+    /// preventing lost condition variable wakeups.
     pub fn close(&self) {
         let mut guard = self.lock_state();
         guard.closed = true;
@@ -422,12 +452,13 @@ impl<T> AtomicLatestFrameSlot<T> {
         self.fire_wakeup();
     }
 
-    /// 判断槽是否已关闭。
+    /// Returns whether the slot is closed.
     pub fn is_closed(&self) -> bool {
         self.lock_state().closed
     }
 
-    /// 返回投递次数、被最新帧覆盖淘汰次数与当前占用状态。
+    /// Returns the delivery count, the count of evictions by newer frames and the current
+    /// occupancy.
     pub fn stats(&self) -> LatestSlotStats {
         let guard = self.lock_state();
         LatestSlotStats {
@@ -438,7 +469,8 @@ impl<T> AtomicLatestFrameSlot<T> {
         }
     }
 
-    /// 获取内部状态互斥锁，遇到毒化时安全恢复避免热路径 panic。
+    /// Acquires the internal state mutex, recovering safely from poisoning to avoid a panic on the
+    /// hot path.
     fn lock_state(&self) -> std::sync::MutexGuard<'_, LatestSlotState<T>> {
         match self.state.lock() {
             Ok(guard) => guard,

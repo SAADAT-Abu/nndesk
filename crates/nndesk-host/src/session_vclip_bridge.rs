@@ -232,14 +232,16 @@ impl WindowedBulkVirtualFileSource {
                 }
                 Err(VirtualFileError::TimedOut {
                     file_index,
-                    reason: "等待对端 Plane 3 窗口文件分块超过 15 秒".to_owned(),
+                    reason:
+                        "Waiting for the peer Plane 3 window file chunk took more than 15 seconds"
+                            .to_owned(),
                 })
             }
             Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                 join.abort();
                 Err(VirtualFileError::Disconnected {
                     file_index,
-                    reason: "本地异步运行时已退出".to_owned(),
+                    reason: "The local async runtime has exited".to_owned(),
                 })
             }
         }
@@ -300,7 +302,7 @@ impl VirtualFileChunkSource for WindowedBulkVirtualFileSource {
                 let transport =
                     (transport_provider)().ok_or_else(|| VirtualFileError::Disconnected {
                         file_index,
-                        reason: "远控会话已断开".to_owned(),
+                        reason: "The remote control session disconnected".to_owned(),
                     })?;
                 let (reader, cancel_handle) = WindowedVirtualStreamReader::for_transport(
                     transport,

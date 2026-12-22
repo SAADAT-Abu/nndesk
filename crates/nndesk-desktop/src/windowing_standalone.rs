@@ -122,7 +122,7 @@ pub(super) fn handle(
                                 match WindowIconGuard::apply(&entry.target, png) {
                                     Ok(icon) => Some(icon),
                                     Err(error) => {
-                                        warn!(%error, "设置应用窗口图标失败");
+                                        warn!(%error, "Failed to set the app window icon");
                                         None
                                     }
                                 }
@@ -200,14 +200,14 @@ fn open(
         if let Err(error) = crate::win_taskbar_identity::assign_standalone_app_taskbar_identity(
             &target, shell_id, 0,
         ) {
-            warn!(%error, "设置应用窗口任务栏身份失败");
+            warn!(%error, "Failed to set the app window taskbar identity");
         }
         let icon = icon_png
             .as_deref()
             .and_then(|png| match WindowIconGuard::apply(&target, png) {
                 Ok(icon) => Some(icon),
                 Err(error) => {
-                    warn!(%error, "设置应用窗口图标失败");
+                    warn!(%error, "Failed to set the app window icon");
                     None
                 }
             });
@@ -318,7 +318,7 @@ fn open(
                                 if let Err(error) = view
                                     .push_decoded_frame_owned(binding.0, slot, binding.2, frame, cx)
                                 {
-                                    warn!(%error, "应用窗口画面更新失败");
+                                    warn!(%error, "Failed to update the app window view");
                                 }
                             })
                         })
@@ -349,7 +349,7 @@ fn open(
         entity
     });
     if let Err(error) = opened {
-        warn!(%error, "创建应用窗口失败");
+        warn!(%error, "Failed to create the app window");
         bridge_on_failure.detach_and_close();
     }
 }
@@ -376,7 +376,7 @@ pub(super) fn refresh_themes(
             });
             window.refresh();
         }) {
-            warn!(%error, "刷新应用窗口主题失败");
+            warn!(%error, "Failed to refresh the app window theme");
         }
     }
 }

@@ -28,14 +28,17 @@ fn main() -> ExitCode {
     let options = match nndesk_host::parse_cli_args(args) {
         Ok(opts) => opts,
         Err(err) => {
-            eprintln!("参数解析失败：{err}\n\n{}", nndesk_host::format_usage());
+            eprintln!(
+                "Argument parsing failed: {err}\n\n{}",
+                nndesk_host::format_usage()
+            );
             return ExitCode::FAILURE;
         }
     };
 
     if let Err(err) = nndesk_host::execute_cli(options) {
-        error!("nndesk-host 退出：{err}");
-        eprintln!("nndesk-host 启动或运行失败：{err}");
+        error!("nndesk-host exited: {err}");
+        eprintln!("nndesk-host failed to start or run: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

@@ -67,7 +67,7 @@ pub fn run() {
     let layout = match DataDirLayout::resolve_default() {
         Ok(layout) => layout,
         Err(err) => {
-            eprintln!("NNDesk 无法解析数据目录：{err}");
+            eprintln!("NNDesk cannot resolve the data directory: {err}");
             std::process::exit(1);
         }
     };
@@ -79,18 +79,20 @@ pub fn run() {
         Ok(SingleInstanceOutcome::ActivatedExisting { primary_pid }) => {
             info!(
                 primary_pid,
-                "检测到已有 nnDesk 实例正在运行，已唤醒主控制台窗口，当前重复进程退出"
+                "An nnDesk instance is already running; woke its main console window and this duplicate process exits"
             );
             return;
         }
         Ok(SingleInstanceOutcome::AlreadyRunningUnreachable) => {
             warn!(
-                "检测到已有 nnDesk 实例持有单实例锁但未响应唤醒，为防止配置与连接冲突已放弃重复启动"
+                "An nnDesk instance holds the single instance lock but did not respond to the wake-up; gave up starting again to avoid config and connection conflicts"
             );
             return;
         }
         Err(err) => {
-            warn!("初始化单实例保护失败，降级继续启动：{err}");
+            warn!(
+                "Failed to initialize single instance protection; continuing to start in degraded mode: {err}"
+            );
             // 仅在极端文件系统异常时降级继续，避免阻断用户正常启动。
             return run_without_single_instance(layout);
         }
@@ -120,7 +122,7 @@ fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceG
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("NNDesk 无法初始化 Tokio 异步运行时：{err}");
+            eprintln!("NNDesk cannot initialize the Tokio async runtime: {err}");
             return false;
         }
     };
@@ -133,13 +135,17 @@ fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceG
     ) {
         Ok(Ok(rt)) => rt,
         Ok(Err(err)) => {
-            error!("NNDesk 桌面端组合根启动失败：{err}");
-            eprintln!("NNDesk 桌面端组合根启动失败：{err}");
+            error!("The NNDesk desktop composition root failed to start: {err}");
+            eprintln!("The NNDesk desktop composition root failed to start: {err}");
             return false;
         }
         Err(err) => {
-            error!("NNDesk 桌面端组合根初始化任务异常终止：{err}");
-            eprintln!("NNDesk 桌面端组合根初始化任务异常终止：{err}");
+            error!(
+                "The NNDesk desktop composition root initialization task terminated abnormally: {err}"
+            );
+            eprintln!(
+                "The NNDesk desktop composition root initialization task terminated abnormally: {err}"
+            );
             return false;
         }
     };
@@ -150,7 +156,7 @@ fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceG
 
     info!(
         endpoint_id = %desktop_runtime.endpoint.local_endpoint_id().short_label(),
-        "NNDesk 桌面端组合根就绪，进入 GPUI 原生事件循环"
+        "The NNDesk desktop composition root is ready; entering the native GPUI event loop"
     );
 
     let shutdown_handle = single_instance
@@ -169,10 +175,10 @@ fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceG
     {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            error!("NNDesk 退出回收超时或出现异常：{err}");
+            error!("NNDesk shutdown cleanup timed out or failed: {err}");
         }
         Err(err) => {
-            error!("NNDesk 退出回收任务异常终止：{err}");
+            error!("The NNDesk shutdown cleanup task terminated abnormally: {err}");
         }
     }
     tokio_rt.shutdown_timeout(Duration::from_secs(2));

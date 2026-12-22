@@ -1,20 +1,24 @@
-//! 独立应用窗口关系与前台归属的共享纯策略。
+//! Shared pure policy for standalone app window relationships and foreground ownership.
 //! @author kongweiguang
 
-/// 发现、激活、合成和输入四层共用的窗口关系事实。
+/// Window relationship facts shared by the discovery, activation, composition and input layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRelationRole {
-    /// 自绘/显式模态及有 Owner 的独立工具窗，拥有独立推流槽位和输入归属。
+    /// Self-drawn/explicit modals and owned standalone tool windows, which have their own stream
+    /// slot and input ownership.
     IndependentModal,
-    /// 已验证强归属的瞬态菜单/弹出层，可合成并继承父窗输入授权。
+    /// A transient menu/popup with verified strong ownership, which can be composited and inherits
+    /// the parent window's input authorization.
     VerifiedTransient,
-    /// 仅凭样式或面积重叠关联的无 Owner 浮层，只允许视觉展示，严禁输入授权。
+    /// An ownerless overlay associated only by style or area overlap; only visual display is
+    /// allowed and input authorization is forbidden.
     WeaklyAssociatedOverlay,
-    /// 与父窗没有已验证关系的无关兄弟窗口。
+    /// An unrelated sibling window with no verified relationship to the parent.
     UnrelatedSibling,
 }
 
-/// 分类所需的原始样式事实，由各平台适配层填充，不含可以伪造的远端窗口编号。
+/// Raw style facts needed for classification, filled in by each platform adapter, without forgeable
+/// remote window IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowRelationFacts<'a> {
     pub class_name: &'a str,
@@ -22,17 +26,20 @@ pub struct WindowRelationFacts<'a> {
     pub owner_disabled: bool,
     pub popup_style: bool,
     pub tool_or_no_activate: bool,
-    /// 仅发现层可提供的空白小窗视觉提示；前台与输入必须显式传 false。
+    /// A visual hint for small blank windows that only the discovery layer can provide; foreground
+    /// and input must explicitly pass false.
     pub visual_overlay_hint: bool,
 }
 
-/// 只把 `#32768` 系统菜单或带工具窗/不激活扩展样式的 `WS_POPUP` 视为瞬态样式。
-/// 该函数只描述样式，不代表 Owner 已验证或允许输入。
+/// Only treats the `#32768` system menu or a `WS_POPUP` with tool window/no-activate extended
+/// styles as a transient style.
+/// This function only describes style; it does not mean the owner is verified or input is allowed.
 pub fn is_transient_popup(class_name: &str, popup_style: bool, tool_or_no_activate: bool) -> bool {
     class_name != "#32770" && (class_name == "#32768" || (popup_style && tool_or_no_activate))
 }
 
-/// 根据共享事实区分四类窗口关系；无 Owner 的瞬态样式只能降级为弱关联。
+/// Distinguishes the four kinds of window relationship from shared facts; an ownerless transient
+/// style can only be downgraded to a weak association.
 pub fn classify_window_relation(facts: WindowRelationFacts<'_>) -> WindowRelationRole {
     let transient = is_transient_popup(
         facts.class_name,
@@ -54,36 +61,41 @@ pub fn classify_window_relation(facts: WindowRelationFacts<'_>) -> WindowRelatio
     }
 }
 
-/// 只有强归属已验证瞬态允许继承父窗输入，模态、弱浮层和无关兄弟窗口一律拒绝。
+/// Only verified strongly owned transients may inherit parent window input; modals, weak overlays
+/// and unrelated sibling windows are always refused.
 pub const fn relation_allows_parent_input(role: WindowRelationRole) -> bool {
     matches!(role, WindowRelationRole::VerifiedTransient)
 }
 
-/// 目标窗口或其瞬态浮层的前台观测事实，由各平台适配层填充，避免不同模块各自解释窗口样式。
+/// Foreground observation facts of the target window or its transient overlays, filled in by each
+/// platform adapter so modules never interpret window styles on their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForegroundFacts<'a> {
-    /// 当前系统前台窗口句柄。
+    /// Current system foreground window handle.
     pub handle: u64,
-    /// 前台窗口的原生 owner 句柄（无归属时为空）。
+    /// Native owner handle of the foreground window (empty when unowned).
     pub owner: Option<u64>,
-    /// 前台窗口所属进程号。
+    /// Process ID owning the foreground window.
     pub pid: u32,
-    /// 前台窗口是否可见。
+    /// Whether the foreground window is visible.
     pub visible: bool,
-    /// 前台窗口是否最小化。
+    /// Whether the foreground window is minimized.
     pub minimized: bool,
-    /// 前台窗口的 Owner 是否被当前前台模态禁用。
+    /// Whether the foreground window's owner is disabled by the current foreground modal.
     pub owner_disabled: bool,
-    /// 前台窗口类别名，用于识别 `#32768` 菜单与排除 `#32770` 模态。
+    /// Foreground window class name, used to recognize the `#32768` menu and exclude the `#32770`
+    /// modal.
     pub class_name: &'a str,
-    /// 是否具有 `WS_POPUP` 样式。
+    /// Whether it has the `WS_POPUP` style.
     pub popup_style: bool,
-    /// 是否具有 `WS_EX_TOOLWINDOW` 或 `WS_EX_NOACTIVATE` 扩展样式。
+    /// Whether it has the `WS_EX_TOOLWINDOW` or `WS_EX_NOACTIVATE` extended style.
     pub tool_or_no_activate: bool,
 }
 
-/// 判断目标窗口是否拥有有效前台：自身命中，或同进程、可见未最小化的强归属瞬态浮层命中。
-/// 自绘模态、无 Owner 弱浮层、跨进程浮层和无关兄弟窗口都不能冒充目标前台。
+/// Returns whether the target window effectively has the foreground: it matches itself, or a
+/// visible, non-minimized, strongly owned transient overlay in the same process matches.
+/// Self-drawn modals, ownerless weak overlays, cross-process overlays and unrelated sibling windows
+/// cannot impersonate the target foreground.
 pub fn is_owned_effective_foreground(
     target_handle: u64,
     target_pid: u32,

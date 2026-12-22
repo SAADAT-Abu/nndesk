@@ -153,7 +153,10 @@ impl StateWatchdogController {
 
     /// 登记一项即将生效的会话级全局状态修改：先原子落盘 `state_watchdog.json`，再按需拉起 `--state-watchdog` 守护子进程。
     pub fn arm_reason(&self, reason: WatchdogGuardReason) -> Result<(), InfraError> {
-        let mut guard = self.inner.lock().map_err(|_| wd_err("控制器锁已中毒"))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| wd_err("The controller lock is poisoned"))?;
         guard.active_reasons.insert(reason);
         save_watchdog_manifest(
             &self.state_dir,
@@ -172,9 +175,8 @@ impl StateWatchdogController {
         if guard.running_child.is_none() {
             let exe = match &self.executable_override {
                 Some(p) => p.clone(),
-                None => {
-                    env::current_exe().map_err(|e| InfraError::storage_io("读取二进制路径", e))?
-                }
+                None => env::current_exe()
+                    .map_err(|e| InfraError::storage_io("Reading the binary path", e))?,
             };
             guard.running_child = Some(spawn_watchdog_child(&exe, &self.state_dir)?);
         }
@@ -183,7 +185,10 @@ impl StateWatchdogController {
 
     /// 解除一项已正常还原的全局状态；当全部原因清空时，先原子删除 `state_watchdog.json` 再优雅通知看门狗子进程静默退出。
     pub fn disarm_reason(&self, reason: WatchdogGuardReason) -> Result<(), InfraError> {
-        let mut guard = self.inner.lock().map_err(|_| wd_err("控制器锁已中毒"))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| wd_err("The controller lock is poisoned"))?;
         guard.active_reasons.remove(&reason);
         if guard.active_reasons.is_empty() {
             remove_watchdog_manifest(&self.state_dir)?;
@@ -284,7 +289,9 @@ fn with_global_watchdog(
     f: impl FnOnce(&StateWatchdogController) -> Result<(), InfraError>,
 ) -> Result<(), InfraError> {
     let slot = GLOBAL_WATCHDOG.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().map_err(|_| wd_err("全局状态看门狗锁已中毒"))?;
+    let mut guard = slot
+        .lock()
+        .map_err(|_| wd_err("The global state watchdog lock is poisoned"))?;
     if guard.is_none() {
         let root = DataDirLayout::resolve_default()
             .map(|d| d.root().to_path_buf())
@@ -301,11 +308,16 @@ fn load_watchdog_manifest(state_dir: &Path) -> Result<Option<StateWatchdogManife
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("读取状态看门狗清单", err)),
+        Err(err) => {
+            return Err(InfraError::storage_io(
+                "Reading the state watchdog manifest",
+                err,
+            ));
+        }
     };
     serde_json::from_str(&raw)
         .map(Some)
-        .map_err(|e| wd_err(format!("解析状态看门狗清单失败：{e}")))
+        .map_err(|e| wd_err(format!("Failed to parse the state watchdog manifest: {e}")))
 }
 
 /// 将看门狗守护清单原子写入 `<state_dir>/state_watchdog.json`。
@@ -313,8 +325,11 @@ pub fn save_watchdog_manifest(
     state_dir: &Path,
     manifest: &StateWatchdogManifest,
 ) -> Result<(), InfraError> {
-    let bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| wd_err(format!("序列化状态看门狗清单失败：{e}")))?;
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| {
+        wd_err(format!(
+            "Failed to serialize the state watchdog manifest: {e}"
+        ))
+    })?;
     atomic_write_file(&state_watchdog_manifest_path(state_dir), &bytes)
 }
 
@@ -325,6 +340,9 @@ fn remove_watchdog_manifest(state_dir: &Path) -> Result<(), InfraError> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(InfraError::storage_io("清理状态看门狗清单", err)),
+        Err(err) => Err(InfraError::storage_io(
+            "Cleaning up the state watchdog manifest",
+            err,
+        )),
     }
 }

@@ -72,15 +72,15 @@ pub(crate) fn spawn_list_apps_catalog_v2_op(
             res = tokio::time::timeout(EXT_OS_OP_TIMEOUT, task) => match res {
                 Ok(Ok(Ok(list))) => list,
                 Ok(Ok(Err(err))) => {
-                    warn!("枚举被控端增强应用目录 V2 失败：{err}");
+                    warn!("Failed to enumerate the host enhanced app directory V2: {err}");
                     return;
                 }
                 Ok(Err(err)) => {
-                    warn!("增强应用目录 V2 任务异常：{err}");
+                    warn!("The enhanced app directory V2 task failed: {err}");
                     return;
                 }
                 Err(_) => {
-                    warn!("增强应用目录 V2 枚举超时（6s）");
+                    warn!("Enhanced app directory V2 enumeration timed out (6s)");
                     return;
                 }
             }
@@ -89,7 +89,7 @@ pub(crate) fn spawn_list_apps_catalog_v2_op(
             .send_control_prefer_p2p(&peer, &ControlMessage::AppsCatalogV2 { apps })
             .await
         {
-            warn!("回发应用目录失败：{err}");
+            warn!("Failed to send back the app directory: {err}");
         }
     });
 }
@@ -121,12 +121,12 @@ pub(crate) fn spawn_mobile_viewport_fit_op(
                 Ok(Err(err)) => ControlMessage::MobileViewportFitAck {
                     active: false,
                     user_overridden: false,
-                    detail: Some(format!("窗口视口自适应任务异常：{err}")),
+                    detail: Some(format!("The window viewport adaptation task failed: {err}")),
                 },
                 Err(_) => ControlMessage::MobileViewportFitAck {
                     active: false,
                     user_overridden: false,
-                    detail: Some("调整被控端活动窗口视口超时".to_owned()),
+                    detail: Some("Timed out adjusting the host active window viewport".to_owned()),
                 },
             }
         };

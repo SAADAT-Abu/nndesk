@@ -1,12 +1,16 @@
-//! Linux Wayland XDG Desktop Portal (`org.freedesktop.portal.RemoteDesktop`) 键鼠输入注入器。
+//! Linux Wayland XDG Desktop Portal (`org.freedesktop.portal.RemoteDesktop`) keyboard/mouse input
+//! injector.
 //!
-//! 关键工程契约：
-//! - 复用 `WaylandPortalCapturer` 建立的同一 `RemoteDesktop` 联合会话句柄，避免二次授权；
-//! - `NotifyKeyboardKeycode` 严格发送裸 Linux `evdev` 键码（**不加 8**）；
-//! - `NotifyPointerMotionAbsolute` 针对目标流逻辑尺寸与 KDE/Niri 分数缩放精确换算；
-//! - `NotifyPointerButton` 使用标准 Linux `BTN_LEFT=272..BTN_EXTRA=276`；
-//! - `NotifyPointerAxisDiscrete` 适配 KWin `< 6.8.80` 的 10× 滚轮倍率差异；
-//! - 自维护 `ModifierState`（Portal 无查询键态接口）防卡键，并通过纯 ASCII keysym + 非 ASCII `Shift+Insert` 完整支持 Unicode。
+//! Key engineering contracts:
+//! - reuses the same `RemoteDesktop` combined session handle set up by `WaylandPortalCapturer`,
+//!   avoiding a second authorization;
+//! - `NotifyKeyboardKeycode` strictly sends raw Linux `evdev` keycodes (**without adding 8**);
+//! - `NotifyPointerMotionAbsolute` converts exactly against the target stream's logical size and
+//!   KDE/Niri fractional scaling;
+//! - `NotifyPointerButton` uses the standard Linux `BTN_LEFT=272..BTN_EXTRA=276`;
+//! - `NotifyPointerAxisDiscrete` adapts to the 10x scroll multiplier difference of KWin `< 6.8.80`;
+//! - a self-maintained `ModifierState` (the Portal has no key state query interface) prevents stuck
+//!   keys, and pure ASCII keysyms plus non-ASCII `Shift+Insert` give full Unicode support.
 //!
 //! @author kongweiguang
 
@@ -54,7 +58,7 @@ const EVDEV_BTN_EXTRA: i32 = 276;
 const PORTAL_AXIS_VERTICAL: u32 = 0;
 const PORTAL_AXIS_HORIZONTAL: u32 = 1;
 
-/// 全部 8 个标准修饰键的 Linux `evdev` 裸键码集合。
+/// Set of raw Linux `evdev` keycodes for all 8 standard modifier keys.
 const ALL_MODIFIER_EVDEV_CODES: [u16; 8] = [
     42,  // KEY_LEFTSHIFT
     54,  // KEY_RIGHTSHIFT
@@ -66,7 +70,8 @@ const ALL_MODIFIER_EVDEV_CODES: [u16; 8] = [
     126, // KEY_RIGHTMETA
 ];
 
-/// 自维护的 Wayland Portal 修饰键状态表（Portal 协议不提供键盘状态查询接口）。
+/// Self-maintained Wayland Portal modifier key state table (the Portal protocol provides no
+/// keyboard state query interface).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct PortalModifierState {
     shift_left: bool,
@@ -80,7 +85,7 @@ struct PortalModifierState {
 }
 
 impl PortalModifierState {
-    /// 按裸 Linux `evdev` 键码更新左右修饰键按下状态。
+    /// Updates the pressed state of left/right modifier keys by raw Linux `evdev` keycode.
     fn update(&mut self, evdev_code: u16, down: bool) {
         match evdev_code {
             42 => self.shift_left = down,
@@ -95,7 +100,8 @@ impl PortalModifierState {
         }
     }
 
-    /// 将自维护的左右修饰键状态聚合为协议层 `ModifierFlags` 位图，供诊断与释放校验使用。
+    /// Aggregates the self-maintained left/right modifier state into the protocol layer
+    /// `ModifierFlags` bitmap, for diagnostics and release checks.
     fn to_flags(self) -> ModifierFlags {
         let mut bits = 0u8;
         if self.shift_left || self.shift_right {
@@ -113,13 +119,13 @@ impl PortalModifierState {
         ModifierFlags(bits)
     }
 
-    /// 清除全部修饰键状态。
+    /// Clears every modifier key state.
     fn clear(&mut self) {
         *self = Self::default();
     }
 }
 
-/// 基于 `zbus 5` 的 Wayland `RemoteDesktop` Portal 键鼠注入器。
+/// Wayland `RemoteDesktop` Portal keyboard/mouse injector based on `zbus 5`.
 pub struct WaylandPortalInjector {
     rt: tokio::runtime::Runtime,
     session: Arc<WaylandPortalSharedSession>,
@@ -133,21 +139,24 @@ pub struct WaylandPortalInjector {
 }
 
 impl WaylandPortalInjector {
-    /// 基于给定共享 Portal 会话构造注入器；若该会话未启用 `RemoteDesktop` 则返回清晰错误。
+    /// Builds the injector from the given shared Portal session; returns a clear error if that
+    /// session has not enabled `RemoteDesktop`.
     pub fn from_shared_session(
         session: Arc<WaylandPortalSharedSession>,
         displays: Vec<DisplayInfo>,
     ) -> Result<Self, AppError> {
         if !session.remote_desktop_enabled {
             return Err(AppError::PermissionDenied(
-                "当前 Wayland Portal 会话未授予 RemoteDesktop 输入权限（仅启用 ScreenCast）"
+                "The current Wayland Portal session did not grant RemoteDesktop input permission (only ScreenCast is enabled)"
                     .to_owned(),
             ));
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|err| AppError::Media(format!("创建 Portal 输入运行时失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!("Failed to create the Portal input runtime: {err}"))
+            })?;
 
         let mut streams_by_id = HashMap::new();
         for stream in &session.streams {
@@ -176,23 +185,25 @@ impl WaylandPortalInjector {
         Ok(injector)
     }
 
-    /// 绑定当前进程活跃的共享 Wayland Portal 会话构造注入器。
+    /// Builds the injector bound to the current process's active shared Wayland Portal session.
     pub fn from_active_session(displays: Vec<DisplayInfo>) -> Result<Self, AppError> {
         let session = active_wayland_portal_session().ok_or_else(|| {
             AppError::Media(
-                "尚未建立 Wayland RemoteDesktop Portal 采屏会话，无法初始化 Portal 输入注入器"
+                "No Wayland RemoteDesktop Portal screen capture session has been established yet, so the Portal input injector cannot be initialized"
                     .to_owned(),
             )
         })?;
         Self::from_shared_session(session, displays)
     }
 
-    /// 返回当前自维护的修饰键状态位图（Portal 不提供查询接口时的权威状态视图）。
+    /// Returns the currently self-maintained modifier state bitmap (the authoritative state view,
+    /// since the Portal provides no query interface).
     pub fn modifier_flags(&self) -> ModifierFlags {
         self.modifier_state.to_flags()
     }
 
-    /// 刷新显示器逻辑尺寸覆盖表（供多屏分辨率热变更后修正坐标缩放）。
+    /// Refreshes the display logical size override table (to correct coordinate scaling after hot
+    /// multi-display resolution changes).
     pub fn refresh_displays(&mut self, displays: Vec<DisplayInfo>) {
         self.display_overrides.clear();
         for info in displays {
@@ -204,7 +215,8 @@ impl WaylandPortalInjector {
         }
     }
 
-    /// 解析目标显示器对应的 Portal 流元数据，未命中时回退主显示器流。
+    /// Resolves the Portal stream metadata for the target display, falling back to the primary
+    /// display stream on a miss.
     fn resolve_stream(&self, display_id: u16) -> Option<&WaylandPortalStreamInfo> {
         self.streams_by_id.get(&display_id).or_else(|| {
             self.primary_display_id
@@ -213,7 +225,8 @@ impl WaylandPortalInjector {
         })
     }
 
-    /// 计算当前目标流的指针缩放因子（仅 KDE / Niri 在物理与逻辑尺寸不同时缩放）。
+    /// Computes the pointer scale factor of the current target stream (only KDE / Niri scale when
+    /// physical and logical sizes differ).
     fn active_pointer_scale(&self, stream: &WaylandPortalStreamInfo) -> f64 {
         let physical_w = self
             .display_overrides
@@ -226,7 +239,8 @@ impl WaylandPortalInjector {
         )
     }
 
-    /// 调用 `RemoteDesktop.NotifyKeyboardKeycode` 发送裸 Linux `evdev` 键码（**严禁 +8**）。
+    /// Calls `RemoteDesktop.NotifyKeyboardKeycode` to send a raw Linux `evdev` keycode (**never
+    /// +8**).
     fn notify_keycode(&self, evdev_code: u16, pressed: bool) -> Result<(), AppError> {
         let state = if pressed {
             PORTAL_KEY_PRESSED
@@ -247,14 +261,14 @@ impl WaylandPortalInjector {
             .await
             .map_err(|err| {
                 AppError::Media(format!(
-                    "Portal NotifyKeyboardKeycode(evdev={evdev_code}, pressed={pressed}) 失败：{err}"
+                    "Portal NotifyKeyboardKeycode(evdev={evdev_code}, pressed={pressed}) failed: {err}"
                 ))
             })?;
             Ok(())
         })
     }
 
-    /// 调用 `RemoteDesktop.NotifyKeyboardKeysym` 发送单个可打印 ASCII XKB keysym。
+    /// Calls `RemoteDesktop.NotifyKeyboardKeysym` to send a single printable ASCII XKB keysym.
     fn notify_keysym(&self, keysym: i32, pressed: bool) -> Result<(), AppError> {
         let state = if pressed {
             PORTAL_KEY_PRESSED
@@ -275,14 +289,14 @@ impl WaylandPortalInjector {
             .await
             .map_err(|err| {
                 AppError::Media(format!(
-                    "Portal NotifyKeyboardKeysym(keysym={keysym:#x}) 失败：{err}"
+                    "Portal NotifyKeyboardKeysym(keysym={keysym:#x}) failed: {err}"
                 ))
             })?;
             Ok(())
         })
     }
 
-    /// 调用 `RemoteDesktop.NotifyPointerButton` 发送标准 `evdev` 鼠标按钮事件。
+    /// Calls `RemoteDesktop.NotifyPointerButton` to send a standard `evdev` mouse button event.
     fn notify_pointer_button(&self, btn_code: i32, pressed: bool) -> Result<(), AppError> {
         let state = if pressed {
             PORTAL_KEY_PRESSED
@@ -303,14 +317,15 @@ impl WaylandPortalInjector {
             .await
             .map_err(|err| {
                 AppError::Media(format!(
-                    "Portal NotifyPointerButton(btn={btn_code}) 失败：{err}"
+                    "Portal NotifyPointerButton(btn={btn_code}) failed: {err}"
                 ))
             })?;
             Ok(())
         })
     }
 
-    /// 调用 `RemoteDesktop.NotifyPointerAxisDiscrete` 发送离散滚轮事件（已适配 KWin `< 6.8.80` 倍率）。
+    /// Calls `RemoteDesktop.NotifyPointerAxisDiscrete` to send a discrete scroll event (adapted to
+    /// the KWin `< 6.8.80` multiplier).
     fn notify_pointer_axis_discrete(&self, axis: u32, steps: i32) -> Result<(), AppError> {
         if steps == 0 {
             return Ok(());
@@ -334,14 +349,15 @@ impl WaylandPortalInjector {
             .await
             .map_err(|err| {
                 AppError::Media(format!(
-                    "Portal NotifyPointerAxisDiscrete(axis={axis}, steps={scaled}) 失败：{err}"
+                    "Portal NotifyPointerAxisDiscrete(axis={axis}, steps={scaled}) failed: {err}"
                 ))
             })?;
             Ok(())
         })
     }
 
-    /// 注入 Unicode 文本：纯可打印 ASCII 走 `NotifyKeyboardKeysym`，含中文/Emoji 等非 ASCII 走剪贴板 + `Shift+Insert`。
+    /// Injects Unicode text: pure printable ASCII goes through `NotifyKeyboardKeysym`, and
+    /// non-ASCII such as CJK/Emoji through the clipboard + `Shift+Insert`.
     fn send_unicode_text(&self, text: &str) -> Result<(), AppError> {
         if text.is_empty() {
             return Ok(());
@@ -367,7 +383,7 @@ impl WaylandPortalInjector {
             return Ok(());
         };
 
-        // 严格保证即使 Insert 失败也释放 LeftShift，杜绝卡键。
+        // Strictly guarantees LeftShift is released even if Insert fails, preventing stuck keys.
         self.notify_keycode(shift_evdev, true)?;
         let down_ins = self.notify_keycode(insert_evdev, true);
         let up_ins = self.notify_keycode(insert_evdev, false);
@@ -401,7 +417,8 @@ impl InputInjector for WaylandPortalInjector {
                     self.modifier_state.update(evdev_code, true);
                     self.pressed_evdev_keys.insert(evdev_code);
                 } else {
-                    // 抬起时先清本地状态再发 D-Bus，避免偶发失败造成自维护修饰键永久卡死。
+                    // On key up it clears the local state before sending D-Bus, so an occasional
+                    // failure cannot leave a self-maintained modifier stuck forever.
                     self.modifier_state.update(evdev_code, false);
                     self.pressed_evdev_keys.remove(&evdev_code);
                     self.notify_keycode(evdev_code, false)?;
@@ -440,7 +457,8 @@ impl InputInjector for WaylandPortalInjector {
             } => {
                 let (steps_x, steps_y) =
                     self.wheel_acc.consume(*delta_x, *delta_y, *high_resolution);
-                // Wayland 垂直轴正值向下，协议层正值向上，故对 Y 轴取反。
+                // Positive values on the Wayland vertical axis point down while positive protocol
+                // values point up, so the Y axis is negated.
                 if steps_y != 0 {
                     self.notify_pointer_axis_discrete(PORTAL_AXIS_VERTICAL, -steps_y)?;
                 }
@@ -484,7 +502,7 @@ impl InputInjector for WaylandPortalInjector {
             .await
             .map_err(|err| {
                 AppError::Media(format!(
-                    "Portal NotifyPointerMotionAbsolute(node={node_id}, x={x:.1}, y={y:.1}) 失败：{err}"
+                    "Portal NotifyPointerMotionAbsolute(node={node_id}, x={x:.1}, y={y:.1}) failed: {err}"
                 ))
             })?;
             Ok(())
@@ -513,7 +531,7 @@ impl InputInjector for WaylandPortalInjector {
                 &(&path, opts, fx, fy),
             )
             .await
-            .map_err(|err| AppError::Media(format!("Portal NotifyPointerMotion 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("Portal NotifyPointerMotion failed: {err}")))?;
             Ok(())
         })
     }
@@ -543,7 +561,8 @@ impl InputInjector for WaylandPortalInjector {
     }
 }
 
-/// 通过 `wl-copy`（Wayland 优先）或 `xclip` 将文本写入剪贴板，供 `Shift+Insert` 原子粘贴。
+/// Writes text to the clipboard through `wl-copy` (Wayland first) or `xclip`, for an atomic paste
+/// with `Shift+Insert`.
 fn write_wayland_clipboard_text(text: &str) -> bool {
     let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &["--type", "text/plain;charset=utf-8"]),

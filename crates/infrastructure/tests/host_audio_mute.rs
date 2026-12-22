@@ -119,7 +119,7 @@ fn mac_mute_probe_decision_and_channel_transaction_rollback_are_deterministic() 
         Ok(())
     });
     let err = result.expect_err("second channel failure must surface");
-    assert!(err.to_string().contains("回滚"), "err={err}");
+    assert!(err.to_string().contains("roll"), "err={err}");
     // Write order: channel 1 target mute, channel 2 failed, roll back channel 2 then channel 1.
     assert_eq!(
         writes,
@@ -192,7 +192,7 @@ fn mac_mute_probe_decision_and_channel_transaction_rollback_are_deterministic() 
         Ok(())
     })
     .expect_err("partial restore failure must be reported");
-    assert!(restore_err.to_string().contains("恢复"));
+    assert!(restore_err.to_string().contains("restore"));
     assert_eq!(restore_writes.len(), 3);
     assert_eq!(restore_writes[0], (1, MacChannelValue::Mute(false)));
     assert_eq!(restore_writes[1], (2, MacChannelValue::Mute(false)));

@@ -1,4 +1,5 @@
-//! NNDesk 领域层：纯领域模型、显式状态机、不变量与安全规则，零运行态/I/O/平台依赖。
+//! NNDesk domain layer: pure domain models, explicit state machines, invariants and security rules,
+//! with zero runtime/I/O/platform dependencies.
 //!
 //! @author kongweiguang
 
@@ -53,8 +54,10 @@ pub use nat_profile::{
 pub use pinyin::{char_pinyin, matches_app_query, to_pinyin_full, to_pinyin_initials};
 pub use registration::{RegistrationError, RegistrationErrorKind};
 pub use security::{
-    AccessDecision, AccessPolicy, BruteForceGuard, BruteForceRecord, PinRotationPolicy,
-    TemporaryPin, TrustRecord,
+    AccessDecision, AccessPolicy, BruteForceGuard, BruteForceRecord,
+    GLOBAL_AUTH_FAILURES_BEFORE_LOCKOUT, GLOBAL_BASE_LOCKOUT_SECS, GLOBAL_FAILURE_DECAY_SECS,
+    GLOBAL_MAX_LOCKOUT_SECS, MAX_TRACKED_PEER_RECORDS, PinRotationPolicy, TemporaryPin,
+    TrustRecord,
 };
 pub use session::{RemoteSession, SessionGeneration, SessionId, SessionPhase, SessionTransition};
 pub use stream::{

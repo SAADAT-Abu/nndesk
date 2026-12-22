@@ -15,7 +15,7 @@ use nndesk_protocol::{
 #[path = "suites/standalone_cycles.rs"]
 mod cycles;
 
-/// 编号故意不同于原生句柄，锁定会话映射语义。
+/// The ID deliberately differs from the native handle, locking in the session mapping semantics.
 fn window(id: u64) -> Window {
     let rect = Rect {
         x: -800,
@@ -45,7 +45,8 @@ fn window(id: u64) -> Window {
     }
 }
 
-/// 快速拖动只允许最终尺寸通过控制队列，不把预览写入宿主账本。
+/// Fast drags only let the final size through the control queue, without writing previews into the
+/// host ledger.
 #[test]
 fn resize_coalesces_to_commit() {
     let forwarded = (1..=200)
@@ -73,7 +74,8 @@ fn resize_coalesces_to_commit() {
     ));
 }
 
-/// WGC 与外框不一致时重新分槽，但点击坐标系必须保持不变。
+/// When WGC and the frame disagree the slot is reassigned, but the click coordinate system must
+/// stay unchanged.
 #[test]
 fn capture_surface_is_not_the_click_rect() {
     let mut session = WindowSession::default();
@@ -93,7 +95,7 @@ fn capture_surface_is_not_the_click_rect() {
     assert!(session.reconcile([window(1)]).is_empty());
 }
 
-/// 取消一个等待者不撤销启动许可，不影响另一个等待者。
+/// Cancelling one waiter does not revoke the launch permit and does not affect another waiter.
 #[test]
 fn launch_once_cancel_one_and_timeout() {
     let mut book = LaunchBook::default();
@@ -129,7 +131,8 @@ fn launch_once_cancel_one_and_timeout() {
     assert!(!book.begin(1, "app", None, false, 20000));
 }
 
-/// 选择必须来自已验证快照，线缆传入真实 HWND 也不能直接附着。
+/// The selection must come from a verified snapshot; even a real HWND passed over the wire cannot
+/// be attached directly.
 #[test]
 fn single_multiple_and_explicit_attach() {
     let mut book = LaunchBook::default();
@@ -160,7 +163,8 @@ fn single_multiple_and_explicit_attach() {
     ));
 }
 
-/// 候选对话框仍依赖连接，选择、取消或超时后才能释放等待状态。
+/// The candidate dialog still depends on the connection; the waiting state is released only after
+/// selection, cancellation or timeout.
 #[test]
 fn candidate_selection_keeps_connection_until_resolved() {
     let mut book = LaunchBook::default();
@@ -180,7 +184,8 @@ fn candidate_selection_keeps_connection_until_resolved() {
     assert!(!book.has_waiters());
 }
 
-/// 临近启动超时才发现候选时，选择窗口仍需完整的独立等待时间。
+/// When candidates are found close to the launch timeout, the window selection still gets its full
+/// independent waiting time.
 #[test]
 fn late_candidates_receive_full_selection_timeout() {
     let mut book = LaunchBook::default();
@@ -202,7 +207,8 @@ fn late_candidates_receive_full_selection_timeout() {
     assert!(!book.has_waiters());
 }
 
-/// 显式聚焦健康流必须保留槽位与代次，观看端不会被无谓换代清空画面。
+/// Explicitly focusing a healthy stream must keep its slot and generation, so the viewer's picture
+/// is not cleared by a pointless generation bump.
 #[test]
 fn focus_preserves_existing_stream() {
     let mut session = WindowSession::default();
@@ -215,7 +221,8 @@ fn focus_preserves_existing_stream() {
     assert_eq!((item.stream_slot, item.generation), (Some(1), 1));
 }
 
-/// 旧观看端只在宿主记录软提示后显式请求恢复时才分配新槽。
+/// Old viewers are only given a new slot when they explicitly request recovery after the host
+/// recorded a soft hint.
 #[test]
 fn legacy_recovery_allocates_new_slot_only_when_explicitly_requested() {
     let mut session = WindowSession::default();
@@ -237,7 +244,8 @@ fn legacy_recovery_allocates_new_slot_only_when_explicitly_requested() {
     assert!(session.bound(1, 2, 2).is_some());
 }
 
-/// 10,000 次 A/B 前台切换只更新优先级与目录焦点，不消耗任何额外流槽。
+/// 10,000 A/B foreground switches only update priority and catalog focus, consuming no extra stream
+/// slots.
 #[test]
 fn ten_thousand_foreground_switches_consume_zero_extra_slots() {
     let mut windows = [window(1), window(2)];
@@ -276,8 +284,10 @@ fn ten_thousand_foreground_switches_consume_zero_extra_slots() {
     }
 }
 
-/// 一次桌面锁定对账应暂停所有实时未阻塞窗口并返回原始代次，重复扫描不重复通告；
-/// 交互桌面恢复后无需状态边沿就必须无条件清除遗留 Locked/UAC 屏障。
+/// One desktop lock reconcile should pause every live unblocked window and return the original
+/// generation, and repeated scans do not announce again;
+/// once the interactive desktop is back, leftover Locked/UAC barriers must be cleared
+/// unconditionally without needing a state edge.
 #[test]
 fn desktop_lock_pauses_all_live_once_and_recovery_clears_without_edge() {
     let mut windows = [window(1), window(2), window(3)];
@@ -307,7 +317,8 @@ fn desktop_lock_pauses_all_live_once_and_recovery_clears_without_edge() {
         }
     )));
 
-    // 不设置任何“上一轮桌面状态”字段：一次 Ok 对账也必须清除遗留 Locked/UAC。
+    // No "previous desktop state" field is set: a single Ok reconcile must also clear leftover
+    // Locked/UAC.
     assert!(session.reconcile_desktop(Ok(())).is_empty());
     session.reconcile(windows.clone());
     assert!(
@@ -317,7 +328,8 @@ fn desktop_lock_pauses_all_live_once_and_recovery_clears_without_edge() {
             .all(|item| item.state == State::Streaming && item.stream_slot.is_some())
     );
 
-    // 两次扫描之间 UAC 已恢复：先前 UAC 屏障不再依赖 true→false 边沿即可清除。
+    // UAC recovered between two scans: the earlier UAC barrier is cleared without depending on a
+    // true->false edge.
     session.pause(1, Pause::UacOrSecureDesktop);
     session.reconcile(windows.clone());
     assert!(
@@ -336,7 +348,8 @@ fn desktop_lock_pauses_all_live_once_and_recovery_clears_without_edge() {
     );
 }
 
-/// UAC 暂停后即使中间没有 scan，恢复交互桌面的下一轮 reconcile 也必须换槽换代并下发更新。
+/// After a UAC pause, even with no scan in between, the next reconcile once the interactive desktop
+/// is back must swap slots, bump the generation and send the update.
 #[test]
 fn desktop_pause_marks_rebind_without_intermediate_scan() {
     let mut session = WindowSession::default();
@@ -367,7 +380,8 @@ fn desktop_pause_marks_rebind_without_intermediate_scan() {
     )));
 }
 
-/// 被动前台发现或显式聚焦都不得清除硬屏障，只有对应原因的显式重试才恢复。
+/// Neither passive foreground discovery nor explicit focus may clear hard barriers; only an
+/// explicit retry for the matching reason recovers.
 #[test]
 fn passive_foreground_discovery_cannot_clear_hard_blocks() {
     for reason in [
@@ -413,7 +427,8 @@ fn passive_foreground_discovery_cannot_clear_hard_blocks() {
     }
 }
 
-/// 五个应用仍受四路实时流预算约束，未入选者以预算暂停且不占视频槽。
+/// Five apps are still bound by the four live stream budget; those not selected are paused by
+/// budget and take no video slot.
 #[test]
 fn five_apps_still_obey_four_stream_budget() {
     let mut windows = (1..=5).map(window).collect::<Vec<_>>();
@@ -430,7 +445,8 @@ fn five_apps_still_obey_four_stream_budget() {
     assert_eq!(session.catalog().count(), 5);
 }
 
-/// 指针合并队列按绑定失效，绝不清空兄弟窗口的待发移动。
+/// The pointer coalescing queue is invalidated per binding, never clearing sibling windows' pending
+/// moves.
 #[test]
 fn pointer_invalidation_is_binding_scoped() {
     use nndesk_application::host::standalone_app::PointerCoalescer;
@@ -454,7 +470,8 @@ fn pointer_invalidation_is_binding_scoped() {
     ));
 }
 
-/// 明确启动失败后重新允许发起新请求，避免永久卡死同一应用。
+/// After an explicit launch failure new requests are allowed again, so the same app is never stuck
+/// forever.
 #[test]
 fn failed_launch_releases_launch_permit() {
     let mut book = LaunchBook::default();
@@ -470,7 +487,8 @@ fn failed_launch_releases_launch_permit() {
     assert!(book.begin(11, "editor", None, false, 10));
 }
 
-/// 取消与启动以同一个原子状态竞争，成功取消的工作绝不能再调用系统启动器。
+/// Cancellation and launch race on the same atomic state, so successfully cancelled work can never
+/// call the system launcher.
 #[test]
 fn cancellation_and_launch_claim_are_exclusive() {
     let cancelled = LaunchPermit::default();
@@ -482,7 +500,8 @@ fn cancellation_and_launch_claim_are_exclusive() {
     assert!(!launched.claim());
 }
 
-/// 仅应用连接可以接收重连附着，桌面连接不能借新消息越过用途隔离。
+/// Only app connections can receive reconnect attaches; desktop connections cannot use the new
+/// message to cross purpose isolation.
 #[test]
 fn reattach_is_restricted_to_app_connection() {
     use nndesk_application::ports::transport::ConnectionPurpose;
@@ -495,7 +514,7 @@ fn reattach_is_restricted_to_app_connection() {
     assert!(!ConnectionPurpose::Desktop.allows_host_control(&request));
 }
 
-/// 桌面连接不得借输入 epoch 位绕过独立应用用途隔离。
+/// Desktop connections must not use the input epoch bit to bypass standalone app purpose isolation.
 #[test]
 fn desktop_connection_rejects_standalone_input_epoch() {
     use nndesk_application::ports::transport::ConnectionPurpose;
@@ -510,7 +529,8 @@ fn desktop_connection_rejects_standalone_input_epoch() {
     assert!(!ConnectionPurpose::Desktop.allows_host_control(&input));
 }
 
-/// 单应用连接必须放行能力扩展包 `PeerCapabilitiesExt`，确保主机编解码与发现信息正常送达。
+/// Standalone app connections must let the `PeerCapabilitiesExt` capability extension through, so
+/// host codec and discovery information arrives.
 #[test]
 fn peer_capabilities_ext_is_allowed_by_standalone_app_purpose() {
     use nndesk_application::ports::transport::ConnectionPurpose;
@@ -522,7 +542,8 @@ fn peer_capabilities_ext_is_allowed_by_standalone_app_purpose() {
     assert!(ConnectionPurpose::StandaloneApp.allows_host_control(&ext));
 }
 
-/// 无连续性证明的新连接不能隐式选择实例；即使只发现一窗也必须由用户重新选择。
+/// A new connection without proof of continuity cannot implicitly select an instance; even with
+/// only one window found the user must choose again.
 #[test]
 fn reconnect_does_not_implicitly_choose_an_instance() {
     let mut book = LaunchBook::default();
@@ -531,7 +552,8 @@ fn reconnect_does_not_implicitly_choose_an_instance() {
         [Message::AppLaunchResult { status: Launch::MultipleCandidates, windows, .. }] if windows.len() == 1));
 }
 
-/// 已有同级原生令牌证明连续性时直接恢复原窗口，不进入选择器。
+/// When a native token of the same level proves continuity, the original window resumes directly
+/// without the picker.
 #[test]
 fn verified_reattach_resumes_previous_window_without_picker() {
     let mut book = LaunchBook::default();
@@ -554,7 +576,8 @@ fn verified_reattach_resumes_previous_window_without_picker() {
     assert!(book.take_reattach_attachment(21));
 }
 
-/// 唯一已验证实例且无竞争候选时，有连续性标记的重连自动恢复单窗。
+/// With a single verified instance and no competing candidate, a reconnect with the continuity
+/// marker resumes the single window automatically.
 #[test]
 fn verified_single_instance_reattach_resumes_single_candidate() {
     let mut book = LaunchBook::default();
@@ -575,7 +598,8 @@ fn verified_single_instance_reattach_resumes_single_candidate() {
     ));
 }
 
-/// 多候选存在歧义时即使单实例标记也必须由用户显式选窗。
+/// When multiple candidates are ambiguous the user must pick explicitly, even with the
+/// single-instance marker.
 #[test]
 fn ambiguous_reattach_still_requires_picker() {
     let mut book = LaunchBook::default();
@@ -596,9 +620,11 @@ fn ambiguous_reattach_still_requires_picker() {
     ));
 }
 
-/// 已记住上次附着令牌但它已失效且只剩一个无关窗口时，绝不能当成“同应用仍在运行”自动接管。
+/// When the last attached token is remembered but invalid and only an unrelated window is left, it
+/// must never be taken over automatically as "the same app still running".
 ///
-/// 这是发布审计 P1-08 的根因场景：A 窗已关闭、无关的 B 窗幸存，单候选数量不足以证明连续性。
+/// This is the root-cause scenario of release audit P1-08: window A was closed and an unrelated
+/// window B survives, so a single candidate is not enough to prove continuity.
 #[test]
 fn mismatched_remembered_token_requires_explicit_picker() {
     let mut book = LaunchBook::default();
@@ -621,7 +647,8 @@ fn mismatched_remembered_token_requires_explicit_picker() {
     assert!(!book.take_reattach_attachment(24));
 }
 
-/// 指针移动按绑定合并为最新位置，点击与键盘事件保留有序可靠通道语义。
+/// Pointer moves are coalesced per binding into the latest position, while clicks and keyboard
+/// events keep the ordered reliable channel semantics.
 #[test]
 fn pointer_flood_coalesces_per_binding_without_dropping_clicks() {
     let mut coalescer = PointerCoalescer::default();
@@ -663,7 +690,8 @@ fn pointer_flood_coalesces_per_binding_without_dropping_clicks() {
     assert!(coalescer.is_empty());
 }
 
-/// 重连候选覆盖次窗和模态框，但选择只能引用本次经过验证的快照。
+/// Reconnect candidates cover secondary windows and modals, but the selection may only reference
+/// the snapshot verified this time.
 #[test]
 fn reconnect_selects_verified_secondary_or_dialog_only() {
     let mut book = LaunchBook::default();
@@ -719,7 +747,8 @@ fn reconnect_selects_verified_secondary_or_dialog_only() {
     );
 }
 
-/// 过期候选不能因次窗被重新识别为主窗而重新获得实例授权。
+/// An expired candidate cannot regain instance authorization because a secondary window was
+/// re-identified as the main window.
 #[test]
 fn expired_candidate_cannot_attach_promoted_secondary() {
     let mut book = LaunchBook::default();
@@ -740,7 +769,8 @@ fn expired_candidate_cannot_attach_promoted_secondary() {
     assert!(!book.take_reattach_attachment(2));
 }
 
-/// 普通选窗也必须引用当前候选快照，新增窗口不能借已有会话绕过授权。
+/// Ordinary window selection must also reference the current candidate snapshot, so new windows
+/// cannot bypass authorization through an existing session.
 #[test]
 fn ordinary_selection_requires_unexpired_candidate_membership() {
     let mut book = LaunchBook::default();
@@ -768,7 +798,8 @@ fn ordinary_selection_requires_unexpired_candidate_membership() {
     ));
 }
 
-/// 同一连接不回收槽位，直到耗尽关闭，旧视频帧不能命中新窗口。
+/// The same connection does not reclaim slots until exhausted and closed, so old video frames
+/// cannot hit a new window.
 #[test]
 fn stream_slots_never_wrap_in_a_connection() {
     let mut session = WindowSession::default();
@@ -786,7 +817,8 @@ fn stream_slots_never_wrap_in_a_connection() {
     assert!(session.catalog().all(|item| item.stream_slot != Some(1)));
 }
 
-/// 代次只因有效绑定变化更新，标题变化不干扰解码器。
+/// The generation only updates on effective binding changes, and title changes do not disturb the
+/// decoder.
 #[test]
 fn resize_invalidates_input_and_detach_excludes_rediscovery() {
     let mut session = WindowSession::default();
@@ -821,7 +853,8 @@ fn resize_invalidates_input_and_detach_excludes_rediscovery() {
     assert_eq!(session.catalog().count(), 1);
 }
 
-/// 最小化让出名额，聚焦唤醒时淘汰最久未用而非任意后台窗口。
+/// Minimizing gives up a place, and a focus wakeup evicts the least recently used window rather
+/// than an arbitrary background one.
 #[test]
 fn lru_budget_minimize_resume_and_fair_share() {
     let mut windows = (1..=5).map(window).collect::<Vec<_>>();
@@ -877,7 +910,8 @@ fn lru_budget_minimize_resume_and_fair_share() {
     );
 }
 
-/// 弹出菜单只参与合成，模态框和副窗各有独立流，单路故障不重置兄弟窗口。
+/// Popup menus only take part in composition, modals and secondary windows each have their own
+/// stream, and a single failure does not reset sibling windows.
 #[test]
 fn lifecycle_and_isolated_failure() {
     let mut session = WindowSession::default();
@@ -896,7 +930,8 @@ fn lifecycle_and_isolated_failure() {
     assert_eq!(session.budget(1, 12000, 60).0, 12000);
 }
 
-/// 捕获线程先退出报 Minimized，同尺寸快速恢复也必须退休旧绑定并分配新 Runner 槽位。
+/// When the capture thread exits first reporting Minimized, even a fast restore at the same size
+/// must retire the old binding and assign a new Runner slot.
 #[test]
 fn minimized_terminal_event_forces_fresh_runner_binding_on_same_size_restore() {
     let mut session = WindowSession::default();
@@ -905,7 +940,8 @@ fn minimized_terminal_event_forces_fresh_runner_binding_on_same_size_restore() {
     let old = session.catalog().next().unwrap().clone();
     assert_eq!((old.stream_slot, old.generation), (Some(1), 1));
 
-    // 媒体事件先于发现扫描到达；下一轮快照已经是恢复后的 minimized=false。
+    // The media event arrives before the discovery scan; the next snapshot is already the restored
+    // minimized=false.
     session.pause(1, Pause::Minimized);
     let messages = session.reconcile([restored.clone()]);
     let current = session.catalog().next().unwrap().clone();
@@ -930,7 +966,8 @@ fn minimized_terminal_event_forces_fresh_runner_binding_on_same_size_restore() {
     )));
 }
 
-/// 同连续链的旧视频别名可路由释放；软暂停、硬暂停和跨连接旧 epoch 一律失效。
+/// An old video alias in the same continuous chain may route releases; soft pause, hard pause and
+/// old epochs across connections are always invalid.
 #[test]
 fn input_epoch_aliases_never_cross_termination_or_connection_boundaries() {
     let mut session = WindowSession::default();
@@ -962,7 +999,8 @@ fn input_epoch_aliases_never_cross_termination_or_connection_boundaries() {
     assert_eq!(route.generation, second.generation);
     assert_eq!(route.input_epoch, 41);
 
-    // 软暂停保留视频绑定，但旧 epoch 立即退休；新普通按下才能建立新 epoch。
+    // A soft pause keeps the video binding but retires the old epoch immediately; only a new
+    // ordinary press can establish a new epoch.
     session.retire_input(1);
     assert!(
         session
@@ -1007,7 +1045,8 @@ fn input_epoch_aliases_never_cross_termination_or_connection_boundaries() {
             .is_some()
     );
 
-    // 重连即使复用 window_id/slot/generation，旧连接 epoch 也不能释放新持键。
+    // Even if a reconnect reuses window_id/slot/generation, the old connection's epoch cannot
+    // release new held keys.
     let mut reconnected = WindowSession::default();
     reconnected.reconcile([resized.clone()]);
     let reused = reconnected.catalog().next().unwrap().clone();
@@ -1031,7 +1070,8 @@ fn input_epoch_aliases_never_cross_termination_or_connection_boundaries() {
     );
 }
 
-/// 软暂停退休的 epoch 下界必须拒绝在途旧按下复活；窗口消失后才允许编号复用。
+/// The epoch lower bound retired by a soft pause must refuse in-flight old presses reviving it; IDs
+/// may only be reused after the window disappears.
 #[test]
 fn retired_input_epoch_blocks_stale_readoption_until_window_disappears() {
     let mut session = WindowSession::default();
@@ -1065,13 +1105,14 @@ fn retired_input_epoch_blocks_stale_readoption_until_window_disappears() {
     );
 }
 
-/// 锁屏早于扫描、锁屏期间新增子窗都零建流；恢复后恰好重建四路预算。
+/// Locking before a scan and new child windows during the lock both create zero streams; after
+/// recovery exactly the four-stream budget is rebuilt.
 #[test]
 fn early_lock_and_new_child_create_zero_runners_then_restore_exact_budget() {
     let mut windows: Vec<_> = (1..=8).map(window).collect();
     let mut session = WindowSession::default();
 
-    // Denied/锁屏事实早于首次目录扫描到达。
+    // The Denied/lock screen fact arrives before the first catalog scan.
     session.reconcile_desktop(Err(Pause::Locked));
     let messages = session.reconcile(windows.clone());
     assert!(

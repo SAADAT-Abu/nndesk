@@ -1,10 +1,16 @@
-//! 传输层防静置死锁与断流自愈回归测试：
-//! 1. `AbrController::observe_with_activity` 在无常规运动帧或仅发送 `STILL_KEEPALIVE` 保活脉冲时锁定 `IdleHold`，
-//!    严禁盲目爬升至 45~120 Mbps，并在恢复运动后前几个采样周期平滑预热 QUIC BBRv3；
-//! 2. 微秒级浮点 RTT（`duration_to_millis_f32` / `duration_to_ceil_millis_u32`）消除局域网 `<1ms` 整数截断成 `0` 导致预算塌缩；
-//! 3. 单帧丢弃（`delta_dropped == 1`）或单次流重置（`delta_stream_resets == 1`）立即置 `should_request_idr = true`；
-//! 4. `SenderIdrDemandState` 修复关键帧写半截超时 Reset 漏置 `skip_deltas_until_idr` 的漏洞，覆盖 150ms 节流合并与 500ms 催促；
-//! 5. 真实双 Iroh QUIC 端点下，半截 `Reset(0x1002)` 视频流不再静默吞没为 `Ok(None)`，而是明确产出 `StreamReset` 事件与回调。
+//! Transport layer regression tests against idle deadlock and for stream break self-healing:
+//! 1. `AbrController::observe_with_activity` locks `IdleHold` when there are no regular motion
+//!    frames or only `STILL_KEEPALIVE` keepalive pulses are sent,
+//!    never climbing blindly to 45~120 Mbps, and warming up QUIC BBRv3 smoothly over the first few
+//!    sample periods after motion resumes;
+//! 2. microsecond float RTT (`duration_to_millis_f32` / `duration_to_ceil_millis_u32`) removes the
+//!    budget collapse caused by LAN `<1ms` integer truncation to `0`;
+//! 3. a single frame drop (`delta_dropped == 1`) or a single stream reset
+//!    (`delta_stream_resets == 1`) sets `should_request_idr = true` immediately;
+//! 4. `SenderIdrDemandState` fixes the hole where a keyframe write timing out halfway with a Reset
+//!    failed to set `skip_deltas_until_idr`, covering the 150ms throttle merge and the 500ms nag;
+//! 5. with real dual Iroh QUIC endpoints, a half-written `Reset(0x1002)` video stream is no longer
+//!    silently swallowed as `Ok(None)`, but explicitly produces a `StreamReset` event and callback.
 //!
 //! @author kongweiguang
 
@@ -28,7 +34,8 @@ use nndesk_transport::{
     VideoRecvEvent, duration_to_ceil_millis_u32, duration_to_millis_f32,
 };
 
-/// 隔离路径与 RTT 对发送预算的影响，不模拟与预算无关的诊断文案。
+/// Isolates the effect of path and RTT on the send budget, without simulating diagnostic text
+/// unrelated to the budget.
 fn make_sample(path_kind: TransportPathKind, rtt_ms: u32, sampled_at: Instant) -> AbrSample {
     AbrSample {
         stats: PeerConnectionStats {
@@ -46,8 +53,10 @@ fn make_sample(path_kind: TransportPathKind, rtt_ms: u32, sampled_at: Instant) -
     }
 }
 
-/// 验证画面静止（0 帧或仅 `1~2fps` `STILL_KEEPALIVE` 保活帧）时 ABR 处于 `IdleHold`，
-/// 绝不执行 `AdditiveRecovery` 将码率推高到 45~120 Mbps，且恢复运动后通过 BBRv3 预热限幅平滑起步。
+/// Verifies that when the picture is still (0 frames or only `1~2fps` `STILL_KEEPALIVE` keepalive
+/// frames) ABR is in `IdleHold`,
+/// never running `AdditiveRecovery` to push the bitrate up to 45~120 Mbps, and that after motion
+/// resumes it starts smoothly through the BBRv3 warm-up limit.
 #[test]
 fn abr_idle_hold_freezes_bitrate_on_keepalive_and_warms_up_smoothly_on_motion_resume() {
     let mut abr = AbrController::new(AbrConfig {
@@ -118,7 +127,9 @@ fn abr_idle_hold_freezes_bitrate_on_keepalive_and_warms_up_smoothly_on_motion_re
     );
 }
 
-/// 验证局域网亚毫秒 RTT（如 `350 µs`）保留微秒浮点精度且非零向上取整，发送预算不再误落入 `0ms -> 120ms` 地板。
+/// Verifies that a LAN sub-millisecond RTT (e.g. `350 µs`) keeps microsecond float precision and
+/// non-zero ceiling rounding, so the send budget no longer falls wrongly into the `0ms -> 120ms`
+/// floor.
 #[test]
 fn sub_millisecond_lan_rtt_preserves_microsecond_precision_and_healthy_send_budget() {
     let sub_ms = Duration::from_micros(350);
@@ -175,8 +186,10 @@ fn sub_millisecond_lan_rtt_preserves_microsecond_precision_and_healthy_send_budg
     );
 }
 
-/// 验证单帧丢弃（`delta_dropped == 1`）或单次流 Reset（`delta_stream_resets == 1`）立即置 `should_request_idr = true`，
-/// 且 `VideoFrameBacklog` 严格区分 `STILL_KEEPALIVE` 保活帧与常规运动帧。
+/// Verifies that a single frame drop (`delta_dropped == 1`) or a single stream Reset
+/// (`delta_stream_resets == 1`) sets `should_request_idr = true` immediately,
+/// and that `VideoFrameBacklog` strictly distinguishes `STILL_KEEPALIVE` keepalive frames from
+/// regular motion frames.
 #[test]
 fn single_frame_drop_or_reset_immediately_requests_idr_and_backlog_separates_keepalive() {
     let mut abr = AbrController::new(AbrConfig::default());
@@ -271,8 +284,10 @@ fn single_frame_drop_or_reset_immediately_requests_idr_and_backlog_separates_kee
     assert_eq!(backlog.metrics().regular_sent_frames(), 0);
 }
 
-/// 验证 `SenderIdrDemandState` 修复关键帧写半截超时 Reset 漏置 `skip_deltas_until_idr` 的漏洞，
-/// 并精确执行 150ms 节流合并与 500ms 持续未收到关键帧催促。
+/// Verifies that `SenderIdrDemandState` fixes the hole where a keyframe write timing out halfway
+/// with a Reset failed to set `skip_deltas_until_idr`,
+/// and precisely applies the 150ms throttle merge and the 500ms nag when no keyframe keeps
+/// arriving.
 #[test]
 fn sender_idr_demand_state_handles_keyframe_mid_write_reset_throttle_and_500ms_reminder() {
     let mut state = SenderIdrDemandState::new();
@@ -288,7 +303,8 @@ fn sender_idr_demand_state_handles_keyframe_mid_write_reset_throttle_and_500ms_r
         "满 150ms 节流窗口后应触发合并的回调"
     );
 
-    // 复现原 video_plane.rs:541 漏洞：出队关键帧后写半截超时 Reset！
+    // Reproduces the original video_plane.rs:541 hole: a keyframe is dequeued and then its write
+    // times out halfway with a Reset!
     state.on_keyframe_dequeued();
     assert!(!state.is_skipping_deltas());
     let t320 = t0 + Duration::from_millis(320);
@@ -310,8 +326,10 @@ fn sender_idr_demand_state_handles_keyframe_mid_write_reset_throttle_and_500ms_r
     assert_eq!(state.next_wakeup_delay(t320 + Duration::from_secs(1)), None);
 }
 
-/// 真实双 Iroh QUIC 端点集成测试：当发送端 GoP Uni-Stream 写半截执行 `reset(0x1002)` 时，
-/// 主控端 `IrohPeerTransport` 严禁静默吞没为 `Ok(None)`，必须立即上报 `VideoRecvEvent::StreamReset` 并触发回调。
+/// Real dual Iroh QUIC endpoint integration test: when the sender's GoP Uni-Stream runs
+/// `reset(0x1002)` halfway through a write,
+/// the viewer's `IrohPeerTransport` must never silently swallow it as `Ok(None)`, but must report
+/// `VideoRecvEvent::StreamReset` immediately and fire the callback.
 #[tokio::test]
 async fn real_iroh_receiver_surfaces_stream_reset_on_truncated_gop_stream()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -397,10 +415,13 @@ async fn real_iroh_receiver_surfaces_stream_reset_on_truncated_gop_stream()
     Ok(())
 }
 
-/// 验证接收端遭遇半截 `StreamReset` 后：
-/// 1. 即使 `set_on_recv_stream_reset` 在流重置之后才晚绑定，也会立即补触发首轮 IDR 请求消除竞态；
-/// 2. 若被控端迟迟未发来 `KEY_FRAME`（如首条 `RequestIdr` 处于冷却窗口被抑制），接收队列满 `500ms` 自动再次上报
-///    `VideoRecvEvent::StreamReset` 并再次触发回调，直至收到真正的关键帧后彻底停止催促。
+/// Verifies that after the receiver hits a half-written `StreamReset`:
+/// 1. even if `set_on_recv_stream_reset` is bound late after the stream reset, the first IDR
+///    request is fired immediately to remove the race;
+/// 2. if the host keeps not sending a `KEY_FRAME` (e.g. the first `RequestIdr` was suppressed in
+///    its cooldown window), the receive queue automatically reports again after a full `500ms`
+///    `VideoRecvEvent::StreamReset` and fires the callback again, stopping the nag completely only
+///    once a real keyframe arrives.
 #[tokio::test]
 async fn receiver_stream_reset_late_bind_and_500ms_periodic_reminder_until_keyframe()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -1,4 +1,5 @@
-//! Plane 0 高优控制流握手绑定状态机与入站 Bi-Stream 路由分派器。
+//! Plane 0 high-priority control stream handshake binding state machine and inbound Bi-Stream route
+//! dispatcher.
 //!
 //! @author kongweiguang
 
@@ -29,7 +30,7 @@ enum ControlState {
     Closed,
 }
 
-/// Plane 0 可靠控制流共享句柄容器。
+/// Shared handle container for the Plane 0 reliable control stream.
 pub(crate) struct ControlPlane {
     pub(crate) business_write_lock: Mutex<Option<crate::control_cutover::DirectWriter>>,
     pub(crate) received_receipt: watch::Sender<Option<(u64, u64)>>,
@@ -40,7 +41,7 @@ pub(crate) struct ControlPlane {
 }
 
 impl ControlPlane {
-    /// 构造尚未完成首条控制流绑定的被动端控制平面。
+    /// Builds a passive-side control plane whose first control stream is not yet bound.
     pub(crate) fn pending() -> Arc<Self> {
         let (ready_tx, ready_rx) = watch::channel(ControlState::Pending);
         Arc::new(Self {
@@ -53,7 +54,8 @@ impl ControlPlane {
         })
     }
 
-    /// 使用主动端已打开的控制流构造立即可用的控制平面。
+    /// Builds an immediately usable control plane from the control stream the active side already
+    /// opened.
     pub(crate) fn ready(send: SendStream, recv: RecvStream) -> Arc<Self> {
         let (ready_tx, ready_rx) = watch::channel(ControlState::Ready);
         Arc::new(Self {
@@ -66,7 +68,8 @@ impl ControlPlane {
         })
     }
 
-    /// 绑定入站首条控制流并唤醒所有等待中的控制面收发调用。
+    /// Binds the first inbound control stream and wakes every pending control plane send/receive
+    /// call.
     pub(crate) async fn attach_incoming(&self, send: SendStream, recv: RecvStream) -> bool {
         if *self.ready_rx.borrow() != ControlState::Pending {
             return false;
@@ -84,8 +87,10 @@ impl ControlPlane {
         true
     }
 
-    /// 仅当控制流尚未建立（`Pending`）时标记关闭以唤醒等待者；
-    /// 已进入 `Ready` 的控制流保持可读，确保对端 `CONNECTION_CLOSE` 到达后仍能排空末条消息。
+    /// Only marks closed to wake waiters while the control stream is not yet established
+    /// (`Pending`);
+    /// a control stream already `Ready` stays readable, so the last message can still be drained
+    /// after the peer's `CONNECTION_CLOSE` arrives.
     pub(crate) fn mark_closed_if_pending(&self) {
         self.ready_tx.send_if_modified(|state| {
             if *state == ControlState::Pending {
@@ -97,7 +102,8 @@ impl ControlPlane {
         });
     }
 
-    /// 等待控制流就绪；若连接在控制流建立前关闭则返回 `Ok(false)`。
+    /// Waits for the control stream to be ready; returns `Ok(false)` if the connection closes
+    /// before it is established.
     pub(crate) async fn wait_ready(&self) -> Result<bool, AppError> {
         let mut rx = self.ready_rx.clone();
         loop {
@@ -115,7 +121,8 @@ impl ControlPlane {
     }
 }
 
-/// 后台路由所有入站 Bi-Stream：首字节 `0x00` 交给 Plane 0 控制面，`1/2/3` 分发给 Plane 3 批量子流。
+/// Routes every inbound Bi-Stream in the background: first byte `0x00` goes to the Plane 0 control
+/// plane, `1/2/3` are dispatched to Plane 3 bulk substreams.
 pub(crate) async fn run_bi_stream_router(
     conn: crate::quic_adapter::QuicConn,
     control: Arc<ControlPlane>,
@@ -214,7 +221,8 @@ pub(crate) async fn run_bi_stream_router(
     control.mark_closed_if_pending();
 }
 
-/// 按 UTF-8 字符边界安全截断连接关闭原因字节切片，确保可装入单个 QUIC 关闭帧。
+/// Safely truncates the connection close reason byte slice on a UTF-8 character boundary, so it
+/// fits in a single QUIC close frame.
 pub(crate) fn truncate_utf8_bytes(reason: &str, max_bytes: usize) -> &[u8] {
     if reason.len() <= max_bytes {
         return reason.as_bytes();
@@ -226,7 +234,8 @@ pub(crate) fn truncate_utf8_bytes(reason: &str, max_bytes: usize) -> &[u8] {
     &reason.as_bytes()[..end]
 }
 
-/// 在给定 `ShutdownDeadline` 预算内优雅等待或中止后台任务组，返回是否发生超时。
+/// Gracefully waits for or aborts the background task group within the given `ShutdownDeadline`
+/// budget, returning whether a timeout occurred.
 pub(crate) async fn await_or_abort_tasks(
     handles: Vec<tokio::task::JoinHandle<()>>,
     budget: nndesk_application::executor::ShutdownDeadline,
@@ -247,7 +256,7 @@ pub(crate) async fn await_or_abort_tasks(
     timed_out
 }
 
-/// 相邻 ABR 采样周期的视频发送增量基线。
+/// Video send delta baseline between adjacent ABR sample periods.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AbrMetricsCursor {
     last_regular_sent: u64,
@@ -256,7 +265,8 @@ pub(crate) struct AbrMetricsCursor {
 }
 
 impl AbrMetricsCursor {
-    /// 计算本次采样窗口相较上次的 `(delta_regular, delta_keepalive, delta_resets)` 并推进游标。
+    /// Computes `(delta_regular, delta_keepalive, delta_resets)` for this sample window relative to
+    /// the last one and advances the cursor.
     pub(crate) fn advance(
         &mut self,
         qm: &crate::video_queue::VideoQueueMetrics,
@@ -276,8 +286,10 @@ impl AbrMetricsCursor {
     }
 }
 
-/// 组装带 `150ms` 节流合并保护的接收端 `StreamReset` 回调钩子：仅在外部回调已注册时才刷新节流时间戳，
-/// 防止建链初期回调尚未挂载时吞掉首个节流窗口。
+/// Builds the receiver-side `StreamReset` callback hook with `150ms` throttled coalescing: the
+/// throttle timestamp is only refreshed once an external callback is registered,
+/// so the first throttle window is not swallowed before the callback is attached early in
+/// connection setup.
 pub(crate) fn build_throttled_recv_reset_hook(
     recv_cb_slot: Arc<std::sync::RwLock<Option<crate::video_sender::IdrNeededCallback>>>,
 ) -> crate::video_sender::IdrNeededCallback {

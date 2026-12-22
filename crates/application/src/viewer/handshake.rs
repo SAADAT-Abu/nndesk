@@ -1,4 +1,5 @@
-//! 主控端与被控端共享的挑战响应摘要及有界控制通道收发辅助函数。
+//! Challenge-response digest and bounded control channel send/receive helpers shared by viewer and
+//! host.
 //!
 //! @author kongweiguang
 
@@ -19,7 +20,8 @@ use crate::{
     viewer::session_orchestrator::ViewerConnectRequest,
 };
 
-/// 在共享绝对截止时间内发送控制消息，超时立即返回 `AppError::Timeout`。
+/// Sends a control message within the shared absolute deadline, returning `AppError::Timeout`
+/// immediately on timeout.
 pub async fn send_control_with_deadline(
     transport: &Arc<dyn PeerTransport>,
     message: &ControlMessage,
@@ -27,40 +29,49 @@ pub async fn send_control_with_deadline(
 ) -> Result<(), AppError> {
     let remaining = deadline.remaining();
     if remaining.is_zero() {
-        return Err(AppError::Timeout("控制消息发送前已到达截止时间".to_owned()));
+        return Err(AppError::Timeout(
+            "The deadline was reached before sending the control message".to_owned(),
+        ));
     }
     tokio::time::timeout(remaining, transport.send_control(message))
         .await
-        .map_err(|_| AppError::Timeout("发送控制消息超时".to_owned()))?
+        .map_err(|_| AppError::Timeout("Timed out sending the control message".to_owned()))?
 }
 
-/// 在共享绝对截止时间内读取下一条控制消息，对端提前断开返回 `AppError::Transport`。
+/// Reads the next control message within the shared absolute deadline, returning
+/// `AppError::Transport` if the peer disconnects early.
 pub async fn recv_control_with_deadline(
     transport: &Arc<dyn PeerTransport>,
     deadline: ShutdownDeadline,
 ) -> Result<ControlMessage, AppError> {
     let remaining = deadline.remaining();
     if remaining.is_zero() {
-        return Err(AppError::Timeout("等待控制消息前已到达截止时间".to_owned()));
+        return Err(AppError::Timeout(
+            "The deadline was reached before waiting for the control message".to_owned(),
+        ));
     }
     let received = tokio::time::timeout(remaining, transport.recv_control())
         .await
-        .map_err(|_| AppError::Timeout("等待控制消息超时".to_owned()))??;
-    received.ok_or_else(|| AppError::Transport("对端提前关闭了控制通道".to_owned()))
+        .map_err(|_| AppError::Timeout("Timed out waiting for the control message".to_owned()))??;
+    received
+        .ok_or_else(|| AppError::Transport("The peer closed the control channel early".to_owned()))
 }
 
-/// 将线缆鉴权枚举映射为面向用户的中文名称，避免把 Rust 内部标识泄漏到失败覆盖层。
+/// Maps the wire authentication enum to a user-facing localized name, so Rust internal identifiers
+/// never leak into the failure overlay.
 ///
-/// 这里故意不实现 `Debug` 格式化：新增鉴权方式时必须显式补充本地化文案，才能通过穷尽性检查。
+/// `Debug` formatting is deliberately not used here: adding an authentication method must add
+/// localized text explicitly to pass the exhaustiveness check.
 fn auth_method_label(method: AuthMethod) -> &'static str {
     match method {
-        AuthMethod::TrustedPeerKey => "受信任设备免密接入",
-        AuthMethod::TemporaryPin => "临时验证码",
-        AuthMethod::UnattendedPassword => "无人值守密码",
+        AuthMethod::TrustedPeerKey => "Trusted device passwordless access",
+        AuthMethod::TemporaryPin => "Temporary PIN",
+        AuthMethod::UnattendedPassword => "Unattended password",
     }
 }
 
-/// 执行主控端 `Hello` → `AuthChallenge` → `AuthResponse` → `AuthResult` 鉴权子流程。
+/// Runs the viewer's `Hello` -> `AuthChallenge` -> `AuthResponse` -> `AuthResult` authentication
+/// sub-flow.
 pub async fn execute_viewer_auth(
     transport: &Arc<dyn PeerTransport>,
     request: &ViewerConnectRequest,
@@ -83,19 +94,19 @@ pub async fn execute_viewer_auth(
             ..
         } => {
             return Err(AppError::AuthFailed(
-                reason.unwrap_or_else(|| "对端拒绝接入".to_owned()),
+                reason.unwrap_or_else(|| "The peer refused access".to_owned()),
             ));
         }
         other => {
             return Err(AppError::Transport(format!(
-                "握手阶段收到非预期控制消息：{other:?}"
+                "Received an unexpected control message during the handshake: {other:?}"
             )));
         }
     };
 
     if !allowed_methods.contains(&request.auth_method) {
         return Err(AppError::AuthFailed(format!(
-            "被控端未启用所选鉴权方式：{}",
+            "The host has not enabled the selected authentication method: {}",
             auth_method_label(request.auth_method)
         )));
     }
@@ -119,16 +130,19 @@ pub async fn execute_viewer_auth(
             accepted: false,
             reason,
             ..
-        } => Err(AppError::AuthFailed(
-            reason.unwrap_or_else(|| "对端拒绝认证".to_owned()),
-        )),
+        } => {
+            Err(AppError::AuthFailed(reason.unwrap_or_else(|| {
+                "The peer refused authentication".to_owned()
+            })))
+        }
         other => Err(AppError::Transport(format!(
-            "鉴权阶段收到非预期控制消息：{other:?}"
+            "Received an unexpected control message during authentication: {other:?}"
         ))),
     }
 }
 
-/// 主控端流协商阶段收到的初始会话引导数据（含可选 `HostInfo`、远端真实主机名、显示器拓扑与协商流参数）。
+/// Initial session bootstrap data received by the viewer during stream negotiation (with optional
+/// `HostInfo`, the remote real hostname, display topology and negotiated stream parameters).
 #[derive(Clone, Debug)]
 pub struct NegotiatedSessionBootstrap {
     pub displays: Vec<DisplayDescriptor>,
@@ -139,7 +153,8 @@ pub struct NegotiatedSessionBootstrap {
     pub remote_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
 }
 
-/// 凭据通过不代表已占有交互桌面，协商期必须向调用方透传冲突原因。
+/// Passing credentials does not mean the interactive desktop is held; the negotiation stage must
+/// pass conflict reasons through to the caller.
 pub async fn execute_viewer_stream_negotiation(
     transport: &Arc<dyn PeerTransport>,
     request: &ViewerConnectRequest,
@@ -189,7 +204,7 @@ pub async fn execute_viewer_stream_negotiation(
                 reason,
                 ..
             } => {
-                let reason = reason.unwrap_or_else(|| "主机拒绝会话".into());
+                let reason = reason.unwrap_or_else(|| "The host refused the session".into());
                 return Err(if reason.contains("SessionConflict") {
                     AppError::Conflict(reason)
                 } else {
@@ -198,7 +213,9 @@ pub async fn execute_viewer_stream_negotiation(
             }
             ControlMessage::NegotiateStream(negotiation) => break negotiation,
             ControlMessage::SessionClosing { reason } => {
-                return Err(AppError::Transport(format!("对端关闭协商：{reason}")));
+                return Err(AppError::Transport(format!(
+                    "The peer closed the negotiation: {reason}"
+                )));
             }
             _ => {}
         }

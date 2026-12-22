@@ -39,12 +39,14 @@ pub(crate) struct RawDeviceRow {
 /// 持久化前再次校验设备名称、WoL、默认画质与每个预设，防止绕过领域构造函数写入脏数据。
 pub(crate) fn validate_device_for_persistence(device: &Device) -> Result<(), AppError> {
     if device.name.trim().is_empty() || device.name.chars().count() > 64 {
-        return Err(InfraError::invalid_input("device.name", "设备名称长度非法").into());
+        return Err(InfraError::invalid_input("device.name", "Invalid device name length").into());
     }
     if device.presets.len() > MAX_QUICK_LAUNCH_PRESETS {
         return Err(InfraError::invalid_input(
             "presets",
-            format!("单台设备最多允许保存 {MAX_QUICK_LAUNCH_PRESETS} 个快速启动预设"),
+            format!(
+                "A single device can save at most {MAX_QUICK_LAUNCH_PRESETS} quick launch presets"
+            ),
         )
         .into());
     }
@@ -64,7 +66,7 @@ pub(crate) fn validate_device_for_persistence(device: &Device) -> Result<(), App
     {
         return Err(InfraError::invalid_input(
             "quick_apps",
-            format!("每个模式最多允许保存 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
+            format!("Each mode can save at most {MAX_QUICK_LAUNCH_APPS} quick launch apps"),
         )
         .into());
     }
@@ -80,7 +82,7 @@ pub(crate) fn map_sqlite_write_error(context: &'static str, error: rusqlite::Err
         && matches!(ffi_err.code, ErrorCode::ConstraintViolation)
     {
         return InfraError::Conflict {
-            reason: format!("{context}触发唯一或完整性约束冲突：{error}"),
+            reason: format!("{context} hit a unique or integrity constraint conflict: {error}"),
         };
     }
     InfraError::database(context, error.to_string())
@@ -100,7 +102,7 @@ pub(crate) fn normalize_group_name(
     if trimmed.chars().count() > 48 {
         return Err(InfraError::invalid_input(
             "group_name",
-            "设备分组名称不能超过 48 个字符",
+            "The device group name cannot exceed 48 characters",
         ));
     }
     Ok(Some(trimmed.to_owned()))
@@ -120,9 +122,9 @@ pub(crate) fn load_device_rows_with_filter(
          {where_clause}
          ORDER BY favorite DESC, name COLLATE NOCASE ASC, id ASC"
     );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|err| InfraError::database("预编译设备查询语句", err.to_string()))?;
+    let mut stmt = conn.prepare(&sql).map_err(|err| {
+        InfraError::database("Preparing the device query statement", err.to_string())
+    })?;
 
     let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawDeviceRow> {
         Ok(RawDeviceRow {
@@ -147,16 +149,16 @@ pub(crate) fn load_device_rows_with_filter(
     };
 
     let iter = match bind_param {
-        Some(value) => stmt
-            .query_map(params![value], mapper)
-            .map_err(|err| InfraError::database("执行带过滤条件设备查询", err.to_string()))?,
-        None => stmt
-            .query_map([], mapper)
-            .map_err(|err| InfraError::database("执行全量设备查询", err.to_string()))?,
+        Some(value) => stmt.query_map(params![value], mapper).map_err(|err| {
+            InfraError::database("Running the filtered device query", err.to_string())
+        })?,
+        None => stmt.query_map([], mapper).map_err(|err| {
+            InfraError::database("Running the full device query", err.to_string())
+        })?,
     };
 
     iter.collect::<Result<Vec<_>, _>>()
-        .map_err(|err| InfraError::database("读取设备行失败", err.to_string()))
+        .map_err(|err| InfraError::database("Failed to read a device row", err.to_string()))
 }
 
 /// 将原始设备行与关联的 `quick_launch_presets`、`device_quick_apps` 水合为完整领域 `Device` 聚合列表。
@@ -171,7 +173,9 @@ pub(crate) fn hydrate_devices(
              WHERE device_id = ?1
              ORDER BY sort_order ASC, id ASC",
         )
-        .map_err(|err| InfraError::database("预编译预设查询语句", err.to_string()))?;
+        .map_err(|err| {
+            InfraError::database("Preparing the preset query statement", err.to_string())
+        })?;
     let mut app_stmt = conn
         .prepare(
             "SELECT id, name, executable_path, args_json, icon_key, launch_mode, app_id
@@ -179,7 +183,12 @@ pub(crate) fn hydrate_devices(
              WHERE device_id = ?1
              ORDER BY launch_mode, sort_order ASC, id ASC",
         )
-        .map_err(|err| InfraError::database("预编译快速启动应用查询语句", err.to_string()))?;
+        .map_err(|err| {
+            InfraError::database(
+                "Preparing the quick launch app query statement",
+                err.to_string(),
+            )
+        })?;
 
     let mut devices = Vec::with_capacity(rows.len());
     for row in rows {
@@ -206,19 +215,23 @@ fn load_presets_for_device(
                 row.get::<_, String>(5)?,
             ))
         })
-        .map_err(|err| InfraError::database("执行预设查询", err.to_string()))?
+        .map_err(|err| InfraError::database("Running the preset query", err.to_string()))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| InfraError::database("读取预设行失败", err.to_string()))?;
+        .map_err(|err| InfraError::database("Failed to read a preset row", err.to_string()))?;
 
     let mut presets = Vec::with_capacity(raw_rows.len());
     for (id, name, description, profile_json, preferred_display_id, access_mode) in raw_rows {
         let id = Uuid::parse_str(&id)
-            .map_err(|err| InfraError::database("解析预设 UUID", err.to_string()))?;
-        let profile: StreamProfile = serde_json::from_str(&profile_json)
-            .map_err(|err| InfraError::database("反序列化预设画质配置", err.to_string()))?;
+            .map_err(|err| InfraError::database("Parsing the preset UUID", err.to_string()))?;
+        let profile: StreamProfile = serde_json::from_str(&profile_json).map_err(|err| {
+            InfraError::database("Deserializing the preset quality config", err.to_string())
+        })?;
         let preferred_display_id = match preferred_display_id {
             Some(value) => Some(u16::try_from(value).map_err(|_| {
-                InfraError::database("解析预设显示器编号", format!("超出 u16 范围：{value}"))
+                InfraError::database(
+                    "Parsing the preset display number",
+                    format!("Out of the u16 range: {value}"),
+                )
             })?),
             None => None,
         };
@@ -252,16 +265,23 @@ fn load_quick_apps_for_device(
                 row.get::<_, Option<String>>(6)?,
             ))
         })
-        .map_err(|err| InfraError::database("执行快速启动应用查询", err.to_string()))?
+        .map_err(|err| InfraError::database("Running the quick launch app query", err.to_string()))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| InfraError::database("读取快速启动应用行失败", err.to_string()))?;
+        .map_err(|err| {
+            InfraError::database("Failed to read a quick launch app row", err.to_string())
+        })?;
 
     let mut apps = Vec::with_capacity(raw_rows.len());
     for (id, name, executable_path, args_json, icon_key, mode, app_id) in raw_rows {
-        let id = Uuid::parse_str(&id)
-            .map_err(|err| InfraError::database("解析快速启动应用 UUID", err.to_string()))?;
-        let args: Vec<String> = serde_json::from_str(&args_json)
-            .map_err(|err| InfraError::database("反序列化快速启动应用参数", err.to_string()))?;
+        let id = Uuid::parse_str(&id).map_err(|err| {
+            InfraError::database("Parsing the quick launch app UUID", err.to_string())
+        })?;
+        let args: Vec<String> = serde_json::from_str(&args_json).map_err(|err| {
+            InfraError::database(
+                "Deserializing the quick launch app arguments",
+                err.to_string(),
+            )
+        })?;
         apps.push(QuickLaunchApp {
             launch_mode: decode_app_mode(&mode)?,
             app_id,
@@ -283,14 +303,19 @@ fn decode_device_row(
 ) -> Result<Device, InfraError> {
     let id = DeviceId(
         Uuid::parse_str(&row.id)
-            .map_err(|err| InfraError::database("解析设备 UUID", err.to_string()))?,
+            .map_err(|err| InfraError::database("Parsing the device UUID", err.to_string()))?,
     );
-    let endpoint_id = EndpointIdentity::parse(&row.endpoint_id)
-        .map_err(|err| InfraError::database("解析设备节点标识", err.to_string()))?;
-    let lan_addresses: Vec<String> = serde_json::from_str(&row.lan_addresses_json)
-        .map_err(|err| InfraError::database("反序列化局域网地址列表", err.to_string()))?;
-    let default_profile: StreamProfile = serde_json::from_str(&row.default_profile_json)
-        .map_err(|err| InfraError::database("反序列化默认画质配置", err.to_string()))?;
+    let endpoint_id = EndpointIdentity::parse(&row.endpoint_id).map_err(|err| {
+        InfraError::database("Parsing the device node identifier", err.to_string())
+    })?;
+    let lan_addresses: Vec<String> =
+        serde_json::from_str(&row.lan_addresses_json).map_err(|err| {
+            InfraError::database("Deserializing the LAN address list", err.to_string())
+        })?;
+    let default_profile: StreamProfile =
+        serde_json::from_str(&row.default_profile_json).map_err(|err| {
+            InfraError::database("Deserializing the default quality config", err.to_string())
+        })?;
     let last_seen_at = row
         .last_seen_at
         .as_deref()
@@ -326,7 +351,7 @@ fn decode_app_mode(raw: &str) -> Result<QuickAppLaunchMode, InfraError> {
     match raw {
         "desktop_quick" => Ok(QuickAppLaunchMode::DesktopQuick),
         "standalone_app" => Ok(QuickAppLaunchMode::StandaloneApp),
-        _ => Err(InfraError::database("解析应用模式", raw)),
+        _ => Err(InfraError::database("Parsing the app mode", raw)),
     }
 }
 
@@ -339,24 +364,28 @@ fn decode_wol(
     match (mac, broadcast, port) {
         (None, None, None) => Ok(None),
         (Some(mac_str), Some(broadcast_addr), Some(port_num)) => {
-            let mac_address = MacAddress::parse(&mac_str)
-                .map_err(|err| InfraError::database("解析 WoL MAC 地址", err.to_string()))?;
+            let mac_address = MacAddress::parse(&mac_str).map_err(|err| {
+                InfraError::database("Parsing the WoL MAC address", err.to_string())
+            })?;
             let port = u16::try_from(port_num).map_err(|_| {
-                InfraError::database("解析 WoL 端口", format!("端口超出 u16 范围：{port_num}"))
+                InfraError::database(
+                    "Parsing the WoL port",
+                    format!("Port out of the u16 range: {port_num}"),
+                )
             })?;
             let config = WakeOnLanConfig {
                 mac_address,
                 broadcast_addr,
                 port,
             };
-            config
-                .validate()
-                .map_err(|err| InfraError::database("校验 WoL 配置", err.to_string()))?;
+            config.validate().map_err(|err| {
+                InfraError::database("Validating the WoL config", err.to_string())
+            })?;
             Ok(Some(config))
         }
         _ => Err(InfraError::database(
-            "解析 WoL 配置",
-            "WoL 字段（MAC/广播地址/端口）不完整",
+            "Parsing the WoL config",
+            "The WoL fields (MAC/broadcast address/port) are incomplete",
         )),
     }
 }
@@ -365,7 +394,7 @@ fn decode_wol(
 fn parse_timestamp(raw: &str) -> Result<DateTime<Utc>, InfraError> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|err| InfraError::database("解析设备时间戳", err.to_string()))
+        .map_err(|err| InfraError::database("Parsing the device timestamp", err.to_string()))
 }
 
 /// 将 `DeviceOs` 映射为稳定数据库文本编码。
@@ -386,8 +415,8 @@ fn decode_device_os(raw: &str) -> Result<DeviceOs, InfraError> {
         "linux" => Ok(DeviceOs::Linux),
         "unknown" => Ok(DeviceOs::Unknown),
         other => Err(InfraError::database(
-            "解析设备操作系统类型",
-            format!("未知取值：{other}"),
+            "Parsing the device OS type",
+            format!("Unknown value: {other}"),
         )),
     }
 }
@@ -408,8 +437,8 @@ fn decode_device_status(raw: &str) -> Result<DeviceStatus, InfraError> {
         "offline" => Ok(DeviceStatus::Offline),
         "busy" => Ok(DeviceStatus::Busy),
         other => Err(InfraError::database(
-            "解析设备在线状态",
-            format!("未知取值：{other}"),
+            "Parsing the device online status",
+            format!("Unknown value: {other}"),
         )),
     }
 }
@@ -430,8 +459,8 @@ fn decode_discovery_source(raw: &str) -> Result<DeviceDiscoverySource, InfraErro
         "lan_mdns" => Ok(DeviceDiscoverySource::LanMdns),
         "quick_assist" => Ok(DeviceDiscoverySource::QuickAssist),
         other => Err(InfraError::database(
-            "解析设备发现来源",
-            format!("未知取值：{other}"),
+            "Parsing the device discovery source",
+            format!("Unknown value: {other}"),
         )),
     }
 }
@@ -450,8 +479,8 @@ fn decode_access_mode(raw: &str) -> Result<AccessMode, InfraError> {
         "full_control" => Ok(AccessMode::FullControl),
         "view_only" => Ok(AccessMode::ViewOnly),
         other => Err(InfraError::database(
-            "解析访问权限模式",
-            format!("未知取值：{other}"),
+            "Parsing the access permission mode",
+            format!("Unknown value: {other}"),
         )),
     }
 }

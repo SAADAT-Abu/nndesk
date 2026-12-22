@@ -1,5 +1,6 @@
-//! VRAM 零拷贝运行期中段 DXGI 失败降级回归测试：
-//! 可降级 DXGI/D3D11 失败必须切 CPU GDI 且不发送致命退出原因，仅降级不可用或不可降级错误才通知会话关闭。
+//! Regression tests for mid-run DXGI failure degradation in VRAM zero-copy:
+//! degradable DXGI/D3D11 failures must switch to CPU GDI without sending a fatal exit reason, and
+//! only an unavailable degradation or a non-degradable error notifies the session to close.
 //!
 //! @author kongweiguang
 
@@ -10,8 +11,10 @@ use tokio::sync::watch;
 
 use super::try_degrade_vram_capture_failure;
 
-/// 验证确定性 DXGI 不支持错误可透明降级 GDI：更新后端标签且不发送 `fatal_exit`，
-/// 确保媒体线程继续 GDI 管线而不会触发宿主 `SessionClosing`。
+/// Verifies deterministic DXGI unsupported errors degrade transparently to GDI: the backend label
+/// is updated and no `fatal_exit` is sent,
+/// making sure the media thread continues on the GDI pipeline without triggering the host
+/// `SessionClosing`.
 #[test]
 fn vram_unsupported_dxgi_error_degrades_without_fatal_exit() {
     let (fatal_tx, fatal_rx) = watch::channel(None::<String>);
@@ -42,7 +45,8 @@ fn vram_unsupported_dxgi_error_degrades_without_fatal_exit() {
     );
 }
 
-/// 验证 GDI 降级构造失败时写入友好致命原因，原始错误码只进入日志，不泄漏给主控端。
+/// Verifies that when the GDI degradation construction fails a friendly fatal reason is written,
+/// with the raw error code going only to logs and not leaked to the controller.
 #[test]
 fn vram_gdi_fallback_failure_emits_friendly_fatal_reason_without_raw_error() {
     let (fatal_tx, fatal_rx) = watch::channel(None::<String>);
@@ -75,7 +79,8 @@ fn vram_gdi_fallback_failure_emits_friendly_fatal_reason_without_raw_error() {
     );
 }
 
-/// 验证锁屏/访问拒绝等不可降级错误不会误降级 GDI，且直接发送不泄漏原始错误的友好原因。
+/// Verifies non-degradable errors such as lock screen/access denied do not wrongly degrade to GDI,
+/// and directly send a friendly reason that does not leak the raw error.
 #[test]
 fn vram_non_degradable_error_skips_gdi_fallback_and_notifies_safely() {
     let (fatal_tx, fatal_rx) = watch::channel(None::<String>);

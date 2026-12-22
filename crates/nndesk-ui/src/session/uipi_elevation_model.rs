@@ -43,7 +43,13 @@ pub fn is_passive_uipi_block_probe(ack: &SystemControlAck) -> bool {
         .filter(|s| !s.is_empty());
     match detail {
         None => true,
-        Some(text) => !text.contains("系统服务") && !text.contains("观看模式"),
+        Some(text) => {
+            let lower = text.to_ascii_lowercase();
+            !text.contains("系统服务")
+                && !text.contains("观看模式")
+                && !lower.contains("system service")
+                && !lower.contains("view-only")
+        }
     }
 }
 
@@ -107,7 +113,7 @@ impl InputElevationRequestTracker {
             self.pending_since = None;
             Some(AckOutcome::simple(
                 BannerTone::Info,
-                "等待被控端确认高权限服务超时，可再次点击重试或在被控端「设置 → 常规」手动开启",
+                "Timed out waiting for the host to confirm the elevated service. Click again to retry or enable it manually in “Settings → General” on the host",
             ))
         } else {
             None
@@ -148,14 +154,14 @@ pub fn evaluate_input_elevation_outcome(
     if ack.action == SystemControlKind::HostServiceTakeover && ack.accepted {
         return AckOutcome::simple(
             BannerTone::Info,
-            custom_detail.unwrap_or("被控端高权限系统服务已就绪，正在自动切换至服务托管并重连…"),
+            custom_detail.unwrap_or("The host's elevated system service is ready; switching to service hosting and reconnecting automatically…"),
         );
     }
 
     if ack.accepted {
         AckOutcome::simple(
             BannerTone::Success,
-            custom_detail.unwrap_or("被控端已启用系统服务高权限控制"),
+            custom_detail.unwrap_or("The host enabled elevated control through the system service"),
         )
     } else {
         let msg = match custom_detail {
@@ -163,12 +169,18 @@ pub fn evaluate_input_elevation_outcome(
                 if detail.contains("系统服务")
                     || detail.contains("高权限")
                     || detail.contains("提权")
-                    || detail.contains("平台") =>
+                    || detail.contains("平台")
+                    || {
+                        let lower = detail.to_ascii_lowercase();
+                        lower.contains("system service")
+                            || lower.contains("elevat")
+                            || lower.contains("platform")
+                    } =>
             {
                 detail.to_owned()
             }
-            Some(detail) => format!("未能启用高权限控制：{detail}"),
-            None => "未能自动启用高权限控制，请在被控端「设置 → 常规」手动开启「后台系统服务」"
+            Some(detail) => format!("Could not enable elevated control: {detail}"),
+            None => "Could not enable elevated control automatically. Please enable the “Background system service” manually in “Settings → General” on the host"
                 .to_owned(),
         };
         AckOutcome::simple(BannerTone::Error, msg)
@@ -229,7 +241,7 @@ impl RemoteSessionView {
         if self.snapshot.access_mode != AccessMode::FullControl {
             self.show_banner_with_tone(
                 BannerTone::Info,
-                "当前处于观看模式，请先切换为控制模式后再请求启用高权限控制",
+                "View-only mode is active. Switch to control mode before requesting elevated control",
                 cx,
             );
             return;
@@ -256,7 +268,7 @@ impl RemoteSessionView {
                 .detach();
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    "已请求启用被控端系统服务，请在远端确认系统提权提示…",
+                    "Requested enabling the host system service. Please confirm the system elevation prompt on the remote…",
                     cx,
                 );
             }

@@ -1,5 +1,7 @@
-//! 1.5 秒有界无感双向链路诊断执行器：基于 `xorshift64` 抗压缩载荷测量真实微秒级 RTT、
-//! 一阶差分抖动、丢包率与上下行双向突发吞吐（Mbps），并组装领域层 `LinkDiagReport`。
+//! 1.5-second bounded transparent two-way link diagnostics runner: measures real microsecond RTT
+//! with `xorshift64` incompressible payloads,
+//! first-difference jitter, packet loss and two-way burst throughput up/down (Mbps), and assembles
+//! the domain layer `LinkDiagReport`.
 //!
 //! @author kongweiguang
 
@@ -24,22 +26,22 @@ use crate::{
     stun::probe_stun_topology,
 };
 
-/// 无感链路诊断默认总时长预算（1.5 秒）。
+/// Default total time budget of transparent link diagnostics (1.5 seconds).
 pub const DEFAULT_DIAG_TOTAL_BUDGET: Duration = Duration::from_millis(1_500);
-/// 延迟与抖动采样默认探针数。
+/// Default number of probes for latency and jitter sampling.
 pub const DEFAULT_DIAG_RTT_PROBES: usize = 6;
-/// 上行突发默认分块数。
+/// Default number of chunks for the upload burst.
 pub const DEFAULT_DIAG_UPLINK_CHUNKS: usize = 3;
-/// 上行突发默认单块抗压缩字节数（64 KiB × 3 = 192 KiB）。
+/// Default incompressible bytes per upload burst chunk (64 KiB x 3 = 192 KiB).
 pub const DEFAULT_DIAG_UPLINK_CHUNK_BYTES: usize = 64 * 1024;
-/// 下行突发默认分块数。
+/// Default number of chunks for the download burst.
 pub const DEFAULT_DIAG_DOWNLINK_CHUNKS: usize = 3;
-/// 下行突发默认单块抗压缩字节数（96 KiB × 3 = 288 KiB）。
+/// Default incompressible bytes per download burst chunk (96 KiB x 3 = 288 KiB).
 pub const DEFAULT_DIAG_DOWNLINK_CHUNK_BYTES: u32 = 96 * 1024;
 
 const MIN_STAGE_GUARD: Duration = Duration::from_millis(80);
 
-/// 无感双向链路诊断执行参数。
+/// Parameters for running transparent two-way link diagnostics.
 #[derive(Clone, Debug)]
 pub struct LinkDiagExecConfig {
     pub total_budget: Duration,
@@ -73,7 +75,8 @@ impl Default for LinkDiagExecConfig {
     }
 }
 
-/// 在已有外部控制接收泵转发 `DiagProbeRouter::deliver_control_message` 的活跃连接上执行 1.5s 无感双向诊断。
+/// Runs the 1.5s transparent two-way diagnostics on an active connection whose external control
+/// receive pump already forwards `DiagProbeRouter::deliver_control_message`.
 pub async fn run_live_session_diagnostics(
     transport: &dyn PeerTransport,
     router: &DiagProbeRouter,
@@ -125,7 +128,9 @@ pub async fn run_live_session_diagnostics(
     })
 }
 
-/// 在尚无外部控制接收循环的独立诊断连接上执行 1.5s 无感双向诊断（内部托管临时接收协程，完成后自动释放）。
+/// Runs the 1.5s transparent two-way diagnostics on a standalone diagnostics connection with no
+/// external control receive loop (hosting a temporary receive task internally, released
+/// automatically when done).
 pub async fn run_standalone_link_diagnostics(
     transport: Arc<dyn PeerTransport>,
     config: LinkDiagExecConfig,
@@ -359,7 +364,8 @@ async fn measure_downlink_burst(
             }
         }
     }
-    // 提前超时跳出时取消剩余尚未消费的 waiter，避免在长会话 DiagProbeRouter 中残留条目。
+    // When breaking out early on timeout, cancels the remaining unconsumed waiters, so no entries
+    // linger in a long-session DiagProbeRouter.
     for (leftover_id, _) in waiters_iter {
         router.cancel(leftover_id);
     }

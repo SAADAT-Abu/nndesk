@@ -437,7 +437,7 @@ fn assert_native_text_fits(width: u32, height: u32, dpi: u32) -> Result<(), Box<
     let layout = nndesk_infrastructure::curtain_layout_for_test(width, height, dpi)?;
     let hdc = OwnedDc(unsafe { CreateCompatibleDC(None) });
     if hdc.0.is_invalid() {
-        return Err("CreateCompatibleDC 创建测试 DC 失败".into());
+        return Err("CreateCompatibleDC failed to create the test DC".into());
     }
     let brand = make_font(layout.brand_font_px, FW_SEMIBOLD.0 as i32)?;
     let title = make_font(layout.title_font_px, FW_SEMIBOLD.0 as i32)?;
@@ -460,20 +460,25 @@ fn assert_native_text_fits(width: u32, height: u32, dpi: u32) -> Result<(), Box<
     };
     let checks = [
         ("brand", "nnDesk", layout.brand_label, &brand),
-        ("title", "隐私防窥模式已开启", layout.title, &title),
+        ("title", "Privacy mode is on", layout.title, &title),
         (
             "subtitle",
-            "此屏幕正在受到远程安全保护",
+            "This screen is under remote security protection",
             layout.subtitle,
             &subtitle,
         ),
-        ("prefix", "本机按", layout.hint_prefix, &hint),
+        ("prefix", "Press", layout.hint_prefix, &hint),
         ("keycap_ctrl", "Ctrl", layout.keycap_ctrl, &keycap),
         ("plus_ctrl_alt", "+", layout.plus_ctrl_alt, &hint),
         ("keycap_alt", "Alt", layout.keycap_alt, &keycap),
         ("plus_alt_p", "+", layout.plus_alt_p, &hint),
         ("keycap_p", "P", layout.keycap_p, &keycap),
-        ("hint_action", "紧急退出并锁屏", layout.hint_action, &hint),
+        (
+            "hint_action",
+            "to exit and lock the screen",
+            layout.hint_action,
+            &hint,
+        ),
     ];
     for (label, text, rect, font) in checks {
         let (mw, mh) = measure(font, text)?;

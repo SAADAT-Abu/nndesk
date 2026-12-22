@@ -103,12 +103,12 @@ impl CcdConfigApplier for WindowsCcdConfigApplier {
         if snap.path_struct_size != std::mem::size_of::<DISPLAYCONFIG_PATH_INFO>() as u32
             || snap.mode_struct_size != std::mem::size_of::<DISPLAYCONFIG_MODE_INFO>() as u32
         {
-            return Err(vdd_err("CCD ABI 尺寸不匹配"));
+            return Err(vdd_err("CCD ABI size mismatch"));
         }
         let saved_paths: Vec<DISPLAYCONFIG_PATH_INFO> = decode_pod_slice_b64(&snap.paths_b64)?;
         let saved_modes: Vec<DISPLAYCONFIG_MODE_INFO> = decode_pod_slice_b64(&snap.modes_b64)?;
         if saved_paths.is_empty() || saved_modes.is_empty() {
-            return Err(vdd_err("CCD 原始缓冲为空"));
+            return Err(vdd_err("The CCD raw buffer is empty"));
         }
         let is_kept = |d: &str| kept.iter().any(|k| k.eq_ignore_ascii_case(d));
         let mut base_paths: Vec<DISPLAYCONFIG_PATH_INFO> = saved_paths
@@ -168,7 +168,7 @@ impl CcdConfigApplier for WindowsCcdConfigApplier {
                 return Ok(());
             }
         }
-        Err(vdd_err(format!("精确 CCD 提交失败（{rc}）")))
+        Err(vdd_err(format!("Exact CCD commit failed ({rc})")))
     }
 
     /// 第 ② 级：从系统已知配置数据库恢复当前硬件连接组合（`SDC_USE_DATABASE_CURRENT`）。
@@ -176,7 +176,7 @@ impl CcdConfigApplier for WindowsCcdConfigApplier {
         let rc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT) };
         (rc == ERROR_SUCCESS.0 as i32)
             .then_some(())
-            .ok_or_else(|| vdd_err(format!("SDC_USE_DATABASE_CURRENT 失败（{rc}）")))
+            .ok_or_else(|| vdd_err(format!("SDC_USE_DATABASE_CURRENT failed ({rc})")))
     }
 
     /// 第 ③ 级：兜底强制以扩展拓扑点亮所有物理屏（单屏笔记本回退 `SDC_TOPOLOGY_INTERNAL`）。
@@ -188,7 +188,7 @@ impl CcdConfigApplier for WindowsCcdConfigApplier {
         let irc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL) };
         (irc == ERROR_SUCCESS.0 as i32)
             .then_some(())
-            .ok_or_else(|| vdd_err(format!("EXTEND({rc})/INTERNAL({irc}) 均失败")))
+            .ok_or_else(|| vdd_err(format!("Both EXTEND({rc}) and INTERNAL({irc}) failed")))
     }
 }
 
@@ -299,9 +299,9 @@ fn decode_pod_slice_b64<T: Copy + Default>(encoded: &str) -> Result<Vec<T>, Infr
     }
     let bytes = BASE64_STANDARD
         .decode(encoded.trim())
-        .map_err(|e| vdd_err(format!("解码 CCD Base64 失败：{e}")))?;
+        .map_err(|e| vdd_err(format!("Failed to decode the CCD Base64: {e}")))?;
     if bytes.len() % elem != 0 {
-        return Err(vdd_err("CCD 缓冲字节未对齐"));
+        return Err(vdd_err("The CCD buffer bytes are not aligned"));
     }
     let mut out = vec![T::default(); bytes.len() / elem];
     unsafe {
@@ -329,7 +329,9 @@ pub(crate) fn apply_ccd_with_active_only_fallback(
     {
         return Ok(());
     }
-    Err(vdd_err(format!("{context}：SetDisplayConfig 失败（{rc}）")))
+    Err(vdd_err(format!(
+        "{context}: SetDisplayConfig failed ({rc})"
+    )))
 }
 
 /// 规范停用单条活跃 CCD 路径：清除 `PATH_ACTIVE_BIT` 并同步将源/目标 `modeInfoIdx` 置为 `INVALID`。
@@ -404,8 +406,12 @@ pub(crate) fn promote_virtual_to_primary_ccd(
     }
     if !found_target_virtual {
         return Err(vdd_err(format!(
-            "虚拟显示器 {virtual_device} 未在活跃 CCD 拓扑中"
+            "Virtual display {virtual_device} is not in the active CCD topology"
         )));
     }
-    apply_ccd_with_active_only_fallback(&mut paths, &modes, "切换虚拟主屏/关断物理屏拓扑")
+    apply_ccd_with_active_only_fallback(
+        &mut paths,
+        &modes,
+        "Switching to the virtual primary display / turning off the physical display topology",
+    )
 }

@@ -244,7 +244,14 @@ pub fn submenu_option_row_disabled(
     reason: impl Into<SharedString>,
     on_disabled_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    submenu_option_row_disabled_with_badge(id, theme, label, "不支持", reason, on_disabled_click)
+    submenu_option_row_disabled_with_badge(
+        id,
+        theme,
+        label,
+        "Not supported",
+        reason,
+        on_disabled_click,
+    )
 }
 
 /// 构造带自定义右侧短状态标签（如 `"需虚拟屏驱动"` 或 `"不支持"`）的置灰菜单行：

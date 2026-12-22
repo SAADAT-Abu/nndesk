@@ -197,7 +197,7 @@ impl StandaloneClipboard {
         if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
             tracing::warn!(
                 bytes = nndesk_application::clipboard_payload_len(&payload),
-                "单应用粘贴前剪贴板载荷超过单帧预算，本轮不同步"
+                "The clipboard payload before the single app paste exceeds the single frame budget; not syncing this round"
             );
             return;
         }
@@ -213,9 +213,11 @@ impl StandaloneClipboard {
         match sent {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::warn!(%error, "单应用粘贴前剪贴板同步发送失败，本轮按键继续转发");
+                tracing::warn!(%error, "The clipboard sync before the single app paste failed to send; keys continue to be forwarded this round");
             }
-            Err(_) => tracing::warn!("单应用粘贴前剪贴板同步超时，本轮按键继续转发"),
+            Err(_) => tracing::warn!(
+                "The clipboard sync before the single app paste timed out; keys continue to be forwarded this round"
+            ),
         }
     }
 
@@ -231,10 +233,10 @@ impl StandaloneClipboard {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         for mut task in tasks {
             match tokio::time::timeout_at(deadline, &mut task).await {
-                Ok(Err(error)) => tracing::warn!(%error, "剪贴板任务退出异常"),
+                Ok(Err(error)) => tracing::warn!(%error, "The clipboard task exited abnormally"),
                 Err(_) => {
                     task.abort();
-                    tracing::warn!("剪贴板任务退出超时，已取消");
+                    tracing::warn!("The clipboard task timed out exiting and was cancelled");
                 }
                 Ok(Ok(())) => {}
             }
@@ -275,7 +277,7 @@ fn spawn_poll(
                     let paths = match clipboard.poll_changed_files_since(&mut cursor) {
                         Ok(paths) => paths,
                         Err(error) => {
-                            tracing::warn!(%error, "读取单应用剪贴板文件失败");
+                            tracing::warn!(%error, "Failed to read the single app clipboard file");
                             return (cursor, None);
                         }
                     };
@@ -311,7 +313,9 @@ fn spawn_poll(
                         }
                     }
                     Ok((cursor, None)) => files_cursor = cursor,
-                    Err(error) => tracing::warn!(%error, "单应用剪贴板文件读取任务异常退出"),
+                    Err(error) => {
+                        tracing::warn!(%error, "The single app clipboard file read task exited abnormally")
+                    }
                 }
             }
             match runtime.clipboard.poll_changed().await {
@@ -320,7 +324,7 @@ fn spawn_poll(
                     if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                         tracing::warn!(
                             bytes = nndesk_application::clipboard_payload_len(&payload),
-                            "单应用剪贴板载荷超过单帧预算，本轮跳过同步"
+                            "The single app clipboard payload exceeds the single frame budget; skipping sync this round"
                         );
                         continue;
                     }
@@ -340,7 +344,7 @@ fn spawn_poll(
                     last_sent = Some((outbound.generation(), digest));
                 }
                 Ok(None) => {}
-                Err(error) => tracing::warn!(%error, "读取单应用剪贴板失败"),
+                Err(error) => tracing::warn!(%error, "Failed to read the single app clipboard"),
             }
         }
     })
@@ -373,7 +377,7 @@ async fn send_clipboard_control(
     let (outcome, error) =
         nndesk_application::deliver_clipboard_control(transport.as_ref(), cancel, message).await;
     if let Some(error) = error {
-        tracing::warn!(%error, "单应用剪贴板发送失败，保留轮询等待下一拍重试");
+        tracing::warn!(%error, "Failed to send the single app clipboard; keeping the poll to retry next tick");
     }
     outcome == nndesk_application::ClipboardDelivery::Sent
 }

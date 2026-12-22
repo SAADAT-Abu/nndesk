@@ -31,7 +31,7 @@ const UI_PREFS_FILE: &str = "ui_preferences.json";
 const RECENT_ASSIST_FILE: &str = "recent_assist.json";
 const PORT_FORWARD_RULES_FILE: &str = "port_forward_rules.json";
 const MAX_RECENT_ASSIST: usize = 6;
-const SLEEP_INHIBIT_REASON: &str = "nnDesk 远程协助防休眠保护";
+const SLEEP_INHIBIT_REASON: &str = "nnDesk remote assistance sleep protection";
 
 /// 按设备 ID 持久化落盘的单条端口映射规则条目（重启后恢复规则清单，监听态按需手动/连接后启用）。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -121,7 +121,9 @@ impl PreferencesFence {
                 *phase = FencePhase::Writing;
                 Ok(())
             }
-            _ => Err("偏好事务已取消，拒绝延后落盘".to_owned()),
+            _ => Err(
+                "The preference transaction was cancelled; refusing a deferred write".to_owned(),
+            ),
         }
     }
 
@@ -170,7 +172,7 @@ impl PreferencesFence {
                     if let FencePhase::Committed(rollback) = previous {
                         return CancelDecision::Rollback(rollback);
                     }
-                    unreachable!("匹配分支后阶段必须仍为 Committed");
+                    unreachable!("The phase must still be Committed after the match branch");
                 }
                 FencePhase::Finalized
                 | FencePhase::Cancelled
@@ -382,7 +384,7 @@ impl DesktopPrefsManager {
         if prefs.prevent_sleep
             && let Err(err) = mgr.apply_prevent_sleep(true)
         {
-            warn!("启动时应用防休眠状态失败：{err}");
+            warn!("Failed to apply the sleep inhibition state at startup: {err}");
         }
         mgr
     }
@@ -435,7 +437,7 @@ impl DesktopPrefsManager {
             return Err(match restore {
                 Ok(()) => err,
                 Err(restore_err) => {
-                    format!("{err}；恢复旧偏好文件失败：{restore_err}")
+                    format!("{err}; failed to restore the old preference file: {restore_err}")
                 }
             });
         }
@@ -512,7 +514,7 @@ impl DesktopPrefsManager {
             return Err(match restore {
                 Ok(()) => err,
                 Err(restore_err) => {
-                    format!("{err}；恢复旧偏好文件失败：{restore_err}")
+                    format!("{err}; failed to restore the old preference file: {restore_err}")
                 }
             });
         }
@@ -553,14 +555,14 @@ impl DesktopPrefsManager {
             .unwrap_or_else(|p| p.into_inner());
         if self.prefs_revision.load(Ordering::Acquire) != rollback.committed_revision {
             fence.finish_rollback();
-            return Err("偏好事务提交后已有新的偏好修改，无法自动回退旧鉴权模式".to_owned());
+            return Err("New preference changes arrived after the preference transaction committed, so the old authentication mode cannot be rolled back automatically".to_owned());
         }
         let path = self.root_dir.join(UI_PREFS_FILE);
         if let Err(err) =
             restore_raw_preference_file(&path, rollback.previous_file_bytes.as_deref())
         {
             fence.finish_rollback();
-            return Err(format!("恢复旧偏好文件失败：{err}"));
+            return Err(format!("Failed to restore the old preference file: {err}"));
         }
         self.has_explicit_ui_prefs
             .store(rollback.previous_has_explicit_ui_prefs, Ordering::Release);
@@ -751,7 +753,9 @@ impl DesktopPrefsManager {
         if !self.allow_auto_start_in_test.load(Ordering::Acquire)
             && (self.skip_os_side_effects || is_isolated_config_root())
         {
-            return Err("隔离测试环境跳过读取宿主机开机自启状态".to_owned());
+            return Err(
+                "Isolated test environment skips reading the host start-at-login state".to_owned(),
+            );
         }
         let auto_start = Arc::clone(&self.auto_start.lock().unwrap_or_else(|p| p.into_inner()));
         auto_start.is_enabled().map_err(|err| err.to_string())
@@ -864,20 +868,23 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 
 /// 将可序列化偏好值编码为 JSON，再通过同目录临时文件原子落盘。
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|err| format!("序列化偏好失败：{err}"))?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| format!("Failed to serialize preferences: {err}"))?;
     write_raw_atomic(path, &bytes)
 }
 
 /// 以同目录临时文件原子替换目标路径，保证写入或替换失败时原文件保持完整。
 fn write_raw_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("创建偏好存储目录失败：{err}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create the preference storage directory: {err}"))?;
     }
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    fs::write(&tmp, bytes).map_err(|err| format!("写入偏好临时文件失败：{err}"))?;
+    fs::write(&tmp, bytes)
+        .map_err(|err| format!("Failed to write the temporary preference file: {err}"))?;
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("替换偏好文件失败：{err}"));
+        return Err(format!("Failed to replace the preference file: {err}"));
     }
     Ok(())
 }
@@ -889,7 +896,7 @@ fn restore_raw_preference_file(path: &Path, previous: Option<&[u8]>) -> Result<(
         None => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!("删除新建偏好文件失败：{err}")),
+            Err(err) => Err(format!("Failed to delete the new preference file: {err}")),
         },
     }
 }

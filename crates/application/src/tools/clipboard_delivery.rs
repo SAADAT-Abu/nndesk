@@ -1,8 +1,12 @@
-//! 剪贴板控制帧可靠投递助手：瞬时拥塞/超时只做有界退避重试，绝不让轮询任务永久停摆。
+//! Reliable delivery helper for clipboard control frames: transient congestion/timeouts only get
+//! bounded backoff retries, never stalling the polling task permanently.
 //!
-//! 设计原因：剪贴板同步是长驻轮询任务，单次 `send_control` 失败（拥塞、P2P 换路、后端瞬时繁忙）
-//! 不代表会话已断开。早期实现直接 `break` 退出循环，导致 UI 仍显示"剪贴板同步已开启"却永久
-//! 不再同步。这里把"可恢复失败"与"会话取消"分开：只有取消才允许停止轮询。
+//! Design: clipboard sync is a long-running polling task, and a single `send_control` failure
+//! (congestion, P2P path switch, transient backend busy)
+//! does not mean the session is gone. The early implementation `break`ed out of the loop directly,
+//! so the UI still showed "clipboard sync on" while it
+//! never synced again. Here "recoverable failure" and "session cancelled" are separated: only
+//! cancellation may stop polling.
 //!
 //! @author kongweiguang
 
@@ -12,26 +16,29 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ControlMessage, error::AppError, ports::transport::PeerTransport};
 
-/// 单次尝试的写入上限，避免拥塞把轮询任务无限期挂起。
+/// Write cap per attempt, so congestion cannot hang the polling task indefinitely.
 const CLIPBOARD_DELIVERY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-/// 单轮最多尝试次数；更多失败交由调用方的下一拍轮询继续，保持长驻任务可观测且不阻塞其它工作。
+/// Maximum attempts per round; further failures are left to the caller's next polling tick, keeping
+/// the long-running task observable and not blocking other work.
 const CLIPBOARD_DELIVERY_ATTEMPTS: u32 = 2;
 
-/// 单轮剪贴板控制帧投递结局。
+/// Outcome of delivering one clipboard control frame in a round.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClipboardDelivery {
-    /// 已成功写入控制流。
+    /// Successfully written to the control stream.
     Sent,
-    /// 本轮全部尝试失败，但会话仍存活；调用方必须保留轮询任务并在下一拍继续。
+    /// Every attempt this round failed but the session is still alive; the caller must keep the
+    /// polling task and continue on the next tick.
     Failed,
-    /// 会话已取消，调用方必须停止轮询。
+    /// The session was cancelled; the caller must stop polling.
     Cancelled,
 }
 
-/// 有界重试投递一帧剪贴板控制消息。
+/// Delivers one clipboard control message with bounded retries.
 ///
-/// 返回值语义刻意区分 `Failed` 与 `Cancelled`：前者是可恢复的传输/超时问题，调用方记录结构化
-/// 告警后继续轮询即可；后者说明会话已结束，必须退出。
+/// The return value deliberately distinguishes `Failed` from `Cancelled`: the former is a
+/// recoverable transport/timeout problem, and the caller just logs a structured
+/// warning and keeps polling; the latter means the session has ended and it must exit.
 pub async fn deliver_clipboard_control(
     transport: &dyn PeerTransport,
     cancel: &CancellationToken,
@@ -52,7 +59,7 @@ pub async fn deliver_clipboard_control(
             Ok(Err(error)) => last_error = Some(error),
             Err(_) => {
                 last_error = Some(AppError::Timeout(format!(
-                    "剪贴板控制帧投递超时（{}ms）",
+                    "Delivering the clipboard control frame timed out ({}ms)",
                     CLIPBOARD_DELIVERY_ATTEMPT_TIMEOUT.as_millis()
                 )));
             }
@@ -68,7 +75,8 @@ pub async fn deliver_clipboard_control(
     (ClipboardDelivery::Failed, last_error)
 }
 
-/// 当前剪贴板载荷的净字节数，供超限告警与预算判断复用（不触发 PNG 解码）。
+/// Net byte count of the current clipboard payload, reused for over-limit warnings and budget
+/// checks (without triggering PNG decoding).
 pub fn clipboard_payload_len(payload: &crate::ports::system::ClipboardPayload) -> usize {
     match payload {
         crate::ports::system::ClipboardPayload::Text(text) => text.len(),

@@ -1,7 +1,10 @@
-//! Plane 3 低优先级批量子流适配器与长度前缀帧读写辅助。
+//! Plane 3 low-priority bulk substream adapter and length-prefixed frame read/write helpers.
 //!
-//! 读写双方分别持有独立的 `SendStream` 与 `RecvStream` 异步锁，支持文件传输、端口映射和远端终端全双工并发；
-//! 发送侧对大帧执行 16 KiB 温和切片与协作让出，配合低 QUIC 流优先级确保高优控制与视频帧永不被饿死。
+//! Reader and writer each hold separate async locks on `SendStream` and `RecvStream`, supporting
+//! full-duplex concurrency for file transfer, port mapping and remote terminal;
+//! the send side slices large frames gently into 16 KiB pieces with cooperative yielding, and
+//! together with the low QUIC stream priority ensures high-priority control and video frames are
+//! never starved.
 //!
 //! @author kongweiguang
 
@@ -15,11 +18,12 @@ use tokio::sync::Mutex;
 
 const LENGTH_PREFIX_BYTES: usize = 4;
 
-/// Plane 3 单次写入切片上限（16 KiB）：每片写完后主动让出一次调度片，
-/// 避免单条 4 MiB 文件块在满载灌流时抢占 Tokio worker 或塞满 QUIC 待发窗口导致 Plane 0/1/2 尾延迟抖动。
+/// Plane 3 per-write slice cap (16 KiB): after each slice it yields one scheduling slot,
+/// so a single 4 MiB file chunk under full load cannot monopolize a Tokio worker or fill the QUIC
+/// pending window and cause Plane 0/1/2 tail latency jitter.
 pub const BULK_WRITE_SLICE_BYTES: usize = 16 * 1024;
 
-/// 基于 Iroh 独立低优先级 Bi-Stream 的 Plane 3 批量子流实现。
+/// Plane 3 bulk substream implementation on top of a separate low-priority Iroh Bi-Stream.
 pub struct IrohBulkStream {
     send: Mutex<QuicSendStream>,
     recv: Mutex<QuicRecvStream>,
@@ -27,7 +31,8 @@ pub struct IrohBulkStream {
 }
 
 impl IrohBulkStream {
-    /// 使用已完成路由首字节交换并设置低优先级的双工流构造批量子流句柄。
+    /// Builds a bulk substream handle from a duplex stream that has completed the routing
+    /// first-byte exchange and been set to low priority.
     pub(crate) fn new(send: QuicSendStream, recv: QuicRecvStream) -> Self {
         Self {
             send: Mutex::new(send),
@@ -36,7 +41,8 @@ impl IrohBulkStream {
         }
     }
 
-    /// 返回当前批量子流生效的单次写切片字节数，供诊断与压测确认 QoS 切片生效。
+    /// Returns the effective per-write slice size of this bulk substream, for diagnostics and load
+    /// tests to confirm QoS slicing is in effect.
     pub fn write_slice_bytes(&self) -> usize {
         self.write_slice_bytes
     }
@@ -44,34 +50,36 @@ impl IrohBulkStream {
 
 #[async_trait::async_trait]
 impl BulkStream for IrohBulkStream {
-    /// 将 `BulkFrame` 编码为 4 字节大端长度前缀帧，并按 `write_slice_bytes` 温和切片写入低优先级流。
+    /// Encodes a `BulkFrame` as a 4-byte big-endian length-prefixed frame and writes it to the
+    /// low-priority stream in gentle `write_slice_bytes` slices.
     async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError> {
         let encoded = encode_bulk_frame(frame)?;
         let slice_len = self.write_slice_bytes.max(1024);
         let mut send = self.send.lock().await;
         if encoded.len() <= slice_len {
-            return send
-                .write_all(&encoded)
-                .await
-                .map_err(|err| AppError::Transport(format!("发送批量流帧失败：{err}")));
+            return send.write_all(&encoded).await.map_err(|err| {
+                AppError::Transport(format!("Failed to send the bulk stream frame: {err}"))
+            });
         }
 
         let mut offset = 0usize;
         while offset < encoded.len() {
             let end = (offset + slice_len).min(encoded.len());
-            send.write_all(&encoded[offset..end])
-                .await
-                .map_err(|err| AppError::Transport(format!("发送批量流帧切片失败：{err}")))?;
+            send.write_all(&encoded[offset..end]).await.map_err(|err| {
+                AppError::Transport(format!("Failed to send the bulk stream frame slice: {err}"))
+            })?;
             offset = end;
             if offset < encoded.len() {
-                // 温和让出调度片，保证高优 Plane 0 控制与 Plane 2 视频帧在满速传文件期间持续获得发送机会。
+                // Yields a scheduling slot gently, so high-priority Plane 0 control and Plane 2
+                // video frames keep getting send opportunities while files transfer at full speed.
                 tokio::task::yield_now().await;
             }
         }
         Ok(())
     }
 
-    /// 从独立接收流读取下一条完整 `BulkFrame`；对端优雅关闭返回 `Ok(None)`。
+    /// Reads the next complete `BulkFrame` from the separate receive stream; returns `Ok(None)`
+    /// when the peer closes gracefully.
     async fn recv_frame(&self) -> Result<Option<BulkFrame>, AppError> {
         let mut recv = self.recv.lock().await;
         let Some(framed) = read_length_prefixed_frame(recv.inner(), MAX_BULK_FRAME_BYTES).await?
@@ -82,7 +90,8 @@ impl BulkStream for IrohBulkStream {
         Ok(Some(frame))
     }
 
-    /// 优雅结束批量子流的发送半部（重复关闭视为幂等成功）。
+    /// Gracefully finishes the send half of the bulk substream (repeated closes count as idempotent
+    /// success).
     async fn close(&self) -> Result<(), AppError> {
         let mut send = self.send.lock().await;
         let _ = send.finish();
@@ -90,10 +99,13 @@ impl BulkStream for IrohBulkStream {
     }
 }
 
-/// 从 QUIC `RecvStream` 安全读取单条 4 字节大端长度前缀帧（返回包含前缀的完整缓冲区）。
+/// Safely reads a single 4-byte big-endian length-prefixed frame from a QUIC `RecvStream`
+/// (returning the full buffer including the prefix).
 ///
-/// 在分配正文缓冲前强制检查 `max_payload_bytes`，防止恶意长度字段诱发 OOM；
-/// 仅在帧边界恰好读到流结束或连接关闭时返回 `Ok(None)`，半包截断严格报错。
+/// `max_payload_bytes` is enforced before allocating the body buffer, so a malicious length field
+/// cannot cause OOM;
+/// `Ok(None)` is returned only when the stream ends or the connection closes exactly at a frame
+/// boundary, and a truncated half packet is a strict error.
 pub(crate) async fn read_length_prefixed_frame(
     recv: &mut RecvStream,
     max_payload_bytes: usize,
@@ -113,7 +125,7 @@ pub(crate) async fn read_length_prefixed_frame(
                 return Ok(None);
             }
             return Err(AppError::Transport(format!(
-                "读取流帧长度前缀失败：{}",
+                "Failed to read the stream frame length prefix: {}",
                 describe_read_error(&err)
             )));
         }
@@ -140,7 +152,7 @@ pub(crate) async fn read_length_prefixed_frame(
             }
             Err(ReadExactError::ReadError(err)) => {
                 return Err(AppError::Transport(format!(
-                    "读取流帧载荷失败：{}",
+                    "Failed to read the stream frame payload: {}",
                     describe_read_error(&err)
                 )));
             }
@@ -150,15 +162,17 @@ pub(crate) async fn read_length_prefixed_frame(
     Ok(Some(framed))
 }
 
-/// 保留底层 QUIC `ConnectionError` 细节，避免 `ReadError::ConnectionLost` 将超时/重置折叠为笼统的 `connection lost`。
+/// Keeps the underlying QUIC `ConnectionError` details, so `ReadError::ConnectionLost` does not
+/// fold timeouts/resets into a generic `connection lost`.
 fn describe_read_error(err: &ReadError) -> String {
     match err {
-        ReadError::ConnectionLost(conn_err) => format!("{err}（原因：{conn_err}）"),
+        ReadError::ConnectionLost(conn_err) => format!("{err} (cause: {conn_err})"),
         other => other.to_string(),
     }
 }
 
-/// 判断底层 QUIC 读错误是否属于对端或本端正常关闭连接导致的结束信号。
+/// Returns whether an underlying QUIC read error is an end signal caused by the peer or this side
+/// closing the connection normally.
 pub(crate) fn is_graceful_stream_close(err: &ReadError) -> bool {
     matches!(
         err,

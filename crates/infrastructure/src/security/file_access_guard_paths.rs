@@ -26,7 +26,7 @@ pub(super) fn validate_raw_path_syntax(path: &Path) -> Result<(), InfraError> {
     if raw.contains('\0') {
         return Err(InfraError::PermissionDenied {
             action: "file_access",
-            reason: "路径包含非法空字节，已拒绝访问".to_owned(),
+            reason: "The path contains an illegal null byte; access refused".to_owned(),
         });
     }
     if path
@@ -35,7 +35,8 @@ pub(super) fn validate_raw_path_syntax(path: &Path) -> Result<(), InfraError> {
     {
         return Err(InfraError::PermissionDenied {
             action: "file_access",
-            reason: "路径包含上级目录穿越片段（..），已拒绝访问".to_owned(),
+            reason: "The path contains a parent directory traversal segment (..); access refused"
+                .to_owned(),
         });
     }
     #[cfg(windows)]
@@ -48,27 +49,29 @@ pub(super) fn validate_raw_path_syntax(path: &Path) -> Result<(), InfraError> {
                     if !matches!(comps.next(), Some(Component::RootDir)) {
                         return Err(InfraError::PermissionDenied {
                             action: "file_access",
-                            reason: "禁止使用无根目录的驱动器相对路径".to_owned(),
+                            reason: "Drive-relative paths without a root directory are not allowed"
+                                .to_owned(),
                         });
                     }
                 }
                 Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
                     return Err(InfraError::PermissionDenied {
                         action: "file_access",
-                        reason: "禁止访问 UNC 网络共享路径（防止 SMB/NTLM 凭据外泄）".to_owned(),
+                        reason: "Access to UNC network share paths is not allowed (prevents SMB/NTLM credential leaks)".to_owned(),
                     });
                 }
                 Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
                     return Err(InfraError::PermissionDenied {
                         action: "file_access",
-                        reason: "禁止访问 Windows 设备命名空间或非磁盘 Verbatim 路径".to_owned(),
+                        reason: "Access to the Windows device namespace or non-disk Verbatim paths is not allowed".to_owned(),
                     });
                 }
             }
         } else if raw.starts_with(r"\\") || raw.starts_with("//") {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "禁止访问 UNC 网络共享或设备命名空间路径".to_owned(),
+                reason: "Access to UNC network share or device namespace paths is not allowed"
+                    .to_owned(),
             });
         }
         for comp in path.components() {
@@ -77,7 +80,9 @@ pub(super) fn validate_raw_path_syntax(path: &Path) -> Result<(), InfraError> {
             {
                 return Err(InfraError::PermissionDenied {
                     action: "file_access",
-                    reason: "禁止访问包含 NTFS 备用数据流（:）的路径".to_owned(),
+                    reason:
+                        "Access to paths containing NTFS alternate data streams (:) is not allowed"
+                            .to_owned(),
                 });
             }
         }
@@ -97,14 +102,14 @@ pub(super) fn resolve_canonical_target(
         FileAccessOperation::ListDir | FileAccessOperation::ReadDownload => {
             fs::canonicalize(raw_path).map_err(|err| InfraError::PermissionDenied {
                 action: "file_access",
-                reason: format!("无法解析目标路径（不存在或无访问权限）：{err}"),
+                reason: format!("Cannot resolve the target path (it does not exist or there is no access permission): {err}"),
             })
         }
         FileAccessOperation::WriteUpload => {
             if raw_path.symlink_metadata().is_ok() {
                 return fs::canonicalize(raw_path).map_err(|err| InfraError::PermissionDenied {
                     action: "file_access",
-                    reason: format!("无法解析既有写入目标（可能为悬空符号链接）：{err}"),
+                    reason: format!("Cannot resolve the existing write target (it may be a dangling symbolic link): {err}"),
                 });
             }
             let mut tail = Vec::new();
@@ -114,20 +119,20 @@ pub(super) fn resolve_canonical_target(
                     .file_name()
                     .ok_or_else(|| InfraError::PermissionDenied {
                         action: "file_access",
-                        reason: "写入目标缺少有效的已存在父目录".to_owned(),
+                        reason: "The write target has no valid existing parent directory".to_owned(),
                     })?;
                 tail.push(name.to_os_string());
                 cursor = cursor
                     .parent()
                     .ok_or_else(|| InfraError::PermissionDenied {
                         action: "file_access",
-                        reason: "写入目标路径无有效祖先目录".to_owned(),
+                        reason: "The write target path has no valid ancestor directory".to_owned(),
                     })?;
             }
             let mut resolved =
                 fs::canonicalize(cursor).map_err(|err| InfraError::PermissionDenied {
                     action: "file_access",
-                    reason: format!("无法规范化写入父目录：{err}"),
+                    reason: format!("Cannot normalize the write parent directory: {err}"),
                 })?;
             for segment in tail.into_iter().rev() {
                 resolved.push(segment);
@@ -260,7 +265,7 @@ pub fn collect_restricted_root_directories(
     if guard.allowed_roots().is_none() {
         return Err(InfraError::PermissionDenied {
             action: "file_access",
-            reason: "当前会话未配置受限根目录，拒绝根枚举".to_owned(),
+            reason: "No restricted root directory is configured for this session; root enumeration refused".to_owned(),
         });
     }
     let mut directories = Vec::new();
@@ -282,12 +287,12 @@ pub fn collect_restricted_root_directories(
     #[cfg(feature = "desktop")]
     if let Some(user_dirs) = guard.system_user_dirs() {
         let candidates = [
-            ("桌面", user_dirs.desktop.as_deref()),
-            ("我的文档", user_dirs.documents.as_deref()),
-            ("下载", user_dirs.downloads.as_deref()),
-            ("图片", user_dirs.pictures.as_deref()),
-            ("视频", user_dirs.videos.as_deref()),
-            ("音乐", user_dirs.music.as_deref()),
+            ("Desktop", user_dirs.desktop.as_deref()),
+            ("Documents", user_dirs.documents.as_deref()),
+            ("Downloads", user_dirs.downloads.as_deref()),
+            ("Pictures", user_dirs.pictures.as_deref()),
+            ("Videos", user_dirs.videos.as_deref()),
+            ("Music", user_dirs.music.as_deref()),
         ];
         for (label, candidate) in candidates
             .into_iter()
@@ -348,19 +353,19 @@ fn push_restricted_root_directory(
 /// 为已授权 canonical 允许根生成可读标签，优先匹配已规范化 Profile 键和公共目录。
 fn restricted_root_label(root: &Path, profile_key: Option<&str>) -> String {
     if profile_key.is_some_and(|profile_key| canonical_compare_key(root) == profile_key) {
-        return "用户主目录".to_owned();
+        return "Home".to_owned();
     }
     if root
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("public"))
     {
-        return "公共目录".to_owned();
+        return "Public".to_owned();
     }
     root.file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
-        .unwrap_or("已授权目录")
+        .unwrap_or("Authorized folder")
         .to_owned()
 }
 

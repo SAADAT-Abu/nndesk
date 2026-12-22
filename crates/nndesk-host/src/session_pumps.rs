@@ -226,7 +226,11 @@ pub async fn spawn_session_pumps(
         .await?;
         let primary_generation = subordinate_runners
             .attach_primary_runner(&started.runner, record.negotiated.display_id)
-            .ok_or_else(|| AppError::InvalidState("主屏光标 runner 挂载失败".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::InvalidState(
+                    "Failed to mount the primary display cursor runner".to_owned(),
+                )
+            })?;
         let effective = started.effective;
         let encoder_config = started.encoder_config.clone();
         let next_negotiation = nndesk_media::apply_effective_format_to_negotiation(

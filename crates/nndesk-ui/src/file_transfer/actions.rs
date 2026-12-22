@@ -220,7 +220,7 @@ impl FileTransferView {
         if parent_path.is_empty() {
             self.show_notice(
                 NoticeKind::Error,
-                "请先进入目标磁盘或目录后再新建文件夹",
+                "Please open the target disk or directory before creating a folder",
                 cx,
             );
             return;
@@ -231,14 +231,14 @@ impl FileTransferView {
         };
         let folder_name = input.read(cx).value().trim().to_owned();
         if folder_name.is_empty() {
-            self.show_notice(NoticeKind::Error, "文件夹名称不能为空", cx);
+            self.show_notice(NoticeKind::Error, "The folder name cannot be empty", cx);
             return;
         }
 
         self.pane_mut(side).creating_folder_busy = true;
         let pending_notice = match side {
-            FilePaneSide::Local => "正在创建本地目录…",
-            FilePaneSide::Remote => "正在创建远端目录…",
+            FilePaneSide::Local => "Creating local directory…",
+            FilePaneSide::Remote => "Creating remote directory…",
         };
         self.show_notice(NoticeKind::Info, pending_notice, cx);
 
@@ -272,7 +272,7 @@ impl FileTransferView {
                         }
                         view.show_notice(
                             NoticeKind::Success,
-                            format!("已创建文件夹「{folder_name}」"),
+                            format!("Created folder “{folder_name}”"),
                             cx,
                         );
                     }
@@ -324,15 +324,23 @@ impl FileTransferView {
             ),
         };
         if selected.is_empty() {
-            self.show_notice(NoticeKind::Info, "请先勾选至少一个要发送的文件或文件夹", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                "Please check at least one file or folder to send",
+                cx,
+            );
             return;
         }
         if target_dir.is_empty() {
-            self.show_notice(NoticeKind::Info, "请先在对侧进入目标磁盘或文件夹", cx);
+            self.show_notice(
+                NoticeKind::Info,
+                "Please open the target disk or folder on the other side first",
+                cx,
+            );
             return;
         }
 
-        self.show_notice(NoticeKind::Info, "正在发起传输…", cx);
+        self.show_notice(NoticeKind::Info, "Starting transfer…", cx);
 
         let bridge = Arc::clone(&self.bridge);
         let device_id = self.device_id;
@@ -357,8 +365,8 @@ impl FileTransferView {
                     view.pane_mut(source).selected_paths.clear();
                     view.apply_transfer_snapshot(transfers, cx);
                     let label = match source {
-                        FilePaneSide::Local => format!("已加入 {count} 项上传任务"),
-                        FilePaneSide::Remote => format!("已加入 {count} 项下载任务"),
+                        FilePaneSide::Local => format!("Added {count} upload tasks"),
+                        FilePaneSide::Remote => format!("Added {count} download tasks"),
                     };
                     view.show_notice(NoticeKind::Success, label, cx);
                 }
@@ -412,7 +420,7 @@ impl FileTransferView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(items) => {
                     view.apply_transfer_snapshot(items, cx);
-                    view.show_notice(NoticeKind::Info, "已取消传输任务", cx);
+                    view.show_notice(NoticeKind::Info, "Transfer task cancelled", cx);
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -422,7 +430,7 @@ impl FileTransferView {
 
     /// 在后台线程重试单条失败或已取消的传输任务并刷新队列，避免远端拨号与 RPC 阻塞 GPUI 主线程。
     pub(crate) fn retry_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
-        self.show_notice(NoticeKind::Info, "正在重试传输…", cx);
+        self.show_notice(NoticeKind::Info, "Retrying transfer…", cx);
 
         let bridge = Arc::clone(&self.bridge);
         cx.spawn(async move |this, cx| {
@@ -434,7 +442,7 @@ impl FileTransferView {
                 Ok(transfers) => {
                     view.seen_completed_transfers.remove(&id);
                     view.apply_transfer_snapshot(transfers, cx);
-                    view.show_notice(NoticeKind::Success, "已重新加入传输队列", cx);
+                    view.show_notice(NoticeKind::Success, "Added back to the transfer queue", cx);
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -447,7 +455,7 @@ impl FileTransferView {
         match self.bridge.pause_all_transfers() {
             Ok(()) => {
                 self.transfers = self.bridge.transfers();
-                self.show_notice(NoticeKind::Info, "已暂停全部进行中的传输任务", cx);
+                self.show_notice(NoticeKind::Info, "Paused all running transfer tasks", cx);
             }
             Err(err) => self.show_notice(NoticeKind::Error, err, cx),
         }
@@ -458,7 +466,7 @@ impl FileTransferView {
         match self.bridge.resume_all_transfers() {
             Ok(()) => {
                 self.transfers = self.bridge.transfers();
-                self.show_notice(NoticeKind::Info, "已恢复全部暂停任务", cx);
+                self.show_notice(NoticeKind::Info, "Resumed all paused tasks", cx);
             }
             Err(err) => self.show_notice(NoticeKind::Error, err, cx),
         }
@@ -476,7 +484,11 @@ impl FileTransferView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(items) => {
                     view.apply_transfer_snapshot(items, cx);
-                    view.show_notice(NoticeKind::Info, "已取消全部未完结传输任务", cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        "Cancelled all unfinished transfer tasks",
+                        cx,
+                    );
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
@@ -491,7 +503,7 @@ impl FileTransferView {
                 self.transfers = self.bridge.transfers();
                 self.seen_completed_transfers
                     .retain(|id| self.transfers.iter().any(|item| item.task.id == *id));
-                self.show_notice(NoticeKind::Info, "已清除完结任务记录", cx);
+                self.show_notice(NoticeKind::Info, "Cleared finished task records", cx);
             }
             Err(err) => self.show_notice(NoticeKind::Error, err, cx),
         }

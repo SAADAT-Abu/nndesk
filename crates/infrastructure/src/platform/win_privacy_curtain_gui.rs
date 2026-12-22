@@ -132,7 +132,11 @@ impl CurtainRuntime {
                 run_curtain_gui_loop(cmd_rx, cmd_tx_for_thread, ready_tx, cancelled_for_thread);
                 let _ = done_tx.send(());
             })
-            .map_err(|e| gui_err(format!("启动 Windows 隐私幕布 GUI 线程失败：{e}")))?;
+            .map_err(|e| {
+                gui_err(format!(
+                    "Failed to start the Windows privacy curtain GUI thread: {e}"
+                ))
+            })?;
 
         match ready_rx.recv_timeout(COMMAND_REPLY_TIMEOUT) {
             Ok(Ok(cmd_hwnd_raw)) => Ok(Self {
@@ -149,7 +153,7 @@ impl CurtainRuntime {
                 cancelled.store(true, Ordering::Release);
                 let _ = cmd_tx.send(CurtainCommand::Shutdown);
                 Err(gui_err(
-                    "等待 Windows 隐私幕布 GUI 线程初始化超时，已通知迟到线程自清理退出",
+                    "Timed out waiting for the Windows privacy curtain GUI thread to initialize; the late thread was told to clean up and exit",
                 ))
             }
         }
@@ -168,11 +172,11 @@ impl CurtainRuntime {
                 ticket,
                 reply: reply_tx,
             })
-            .map_err(|_| gui_err("隐私幕布 GUI 线程命令通道已关闭"))?;
+            .map_err(|_| gui_err("The privacy curtain GUI thread command channel is closed"))?;
         self.wake();
-        reply_rx
-            .recv_timeout(COMMAND_REPLY_TIMEOUT)
-            .map_err(|_| gui_err("等待 Windows 隐私幕布模式切换回执超时"))?
+        reply_rx.recv_timeout(COMMAND_REPLY_TIMEOUT).map_err(|_| {
+            gui_err("Timed out waiting for the Windows privacy curtain mode switch acknowledgment")
+        })?
     }
 
     /// 已有 Active 幕布二次切换中途票据失效时，在 GUI 线程本地恢复原模式与资源账本；
@@ -191,11 +195,11 @@ impl CurtainRuntime {
                 prior_resources,
                 reply: reply_tx,
             })
-            .map_err(|_| gui_err("隐私幕布 GUI 线程命令通道已关闭"))?;
+            .map_err(|_| gui_err("The privacy curtain GUI thread command channel is closed"))?;
         self.wake();
-        reply_rx
-            .recv_timeout(COMMAND_REPLY_TIMEOUT)
-            .map_err(|_| gui_err("等待 Windows 隐私幕布回滚回执超时"))?
+        reply_rx.recv_timeout(COMMAND_REPLY_TIMEOUT).map_err(|_| {
+            gui_err("Timed out waiting for the Windows privacy curtain rollback acknowledgment")
+        })?
     }
 
     /// 超时或撤权后异步投递补偿关闭命令，不阻塞调用方二次超时。
@@ -329,7 +333,7 @@ fn set_mode_inner(
     let slot = CONTROLLER.get_or_init(|| Mutex::new(None));
     let mut guard = slot
         .lock()
-        .map_err(|_| gui_err("Windows 隐私幕布控制器锁已中毒"))?;
+        .map_err(|_| gui_err("The Windows privacy curtain controller lock is poisoned"))?;
     // 拿控制器串行锁后先校验票据再决定是否 begin：过期票据绝不创建/污染全局生命周期事务。
     if let Some(ticket) = &ticket {
         ticket.check().map_err(|err| gui_err(err.to_string()))?;
@@ -375,7 +379,7 @@ fn set_mode_inner(
     });
     let runtime = guard
         .as_mut()
-        .ok_or_else(|| gui_err("隐私幕布运行时初始化异常"))?;
+        .ok_or_else(|| gui_err("Abnormal privacy curtain runtime initialization"))?;
     match runtime.apply_mode(token, ticket.clone()) {
         Ok(outcome) => {
             if let Some(ticket) = &ticket
@@ -405,7 +409,9 @@ fn set_mode_inner(
                     if effective == outcome.effective {
                         return Ok(());
                     }
-                    Err(gui_err("隐私屏实际生效模式与回执不一致"))
+                    Err(gui_err(
+                        "The privacy screen's effective mode does not match the acknowledgment",
+                    ))
                 }
                 _ => {
                     let token_off = with_lifecycle(|c| {
@@ -415,14 +421,14 @@ fn set_mode_inner(
                                 requested: PrivacyScreenMode::Off,
                             }
                         } else {
-                            c.force_target_off("隐私屏资源恢复未确认，继续补偿关闭", Instant::now())
+                            c.force_target_off("Privacy screen resource restore is unconfirmed; continuing the compensating close", Instant::now())
                         }
                     });
                     // 内部运行期失败补偿走生命周期 token_off 校验，不附带要求 `cancelled == true` 的撤销票据。
                     runtime.enqueue_compensation(token_off, None);
                     with_lifecycle(publish_active_mode);
                     Err(gui_err(
-                        "隐私屏资源恢复未确认，已转入 RecoveryPending 持续恢复",
+                        "Privacy screen resource restore is unconfirmed; moved to RecoveryPending for continuous restore",
                     ))
                 }
             }
@@ -477,7 +483,9 @@ fn finalize_direct_off(
             ..
         } => Ok(()),
         PrivacyCompletionDecision::Failed { error, .. } => Err(gui_err(error)),
-        _ => Err(gui_err("隐私屏关闭已转入恢复待确认状态")),
+        _ => Err(gui_err(
+            "Closing the privacy screen moved to the restore-pending state",
+        )),
     }
 }
 
@@ -742,14 +750,17 @@ fn rollback_active_mode_on_gui_thread(
 ) -> Result<(), InfraError> {
     if prior_mode == PrivacyScreenMode::Off {
         let now = Instant::now();
-        let off_token =
-            with_lifecycle(|c| c.force_target_off("票据在提交后失效，回滚关闭新建防窥幕布", now));
+        let off_token = with_lifecycle(|c| {
+            c.force_target_off("The ticket expired after commit; rolling back and closing the newly created privacy curtain", now)
+        });
         return teardown_and_confirm_on_gui_thread(curtain_hwnds, pending_reclaim, off_token, now);
     }
     let restored = match apply_true_power_off_or_cursor_fallback(prior_mode) {
         Ok(restored) => restored,
         Err(err) => {
-            let reason = format!("回滚原防窥模式失败，保留恢复责任待巡检：{err}");
+            let reason = format!(
+                "Rolling back to the original privacy mode failed; restore responsibility is kept for the patrol: {err}"
+            );
             with_lifecycle(|c| {
                 let _ = c.complete(token, Err(reason.clone()), Instant::now());
             });
@@ -757,7 +768,9 @@ fn rollback_active_mode_on_gui_thread(
         }
     };
     if restored != prior_mode {
-        let reason = format!("回滚原防窥模式未确认：期望 {prior_mode:?}，实际 {restored:?}");
+        let reason = format!(
+            "Rolling back to the original privacy mode is unconfirmed: expected {prior_mode:?}, actual {restored:?}"
+        );
         with_lifecycle(|c| {
             let _ = c.complete(token, Err(reason.clone()), Instant::now());
         });
@@ -808,13 +821,13 @@ fn rollback_new_curtain_windows_after_stale_ticket(
                 c.abort_uncommitted(token);
             });
             gui_err(format!(
-                "票据在创建原生幕布后失效，已销毁本轮新建资源：{ticket_error}"
+                "The ticket expired after the native curtain was created; this round's new resources were destroyed: {ticket_error}"
             ))
         }
         Err(cleanup_err) => {
             sync_tls_curtains(curtain_hwnds);
             let reason = format!(
-                "票据失效且回滚新建幕布失败，已保留残留句柄待巡检：{cleanup_err}（{ticket_error}）"
+                "The ticket expired and rolling back the new curtain failed; the leftover handles are kept for the patrol: {cleanup_err} ({ticket_error})"
             );
             with_lifecycle(|c| {
                 let _ = c.complete(token, Err(reason.clone()), now);
@@ -841,7 +854,9 @@ fn apply_mode_step(
         if ticket.is_some_and(|ticket| ticket.is_conditional_privacy_release()) {
             // 条件释放票据对应生命周期已换代时绝不触发补偿撤幕，直接按过期返回。
             *topology_rebuild_pending = false;
-            return Err(gui_err("条件释放票据已过期，拒绝触碰新生命周期"));
+            return Err(gui_err(
+                "The conditional release ticket has expired; refusing to touch the new lifecycle",
+            ));
         }
         compensate_off_on_gui_thread(
             hinstance,
@@ -851,7 +866,9 @@ fn apply_mode_step(
             compensation_ticket(ticket).as_ref(),
         );
         *topology_rebuild_pending = false;
-        return Err(gui_err("防窥模式命令已过期或目标已撤销，已执行补偿关闭"));
+        return Err(gui_err(
+            "The privacy mode command expired or the target was revoked; a compensating close was performed",
+        ));
     }
     reset_hotkey_tracker();
 
@@ -978,8 +995,9 @@ fn apply_mode_step(
             } else {
                 let release = apply_true_power_off_or_cursor_fallback(PrivacyScreenMode::Off);
                 if let Err(release_err) = release {
-                    let reason =
-                        format!("安全命令提交前票据已失效且回滚熄屏资源失败：{release_err}");
+                    let reason = format!(
+                        "The ticket expired before the security command was committed and rolling back the screen-off resources failed: {release_err}"
+                    );
                     with_lifecycle(|c| {
                         let _ = c.complete(token, Err(reason.clone()), Instant::now());
                     });
@@ -994,11 +1012,11 @@ fn apply_mode_step(
                     pending_reclaim,
                     token,
                     &previously_active,
-                    "安全命令提交前票据已失效",
+                    "The ticket expired before the security command was committed",
                 ));
             }
             return Err(gui_err(
-                "安全命令提交前票据已失效，已本地回滚原 Windows 防窥模式",
+                "The ticket expired before the security command was committed; the original Windows privacy mode was rolled back locally",
             ));
         }
     }
@@ -1050,7 +1068,7 @@ fn recover_privacy_resources_on_gui_thread(
     let now = Instant::now();
     let token = with_lifecycle(|c| {
         if c.target() != PrivacyScreenMode::Off {
-            c.force_target_off("恢复巡检强制目标为 Off", now)
+            c.force_target_off("Restore patrol forced the target to Off", now)
         } else {
             PrivacyTransitionToken {
                 generation: c.generation(),
@@ -1113,7 +1131,7 @@ fn teardown_and_confirm_on_gui_thread(
     let result = if failures.is_empty() {
         Ok(())
     } else {
-        Err(gui_err(failures.join("；")))
+        Err(gui_err(failures.join("; ")))
     };
     let phase = with_lifecycle(|c| {
         let outcome = match &result {
@@ -1149,7 +1167,7 @@ fn destroy_all_curtain_windows(
     if failures.is_empty() {
         Ok(())
     } else {
-        Err(gui_err(failures.join("；")))
+        Err(gui_err(failures.join("; ")))
     }
 }
 

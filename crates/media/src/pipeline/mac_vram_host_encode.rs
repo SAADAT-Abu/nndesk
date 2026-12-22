@@ -1,4 +1,5 @@
-//! macOS 零拷贝单槽最新帧投递邮箱（覆写立即 `CFRelease` 旧 `IOSurface`）与独立 JIT 2ms 异步硬件编码线程循环。
+//! macOS zero-copy single-slot latest-frame delivery mailbox (overwriting immediately `CFRelease`s
+//! the old `IOSurface`) and the dedicated JIT 2ms async hardware encode thread loop.
 //!
 //! @author kongweiguang
 
@@ -32,13 +33,16 @@ use crate::{
     },
 };
 
-/// 连续硬件编码错误触发编码会话原地销毁重建的阈值。
+/// Threshold of consecutive hardware encode errors that triggers destroying and rebuilding the
+/// encode session in place.
 const MAC_ZERO_COPY_REBUILD_ERROR_THRESHOLD: u32 = 3;
 
-/// 可选跨层发送积压背压采样闭包（返回 `true` 时暂缓取帧编码，让单槽持续刷新为最新画面）。
+/// Optional cross-layer send backlog backpressure sampling closure (when it returns `true` taking
+/// frames for encoding is deferred, letting the single slot keep refreshing to the latest picture).
 pub type MacEncodeBackpressureProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// 单槽待编零拷贝帧载体（独占 `+1` `CFRetain`，被新帧替换析构时立即调用 `CFRelease`）。
+/// Single-slot pending zero-copy frame carrier (holding an exclusive `+1` `CFRetain`, calling
+/// `CFRelease` immediately when replaced by a new frame and dropped).
 pub(super) struct PendingZeroCopySlot {
     pub pixel_buffer: SendCvPixelBuffer,
     pub display_id: u16,
@@ -48,7 +52,8 @@ pub(super) struct PendingZeroCopySlot {
     pub cursor_capture_epoch: u64,
 }
 
-/// 采集线程与独立 JIT 编码线程之间的有界单槽邮箱状态。
+/// Bounded single-slot mailbox state between the capture thread and the dedicated JIT encode
+/// thread.
 struct ZeroCopyMailboxInner {
     pending: Option<PendingZeroCopySlot>,
     force_idr: bool,
@@ -57,14 +62,14 @@ struct ZeroCopyMailboxInner {
     closed: bool,
 }
 
-/// 跨线程共享的单槽最新帧邮箱与可取消条件变量唤醒器。
+/// Single-slot latest-frame mailbox and cancellable condition variable waker shared across threads.
 pub(super) struct ZeroCopyEncodeMailbox {
     mutex: Mutex<ZeroCopyMailboxInner>,
     pub(super) cv: Condvar,
 }
 
 impl ZeroCopyEncodeMailbox {
-    /// 创建空单槽编码邮箱。
+    /// Creates an empty single-slot encode mailbox.
     pub(super) fn new() -> Self {
         Self {
             mutex: Mutex::new(ZeroCopyMailboxInner {
@@ -78,7 +83,8 @@ impl ZeroCopyEncodeMailbox {
         }
     }
 
-    /// 原子覆写最新待编 `CVPixelBuffer`：若槽内存在尚未送编的旧帧，移出锁外立即析构执行 `CFRelease`。
+    /// Atomically overwrites the latest pending `CVPixelBuffer`: if the slot holds an old frame not
+    /// yet encoded, it is moved outside the lock and dropped immediately with `CFRelease`.
     pub(super) fn submit_latest(&self, next: PendingZeroCopySlot) {
         let superseded = {
             let mut guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
@@ -87,12 +93,14 @@ impl ZeroCopyEncodeMailbox {
             }
             guard.pending.replace(next)
         };
-        // 关键内存不变量：在互斥锁外立即释放被覆写的旧帧，瞬时归还 SCK IOSurface 缓冲池槽位。
+        // Key memory invariant: the overwritten old frame is released immediately outside the
+        // mutex, returning the SCK IOSurface buffer pool slot instantly.
         drop(superseded);
         self.cv.notify_one();
     }
 
-    /// 将静帧缓存重编任务（可选强制 IDR 或静态保活标记）投递至单槽最新帧邮箱。
+    /// Delivers a still cache re-encode task (with an optional forced IDR or static keepalive
+    /// marker) into the single-slot latest-frame mailbox.
     pub(super) fn submit_cached(
         &self,
         cached: &StillZeroCopyCache,
@@ -114,7 +122,8 @@ impl ZeroCopyEncodeMailbox {
         });
     }
 
-    /// 请求独立编码线程在下一帧强制输出带完整参数集的 IDR 关键帧并立即唤醒可能处于 JIT 等待的线程。
+    /// Requests the dedicated encode thread to force output of an IDR keyframe with full parameter
+    /// sets on the next frame, immediately waking a thread that may be in the JIT wait.
     pub(super) fn request_idr(&self) {
         let mut guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
         guard.force_idr = true;
@@ -122,7 +131,8 @@ impl ZeroCopyEncodeMailbox {
         self.cv.notify_one();
     }
 
-    /// 下发编码器配置热更新（码率/帧率/尺寸）并立即中断任何等待窗口。
+    /// Sends an encoder config hot update (bitrate/frame rate/size) and interrupts any wait window
+    /// immediately.
     pub(super) fn push_reconfigure(&self, cfg: EncoderConfig) {
         let mut guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
         guard.pending_reconfig = Some(cfg);
@@ -130,7 +140,8 @@ impl ZeroCopyEncodeMailbox {
         self.cv.notify_one();
     }
 
-    /// 切屏或 `AccessLost` 时清空尚未送编的旧屏残余帧（立即 `CFRelease`）并通知编码器重置。
+    /// On a display switch or `AccessLost` it clears leftover frames of the old display not yet
+    /// encoded (with immediate `CFRelease`) and tells the encoder to reset.
     pub(super) fn clear_pending_and_reset(&self) {
         let stale = {
             let mut guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
@@ -142,7 +153,8 @@ impl ZeroCopyEncodeMailbox {
         self.cv.notify_one();
     }
 
-    /// 关闭邮箱、立即释放单槽内可能残留的 `CVPixelBuffer` 并唤醒编码线程退出。
+    /// Closes the mailbox, immediately releases any `CVPixelBuffer` possibly left in the slot and
+    /// wakes the encode thread to exit.
     pub(super) fn close_and_drain(&self) {
         let remaining = {
             let mut guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
@@ -154,14 +166,16 @@ impl ZeroCopyEncodeMailbox {
     }
 }
 
-/// 单帧静帧重编缓存（覆写时旧 `SendCvPixelBuffer` 自动析构 `CFRelease`）。
+/// Single-frame still re-encode cache (the old `SendCvPixelBuffer` is dropped automatically with
+/// `CFRelease` on overwrite).
 pub(super) struct StillZeroCopyCache {
     pub pixel_buffer: SendCvPixelBuffer,
     pub display_id: u16,
     pub cursor_capture_epoch: u64,
 }
 
-/// 按当前活跃编解码标准与色度/位深（`420v` / `444v` / `P010`）将首帧兜底快照转换为匹配的 `SendCvPixelBuffer`。
+/// Converts the first-frame fallback snapshot into a matching `SendCvPixelBuffer` by the currently
+/// active codec and chroma/bit depth (`420v` / `444v` / `P010`).
 pub(super) fn build_bootstrap_snapshot_buffer(
     snap: &CapturedFrame,
     codec: VideoCodecKind,
@@ -175,7 +189,8 @@ pub(super) fn build_bootstrap_snapshot_buffer(
     Some(SendCvPixelBuffer::from_cf_ref(cf_pb))
 }
 
-/// 独立 JIT 硬件编码线程启动上下文（避免多参数函数签名，保持状态所有权清晰）。
+/// Startup context of the dedicated JIT hardware encode thread (avoiding a many-parameter function
+/// signature and keeping state ownership clear).
 pub(super) struct MacJitEncodeThreadCtx {
     pub encoder: MacVtZeroCopyEncoder,
     pub mailbox: Arc<ZeroCopyEncodeMailbox>,
@@ -191,7 +206,8 @@ pub(super) struct MacJitEncodeThreadCtx {
     pub encoder_recovery: tokio::sync::watch::Sender<Option<HostEncoderFailure>>,
 }
 
-/// 按提交时间戳取出预算代次与 cursor epoch，确保异步回调不会使用回调时刻的新状态错标旧采样。
+/// Takes the budget generation and cursor epoch by submit timestamp, so async callbacks cannot
+/// mislabel old samples with the new state at callback time.
 fn take_submitted_metadata(
     submitted: &mut VecDeque<(u64, u64, u64)>,
     capture_timestamp_us: u64,
@@ -204,8 +220,10 @@ fn take_submitted_metadata(
         .map(|(_, generation, epoch)| (generation, epoch))
 }
 
-/// 独立 JIT 2ms 硬件编码线程主循环：绝不阻塞 SCK 回调，延迟窗口可被新帧、完成或停止信号取消。
-/// 异步输出按提交时间戳找回代次，再由 commit_if_generation 原子投递；过期包不推进序号并重新请求 IDR。
+/// Main loop of the dedicated JIT 2ms hardware encode thread: never blocks the SCK callback, and
+/// the delay window can be cancelled by a new frame, a completion or a stop signal.
+/// Async output finds its generation back by submit timestamp, then commit_if_generation delivers
+/// it atomically; expired packets do not advance the sequence and request an IDR again.
 pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
     let mut frame_seq = ctx.initial_frame_seq;
     let mut pending_idr_reencode = false;
@@ -357,7 +375,8 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
         drop(guard);
 
         if reset {
-            // 会话重置使旧提交不再具备有效输出关联，必须一并失效，避免时间戳碰撞误认旧采样。
+            // A session reset leaves old submits without a valid output association, so they must
+            // all be invalidated, avoiding timestamp collisions mistaking old samples.
             submitted_generations.clear();
             if let Err(err) = ctx.encoder.rebuild_session() {
                 warn!("重置 macOS 零拷贝 VideoToolbox 会话失败：{err}");
@@ -403,7 +422,8 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
                 slot.encode_budget_gen,
                 slot.cursor_capture_epoch,
             ));
-            // SAFETY: `slot.pixel_buffer` 持有有效 `CFRetain` 引用，直至本轮提交完成且 VideoToolbox 自行增持引用计数。
+            // SAFETY: `slot.pixel_buffer` holds a valid `CFRetain` reference until this round's
+            // submit completes and VideoToolbox increments the reference count itself.
             let submit_result = unsafe {
                 ctx.encoder.submit_pixel_buffer(
                     slot.pixel_buffer.as_raw(),

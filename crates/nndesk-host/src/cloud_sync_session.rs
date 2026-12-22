@@ -150,7 +150,9 @@ impl HostCloudSyncManager {
                 return;
             }
             let Ok(parsed) = serde_json::from_slice::<StoredHostAccountSession>(&raw) else {
-                warn!("服务 Vault 中的云端账号会话 JSON 损坏，已忽略");
+                warn!(
+                    "The cloud account session JSON in the service Vault is corrupted and was ignored"
+                );
                 return;
             };
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -190,10 +192,14 @@ impl HostCloudSyncManager {
                             .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
                             .await
                         {
-                            warn!("回写刷新后的服务中继 QAD 元信息至加密 Vault 失败：{err}");
+                            warn!(
+                                "Failed to write the refreshed service relay QAD metadata back to the encrypted Vault: {err}"
+                            );
                         }
                     }
-                    Err(err) => warn!("编码刷新后的服务账号会话失败：{err}"),
+                    Err(err) => {
+                        warn!("Failed to encode the refreshed service account session: {err}")
+                    }
                 }
             }
         }
@@ -207,14 +213,18 @@ impl HostCloudSyncManager {
         }
         match self.register_and_sync_once().await {
             Ok(count) => {
-                info!(username = %stored.username, devices = count, "系统服务已恢复云端账号登录态并完成本机上线注册")
+                info!(username = %stored.username, devices = count, "The system service restored the cloud account sign-in and finished registering this computer online")
             }
             Err(err) if err.contains("unauthorized") => {
-                warn!("服务已保存的云端令牌失效，自动清理：{err}");
+                warn!(
+                    "The service's saved cloud token is invalid; clearing it automatically: {err}"
+                );
                 let _ = self.clear_session_if_generation(initial_gen).await;
                 return;
             }
-            Err(err) => warn!("服务启动同步云端暂不可达，已保留会话由后台 30s 心跳自动重连：{err}"),
+            Err(err) => warn!(
+                "The cloud is temporarily unreachable during service startup sync; the session is kept and the 30s background heartbeat reconnects automatically: {err}"
+            ),
         }
         let _op_guard = self.session_op_lock.lock().await;
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {

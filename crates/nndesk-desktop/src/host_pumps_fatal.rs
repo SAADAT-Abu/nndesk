@@ -37,7 +37,7 @@ pub(crate) fn spawn_host_media_fatal_watcher(
         warn!(
             %session_id,
             %reason,
-            "被控端媒体线程发生不可恢复错误，向主控端发送 SessionClosing 并回收会话"
+            "The host media thread hit an unrecoverable error; sending SessionClosing to the controller and reclaiming the session"
         );
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
@@ -54,7 +54,7 @@ pub(crate) fn spawn_host_media_fatal_watcher(
             )
             .await;
         cancel.cancel();
-        debug!(%session_id, "被控端媒体致命退出已触发会话取消");
+        debug!(%session_id, "The fatal host media exit triggered session cancellation");
     })
 }
 

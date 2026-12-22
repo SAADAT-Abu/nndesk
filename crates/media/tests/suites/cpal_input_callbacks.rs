@@ -10,7 +10,8 @@ use std::{
     time::Duration,
 };
 
-// 只统计当前测试线程；其他并行测试的分配不会污染实时回调断言。
+// Counts only the current test thread, so allocations of other parallel tests do not pollute the
+// realtime callback assertions.
 thread_local! {
     static TRACK_CALLBACK_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
 }
@@ -27,28 +28,33 @@ fn record_callback_allocation() {
     }
 }
 
-// SAFETY: 所有方法都原样转发 GlobalAlloc 调用方保证的指针、布局和对齐约束。
+// SAFETY: every method forwards as-is the pointer, layout and alignment constraints guaranteed by
+// the GlobalAlloc caller.
 unsafe impl GlobalAlloc for CallbackAllocationAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_callback_allocation();
-        // SAFETY: layout 来自 GlobalAlloc 调用约定，直接交给系统分配器。
+        // SAFETY: the layout comes from the GlobalAlloc calling convention and is handed directly
+        // to the system allocator.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: ptr/layout 来自 GlobalAlloc 调用约定，直接交还系统分配器。
+        // SAFETY: ptr/layout come from the GlobalAlloc calling convention and are returned directly
+        // to the system allocator.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record_callback_allocation();
-        // SAFETY: ptr/layout/new_size 来自 GlobalAlloc 调用约定，直接转发。
+        // SAFETY: ptr/layout/new_size come from the GlobalAlloc calling convention and are
+        // forwarded directly.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_callback_allocation();
-        // SAFETY: layout 来自 GlobalAlloc 调用约定，直接交给系统分配器。
+        // SAFETY: the layout comes from the GlobalAlloc calling convention and is handed directly
+        // to the system allocator.
         unsafe { System.alloc_zeroed(layout) }
     }
 }
@@ -117,7 +123,8 @@ fn assert_capacities_unchanged(
     assert_eq!(acc.resampled_scratch.capacity(), resampled_capacity);
 }
 
-/// 整数格式统一走固定栈转换；奇数尾样本不得形成半声道帧，二次发送还要复用池缓冲。
+/// Integer formats all go through a fixed stack conversion; an odd trailing sample must not form a
+/// half-channel frame, and the second send must also reuse the pool buffer.
 fn run_converted_case<T: Copy>(input: &[T], expected: &[f32], convert: impl Fn(T) -> f32) {
     let (mut acc, rx) = accumulator(48_000, 2, 2, 4);
     let pending_capacity = acc.pending.capacity();
@@ -146,7 +153,7 @@ fn run_converted_case<T: Copy>(input: &[T], expected: &[f32], convert: impl Fn(T
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 }
 
-/// F32 是 CPAL 的直接路径，单独验证它同样不经过任何运行期 Vec 扩容。
+/// F32 is CPAL's direct path, separately verified to also go through no runtime Vec growth.
 fn run_f32_case(input: &[f32], expected: &[f32]) {
     let (mut acc, rx) = accumulator(48_000, 2, 2, 4);
     let pending_capacity = acc.pending.capacity();
@@ -255,7 +262,8 @@ fn resampling_and_channel_conversion_stay_within_preallocated_capacity() {
     }
 }
 
-/// 下游队列满和帧池耗尽都只丢弃整帧；返回的 chunk 回收缓冲，不能触发隐藏分配。
+/// A full downstream queue and an exhausted frame pool only drop whole frames; returned chunks
+/// recycle buffers and must not trigger hidden allocations.
 #[test]
 fn callback_backpressure_and_pool_exhaustion_never_allocate() {
     let input = vec![0.0_f32; 4 * 32];

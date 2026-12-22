@@ -48,7 +48,9 @@ pub async fn handle_host_port_forward_stream(
             .send_frame(&BulkFrame::PortForward(PortForwardFrame::OpenAck {
                 stream_id,
                 accepted: false,
-                reason: Some("被控端当前仅支持 TCP 端口映射协议".to_owned()),
+                reason: Some(
+                    "The host currently only supports the TCP port forwarding protocol".to_owned(),
+                ),
             }))
             .await;
         let _ = stream.close().await;
@@ -69,7 +71,7 @@ pub async fn handle_host_port_forward_stream(
                     stream_id,
                     accepted: false,
                     reason: Some(format!(
-                        "被控端连接目标 {target_host}:{target_port} 失败：{err}"
+                        "The host failed to connect to the target {target_host}:{target_port}: {err}"
                     )),
                 }))
                 .await;
@@ -81,7 +83,9 @@ pub async fn handle_host_port_forward_stream(
                 .send_frame(&BulkFrame::PortForward(PortForwardFrame::OpenAck {
                     stream_id,
                     accepted: false,
-                    reason: Some(format!("被控端连接目标 {target_host}:{target_port} 超时")),
+                    reason: Some(format!(
+                        "The host timed out connecting to the target {target_host}:{target_port}"
+                    )),
                 }))
                 .await;
             let _ = stream.close().await;
@@ -102,7 +106,7 @@ pub async fn handle_host_port_forward_stream(
         return;
     }
 
-    debug!(stream_id, %target_host, target_port, "无头被控端已建立真实 TCP 端口转发桥接");
+    debug!(stream_id, %target_host, target_port, "The headless host established a real TCP port forwarding bridge");
     bridge_tcp_and_bulk(tcp, stream, stream_id, cancel).await;
 }
 

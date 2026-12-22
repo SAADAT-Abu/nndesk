@@ -35,7 +35,7 @@ pub fn assign_standalone_app_taskbar_identity(
     window_id: u64,
 ) -> Result<String, String> {
     if target.session_id != session_id {
-        return Err("窗口与远程应用会话不匹配".to_owned());
+        return Err("The window does not match the remote app session".to_owned());
     }
     let app_id = standalone_app_taskbar_app_id(session_id, window_id);
     #[cfg(windows)]
@@ -89,7 +89,10 @@ pub fn apply_process_taskbar_identity() {
         // SAFETY: `wide` 为以 NUL 结尾的只读 UTF-16 切片，生命周期覆盖本次同步系统调用。
         let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
         if hr < 0 {
-            tracing::debug!(hr, "设置进程显式 AppUserModelID 返回非成功状态");
+            tracing::debug!(
+                hr,
+                "Setting the explicit process AppUserModelID returned a non-success status"
+            );
         }
     }
 }
@@ -112,7 +115,9 @@ pub fn assign_session_window_taskbar_identity(
             && target.appkit_ns_view.is_none()
             && target.x11_window.is_none()
         {
-            return Err("当前会话尚未绑定有效的原生窗口句柄".to_owned());
+            return Err(
+                "The current session is not bound to a valid native window handle yet".to_owned(),
+            );
         }
     }
     Ok(app_id)
@@ -140,7 +145,7 @@ pub fn clear_session_window_taskbar_identity(target: &SessionWindowTarget) {
     if let Ok(hwnd) = crate::win_window_ops::resolve_verified_own_hwnd(target)
         && let Err(error) = win32_store::set_hwnd_app_user_model_id(hwnd, None, false)
     {
-        tracing::warn!(%error, "清除窗口任务栏身份失败");
+        tracing::warn!(%error, "Failed to clear the window taskbar identity");
     }
     #[cfg(not(windows))]
     let _ = target;
@@ -219,7 +224,7 @@ mod win32_store {
             let hr = unsafe { SHGetPropertyStoreForWindow(hwnd, &IID_IPROPERTY_STORE, &mut raw) };
             if hr < 0 || raw.is_null() {
                 return Err(format!(
-                    "获取窗口 IPropertyStore 失败（HRESULT=0x{hr:08X}）"
+                    "Failed to get the window IPropertyStore (HRESULT=0x{hr:08X})"
                 ));
             }
             Ok(Self(raw.cast::<RawPropertyStore>()))
@@ -256,7 +261,7 @@ mod win32_store {
         if let Some(id) = app_id
             && !is_valid_taskbar_app_id(id)
         {
-            return Err(format!("非法 AppUserModelID 格式：{id}"));
+            return Err(format!("Invalid AppUserModelID format: {id}"));
         }
         let store = PropertyStoreGuard::open(hwnd)?;
         let mut pv = PROPVARIANT::default();
@@ -267,7 +272,7 @@ mod win32_store {
             // SAFETY: 使用 COM 标准分配器申请 `VT_LPWSTR` 缓冲区，交由 `PropVariantClear` 统一 `CoTaskMemFree`。
             let buf = unsafe { CoTaskMemAlloc(byte_len) }.cast::<u16>();
             if buf.is_null() {
-                return Err("为 AppUserModelID 分配 COM 内存失败".to_owned());
+                return Err("Failed to allocate COM memory for the AppUserModelID".to_owned());
             }
             // SAFETY: `buf` 非空且容量恰好为 `wide.len()` 个 `u16`；完成后所有权移交 `pv`。
             unsafe {
@@ -301,17 +306,17 @@ mod win32_store {
         };
         if pin_hr < 0 {
             return Err(format!(
-                "写入 PreventPinning 失败（HRESULT=0x{pin_hr:08X}）"
+                "Failed to write PreventPinning (HRESULT=0x{pin_hr:08X})"
             ));
         }
         if set_hr < 0 {
             return Err(format!(
-                "写入窗口 PKEY_AppUserModel_ID 失败（HRESULT=0x{set_hr:08X}）"
+                "Failed to write the window PKEY_AppUserModel_ID (HRESULT=0x{set_hr:08X})"
             ));
         }
         if commit_hr < 0 {
             return Err(format!(
-                "提交窗口 IPropertyStore::Commit 失败（HRESULT=0x{commit_hr:08X}）"
+                "Failed to commit the window IPropertyStore::Commit (HRESULT=0x{commit_hr:08X})"
             ));
         }
         Ok(())
@@ -326,7 +331,7 @@ mod win32_store {
             unsafe { (store.vtbl().get_value)(store.as_void(), &PKEY_APP_USER_MODEL_ID, &mut pv) };
         if hr < 0 {
             return Err(format!(
-                "读取窗口 PKEY_AppUserModel_ID 失败（HRESULT=0x{hr:08X}）"
+                "Failed to read the window PKEY_AppUserModel_ID (HRESULT=0x{hr:08X})"
             ));
         }
         // SAFETY: 按 `vt` 判别式安全解包 `VT_LPWSTR` 宽字符串并在退出前清理 `pv`。

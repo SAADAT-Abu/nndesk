@@ -1,13 +1,21 @@
-//! 硬件编码器隔离准入去重与进程级原生 NVENC 能力准入快照。
+//! Isolated admission deduplication of hardware encoders and the process-wide native NVENC
+//! capability admission snapshot.
 //!
-//! 设计原因与约束：
-//! - 父进程无法直接读取隔离探针子进程内的静态能力缓存，必须以探针报告为唯一事实源，
-//!   在每次权威探测/重测完成后把「哪些编码标准真实准入原生 `NvencNative`」发布到父进程，
-//!   避免无 NVENC 硬件的显卡（如 NVIDIA MX 系列独显）被反复唤醒尝试并触发驱动异常；
-//! - 在尚未完成任何权威探测前默认放行（`None` 快照），保持单元测试与独立调用方既有行为；
-//! - MF 硬件编码器准入按编码标准去重：同一探针内每个编码标准最多构造一次 `MfHardwareEncoder`，
-//!   只保留真实胜出后端对应的描述并缓存失败结果，避免重复激活 MFT 与长达数百毫秒的排空开销；
-//! - 所有准入判定逻辑均为纯函数或可注入闭包，便于外置 `tests/` 确定性验证。
+//! Design and constraints:
+//! - the parent process cannot read the static capability cache inside the isolated probe child
+//!   process directly, so the probe report must be the single source of truth,
+//!   publishing to the parent process "which codecs are really admitted for native `NvencNative`"
+//!   after each authoritative probe/retest,
+//!   so GPUs without NVENC hardware (such as NVIDIA MX series dGPUs) are not woken up and tried
+//!   repeatedly, triggering driver faults;
+//! - before any authoritative probe completes it allows by default (a `None` snapshot), keeping the
+//!   existing behaviour of unit tests and standalone callers;
+//! - MF hardware encoder admission is deduplicated per codec: each codec constructs
+//!   `MfHardwareEncoder` at most once within a probe,
+//!   keeping only the description of the real winning backend and caching failures, avoiding
+//!   repeated MFT activation and draining costs of hundreds of milliseconds;
+//! - every admission decision is a pure function or injectable closure, so the external `tests/`
+//!   can verify them deterministically.
 //!
 //! @author kongweiguang
 
@@ -20,7 +28,8 @@ use crate::codec::{
     probe::{CodecBackendKind, CodecDescriptor, CodecProbeReport},
 };
 
-/// MF 硬件编码器构造成功后返回的真实后端与友好名称（作为该编码标准唯一胜出 MF 描述）。
+/// The real backend and friendly name returned after an MF hardware encoder is constructed
+/// successfully (the single winning MF description for that codec).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmittedMfEncoderInfo {
     pub backend: CodecBackendKind,
@@ -28,7 +37,8 @@ pub struct AdmittedMfEncoderInfo {
 }
 
 impl AdmittedMfEncoderInfo {
-    /// 以实际激活的编码器后端与名称构造准入结果，供测试与探针适配层统一复用。
+    /// Builds the admission result from the actually activated encoder backend and name, reused
+    /// uniformly by tests and the probe adapter layer.
     pub fn new(backend: CodecBackendKind, friendly_name: impl Into<String>) -> Self {
         Self {
             backend,
@@ -37,7 +47,8 @@ impl AdmittedMfEncoderInfo {
     }
 }
 
-/// 判断某后端是否属于 Media Foundation 硬件编码器家族（用于同编码标准内 MF 候选去重）。
+/// Returns whether a backend belongs to the Media Foundation hardware encoder family (for
+/// deduplicating MF candidates within a codec).
 pub fn is_mf_hardware_backend(backend: CodecBackendKind) -> bool {
     matches!(
         backend,
@@ -57,11 +68,14 @@ struct CodecAdmissionState {
     mf_admitted_once: bool,
 }
 
-/// 按编码标准去重执行硬件编码器基线准入：
-/// - 原生 `NvencNative` 与 MF 硬件后端互相独立，同编码标准各自最多探测一次；
-/// - MF 只准入与真实构造出的 `(backend, friendly_name)` 匹配的胜出描述，其余同标准 MF 描述剔除；
-/// - 失败的 MF 选择结果在同一次探测内缓存，绝不重复构造第二次；
-/// - 非硬件描述（OpenH264 软兜底）始终原样保留。
+/// Runs hardware encoder baseline admission deduplicated per codec:
+/// - native `NvencNative` and MF hardware backends are independent, each probed at most once per
+///   codec;
+/// - MF only admits the winning description matching the really constructed
+///   `(backend, friendly_name)`, removing the other MF descriptions of the same codec;
+/// - a failed MF selection result is cached within the same probe and never constructed a second
+///   time;
+/// - non-hardware descriptions (the OpenH264 software fallback) are always kept as-is.
 pub fn admit_validated_hardware_encoders_dedup(
     descriptors: Vec<CodecDescriptor>,
     mut probe_native_nvenc: impl FnMut(VideoCodecKind) -> bool,
@@ -110,7 +124,9 @@ pub fn admit_validated_hardware_encoders_dedup(
                 let Some(info) = state.mf_info.as_ref() else {
                     continue;
                 };
-                // 以真实构造胜出的后端直接生成唯一准入描述，即使其未出现在前序枚举列表中也不得静默丢弃。
+                // Generates the single admission description directly from the backend that really
+                // won construction, which must not be dropped silently even if it did not appear in
+                // the earlier enumeration list.
                 state.mf_admitted_once = true;
                 admitted.push(CodecDescriptor {
                     codec: descriptor.codec,
@@ -120,7 +136,8 @@ pub fn admit_validated_hardware_encoders_dedup(
                     score: info.backend.priority_score(),
                 });
             }
-            // 其他平台原生硬件后端在各自平台探针流程中处理，此处保持原样避免跨平台回归。
+            // Native hardware backends of other platforms are handled in their own platform probe
+            // flows, kept as-is here to avoid cross-platform regressions.
             _ => admitted.push(descriptor),
         }
     }
@@ -128,7 +145,8 @@ pub fn admit_validated_hardware_encoders_dedup(
     admitted
 }
 
-/// 父进程原生 NVENC 准入快照：`None` 表示尚未完成权威探测，默认放行以兼容既有调用方。
+/// Parent process native NVENC admission snapshot: `None` means no authoritative probe has
+/// completed yet, allowing by default for compatibility with existing callers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct AdmittedNativeNvencCodecs {
     h264: bool,
@@ -139,13 +157,15 @@ struct AdmittedNativeNvencCodecs {
 static ADMITTED_NATIVE_NVENC_CODECS: OnceLock<Mutex<Option<AdmittedNativeNvencCodecs>>> =
     OnceLock::new();
 
-/// 访问父进程原生 NVENC 能力准入槽。
+/// Accesses the parent process native NVENC capability admission slot.
 fn native_nvenc_admission_slot() -> &'static Mutex<Option<AdmittedNativeNvencCodecs>> {
     ADMITTED_NATIVE_NVENC_CODECS.get_or_init(|| Mutex::new(None))
 }
 
-/// 将权威探测报告中的原生 NVENC 准入结果发布到父进程快照：
-/// 只有报告 `encoders` 中真实出现且 `is_hardware` 的 `NvencNative` 描述才允许后续创建原生 NVENC。
+/// Publishes the native NVENC admission result from the authoritative probe report into the parent
+/// process snapshot:
+/// only `NvencNative` descriptions that really appear in the report's `encoders` with `is_hardware`
+/// allow native NVENC to be created later.
 pub fn update_admitted_native_nvenc_codecs_from_report(report: &CodecProbeReport) {
     let admitted = |codec: VideoCodecKind| {
         report.encoders.iter().any(|entry| {
@@ -164,15 +184,18 @@ pub fn update_admitted_native_nvenc_codecs_from_report(report: &CodecProbeReport
         .unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
 }
 
-/// 重置父进程原生 NVENC 准入快照为「尚未权威探测」默认放行态（仅测试或显式重置使用）。
+/// Resets the parent process native NVENC admission snapshot to the "not yet authoritatively
+/// probed" allow-by-default state (only for tests or explicit resets).
 pub fn clear_admitted_native_nvenc_codecs() {
     *native_nvenc_admission_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = None;
 }
 
-/// 判断指定编码标准当前是否允许在父进程尝试构造原生 NVENC 编码器：
-/// 尚未进行权威探测时默认返回 `true`；报告发布后严格按报告准入集合裁决。
+/// Returns whether constructing a native NVENC encoder in the parent process is currently allowed
+/// for the given codec:
+/// before an authoritative probe it returns `true` by default; after the report is published it
+/// decides strictly by the report's admission set.
 pub fn is_native_nvenc_admitted_for(codec: VideoCodecKind) -> bool {
     let guard = native_nvenc_admission_slot()
         .lock()
@@ -187,13 +210,16 @@ pub fn is_native_nvenc_admitted_for(codec: VideoCodecKind) -> bool {
     }
 }
 
-/// 组合判断是否应实际尝试构造原生 NVENC：必须同时满足 DLL 可用与能力准入通过。
+/// Combined decision on whether to actually try constructing native NVENC: the DLL must be
+/// available and capability admission must pass.
 pub fn should_attempt_native_nvenc(codec: VideoCodecKind, dll_available: bool) -> bool {
     dll_available && is_native_nvenc_admitted_for(codec)
 }
 
-/// 仅在当前编码标准已通过原生 NVENC 能力准入时才执行构造闭包；未准入时返回 `None` 且零副作用调用闭包。
-/// 设计原因：为工厂与零拷贝启动路径提供可注入、可测试的统一门控缝，避免重复散落判断条件。
+/// Only runs the construction closure when the current codec has passed native NVENC capability
+/// admission; when not admitted it returns `None` without calling the closure at all.
+/// Design: gives the factory and zero-copy startup paths an injectable, testable unified gate seam,
+/// avoiding scattered duplicate conditions.
 pub fn try_create_native_nvenc_if_admitted<T>(
     codec: VideoCodecKind,
     create: impl FnOnce() -> T,
@@ -201,10 +227,13 @@ pub fn try_create_native_nvenc_if_admitted<T>(
     is_native_nvenc_admitted_for(codec).then(create)
 }
 
-/// 组合执行原生 NVENC 延迟门控：先校验全局硬件护盾与编码标准准入，均放行后才惰性探测 DLL 可用性，
-/// 最后才调用构造闭包。
-/// 设计原因：未准入显卡（如无 NVENC 的 MX 系列或受限标准）必须在加载 `nvEncodeAPI64.dll` 前短路，
-/// 通过闭包注入可确定性验证被拒时 DLL 探测与构造器均零调用。
+/// Runs the combined native NVENC delayed gate: checks the global hardware shield and codec
+/// admission first, lazily probes DLL availability only after both allow,
+/// and calls the construction closure last.
+/// Design: non-admitted GPUs (such as MX series without NVENC or restricted codecs) must
+/// short-circuit before loading `nvEncodeAPI64.dll`,
+/// and closure injection makes it deterministically verifiable that the DLL probe and constructor
+/// are never called when refused.
 pub fn try_native_nvenc_if_admitted<T>(
     codec: VideoCodecKind,
     probe_dll_available: impl FnOnce() -> bool,
@@ -216,8 +245,10 @@ pub fn try_native_nvenc_if_admitted<T>(
     probe_dll_available().then(create)
 }
 
-/// 判断单应用窗口与系统服务零拷贝路径是否应尝试原生 NVENC：先做零 DLL 加载的护盾与准入判断，
-/// 仅在通过后才惰性加载 NVENC DLL，避免每次编码尝试都无谓触碰显卡驱动。
+/// Returns whether the single-app window and system service zero-copy paths should try native
+/// NVENC: the shield and admission checks run first with zero DLL loading,
+/// and only after they pass is the NVENC DLL loaded lazily, so encode attempts do not touch the GPU
+/// driver needlessly every time.
 #[cfg(windows)]
 pub fn should_try_native_nvenc(codec: VideoCodecKind) -> bool {
     try_native_nvenc_if_admitted(
@@ -228,7 +259,7 @@ pub fn should_try_native_nvenc(codec: VideoCodecKind) -> bool {
     .is_some()
 }
 
-/// 非 Windows 平台不存在原生 NVENC DLL 路径，始终拒绝尝试。
+/// Non-Windows platforms have no native NVENC DLL path, so trying is always refused.
 #[cfg(not(windows))]
 pub fn should_try_native_nvenc(codec: VideoCodecKind) -> bool {
     let _ = codec;

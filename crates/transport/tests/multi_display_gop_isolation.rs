@@ -1,5 +1,7 @@
-//! P0 回归测试：单连接多屏（`SubscribeDisplay` / `UnsubscribeDisplay`）Plane 2 按 `display_id`
-//! 独立分槽隔离（队列淘汰、GoP 在途流、按屏 IDR 请求回调、`awaiting_idr_after_reset` 与退订清理）。
+//! P0 regression tests: single connection multi-display (`SubscribeDisplay` / `UnsubscribeDisplay`)
+//! Plane 2 per-`display_id`
+//! separate slot isolation (queue eviction, GoP in-flight streams, per-display IDR request
+//! callbacks, `awaiting_idr_after_reset` and unsubscribe cleanup).
 //!
 //! @author kongweiguang
 
@@ -45,7 +47,8 @@ fn make_incoming(seq: u64, display_id: u16, is_keyframe: bool, fill: u8) -> Inco
     IncomingVideoFrame { header, payload }
 }
 
-/// 副屏从一开始时仍需轮流交付，不能按跨屏序号耗尽副屏才轮到主屏。
+/// A secondary display still needs round-robin delivery from the start; it must not exhaust the
+/// secondary display by cross-display sequence numbers before the primary gets a turn.
 #[tokio::test]
 async fn independent_sequences_take_turns() {
     let queue = IncomingVideoQueue::new();
@@ -61,19 +64,22 @@ async fn independent_sequences_take_turns() {
     }
 }
 
-/// 验证接收端分槽隔离：副屏 IDR 与副屏满队溢出绝不淘汰主屏尚未消费的 P 帧，也不把主屏置入等待 IDR 状态。
+/// Verifies receiver slot isolation: a secondary display's IDR and secondary queue overflow never
+/// evict P-frames the primary has not yet consumed, nor put the primary into the waiting-for-IDR
+/// state.
 #[tokio::test]
 async fn secondary_idr_and_overflow_never_evict_primary_pframes_in_incoming_queue() {
     let queue = IncomingVideoQueue::new();
 
-    // 主屏（display 0）先入队 1 帧 IDR + 3 帧连续 P 帧。
+    // The primary display (display 0) first enqueues 1 IDR + 3 consecutive P-frames.
     queue.push(make_incoming(10, 0, true, 0x10));
     queue.push(make_incoming(11, 0, false, 0x11));
     queue.push(make_incoming(12, 0, false, 0x12));
     queue.push(make_incoming(13, 0, false, 0x13));
     assert_eq!(queue.buffered_frames_for(0), 4);
 
-    // 副屏（display 1）随后到达更高连接序号的 IDR（seq = 14）：绝不能清空主屏 seq 10..=13！
+    // The secondary display (display 1) then receives an IDR with a higher connection sequence (seq
+    // = 14): it must never clear the primary's seq 10..=13!
     queue.push(make_incoming(14, 1, true, 0x20));
     assert_eq!(
         queue.buffered_frames_for(0),
@@ -82,7 +88,8 @@ async fn secondary_idr_and_overflow_never_evict_primary_pframes_in_incoming_queu
     );
     assert_eq!(queue.buffered_frames_for(1), 1);
 
-    // 副屏再突发入队超过单屏上限（> 6 帧）的大量 P 帧触发满队淘汰。
+    // The secondary display then bursts in many P-frames beyond the per-display cap (> 6 frames),
+    // triggering full queue eviction.
     for seq in 15..=23 {
         queue.push(make_incoming(seq, 1, false, 0x21));
     }
@@ -100,7 +107,8 @@ async fn secondary_idr_and_overflow_never_evict_primary_pframes_in_incoming_queu
         "主屏未发生任何丢帧或流重置，绝不能被标记为等待 IDR"
     );
 
-    // 消费前 4 帧完整画面，确认主屏 10..=13 按序无损弹出。
+    // Consume the first 4 complete pictures, confirming the primary's 10..=13 pop out in order
+    // without loss.
     let mut primary_seqs = Vec::new();
     while primary_seqs.len() < 4 {
         match queue.pop_event().await.expect("队列未关闭") {
@@ -113,18 +121,21 @@ async fn secondary_idr_and_overflow_never_evict_primary_pframes_in_incoming_queu
     assert_eq!(primary_seqs, vec![10, 11, 12, 13]);
 }
 
-/// 验证副屏关键帧绝不能清零主屏 `awaiting_idr_after_reset`，主屏只有在收到自身 IDR 后才解除等待态。
+/// Verifies that a secondary display's keyframe can never clear the primary's
+/// `awaiting_idr_after_reset`; the primary only leaves the waiting state after receiving its own
+/// IDR.
 #[tokio::test]
 async fn secondary_keyframe_never_clears_primary_awaiting_idr_after_reset() {
     let queue = IncomingVideoQueue::new();
 
-    // 主屏发生入站 GoP 流重置。
+    // The primary display has an inbound GoP stream reset.
     queue.record_stream_reset(Some(0));
     assert!(queue.is_display_awaiting_idr(0));
     assert!(!queue.is_display_awaiting_idr(1));
     assert_eq!(queue.take_stream_reset(), Some(Some(0)));
 
-    // 副屏正常发来关键帧（display 1）：主屏必须继续保持 `awaiting_idr_after_reset == true`！
+    // The secondary display sends a keyframe normally (display 1): the primary must keep
+    // `awaiting_idr_after_reset == true`!
     queue.push(make_incoming(30, 1, true, 0x33));
     assert!(
         queue.is_display_awaiting_idr(0),
@@ -132,14 +143,18 @@ async fn secondary_keyframe_never_clears_primary_awaiting_idr_after_reset() {
     );
     assert!(queue.is_awaiting_idr_after_reset());
 
-    // 直到主屏（display 0）自己的全新 IDR 到达，才精确解除主屏等待态。
+    // Only when the primary's (display 0) own brand-new IDR arrives is the primary's waiting state
+    // lifted precisely.
     queue.push(make_incoming(31, 0, true, 0x44));
     assert!(!queue.is_display_awaiting_idr(0));
     assert!(!queue.is_awaiting_idr_after_reset());
 }
 
-/// 真实 QUIC 环回端到端验证：副屏队列拥塞丢帧仅触发副屏 `display_id = 1` 的 IDR 自愈回调并拦截副屏孤立 P 帧，
-/// 主屏 `display_id = 0` 的 GoP 流、P 帧连续送达与零丢帧计数全程不受任何波及。
+/// Real QUIC loopback end-to-end check: secondary queue congestion drops only trigger the IDR
+/// self-healing callback of the secondary `display_id = 1` and block the secondary's orphan
+/// P-frames,
+/// while the GoP stream, continuous P-frame delivery and zero drop count of the primary
+/// `display_id = 0` are untouched throughout.
 #[tokio::test]
 async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_idr_callback()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -173,8 +188,9 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
             .push(display_id);
     }));
 
-    // 1. 主屏（display 0）发送 1 帧 IDR + 1 帧 P 帧（严格在容量 2 以内）；
-    //    同时副屏（display 1）瞬间灌入 6 帧无关键帧的 P 帧制造溢出断链。
+    // 1. The primary display (display 0) sends 1 IDR + 1 P-frame (strictly within capacity 2);
+    //    at the same time the secondary display (display 1) floods in 6 P-frames without a
+    //    keyframe, creating an overflow break.
     let primary_payload = vec![0xA5_u8; 512];
     host_peer
         .send_video_frame(
@@ -199,7 +215,8 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
             .await?;
     }
 
-    // 再给主屏补发一帧增量 P 帧（seq = 9），验证主屏并未被副屏断链锁进 `skip_deltas_until_idr`！
+    // Send one more delta P-frame to the primary (seq = 9), verifying the primary was not locked
+    // into `skip_deltas_until_idr` by the secondary's break!
     tokio::time::sleep(Duration::from_millis(25)).await;
     host_peer
         .send_video_frame(
@@ -208,7 +225,7 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
         )
         .await?;
 
-    // 2. 主控端必须完整收到主屏 seq = 1, 2, 9 三帧。
+    // 2. The viewer must receive all three primary frames seq = 1, 2, 9.
     let mut got_primary = Vec::new();
     let collect_deadline = Instant::now() + Duration::from_secs(3);
     while got_primary.len() < 3 && Instant::now() < collect_deadline {
@@ -238,7 +255,8 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
         "副屏发送槽位应独立记录队列溢出丢帧"
     );
 
-    // 等待发送循环消费副屏断链标志并触发按屏 IDR 回调。
+    // Wait for the send loop to consume the secondary break flag and fire the per-display IDR
+    // callback.
     tokio::time::sleep(Duration::from_millis(40)).await;
     {
         let recorded = idr_requests
@@ -255,7 +273,8 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
         );
     }
 
-    // 3. 副屏补发全新 IDR（seq = 20）+ P 帧（seq = 21），验证副屏独立自愈恢复出画。
+    // 3. The secondary display sends a brand-new IDR (seq = 20) + P-frame (seq = 21), verifying the
+    //    secondary heals independently and displays again.
     host_peer
         .send_video_frame(
             &make_header(20, 1, true, secondary_payload.len()),
@@ -287,7 +306,8 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
         "副屏收到新 IDR 后应立即恢复 P 帧传输"
     );
 
-    // 4. 退订副屏 `release_display(1)`：清理活跃槽位，同时保留连接级聚合指标单调不退。
+    // 4. Unsubscribe the secondary display with `release_display(1)`: the active slot is cleared,
+    //    while the connection-level aggregate metrics stay monotonic.
     let before_total = host_peer.video_queue_metrics();
     assert_eq!(host_peer.active_video_send_displays(), vec![0, 1]);
     host_peer.release_display(1);
@@ -309,8 +329,10 @@ async fn loopback_multi_display_send_slots_isolate_backlog_gop_and_per_display_i
     Ok(())
 }
 
-/// 验证 2~5 屏 Relay 聚合预算守恒（总速率只均分一次，绝不被单屏 256 kbps 地板抬高），
-/// 且各屏幕队列的断链标记、首帧 IDR 排空状态完全独立，副屏退役不影响主屏状态。
+/// Verifies that the 2~5 display Relay aggregate budget is conserved (the total rate is split only
+/// once, never raised by the 256 kbps per-display floor),
+/// and that each display queue's break marker and first frame IDR drain state are fully
+/// independent, with a secondary display retiring not affecting the primary.
 #[test]
 fn relay_pacing_conserves_aggregate_budget_and_isolates_display_slot_state() {
     let rtt = Duration::from_millis(600);
@@ -328,7 +350,8 @@ fn relay_pacing_conserves_aggregate_budget_and_isolates_display_slot_state() {
         assert_eq!(pacing.budget_bytes, (pacing.slot_bps * 80).div_ceil(1_000));
     }
 
-    // 350 kbps 共享 5 屏：单屏仅 70 kbps，不得被 256 kbps 编码下限抬高破坏聚合容量。
+    // 5 displays sharing 350 kbps: each gets only 70 kbps and must not be raised by the 256 kbps
+    // encode floor, which would break the aggregate capacity.
     let low_five = compute_relay_link_pacing(TransportPathKind::Relay, rtt, None, 5, 350);
     assert_eq!(low_five.slot_bps, 8_750);
 
@@ -352,7 +375,8 @@ fn relay_pacing_conserves_aggregate_budget_and_isolates_display_slot_state() {
     assert!(!primary.has_delivered_first_frame());
     assert!(!secondary.has_delivered_first_frame());
 
-    // 副屏溢出断链只置副屏自身标记，绝不影响主屏首帧 IDR 排空与队列状态。
+    // A secondary display overflow break only sets the secondary's own marker, never affecting the
+    // primary's first frame IDR drain and queue state.
     let _ = secondary.push(mk(1, false), now);
     let _ = secondary.push(mk(2, false), now);
     let _ = secondary.push(mk(3, false), now);
@@ -360,7 +384,8 @@ fn relay_pacing_conserves_aggregate_budget_and_isolates_display_slot_state() {
     assert!(!primary.take_drop_idr_demand());
     assert!(primary.is_first_idr_stream_draining());
 
-    // 首屏完成排空后独立恢复；副屏另行恢复自己的首帧确认。
+    // The first display recovers independently after finishing its drain; the secondary display
+    // confirms its own first frame separately.
     primary.mark_first_idr_stream_drained();
     assert!(primary.has_delivered_first_frame());
     assert!(!secondary.has_delivered_first_frame());

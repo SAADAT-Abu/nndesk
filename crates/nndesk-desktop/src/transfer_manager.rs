@@ -250,12 +250,14 @@ impl TransferManager {
                 .unwrap_or_else(|p| p.into_inner());
             let task = tasks
                 .get_mut(&transfer_id)
-                .ok_or_else(|| "未找到可暂停的文件传输任务".to_owned())?;
+                .ok_or_else(|| "No pausable file transfer task found".to_owned())?;
             if task.state == TransferState::Paused {
                 return Ok(());
             }
             if is_terminal_transfer_state(task.state) {
-                return Err("传输任务已处于终态，无法暂停".to_owned());
+                return Err(
+                    "The transfer task is already in a final state and cannot be paused".to_owned(),
+                );
             }
             if let Some(meta) = self
                 .meta
@@ -283,9 +285,9 @@ impl TransferManager {
                 .unwrap_or_else(|p| p.into_inner());
             let task = tasks
                 .get_mut(&transfer_id)
-                .ok_or_else(|| "未找到可恢复的文件传输任务".to_owned())?;
+                .ok_or_else(|| "No resumable file transfer task found".to_owned())?;
             if task.state != TransferState::Paused {
-                return Err("仅已暂停的文件传输任务支持恢复".to_owned());
+                return Err("Only paused file transfer tasks can be resumed".to_owned());
             }
             if let Some(meta) = self
                 .meta
@@ -323,7 +325,10 @@ impl TransferManager {
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(task) = guard.get_mut(&transfer_id) {
                 if is_terminal_transfer_state(task.state) {
-                    return Err("传输任务已处于终态，无法取消".to_owned());
+                    return Err(
+                        "The transfer task is already in a final state and cannot be cancelled"
+                            .to_owned(),
+                    );
                 }
                 task.transition_to(TransferState::Cancelled, Utc::now())
                     .map_err(|err| err.to_string())?;

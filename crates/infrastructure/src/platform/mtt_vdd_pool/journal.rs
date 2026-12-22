@@ -1,4 +1,5 @@
-//! MttVDD 事务快照、恢复日志（独立大尺寸 JSON 上限）与失败回滚闭环。
+//! MttVDD transaction snapshots, the recovery journal (with its own large JSON cap) and the failure
+//! rollback closed loop.
 //!
 //! @author kongweiguang
 
@@ -21,7 +22,8 @@ use crate::{
     storage::atomic::atomic_write_file,
 };
 
-/// 失败回滚记录：保留操作前 XML/PnP/输出快照供下次启动自愈或后续重试精确还原。
+/// Failure rollback record: keeps the XML/PnP/output snapshot from before the operation for exact
+/// restoration on self-healing at the next startup or a later retry.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MttVddRecoveryRecord {
@@ -34,7 +36,8 @@ pub struct MttVddRecoveryRecord {
 }
 
 impl MttVddPool {
-    /// 读取持久化事务恢复日志（原始 JSON 独立上限，不受 XML 1 MiB 限制）。
+    /// Reads the persisted transaction recovery journal (the raw JSON has its own cap, not bound by
+    /// the XML 1 MiB limit).
     pub(super) fn read_recovery_journal(
         &self,
     ) -> Result<Option<MttVddRecoveryRecord>, MttVddOpError> {
@@ -44,7 +47,7 @@ impl MttVddPool {
                 .map(Some)
                 .map_err(|err| {
                     MttVddOpError::IoFailure(format!(
-                        "解析 MttVDD 事务恢复日志 {} 失败：{err}",
+                        "Failed to parse the MttVDD transaction recovery journal {}: {err}",
                         self.config.recovery_path.display()
                     ))
                 }),
@@ -55,22 +58,24 @@ impl MttVddPool {
         }
     }
 
-    /// 判断是否存在待恢复事务日志。
+    /// Returns whether a pending recovery transaction journal exists.
     pub(super) fn has_pending_recovery_journal(&self) -> Result<bool, MttVddOpError> {
         Ok(self.read_recovery_journal()?.is_some())
     }
 
-    /// 原子写入事务恢复日志（在任何 XML/PnP 变更之前落盘）。
+    /// Atomically writes the transaction recovery journal (persisted before any XML/PnP change).
     pub(super) fn save_recovery_journal(
         &self,
         record: &MttVddRecoveryRecord,
     ) -> Result<(), MttVddOpError> {
         let bytes = serde_json::to_vec_pretty(record).map_err(|err| {
-            MttVddOpError::IoFailure(format!("序列化 MttVDD 事务恢复日志失败：{err}"))
+            MttVddOpError::IoFailure(format!(
+                "Failed to serialize the MttVDD transaction recovery journal: {err}"
+            ))
         })?;
         if bytes.len() as u64 > MTT_VDD_RECOVERY_MAX_BYTES {
             return Err(MttVddOpError::IoFailure(format!(
-                "MttVDD 事务恢复日志超过 {} 字节上限（{} 字节）",
+                "The MttVDD transaction recovery journal exceeds the {}-byte limit ({} bytes)",
                 MTT_VDD_RECOVERY_MAX_BYTES,
                 bytes.len()
             )));
@@ -85,7 +90,7 @@ impl MttVddPool {
             fs::create_dir_all(parent).map_err(|err| {
                 map_mtt_settings_io_error(
                     &self.config.recovery_path,
-                    InfraError::storage_io("创建恢复日志目录", err),
+                    InfraError::storage_io("Creating the recovery journal directory", err),
                 )
             })?;
         }
@@ -95,7 +100,8 @@ impl MttVddPool {
             .map_err(|err| map_mtt_settings_io_error(&self.config.recovery_path, err))
     }
 
-    /// 清理事务恢复日志；失败显式上报，绝不静默遗留旧快照。
+    /// Cleans up the transaction recovery journal; failures are reported explicitly, never silently
+    /// leaving an old snapshot behind.
     pub(super) fn remove_recovery_journal(&self) -> Result<(), MttVddOpError> {
         validate_mtt_vdd_recovery_path(&self.config.recovery_path)
             .map_err(|err| map_mtt_settings_io_error(&self.config.recovery_path, err))?;
@@ -104,12 +110,13 @@ impl MttVddPool {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(err) => Err(map_mtt_settings_io_error(
                 &self.config.recovery_path,
-                InfraError::storage_io("清理 MttVDD 事务恢复日志", err),
+                InfraError::storage_io("Cleaning up the MttVDD transaction recovery journal", err),
             )),
         }
     }
 
-    /// 在独占事务下尝试恢复遗留事务日志；成功清理并返回 `true`。
+    /// Tries to recover a leftover transaction journal under an exclusive transaction; returns
+    /// `true` after cleaning up on success.
     pub(super) fn recover_journal_with_tx(&self, _tx: &ExclusiveTx) -> Result<bool, MttVddOpError> {
         let Some(record) = self.read_recovery_journal()? else {
             return Ok(false);
@@ -121,7 +128,7 @@ impl MttVddPool {
         self.restore_snapshot(&record)?;
         if let Err(err) = self.remove_recovery_journal() {
             return Err(MttVddOpError::RollbackPending(format!(
-                "已恢复 MttVDD 快照，但清理事务恢复日志失败（记录保持待自愈）：{err}"
+                "The MttVDD snapshot was restored, but cleaning up the transaction recovery journal failed (the record is kept for self-healing): {err}"
             )));
         }
         let mut inner = self.lock_inner()?;
@@ -129,7 +136,8 @@ impl MttVddPool {
         Ok(true)
     }
 
-    /// 捕获事务前快照：旧 XML 原文、PnP 状态与系统枚举输出顺序。
+    /// Captures the pre-transaction snapshot: the original old XML, the PnP state and the system
+    /// enumeration output order.
     pub(super) fn capture_snapshot(&self) -> Result<MttVddRecoveryRecord, MttVddOpError> {
         let previous_xml = read_mtt_vdd_settings_xml(&self.config.xml_path)
             .map_err(|err| map_mtt_settings_io_error(&self.config.xml_path, err))?;
@@ -152,7 +160,8 @@ impl MttVddPool {
         })
     }
 
-    /// 把旧 XML 原子还原到操作前快照；原文件不存在时移除新建文件。
+    /// Atomically restores the old XML to the pre-operation snapshot; removes a newly created file
+    /// when the original file did not exist.
     fn restore_previous_xml(&self, snapshot: &MttVddRecoveryRecord) -> Result<(), MttVddOpError> {
         match snapshot.previous_xml.as_deref() {
             Some(xml) => atomic_write_mtt_vdd_settings_xml(&self.config.xml_path, xml),
@@ -166,14 +175,18 @@ impl MttVddPool {
                     Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
                     Err(err) => Err(map_mtt_settings_io_error(
                         &self.config.xml_path,
-                        InfraError::storage_io("移除新建的 MttVDD 配置文件", err),
+                        InfraError::storage_io(
+                            "Removing the newly created MttVDD config file",
+                            err,
+                        ),
                     )),
                 }
             }
         }
     }
 
-    /// 一次 PnP 恢复尝试：把设备状态恢复到快照要求（启用旧配置时执行一次重载重启）。
+    /// One PnP recovery attempt: restores the device state to what the snapshot requires (running
+    /// one reload restart when enabling the old config).
     fn recover_pnp_state(&self, snapshot: &MttVddRecoveryRecord) -> Result<(), MttVddOpError> {
         let current = self.pnp.query_state(&self.config.hardware_id)?;
         match snapshot.previous_pnp {
@@ -182,7 +195,8 @@ impl MttVddPool {
                     Ok(())
                 } else {
                     Err(MttVddOpError::PnpFailed(
-                        "无法恢复原本不存在的 MttVDD 设备节点".to_owned(),
+                        "Cannot restore an MttVDD device node that did not exist originally"
+                            .to_owned(),
                     ))
                 }
             }
@@ -194,13 +208,15 @@ impl MttVddPool {
             },
             MttVddPnpState::Enabled => match current {
                 MttVddPnpState::Missing => Err(MttVddOpError::PnpFailed(
-                    "回滚 MttVDD 启用状态时设备节点缺失".to_owned(),
+                    "The device node is missing while rolling back the MttVDD enable state"
+                        .to_owned(),
                 )),
                 MttVddPnpState::Disabled | MttVddPnpState::Problem => {
                     self.pnp.set_enabled(&self.config.hardware_id, true)
                 }
                 MttVddPnpState::Enabled => {
-                    // 启用态下恢复旧 XML 需要一次 PnP 重启才会被 FinishInit 重新读取。
+                    // Restoring the old XML in the enabled state needs one PnP restart for
+                    // FinishInit to read it again.
                     self.pnp.set_enabled(&self.config.hardware_id, false)?;
                     self.pnp.set_enabled(&self.config.hardware_id, true)
                 }
@@ -208,7 +224,8 @@ impl MttVddPool {
         }
     }
 
-    /// 记录失败现场到池内并附带锁中毒信息；绝不静默吞掉状态锁错误。
+    /// Records the failure context in the pool with lock poisoning info attached; state lock errors
+    /// are never silently swallowed.
     fn note_pending_recovery(&self, record: &MttVddRecoveryRecord, message: &mut String) {
         match self.lock_inner() {
             Ok(mut inner) => {
@@ -218,12 +235,15 @@ impl MttVddPool {
                 });
             }
             Err(err) => {
-                *message = format!("{message}；登记池内待恢复记录失败：{err}");
+                *message = format!(
+                    "{message}; registering the pending restore record in the pool failed: {err}"
+                );
             }
         }
     }
 
-    /// 使用恢复记录还原 XML 与 PnP 状态；任一步失败都保留记录并返回 `RollbackPending`。
+    /// Restores XML and PnP state using the recovery record; any failed step keeps the record and
+    /// returns `RollbackPending`.
     fn restore_snapshot(&self, snapshot: &MttVddRecoveryRecord) -> Result<(), MttVddOpError> {
         let xml_result = self.restore_previous_xml(snapshot);
         let pnp_result = self.recover_pnp_state(snapshot);
@@ -232,21 +252,22 @@ impl MttVddPool {
             (xml, pnp) => {
                 let mut detail = Vec::new();
                 if let Err(err) = xml {
-                    detail.push(format!("XML 还原失败：{err}"));
+                    detail.push(format!("XML restore failed: {err}"));
                 }
                 if let Err(err) = pnp {
-                    detail.push(format!("PnP 恢复失败：{err}"));
+                    detail.push(format!("PnP restore failed: {err}"));
                 }
                 let mut message = format!(
-                    "MttVDD 事务回滚失败，已保留恢复记录等待后续自愈：{}",
-                    detail.join("；")
+                    "The MttVDD transaction rollback failed; the restore record is kept for later self-healing: {}",
+                    detail.join("; ")
                 );
                 let record = MttVddRecoveryRecord {
                     reason: message.clone(),
                     ..snapshot.clone()
                 };
                 if let Err(journal_err) = self.save_recovery_journal(&record) {
-                    message = format!("{message}；恢复日志落盘失败：{journal_err}");
+                    message =
+                        format!("{message}; writing the recovery journal failed: {journal_err}");
                 }
                 self.note_pending_recovery(&record, &mut message);
                 Err(MttVddOpError::RollbackPending(message))
@@ -254,7 +275,9 @@ impl MttVddPool {
         }
     }
 
-    /// 事务失败闭环：尽力回滚快照，成功后清理日志并按原活动租约状态收敛锁，失败保留记录返回 `RollbackPending`。
+    /// Transaction failure closed loop: rolls back the snapshot as far as possible, cleans up the
+    /// journal on success and converges the lock per the original active lease state, keeping the
+    /// record and returning `RollbackPending` on failure.
     pub(super) fn fail_and_rollback(
         &self,
         tx: ExclusiveTx,
@@ -267,39 +290,44 @@ impl MttVddPool {
                 Ok(()) => match tx.finish(self, keep_active) {
                     Ok(()) => original,
                     Err(lock_err) => MttVddOpError::RollbackPending(format!(
-                        "{original}；回滚成功但收敛 MttVDD 活动租约失败：{lock_err}"
+                        "{original}; the rollback succeeded but converging the MttVDD active lease failed: {lock_err}"
                     )),
                 },
                 Err(journal_err) => {
                     let mut message = format!(
-                        "{original}；已回滚但清理恢复日志失败（记录已保留）：{journal_err}"
+                        "{original}; rolled back but cleaning up the recovery journal failed (the record was kept): {journal_err}"
                     );
                     let record = MttVddRecoveryRecord {
                         reason: message.clone(),
                         ..snapshot.clone()
                     };
                     if let Err(save_err) = self.save_recovery_journal(&record) {
-                        message = format!("{message}；重写恢复日志失败：{save_err}");
+                        message =
+                            format!("{message}; rewriting the recovery journal failed: {save_err}");
                     }
                     self.note_pending_recovery(&record, &mut message);
                     if let Err(lock_err) = tx.finish_preserving_pending(self, keep_active) {
-                        message = format!("{message}；收敛 MttVDD 活动租约失败：{lock_err}");
+                        message = format!(
+                            "{message}; converging the MttVDD active lease failed: {lock_err}"
+                        );
                     }
                     MttVddOpError::RollbackPending(message)
                 }
             },
             Err(rollback_err) => {
-                let mut message = format!("{original}；回滚失败：{rollback_err}");
+                let mut message = format!("{original}; rollback failed: {rollback_err}");
                 let record = MttVddRecoveryRecord {
                     reason: message.clone(),
                     ..snapshot.clone()
                 };
                 if let Err(save_err) = self.save_recovery_journal(&record) {
-                    message = format!("{message}；重写恢复日志失败：{save_err}");
+                    message =
+                        format!("{message}; rewriting the recovery journal failed: {save_err}");
                 }
                 self.note_pending_recovery(&record, &mut message);
                 if let Err(lock_err) = tx.finish_preserving_pending(self, keep_active) {
-                    message = format!("{message}；收敛 MttVDD 活动租约失败：{lock_err}");
+                    message =
+                        format!("{message}; converging the MttVDD active lease failed: {lock_err}");
                 }
                 MttVddOpError::RollbackPending(message)
             }

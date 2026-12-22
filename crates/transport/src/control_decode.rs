@@ -1,5 +1,7 @@
-//! Plane 0 控制帧前向兼容容错解码：复用 `nndesk-protocol::try_decode_control_frame_tolerant`
-//! 识别对端新版本末尾追加的未知 `ControlMessage` 变体并安全跳过，同时保留帧长上限与已知变体损坏报错。
+//! Forward-compatible tolerant decoding of Plane 0 control frames: reuses
+//! `nndesk-protocol::try_decode_control_frame_tolerant`
+//! to recognize and safely skip unknown `ControlMessage` variants appended by newer peers, while
+//! keeping the frame length cap and errors for corrupted known variants.
 //!
 //! @author kongweiguang
 
@@ -11,16 +13,18 @@ use nndesk_protocol::{
 
 const LENGTH_PREFIX_BYTES: usize = 4;
 
-/// 控制帧容错解码结果。
+/// Result of tolerant control frame decoding.
 #[derive(Debug)]
 pub enum ControlFrameDecode {
-    /// 成功解码出本地已知的控制消息。
+    /// A control message known locally was decoded successfully.
     Known(ControlMessage),
-    /// 对端发送了本地版本未知的扩展变体（携带其判别值），调用方应记录 `warn!` 并跳过继续读下一帧。
+    /// The peer sent an extension variant unknown to this local version (carrying its
+    /// discriminant); the caller should log a `warn!`, skip it and read the next frame.
     UnknownVariant(u32),
 }
 
-/// 以 `postcard` 规则编码无符号 varint（LEB128），供测试构造未知高判别值扩展帧。
+/// Encodes an unsigned varint (LEB128) by `postcard` rules, for tests to build unknown
+/// high-discriminant extension frames.
 pub fn encode_varint_u32(mut value: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     loop {
@@ -34,7 +38,8 @@ pub fn encode_varint_u32(mut value: u32) -> Vec<u8> {
     }
 }
 
-/// 解码 `postcard` varint `u32`；输入不完整或超过 5 字节时返回 `None`。
+/// Decodes a `postcard` varint `u32`; returns `None` when the input is incomplete or longer than 5
+/// bytes.
 pub fn decode_varint_u32(bytes: &[u8]) -> Option<u32> {
     let mut value: u64 = 0;
     for (index, byte) in bytes.iter().take(5).enumerate() {
@@ -46,15 +51,18 @@ pub fn decode_varint_u32(bytes: &[u8]) -> Option<u32> {
     None
 }
 
-/// 返回本地协议版本已知的 `ControlMessage` 变体总数（`0..=MAX_CONTROL_MESSAGE_DISCRIMINANT`）。
+/// Returns the total number of `ControlMessage` variants known to the local protocol version
+/// (`0..=MAX_CONTROL_MESSAGE_DISCRIMINANT`).
 pub const fn known_control_variant_count() -> u32 {
     MAX_CONTROL_MESSAGE_DISCRIMINANT + 1
 }
 
-/// 容错解码一条完整的 `[4B 长度前缀][postcard 载荷]` 控制帧：
-/// - 已知变体正常返回 `Known(msg)`；
-/// - 判别值 `> MAX_CONTROL_MESSAGE_DISCRIMINANT` 的新版扩展变体返回 `UnknownVariant(tag)`；
-/// - 已知变体字段畸形、尾随垃圾或长度不足保持原有协议错误断开语义。
+/// Tolerantly decodes one complete `[4B length prefix][postcard payload]` control frame:
+/// - known variants return `Known(msg)` normally;
+/// - newer extension variants with discriminant `> MAX_CONTROL_MESSAGE_DISCRIMINANT` return
+///   `UnknownVariant(tag)`;
+/// - malformed known variant fields, trailing garbage or insufficient length keep the original
+///   protocol error disconnect semantics.
 pub fn decode_control_frame_tolerant(framed: &[u8]) -> Result<ControlFrameDecode, AppError> {
     match try_decode_control_frame_tolerant(framed)? {
         Some((Some(message), consumed)) if consumed == framed.len() => {
@@ -69,7 +77,7 @@ pub fn decode_control_frame_tolerant(framed: &[u8]) -> Result<ControlFrameDecode
         }
         Some((_, consumed)) => Err(AppError::Protocol(ProtocolError::InvalidPayload {
             reason: format!(
-                "控制帧存在多余尾随字节：已消费 {consumed}，总长 {}",
+                "The control frame has extra trailing bytes: consumed {consumed}, total length {}",
                 framed.len()
             ),
         })),

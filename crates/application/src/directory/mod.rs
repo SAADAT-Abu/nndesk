@@ -1,4 +1,4 @@
-//! 设备簿目录与远程协助分享票据用例导出。
+//! Exports for the device book directory and remote assistance share ticket use cases.
 //!
 //! @author kongweiguang
 

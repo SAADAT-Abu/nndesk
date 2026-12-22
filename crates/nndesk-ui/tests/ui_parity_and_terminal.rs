@@ -70,7 +70,12 @@ fn make_two_device_bridge() -> (
 fn hero_tool_grid_and_port_forward_templates_conflict_advice_work() {
     assert_eq!(
         HERO_ACTION_LABELS,
-        ["文件传输", "远程终端", "端口映射", "电源与运维"]
+        [
+            "File transfer",
+            "Remote terminal",
+            "Port forwarding",
+            "Power & maintenance"
+        ]
     );
     let tpl_labels: Vec<&str> = PORT_FORWARD_TEMPLATES.iter().map(|t| t.label).collect();
     assert_eq!(
@@ -108,7 +113,7 @@ fn hero_tool_grid_and_port_forward_templates_conflict_advice_work() {
     // 大文件流式 ETA 估算格式化
     assert_eq!(
         format_transfer_eta(100 * 1024 * 1024, 10 * 1024 * 1024),
-        Some("剩余 10s".to_owned())
+        Some("10s left".to_owned())
     );
     assert_eq!(format_transfer_eta(0, 1024), None);
 }
@@ -126,11 +131,11 @@ fn display_tabs_format_edid_model_super_screen_and_virtual_ordinals() {
     };
     assert_eq!(
         display_tab_label(&physical_with_edid),
-        "显示屏 1 (Q27G2G3R4B)"
+        "Display 1 (Q27G2G3R4B)"
     );
     assert_eq!(
         format_display_tab_title(&physical_with_edid, 0, 0, false),
-        "显示屏 1 (Q27G2G3R4B)"
+        "Display 1 (Q27G2G3R4B)"
     );
 
     let generic_pnp = DisplayDescriptor {
@@ -139,15 +144,15 @@ fn display_tabs_format_edid_model_super_screen_and_virtual_ordinals() {
         model_name: Some("Generic PnP Monitor".to_owned()),
         ..DisplayDescriptor::default()
     };
-    assert_eq!(display_tab_label(&generic_pnp), "显示屏 2");
+    assert_eq!(display_tab_label(&generic_pnp), "Display 2");
 
     // 回归校验：DXGI / 跨平台上报通用名 `"显示器"` / `"显示器 N"` / `"显示屏 N"` / `"Display N"`
     // 无型号时归一化为 `"显示屏 <N>"`（绝不拼出 `"显示屏 1 (显示器 1)"`），有 EDID 型号时保留 `"显示屏 <N> (<型号>)"`
     for (id, raw_name, expected_plain, expected_with_model) in [
-        (0, "显示器", "显示屏 1", "显示屏 1 (Q27G2G3R4B)"),
-        (0, "显示器 1", "显示屏 1", "显示屏 1 (Q27G2G3R4B)"),
-        (1, "显示屏 2", "显示屏 2", "显示屏 2 (Q27G2G3R4B)"),
-        (1, "Display 2", "显示屏 2", "显示屏 2 (Q27G2G3R4B)"),
+        (0, "Monitor", "Display 1", "Display 1 (Q27G2G3R4B)"),
+        (0, "Display 1", "Display 1", "Display 1 (Q27G2G3R4B)"),
+        (1, "显示屏 2", "Display 2", "Display 2 (Q27G2G3R4B)"),
+        (1, "Display 2", "Display 2", "Display 2 (Q27G2G3R4B)"),
     ] {
         let plain = DisplayDescriptor {
             id,
@@ -180,8 +185,14 @@ fn display_tabs_format_edid_model_super_screen_and_virtual_ordinals() {
         is_virtual: true,
         ..DisplayDescriptor::default()
     };
-    assert_eq!(format_display_tab_title(&ext_vd, 1, 1, false), "虚拟屏 1");
-    assert_eq!(format_display_tab_title(&ext_vd, 0, 1, true), "独占虚拟屏");
+    assert_eq!(
+        format_display_tab_title(&ext_vd, 1, 1, false),
+        "Virtual display 1"
+    );
+    assert_eq!(
+        format_display_tab_title(&ext_vd, 0, 1, true),
+        "Dedicated virtual display"
+    );
 }
 
 #[test]
@@ -210,13 +221,13 @@ fn slider_release_only_commit_chroma_hdr_exclusivity_and_flyout_state_invariants
         resolve_chroma_hdr_transition(&hdr_profile, Some(ChromaSubsampling::Yuv444), None, true);
     assert_eq!(after_444.chroma, ChromaSubsampling::Yuv444);
     assert_eq!(after_444.color_depth, ColorDepth::Bit8);
-    assert!(note_444.contains("互斥") && note_444.contains("关闭 HDR"));
+    assert!(note_444.contains("mutually exclusive") && note_444.contains("HDR was turned off"));
 
     let (after_hdr, note_hdr) = resolve_chroma_hdr_transition(&after_444, None, Some(true), true);
     assert_eq!(after_hdr.color_depth, ColorDepth::Bit10);
     assert_eq!(after_hdr.chroma, ChromaSubsampling::Yuv420);
     assert_eq!(after_hdr.preferred_codec, VideoCodecKind::Hevc);
-    assert!(note_hdr.contains("互斥") && note_hdr.contains("常规 4:2:0"));
+    assert!(note_hdr.contains("mutually exclusive") && note_hdr.contains("Standard 4:2:0"));
     hdr_profile = after_hdr;
     assert!(hdr_profile.validate().is_ok());
 
@@ -405,8 +416,8 @@ fn remote_terminal_bridge_quota_replay_selection_copy_and_theme_contrast_work() 
         let tokens = ThemeTokens::from_dark(dark, px(16.0));
         assert!(contrast_ratio(tokens.term_fg, tokens.term_bg) >= 10.0);
         // 回归校验：子菜单普通行、级联行与危险操作行均原生单次设置 `.hover(...)`，绝不触发 GPUI `hover style already set`
-        let _ = submenu_option_row("test-opt", tokens, "导出诊断日志", false, false);
-        let _ = submenu_cascade_row("test-cas", tokens, "自定义", None, true);
+        let _ = submenu_option_row("test-opt", tokens, "Export diagnostic logs", false, false);
+        let _ = submenu_cascade_row("test-cas", tokens, "Custom", None, true);
         let _ = submenu_option_row_danger("test-danger-restart", tokens, "重启被控端…");
         let _ = submenu_option_row_danger("test-danger-shutdown", tokens, "关闭被控端…");
     }
@@ -439,8 +450,8 @@ fn overlay_z_priority_opaque_popups_and_virtual_display_driver_badge_work() {
         let _ = submenu_option_row_disabled_with_badge(
             "test-vd-driver-badge",
             tokens,
-            "切换至独占虚拟屏",
-            "需虚拟屏驱动",
+            "Switch to dedicated virtual display",
+            "Virtual display driver needed",
             "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动",
             |_, _, _| {},
         );
@@ -457,7 +468,7 @@ fn overlay_z_priority_opaque_popups_and_virtual_display_driver_badge_work() {
         Some(&no_vd_caps),
     );
     assert!(!win_vd.enabled);
-    assert_eq!(win_vd.badge_or_default(), "需虚拟屏驱动");
+    assert_eq!(win_vd.badge_or_default(), "Virtual display driver needed");
     assert!(
         win_vd
             .disabled_reason
@@ -472,6 +483,6 @@ fn overlay_z_priority_opaque_popups_and_virtual_display_driver_badge_work() {
             Some(&no_vd_caps),
         );
         assert!(!other_vd.enabled);
-        assert_eq!(other_vd.badge_or_default(), "不支持");
+        assert_eq!(other_vd.badge_or_default(), "Not supported");
     }
 }

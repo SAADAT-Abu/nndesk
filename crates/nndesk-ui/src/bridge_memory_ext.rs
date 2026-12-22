@@ -30,17 +30,20 @@ pub(super) fn login_account(
     let server = server_url.trim();
     let user = username.trim();
     if server.is_empty() {
-        return Err("请先在「设置 → 网络」配置自建服务器地址".to_owned());
+        return Err(
+            "Please configure a self-hosted server address in “Settings → Network” first"
+                .to_owned(),
+        );
     }
     if user.is_empty() || password.is_empty() {
-        return Err("请输入用户名与密码".to_owned());
+        return Err("Please enter a username and password".to_owned());
     }
     let advertised_relay_url = Some(server.trim_end_matches('/').to_owned());
     let snap = AccountSessionSnapshot {
         signed_in: true,
         username: Some(user.to_owned()),
         server_url: server.to_owned(),
-        sync_summary: format!("已同步 {} 台设备", state.devices.len()),
+        sync_summary: format!("Synced {} devices", state.devices.len()),
         last_synced_at: Some(Utc::now().format("%H:%M:%S").to_string()),
         advertised_relay_url,
         relay_quic_port: Some(7842),
@@ -62,10 +65,10 @@ pub(super) fn logout_account(state: &mut InMemoryBridgeState) {
 /// 模拟立即同步账号下设备并返回已同步设备数。
 pub(super) fn sync_account_devices(state: &mut InMemoryBridgeState) -> Result<usize, String> {
     if !state.account.signed_in {
-        return Err("请先登录账号后再同步设备".to_owned());
+        return Err("Please sign in before syncing devices".to_owned());
     }
     let count = state.devices.len();
-    state.account.sync_summary = format!("已同步 {count} 台设备");
+    state.account.sync_summary = format!("Synced {count} devices");
     state.account.last_synced_at = Some(Utc::now().format("%H:%M:%S").to_string());
     Ok(count)
 }
@@ -75,16 +78,18 @@ pub(super) fn test_server_connection(server_url: &str) -> Result<ServerProbeResu
     let trimmed = server_url.trim();
     if trimmed.is_empty() {
         return Err(
-            "请输入自建服务器地址（如 https://nndesk.example.com 或 192.168.1.10:8787）".to_owned(),
+            "Enter a self-hosted server address (such as https://nndesk.example.com or 192.168.1.10:8787)".to_owned(),
         );
     }
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") && !trimmed.contains(':')
     {
-        return Err("服务器地址需以 http://、https:// 开头或包含 IP:端口".to_owned());
+        return Err(
+            "The server address must start with http:// or https:// or contain IP:port".to_owned(),
+        );
     }
     Ok(ServerProbeResult {
         latency_ms: 8,
-        relay_status: "自建中继就绪".to_owned(),
+        relay_status: "Self-hosted relay ready".to_owned(),
         relay_url: Some(trimmed.trim_end_matches('/').to_owned()),
         relay_quic_port: Some(7842),
         registration_mode: RegistrationMode::Open,
@@ -106,7 +111,7 @@ pub(super) fn apply_custom_relay(
 ) -> Result<AppSettings, String> {
     let trimmed = relay_url.trim();
     if trimmed.is_empty() {
-        return Err("自建中继地址不能为空".to_owned());
+        return Err("The self-hosted relay address cannot be empty".to_owned());
     }
     state.settings.relay_policy = RelayPolicy::Custom(vec![trimmed.to_owned()]);
     state.settings.revision = state.settings.revision.saturating_add(1);
@@ -129,7 +134,7 @@ pub(super) fn add_port_forward_rule(
     remote_port: u16,
 ) -> Result<PortForwardRuleView, String> {
     if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
+        return Err("Target device not found".to_owned());
     }
     let target_host = remote_host.trim().to_owned();
     let name = custom_name
@@ -156,7 +161,7 @@ pub(super) fn add_port_forward_rule(
         .any(|existing| existing.rule.conflicts_with(&rule))
     {
         return Err(format!(
-            "本地端口 {local_port} 已被其他映射规则占用，请更换监听端口"
+            "Local port {local_port} is already used by another forwarding rule. Please choose a different listening port"
         ));
     }
     let active_local_addr = Some(format!("{}:{}", rule.bind_host, rule.bind_port));
@@ -178,13 +183,13 @@ pub(super) fn toggle_port_forward_rule(
     enabled: bool,
 ) -> Result<PortForwardRuleView, String> {
     if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
+        return Err("Target device not found".to_owned());
     }
     let entry = state
         .port_forward_rules
         .iter_mut()
         .find(|item| item.rule.id == rule_id)
-        .ok_or_else(|| "未找到目标端口映射规则".to_owned())?;
+        .ok_or_else(|| "Target port forwarding rule not found".to_owned())?;
     entry.rule.enabled = enabled;
     entry.active_local_addr = if enabled {
         Some(format!("{}:{}", entry.rule.bind_host, entry.rule.bind_port))
@@ -204,7 +209,7 @@ pub(super) fn disconnect_incoming_controller(
         .incoming_controllers
         .retain(|item| item.session_id != session_id);
     if state.incoming_controllers.len() == before {
-        return Err("未找到匹配的入站远控连接".to_owned());
+        return Err("No matching inbound remote control connection found".to_owned());
     }
     Ok(())
 }
@@ -258,7 +263,7 @@ pub(super) fn remove_port_forward_rule(
         .retain(|item| item.rule.id != rule_id);
     state.port_forward_owners.remove(&rule_id);
     if state.port_forward_rules.len() == before {
-        return Err("未找到目标端口映射规则".to_owned());
+        return Err("Target port forwarding rule not found".to_owned());
     }
     Ok(())
 }
@@ -296,7 +301,7 @@ pub(super) fn upsert_quick_app(
         .devices
         .iter_mut()
         .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
+        .ok_or_else(|| "Target device not found".to_owned())?;
     device
         .upsert_quick_app(app, Utc::now())
         .map_err(|err| err.to_string())?;
@@ -313,9 +318,9 @@ pub(super) fn remove_quick_app(
         .devices
         .iter_mut()
         .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
+        .ok_or_else(|| "Target device not found".to_owned())?;
     if !device.remove_quick_app(app_id, Utc::now()) {
-        return Err("未找到目标快速启动应用".to_owned());
+        return Err("Target quick launch app not found".to_owned());
     }
     Ok(device.clone())
 }
@@ -326,7 +331,7 @@ pub(super) fn list_remote_installed_apps(
     device_id: DeviceId,
 ) -> Result<Vec<InstalledAppDescriptor>, String> {
     if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
+        return Err("Target device not found".to_owned());
     }
     Ok(state.remote_installed_apps.clone())
 }
@@ -338,7 +343,7 @@ pub(super) fn launch_quick_app(
     app: QuickLaunchApp,
 ) -> Result<(), String> {
     if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
+        return Err("Target device not found".to_owned());
     }
     app.validate().map_err(|err| err.to_string())?;
     state.launched_quick_apps.push((device_id, app));
@@ -351,7 +356,7 @@ pub(super) fn start_file_upload(
     local_paths: Vec<String>,
 ) -> Result<Vec<TransferProgressItem>, String> {
     if local_paths.is_empty() {
-        return Err("请在桌面端选择至少一个待发送文件".to_owned());
+        return Err("Please select at least one file to send on the desktop".to_owned());
     }
     let now = Utc::now();
     let mut created = Vec::new();
@@ -396,7 +401,7 @@ pub(super) fn transition_transfer(
         .transfers
         .iter_mut()
         .find(|entry| entry.task.id == transfer_id)
-        .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+        .ok_or_else(|| "Target transfer task not found".to_owned())?;
     item.task
         .transition_to(target, Utc::now())
         .map_err(|err| err.to_string())
@@ -412,7 +417,7 @@ pub(super) fn retry_transfer(
         .iter()
         .find(|entry| entry.task.id == transfer_id)
         .cloned()
-        .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+        .ok_or_else(|| "Target transfer task not found".to_owned())?;
     let retried = TransferTask::new(
         TransferTaskSpec {
             direction: previous.task.direction,
@@ -441,9 +446,9 @@ pub(super) fn wake_device(state: &InMemoryBridgeState, device_id: DeviceId) -> R
         .devices
         .iter()
         .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
+        .ok_or_else(|| "Target device not found".to_owned())?;
     if device.wol.is_none() {
-        return Err("该设备尚未配置 Wake-on-LAN MAC 地址".to_owned());
+        return Err("This device has no Wake-on-LAN MAC address configured".to_owned());
     }
     Ok(())
 }
@@ -458,7 +463,7 @@ pub(super) fn rename_device(
         .devices
         .iter_mut()
         .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
+        .ok_or_else(|| "Target device not found".to_owned())?;
     device
         .rename(new_name, Utc::now())
         .map_err(|e| e.to_string())?;
@@ -474,7 +479,7 @@ pub(super) fn toggle_favorite(
         .devices
         .iter_mut()
         .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
+        .ok_or_else(|| "Target device not found".to_owned())?;
     device.favorite = !device.favorite;
     device.updated_at = Utc::now();
     Ok(device.clone())
@@ -490,7 +495,7 @@ pub(super) fn upsert_preset(
         .devices
         .iter_mut()
         .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
+        .ok_or_else(|| "Target device not found".to_owned())?;
     device
         .upsert_preset(preset, Utc::now())
         .map_err(|e| e.to_string())?;

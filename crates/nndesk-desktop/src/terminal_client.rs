@@ -53,7 +53,9 @@ impl DesktopTerminalBridge {
         let stream = transport
             .open_bulk_stream(BulkChannelKind::RemoteTerminal)
             .await
-            .map_err(|err| format!("打开远程终端加密批量流失败：{err}"))?;
+            .map_err(|err| {
+                format!("Failed to open the remote terminal encrypted bulk stream: {err}")
+            })?;
 
         let mut initial_sessions = Vec::new();
         let mut initial_events = VecDeque::new();
@@ -62,7 +64,9 @@ impl DesktopTerminalBridge {
                 RemoteTerminalFrame::ListSessions,
             ))
             .await
-            .map_err(|err| format!("请求远端持久化终端列表失败：{err}"))?;
+            .map_err(|err| {
+                format!("Failed to request the remote persistent terminal list: {err}")
+            })?;
 
         if let Ok(Ok(Some(BulkFrame::RemoteTerminal(frame)))) =
             tokio::time::timeout(Duration::from_secs(5), stream.recv_frame()).await
@@ -229,7 +233,7 @@ fn spawn_terminal_io_pump(
                     }))
                     .await;
             }
-            debug!(%device_id, "远程终端批量流闪断后已完成无损重附着");
+            debug!(%device_id, "The remote terminal bulk stream reattached losslessly after a brief drop");
         }
     });
 }
@@ -319,7 +323,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
         let alive_count = guard.sessions.iter().filter(|s| s.alive).count();
         if alive_count >= MAX_PERSISTENT_TERMINAL_SESSIONS {
             return Err(format!(
-                "持久化终端会话已达上限（最多 {MAX_PERSISTENT_TERMINAL_SESSIONS} 个），请先关闭空闲会话"
+                "The persistent terminal session limit was reached (at most {MAX_PERSISTENT_TERMINAL_SESSIONS}). Please close an idle session first"
             ));
         }
         let now_secs = SystemTime::now()
@@ -347,7 +351,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
                 rows,
                 cols,
             })
-            .map_err(|_| "远程终端传输通道已关闭".to_owned())?;
+            .map_err(|_| "The remote terminal transport channel is closed".to_owned())?;
         Ok(info)
     }
 
@@ -364,7 +368,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
                 .sessions
                 .iter_mut()
                 .find(|s| s.session_id == session_id)
-                .ok_or_else(|| "未找到目标持久化终端会话".to_owned())?;
+                .ok_or_else(|| "Target persistent terminal session not found".to_owned())?;
             entry.rows = rows;
             entry.cols = cols;
             entry.clone()
@@ -375,14 +379,14 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
                 rows,
                 cols,
             })
-            .map_err(|_| "远程终端传输通道已关闭".to_owned())?;
+            .map_err(|_| "The remote terminal transport channel is closed".to_owned())?;
         Ok((info, Vec::new()))
     }
 
     fn rename_session(&self, session_id: &str, new_name: String) -> Result<(), String> {
         let trimmed = new_name.trim().to_owned();
         if trimmed.is_empty() {
-            return Err("终端会话名称不能为空".to_owned());
+            return Err("The terminal session name cannot be empty".to_owned());
         }
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -399,7 +403,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
                 session_id: session_id.to_owned(),
                 new_name: trimmed,
             })
-            .map_err(|_| "远程终端传输通道已关闭".to_owned())
+            .map_err(|_| "The remote terminal transport channel is closed".to_owned())
     }
 
     fn send_stdin(&self, session_id: &str, data: Vec<u8>) -> Result<(), String> {
@@ -408,7 +412,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
                 session_id: session_id.to_owned(),
                 data,
             })
-            .map_err(|_| "远程终端传输通道已关闭".to_owned())
+            .map_err(|_| "The remote terminal transport channel is closed".to_owned())
     }
 
     fn resize_session(&self, session_id: &str, rows: u16, cols: u16) -> Result<(), String> {
@@ -430,7 +434,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
                 rows,
                 cols,
             })
-            .map_err(|_| "远程终端传输通道已关闭".to_owned())
+            .map_err(|_| "The remote terminal transport channel is closed".to_owned())
     }
 
     fn kill_session(&self, session_id: &str) -> Result<(), String> {
@@ -442,7 +446,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
             .send(RemoteTerminalFrame::Kill {
                 session_id: session_id.to_owned(),
             })
-            .map_err(|_| "远程终端传输通道已关闭".to_owned())
+            .map_err(|_| "The remote terminal transport channel is closed".to_owned())
     }
 
     fn poll_events(&self) -> Vec<TerminalOutputChunk> {
@@ -463,7 +467,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
         let payload = ClipboardPayload::Text(text.to_owned());
         self.runtime.runtime_handle.spawn(async move {
             if let Err(err) = clip.write(&payload).await {
-                warn!("写入终端复制文本至系统剪贴板失败：{err}");
+                warn!("Failed to write the copied terminal text to the system clipboard: {err}");
             }
         });
         Ok(())

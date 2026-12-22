@@ -1,9 +1,13 @@
-//! 发送端本地虚拟文件剪贴板授权货架（`VirtualClipboardShelf`）。
+//! Sender-side local virtual file clipboard authorization shelf (`VirtualClipboardShelf`).
 //!
-//! 设计原因与约束：
-//! - 保留最近 `MAX_VIRTUAL_CLIP_SHELF_SLOTS`（4 次）复制产生的目录树快照，既防止粘贴大文件途中用户再次复制导致前次流中断，
-//!   又严格限制对端仅能拉取本机明确供给过的普通文件路径；
-//! - 对端发起 `StreamRangeRequest` 时打开源文件前再次通过 `symlink_metadata` 核验非符号链接与普通文件身份，杜绝 TOCTOU 符号链接替换越权。
+//! Design and constraints:
+//! - keeps directory tree snapshots from the last `MAX_VIRTUAL_CLIP_SHELF_SLOTS` (4) copies, so a
+//!   new copy while pasting a large file does not interrupt the previous stream,
+//!   while strictly limiting the peer to pulling only ordinary file paths this machine explicitly
+//!   offered;
+//! - when the peer issues a `StreamRangeRequest`, `symlink_metadata` reverifies non-symlink and
+//!   regular file identity before opening the source file, preventing TOCTOU symlink swaps from
+//!   escalating access.
 //!
 //! @author kongweiguang
 
@@ -26,24 +30,27 @@ use crate::{
     },
 };
 
-/// 本地剪贴板货架保留的历史批次上限（保留最近 4 次复制，避免粘贴途中再次复制导致前次流中断）。
+/// Cap on history batches kept by the local clipboard shelf (the last 4 copies, so copying again
+/// while pasting does not interrupt the previous stream).
 pub const MAX_VIRTUAL_CLIP_SHELF_SLOTS: usize = 4;
 
-/// 发送端本地虚拟剪贴板授权货架：记录最近 4 次复制快照，防止对端伪造未供给路径越权读取本地文件。
+/// Sender-side local virtual clipboard authorization shelf: records the last 4 copy snapshots, so
+/// the peer cannot forge unoffered paths to read local files.
 pub struct VirtualClipboardShelf {
     next_offer_id: AtomicU64,
     snapshots: StdMutex<VecDeque<(Vec<PathBuf>, VirtualClipboardTreeSnapshot)>>,
 }
 
 impl Default for VirtualClipboardShelf {
-    /// 构造默认单调递增 `offer_id` 虚拟剪贴板授权货架。
+    /// Builds a virtual clipboard authorization shelf with the default monotonically increasing
+    /// `offer_id`.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl VirtualClipboardShelf {
-    /// 创建单调递增 `offer_id` 的虚拟剪贴板货架。
+    /// Creates a virtual clipboard shelf with a monotonically increasing `offer_id`.
     pub fn new() -> Self {
         Self {
             next_offer_id: AtomicU64::new(1),
@@ -51,12 +58,13 @@ impl VirtualClipboardShelf {
         }
     }
 
-    /// 按默认 `1.5s` 时间预算枚举并登记一批本地复制路径，返回可供广播的目录树快照。
+    /// Enumerates and registers a batch of locally copied paths with the default `1.5s` time
+    /// budget, returning a directory tree snapshot that can be broadcast.
     pub fn offer_paths(&self, paths: &[PathBuf]) -> VirtualClipboardTreeSnapshot {
         self.offer_paths_with_budget(paths, VIRTUAL_CLIP_ENUM_BUDGET)
     }
 
-    /// 使用指定时间预算枚举并登记本地复制路径。
+    /// Enumerates and registers locally copied paths with the given time budget.
     pub fn offer_paths_with_budget(
         &self,
         paths: &[PathBuf],
@@ -72,7 +80,8 @@ impl VirtualClipboardShelf {
         snapshot
     }
 
-    /// 清空本地货架并返回新一代撤回 `offer_id`（用于发送 `withdrawn = true` 控制消息）。
+    /// Clears the local shelf and returns a new withdrawal `offer_id` (used to send the `withdrawn
+    /// = true` control message).
     pub fn clear_and_withdraw(&self) -> u64 {
         self.snapshots
             .lock()
@@ -81,7 +90,8 @@ impl VirtualClipboardShelf {
         self.next_offer_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// 校验对端请求拉流的 `remote_path` 确属已供给的普通文件，且打开前再次核验非符号链接（防 TOCTOU 替换）。
+    /// Validates that the `remote_path` the peer asks to stream really is an offered regular file,
+    /// and reverifies it is not a symlink right before opening (preventing TOCTOU swaps).
     pub fn authorize_stream_source(
         &self,
         requested_remote_path: &str,
@@ -89,7 +99,7 @@ impl VirtualClipboardShelf {
         let trimmed = requested_remote_path.trim();
         if trimmed.is_empty() {
             return Err(AppError::PermissionDenied(
-                "虚拟剪贴板拉流请求路径不能为空".to_owned(),
+                "The virtual clipboard pull request path cannot be empty".to_owned(),
             ));
         }
         let matched = {
@@ -102,15 +112,19 @@ impl VirtualClipboardShelf {
             })
         }
         .ok_or_else(|| {
-            AppError::PermissionDenied(format!("请求的文件不在当前已供给的剪贴板范围内：{trimmed}"))
+            AppError::PermissionDenied(format!(
+                "The requested file is not within the currently offered clipboard scope: {trimmed}"
+            ))
         })?;
 
         let meta = fs::symlink_metadata(&matched).map_err(|err| {
-            AppError::NotFound(format!("无法访问已供给的剪贴板源文件 {trimmed}：{err}"))
+            AppError::NotFound(format!(
+                "Cannot access the offered clipboard source file {trimmed}: {err}"
+            ))
         })?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(AppError::PermissionDenied(format!(
-                "拒绝拉取符号链接或非普通文件：{trimmed}"
+                "Refusing to pull a symlink or non-regular file: {trimmed}"
             )));
         }
         Ok(matched)

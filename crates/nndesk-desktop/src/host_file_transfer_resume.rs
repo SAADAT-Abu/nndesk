@@ -46,19 +46,20 @@ pub(super) async fn prepare_part_file_for_resume(
         && meta.len() <= total_bytes
     {
         let existing_len = meta.len();
-        let mut existing = File::open(part_path)
-            .await
-            .map_err(|err| AppError::Storage(format!("打开续传临时文件失败：{err}")))?;
+        let mut existing = File::open(part_path).await.map_err(|err| {
+            AppError::Storage(format!("Failed to open the resume temporary file: {err}"))
+        })?;
         let mut buf = vec![0u8; STREAMING_FILE_CHUNK_BYTES];
         let mut hashed = 0u64;
         while hashed < existing_len {
             if cancel.is_cancelled() {
-                return Err(AppError::Cancelled("计算续传前缀哈希被取消".to_owned()));
+                return Err(AppError::Cancelled(
+                    "Computing the resume prefix hash was cancelled".to_owned(),
+                ));
             }
-            let n = existing
-                .read(&mut buf)
-                .await
-                .map_err(|err| AppError::Storage(format!("读取续传临时文件失败：{err}")))?;
+            let n = existing.read(&mut buf).await.map_err(|err| {
+                AppError::Storage(format!("Failed to read the resume temporary file: {err}"))
+            })?;
             if n == 0 {
                 break;
             }
@@ -72,10 +73,16 @@ pub(super) async fn prepare_part_file_for_resume(
                 .write(true)
                 .open(part_path)
                 .await
-                .map_err(|err| AppError::Storage(format!("打开续传临时文件写入失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Storage(format!(
+                        "Failed to open the resume temporary file for writing: {err}"
+                    ))
+                })?;
             file.seek(SeekFrom::Start(existing_len))
                 .await
-                .map_err(|err| AppError::Storage(format!("定位续传写入偏移失败：{err}")))?;
+                .map_err(|err| {
+                    AppError::Storage(format!("Failed to seek to the resume write offset: {err}"))
+                })?;
             return Ok((file, existing_len, hasher));
         }
         hasher = blake3::Hasher::new();
@@ -87,6 +94,10 @@ pub(super) async fn prepare_part_file_for_resume(
         .write(true)
         .open(part_path)
         .await
-        .map_err(|err| AppError::Storage(format!("创建流式接收临时文件失败：{err}")))?;
+        .map_err(|err| {
+            AppError::Storage(format!(
+                "Failed to create the streaming receive temporary file: {err}"
+            ))
+        })?;
     Ok((file, 0, hasher))
 }

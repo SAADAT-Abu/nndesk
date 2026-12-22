@@ -45,7 +45,9 @@ pub(super) fn restore_record(
         if snapshot.session_locked
             || snapshot.desktop != crate::platform::DesktopKind::InteractiveDefault
         {
-            return RestoreOutcome::Failed("交互桌面暂不可用".to_owned());
+            return RestoreOutcome::Failed(
+                "The interactive desktop is temporarily unavailable".to_owned(),
+            );
         }
         use nndesk_application::{NativeWindowHandle, WindowDiscoveryPort, WindowInstanceToken};
         let discovery = crate::platform::win_window_discovery::WinWindowDiscoveryAdapter::default();

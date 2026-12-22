@@ -248,13 +248,13 @@ pub fn format_local_probe_env_line(env: &PeerNetEnvSnapshot, probed: bool) -> St
 }
 
 fn format_net_env_line_inner(env: &PeerNetEnvSnapshot, nat_label: &str) -> String {
-    let ipv6 = if env.has_global_ipv6 { "有" } else { "无" };
+    let ipv6 = if env.has_global_ipv6 { "Yes" } else { "No" };
     let tun = env
         .tun_interface
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("无");
+        .unwrap_or("No");
     format!("{nat_label} · IPv6 {ipv6} · TUN {tun}")
 }
 

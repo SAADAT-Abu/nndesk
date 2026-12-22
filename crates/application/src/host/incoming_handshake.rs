@@ -1,4 +1,5 @@
-//! 被控端入站 P2P 握手流水线：防爆破预检、协议版本 v3 强门禁、挑战响应认证与首轮流协商。
+//! Host inbound P2P handshake pipeline: brute-force precheck, strict protocol v3 gate,
+//! challenge-response authentication and first-round stream negotiation.
 //!
 //! @author kongweiguang
 
@@ -27,12 +28,18 @@ use crate::{
 };
 
 impl HostSessionOrchestrator {
-    /// 在准入锁内校验重连代次，协商写完才交接槽位；单应用和免视频工具都不能触发屏幕清理或订阅。
+    /// Validates the reconnect generation under the admission lock and hands over slots only after
+    /// negotiation is written; standalone apps and video-free tools can never trigger display
+    /// cleanup or subscriptions.
     ///
-    /// 设计原因：在发送 `AuthChallenge` 前完成空验证方式预检并直接下发可读中文拒绝原因，避免向主控端
-    /// 发出空 `methods` 列表；预检与提交阶段分别通过 `resolve_now` 获取基准时间与最新判定时间，并在
-    /// `verify_and_extract_bootstrap` 持锁复算实时策略、挑战白名单与方法白名单，防止握手窗口期内
-    /// 开关变更、凭据过期或权限撤销造成绕过或误记防爆破失败。
+    /// Design: the empty-methods precheck runs before sending `AuthChallenge` and sends a readable
+    /// refusal reason directly, so the viewer never
+    /// receives an empty `methods` list; the precheck and commit stages get the baseline and latest
+    /// decision times through `resolve_now`, and
+    /// `verify_and_extract_bootstrap` recomputes the live policy, challenge allowlist and method
+    /// allowlist under the lock, so switch changes,
+    /// credential expiry or revoked permissions during the handshake window can neither bypass
+    /// checks nor be miscounted as brute-force failures.
     pub async fn handle_incoming_peer(
         &self,
         transport: Box<dyn PeerTransport>,
@@ -48,7 +55,9 @@ impl HostSessionOrchestrator {
             let _ = transport
                 .close("handshake deadline expired", deadline.as_instant())
                 .await;
-            return Err(AppError::Timeout("入站握手前已到达截止时间".to_owned()));
+            return Err(AppError::Timeout(
+                "The deadline was reached before the inbound handshake".to_owned(),
+            ));
         }
         let _peer_handshake_guard = match tokio::time::timeout(lock_budget, peer_lock.lock()).await
         {
@@ -57,7 +66,10 @@ impl HostSessionOrchestrator {
                 let _ = transport
                     .close("handshake lock timeout", deadline.as_instant())
                     .await;
-                return Err(AppError::Timeout("等待同对端并发握手互斥锁超时".to_owned()));
+                return Err(AppError::Timeout(
+                    "Timed out waiting for the concurrent handshake mutex with the same peer"
+                        .to_owned(),
+                ));
             }
         };
 
@@ -67,10 +79,19 @@ impl HostSessionOrchestrator {
             match guard.brute_force.check_allowed(&peer_id, check_now) {
                 Ok(()) => {
                     let decision = guard.policy.evaluate_peer(&peer_id, check_now);
-                    let methods = build_allowed_methods(&decision, &guard, check_now);
-                    let empty_methods_reason =
-                        empty_auth_methods_reason(&decision, &methods, &guard);
-                    Ok((decision, methods, empty_methods_reason))
+                    // Untrusted peers can only use PIN/password, so the host-wide lockout refuses them up
+                    // front; trusted devices skip it so an attacker's flood cannot lock the owner out.
+                    let global_lock = if matches!(decision, AccessDecision::TrustedDirect { .. }) {
+                        Ok(())
+                    } else {
+                        guard.brute_force.check_global_allowed(check_now)
+                    };
+                    global_lock.map(|()| {
+                        let methods = build_allowed_methods(&decision, &guard, check_now);
+                        let empty_methods_reason =
+                            empty_auth_methods_reason(&decision, &methods, &guard);
+                        (decision, methods, empty_methods_reason)
+                    })
                 }
                 Err(lockout_err) => Err(lockout_err),
             }
@@ -112,17 +133,21 @@ impl HostSessionOrchestrator {
                 let _ = transport
                     .close("unexpected hello", deadline.as_instant())
                     .await;
-                return Err(AppError::Transport(format!("期望 Hello，收到 {other:?}")));
+                return Err(AppError::Transport(format!(
+                    "Expected Hello, got {other:?}"
+                )));
             }
         };
 
         if hello.protocol_version != PROTOCOL_VERSION {
             let reason = format!(
-                "协议版本不兼容：主机 v{PROTOCOL_VERSION}，客户端 v{}",
+                "Incompatible protocol version: host v{PROTOCOL_VERSION}, client v{}",
                 hello.protocol_version
             );
             reject_and_close(&transport, reason, "version mismatch", deadline).await;
-            return Err(AppError::AuthFailed("协议版本不兼容".to_owned()));
+            return Err(AppError::AuthFailed(
+                "Incompatible protocol version".to_owned(),
+            ));
         }
 
         let nonce = generate_challenge_nonce();
@@ -143,7 +168,7 @@ impl HostSessionOrchestrator {
                     .close("unexpected auth", deadline.as_instant())
                     .await;
                 return Err(AppError::AuthFailed(format!(
-                    "期望 AuthResponse，收到 {other:?}"
+                    "Expected AuthResponse, got {other:?}"
                 )));
             }
         };
@@ -175,7 +200,9 @@ impl HostSessionOrchestrator {
         let interactive = standalone || desktop_video;
         if standalone && (granted_mode != AccessMode::FullControl || !(self.interactive_desktop)())
         {
-            let reason = "独立应用需要完全控制权限和已解锁的交互桌面".to_owned();
+            let reason =
+                "Separate apps require full control permission and an unlocked interactive desktop"
+                    .to_owned();
             reject_and_close(&transport, reason.clone(), "app unavailable", deadline).await;
             return Err(AppError::PermissionDenied(reason));
         }
@@ -224,7 +251,8 @@ impl HostSessionOrchestrator {
                     break profile;
                 }
                 _ => {
-                    let reason = "无效或重复的重连声明或协商消息".to_owned();
+                    let reason =
+                        "Invalid or duplicate reconnect claim or negotiation message".to_owned();
                     reject_and_close(&transport, reason.clone(), "invalid negotiation", deadline)
                         .await;
                     return Err(AppError::AuthFailed(reason));
@@ -236,13 +264,17 @@ impl HostSessionOrchestrator {
             Some(
                 tokio::time::timeout(deadline.remaining(), self.admission.lock())
                     .await
-                    .map_err(|_| AppError::Timeout("等待交互桌面准入超时".into()))?,
+                    .map_err(|_| {
+                        AppError::Timeout(
+                            "Timed out waiting for interactive desktop admission".into(),
+                        )
+                    })?,
             )
         } else {
             None
         };
         if standalone && !(self.interactive_desktop)() {
-            let reason = "交互桌面已锁定或断开".to_owned();
+            let reason = "The interactive desktop is locked or disconnected".to_owned();
             reject_and_close(&transport, reason.clone(), "desktop locked", deadline).await;
             return Err(AppError::PermissionDenied(reason));
         }
@@ -370,14 +402,22 @@ impl HostSessionOrchestrator {
         Ok(record)
     }
 
-    /// 持锁执行最终凭据核验与权限裁定，并防范握手窗口期内策略或鉴权模式热切换导致的越权。
+    /// Performs the final credential verification and permission decision under the lock, guarding
+    /// against privilege escalation from policy or auth mode hot switches during the handshake
+    /// window.
     ///
-    /// 设计原因：预检与收到 `AuthResponse` 之间未持有 `self.state` 锁，期间宿主机可能关闭入站协助、
-    /// 撤销信任、切换 `assist_auth_mode` 或使临时 PIN 过期；因此在核验前基于 `input.now` 重算
-    /// `live_decision` 与 `live_methods`，同时校验所选方式必须先存在于原挑战 `offered_methods`。
-    /// 取舍：若 `!method_in_challenge` 则视为非法提交并计入防爆破失败；若 `method_in_challenge` 但
-    /// `!method_still_allowed` 或 `live_decision` 已转为 `Denied`，则按窗口期策略/凭据撤销拒绝且
-    /// 不计入防爆破失败，避免正常用户在宿主切换开关或 PIN 刚好过期时被误锁定。
+    /// Design: the `self.state` lock is not held between the precheck and receiving `AuthResponse`,
+    /// during which the host may turn off inbound assistance,
+    /// revoke trust, switch `assist_auth_mode` or let the temporary PIN expire; so before
+    /// verifying, `live_decision` and `live_methods` are recomputed from `input.now`,
+    /// and the chosen method must also have been present in the original challenge's
+    /// `offered_methods`.
+    /// Trade-off: `!method_in_challenge` is treated as an illegal submission and counted as a
+    /// brute-force failure; if `method_in_challenge` but
+    /// `!method_still_allowed`, or `live_decision` has become `Denied`, it is refused as a
+    /// policy/credential revocation within the window and
+    /// not counted as a brute-force failure, so normal users are not locked out when the host flips
+    /// a switch or the PIN expires at that moment.
     fn verify_and_extract_bootstrap(
         &self,
         input: VerifyBootstrapInput<'_>,
@@ -396,13 +436,25 @@ impl HostSessionOrchestrator {
                 .brute_force
                 .record_failure(input.peer_id, &policy_snapshot, input.now);
             return AuthBootstrapOutcome::Rejected {
-                reason: "被控端未启用所选鉴权方式".to_owned(),
+                reason: "The host has not enabled the selected authentication method".to_owned(),
             };
         }
         if !method_still_allowed {
             let reason = empty_auth_methods_reason(&live_decision, &live_methods, &guard)
-                .unwrap_or_else(|| "所选鉴权方式已被被控端关闭或当前不可用".to_owned());
+                .unwrap_or_else(|| "The selected authentication method was turned off by the host or is currently unavailable".to_owned());
             return AuthBootstrapOutcome::Rejected { reason };
+        }
+
+        // Re-check the host-wide lockout under the state lock: handshakes from different identities run in
+        // parallel (the per-peer mutex does not serialize them), so a precheck alone would let a burst of
+        // concurrent guesses through. Refusals here are not counted as new failures.
+        let credential_method = input.proof.method != AuthMethod::TrustedPeerKey;
+        if credential_method
+            && let Err(lockout_err) = guard.brute_force.check_global_allowed(input.now)
+        {
+            return AuthBootstrapOutcome::Rejected {
+                reason: lockout_err.to_string(),
+            };
         }
 
         let verifier: &dyn HostAuthVerifier = self.verifier.as_ref();
@@ -421,10 +473,13 @@ impl HostSessionOrchestrator {
                 .brute_force
                 .record_failure(input.peer_id, &policy_snapshot, input.now);
             AuthBootstrapOutcome::Rejected {
-                reason: "凭据错误或临时 PIN 已过期".to_owned(),
+                reason: "Wrong credentials or the temporary PIN has expired".to_owned(),
             }
         } else {
             guard.brute_force.record_success(input.peer_id);
+            if credential_method {
+                guard.brute_force.record_global_success();
+            }
             if input.proof.method == AuthMethod::TemporaryPin
                 && let Some(pin) = guard.temporary_pin.as_mut()
             {
@@ -461,7 +516,8 @@ enum AuthBootstrapOutcome {
     Rejected { reason: String },
 }
 
-/// 在截止时间内尽力向客户端下发可读中文拒绝原因并优雅关闭传输。
+/// Makes a best effort to send the client a readable refusal reason within the deadline, then
+/// closes the transport gracefully.
 async fn reject_and_close(
     transport: &Arc<dyn PeerTransport>,
     reason: String,
@@ -481,11 +537,14 @@ async fn reject_and_close(
     let _ = transport.close(close_reason, deadline.as_instant()).await;
 }
 
-/// 根据准入决策、`AssistAuthMode` 门控与当前仍有效的凭据组装允许的鉴权方式列表。
+/// Builds the list of allowed authentication methods from the admission decision, the
+/// `AssistAuthMode` gate and credentials still valid now.
 ///
-/// 设计原因：当外部远程协助关闭（`!state.policy.allow_incoming`）且对端属于受信任设备时，仅开放
-/// `TrustedPeerKey`，防止混入临时 PIN 或无人值守密码旁路；无人值守方式则直接以 `assist_auth_mode`
-/// 与非空 `unattended_secret` 作为唯一门控依据，消除对冗余布尔位的依赖。
+/// Design: when external remote assistance is off (`!state.policy.allow_incoming`) and the peer is
+/// a trusted device, only
+/// `TrustedPeerKey` is offered, preventing a temporary PIN or unattended password bypass from
+/// mixing in; unattended access is gated solely by `assist_auth_mode`
+/// and a non-empty `unattended_secret`, removing the dependency on a redundant boolean.
 fn build_allowed_methods(
     decision: &AccessDecision,
     state: &HostInternalState,
@@ -528,11 +587,15 @@ fn build_allowed_methods(
     methods
 }
 
-/// 在要求外部鉴权但可用验证方式列表为空时生成明确的中文拒绝原因，避免发送空 `AuthChallenge`。
+/// Produces a clear refusal reason when external authentication is required but the list of
+/// available methods is empty, so an empty `AuthChallenge` is never sent.
 ///
-/// 设计原因：区分“仅无人值守密码接入但尚未设置密码”与“当前无可用的外部验证方式”，便于主控端
-/// 直接向用户展示可操作提示，而不是在收到空方法列表后才报泛化错误。
-/// 约束：仅当 `decision` 为 `RequireAuthentication` 且 `methods` 为空时返回 `Some(reason)`。
+/// Design: distinguishes "only unattended password access, but no password set yet" from "no
+/// external verification method is currently available", so the viewer
+/// can show the user an actionable hint directly instead of a generic error after receiving an
+/// empty method list.
+/// Constraint: returns `Some(reason)` only when `decision` is `RequireAuthentication` and `methods`
+/// is empty.
 fn empty_auth_methods_reason(
     decision: &AccessDecision,
     methods: &[AuthMethod],
@@ -547,14 +610,14 @@ fn empty_auth_methods_reason(
             .as_ref()
             .is_none_or(|s| s.is_empty())
     {
-        "被控端已设为仅无人值守密码接入，但尚未设置无人值守密码"
+        "The host only accepts the unattended password, but no unattended password has been set"
     } else {
-        "被控端当前无可用的外部验证方式"
+        "The host currently has no available external verification method"
     };
     Some(reason.to_owned())
 }
 
-/// 将领域 `PinRotationPolicy` 映射为 `(ttl_secs, single_use)` 参数对。
+/// Maps the domain `PinRotationPolicy` to a `(ttl_secs, single_use)` parameter pair.
 pub(crate) fn pin_params_for_policy(policy: PinRotationPolicy) -> (u64, bool) {
     match policy {
         PinRotationPolicy::EveryMinutes(minutes) => (

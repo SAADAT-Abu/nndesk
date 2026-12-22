@@ -154,7 +154,7 @@ impl SequentialVirtualFileStream {
             VirtualStreamState::Failed => {
                 return Err(VirtualFileError::RemoteIo {
                     file_index: self.file_index,
-                    reason: "虚拟文件流已因前置错误进入失败终态".to_string(),
+                    reason: "The virtual file stream entered a failed terminal state due to an earlier error".to_string(),
                 });
             }
             VirtualStreamState::Eof => return Ok(0),

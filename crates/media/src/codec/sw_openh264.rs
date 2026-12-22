@@ -1,5 +1,6 @@
-//! 基于 `openh264 0.9.10` 的低延迟 H.264 软件编码器与解码器兜底实现，
-//! 在硬件加速不可用、初始化失败或无 GPU 环境下提供稳定可靠的无缝回退。
+//! Low-latency H.264 software encoder and decoder fallback based on `openh264 0.9.10`,
+//! providing a stable, reliable seamless fallback when hardware acceleration is unavailable,
+//! initialization fails, or there is no GPU.
 //!
 //! @author kongweiguang
 
@@ -31,17 +32,23 @@ use crate::{
     },
 };
 
-/// OpenH264 仅码率变化时触发重建的最小时间冷却窗口（2 秒），防止 250ms ABR 轮询引发 IDR 风暴。
+/// Minimum time cooldown window (2 seconds) before a bitrate-only change triggers an OpenH264
+/// rebuild, preventing IDR storms from 250ms ABR polling.
 pub const OPENH264_REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(2);
-/// OpenH264 仅码率变化时触发重建的相对码率增加阈值（25%），抑制 ABR 上探造成的 IDR 风暴。
+/// Relative bitrate increase threshold (25%) for a bitrate-only change to trigger an OpenH264
+/// rebuild, suppressing IDR storms from ABR probing upward.
 pub const OPENH264_REBUILD_BITRATE_RATIO_PERCENT: u64 = 25;
 
-/// 判断 OpenH264 软编码器在给定新配置与距上次重建耗时下是否应当重建底层实例：
-/// - 分辨率或帧率变化时必须立即重建；
-/// - 冷却未满时不因码率变化重建；冷却满后，任意归一化降码率都必须收敛；
-/// - 升码率仍要求相对增幅 ≥25%，码率不变则不重建，避免 ABR 上探造成 IDR 风暴。
+/// Decides whether the OpenH264 software encoder should rebuild its underlying instance given the
+/// new config and time since the last rebuild:
+/// - a resolution or frame rate change must rebuild immediately;
+/// - before the cooldown ends a bitrate change does not rebuild; after it ends any normalized
+///   bitrate decrease must converge;
+/// - a bitrate increase still requires a relative gain of >=25%, and an unchanged bitrate does not
+///   rebuild, avoiding IDR storms from ABR probing upward.
 ///
-/// 约束：比较前先按生产码率契约归一双方 kbps，避免 0/越界配置误判相对变化。
+/// Constraint: both kbps values are normalized by the production bitrate contract before comparing,
+/// so 0/out-of-range configs do not misjudge the relative change.
 pub fn should_rebuild_openh264(
     current: &EncoderConfig,
     next: &EncoderConfig,
@@ -69,10 +76,12 @@ pub fn should_rebuild_openh264(
     false
 }
 
-/// 判断两个配置在 OpenH264 实际消费的维度上是否已经等价。
+/// Returns whether two configs are already equivalent in the dimensions OpenH264 actually consumes.
 ///
-/// 只比较分辨率、帧率和归一化码率，忽略该后端不消费的色度等字段；用于在不重建时安全清理
-/// 已无意义的 pending，同时避免 0/32/64 kbps 等同地板配置反复触发无效重建。
+/// Only resolution, frame rate and normalized bitrate are compared, ignoring fields this backend
+/// does not consume such as chroma; used to safely clear
+/// a meaningless pending config when not rebuilding, while preventing floor-equivalent configs like
+/// 0/32/64 kbps from repeatedly triggering pointless rebuilds.
 fn openh264_configs_equivalent(current: &EncoderConfig, next: &EncoderConfig) -> bool {
     current.width == next.width
         && current.height == next.height
@@ -81,7 +90,8 @@ fn openh264_configs_equivalent(current: &EncoderConfig, next: &EncoderConfig) ->
             == clamp_encoder_bitrate_kbps(next.bitrate_kbps)
 }
 
-/// 基于 OpenH264 的低延迟软件 H.264 编码器，复用内部 I420 暂存缓冲以消除稳态每帧堆分配。
+/// OpenH264-based low-latency software H.264 encoder, reusing an internal I420 scratch buffer to
+/// remove per-frame heap allocation in steady state.
 pub struct OpenH264Encoder {
     encoder: Encoder,
     config: EncoderConfig,
@@ -92,12 +102,13 @@ pub struct OpenH264Encoder {
     param_cache: ParameterSetCache,
     last_rebuild_at: Instant,
     rebuild_count: u64,
-    /// 冷却窗口内最新的码率配置；编码循环满 2s 后统一冲刷，避免降码率请求被直接丢弃。
+    /// The latest bitrate config within the cooldown window; the encode loop flushes it once 2s
+    /// have passed, so bitrate decrease requests are not dropped.
     pending_config: Option<EncoderConfig>,
 }
 
 impl OpenH264Encoder {
-    /// 以低延迟实时屏幕共享参数创建 OpenH264 软编码器。
+    /// Creates the OpenH264 software encoder with low-latency real-time screen sharing parameters.
     pub fn new(config: EncoderConfig) -> Result<Self, AppError> {
         let encoder = build_openh264_encoder(&config)?;
         Ok(Self {
@@ -114,30 +125,37 @@ impl OpenH264Encoder {
         })
     }
 
-    /// 返回当前已生效的底层编码器配置快照（仅在实际重建后更新，确保累计码率偏移准确收敛）。
+    /// Returns a snapshot of the underlying encoder config currently in effect (updated only after
+    /// an actual rebuild, so the accumulated bitrate offset converges accurately).
     pub fn active_config(&self) -> &EncoderConfig {
         &self.config
     }
 
-    /// 返回当前记录的 H.264 档次提示。
+    /// Returns the currently recorded H.264 profile hint.
     pub fn h264_profile_hint(&self) -> H264ProfileHint {
         self.h264_profile_hint
     }
 
-    /// 返回该编码器自创建以来的底层实例化总次数（初始为 1），供诊断与外置回归测试校验防抖逻辑。
+    /// Returns the total number of underlying instantiations since this encoder was created
+    /// (initially 1), for diagnostics and external regression tests checking the debounce logic.
     pub fn rebuild_count(&self) -> u64 {
         self.rebuild_count
     }
 
-    /// 返回冷却窗口内等待生效的最新配置；没有延期请求时返回 `None`。
+    /// Returns the latest config waiting to take effect within the cooldown window; returns `None`
+    /// when no deferred request exists.
     pub fn pending_config(&self) -> Option<&EncoderConfig> {
         self.pending_config.as_ref()
     }
 
-    /// 在指定单调时间戳 `now` 下执行防抖重配：形状变化立即重建，码率变化在冷却内仅登记最新值。
+    /// Runs the debounced reconfiguration at monotonic timestamp `now`: shape changes rebuild
+    /// immediately, while bitrate changes within the cooldown only record the latest value.
     ///
-    /// 设计取舍：跳过重建、升码率防抖拒绝及底层构建失败都保留最新 pending，确保降码率请求最终收敛；
-    /// 只有实际重建成功，或新配置按 OpenH264 消费维度归一化后已与当前配置等价时才清除 pending。
+    /// Trade-off: skipped rebuilds, debounced rejections of bitrate increases and underlying build
+    /// failures all keep the latest pending, ensuring bitrate decrease requests eventually
+    /// converge;
+    /// pending is cleared only after a successful actual rebuild, or when the new config is already
+    /// equivalent to the current one after normalizing by OpenH264's consumed dimensions.
     pub fn reconfigure_at(&mut self, cfg: &EncoderConfig, now: Instant) -> Result<bool, AppError> {
         let elapsed = now.saturating_duration_since(self.last_rebuild_at);
         let shape_changed = self.config.width != cfg.width
@@ -167,10 +185,13 @@ impl OpenH264Encoder {
         Ok(true)
     }
 
-    /// 在编码线程的单调时间戳下冲刷延期配置；冷却未满时保留 pending，满 2s 后重新评估最新值。
+    /// Flushes the deferred config at the encode thread's monotonic timestamp; before the cooldown
+    /// ends pending is kept, and after 2s the latest value is re-evaluated.
     ///
-    /// 约束：克隆而非提前 take pending，配合 `reconfigure_at` 的保留语义，使防抖拒绝和构建失败
-    /// 都不会丢失请求；成功重建或归一化等价时才由该函数清除 pending。
+    /// Constraint: pending is cloned rather than taken early, matching the keep semantics of
+    /// `reconfigure_at`, so neither debounced rejections nor build failures
+    /// lose the request; this function clears pending only on a successful rebuild or normalized
+    /// equivalence.
     pub fn flush_pending_reconfigure_at(&mut self, now: Instant) -> Result<bool, AppError> {
         if now.saturating_duration_since(self.last_rebuild_at) < OPENH264_REBUILD_MIN_INTERVAL {
             return Ok(false);
@@ -181,7 +202,8 @@ impl OpenH264Encoder {
         self.reconfigure_at(&cfg, now)
     }
 
-    /// 构造复用内部 `i420_scratch` 缓冲的 `YUVSlices` 输入视图（支持奇数采集分辨率零拷贝向偶数对齐裁剪）。
+    /// Builds the `YUVSlices` input view reusing the internal `i420_scratch` buffer (supporting
+    /// zero-copy cropping of odd capture resolutions to even alignment).
     fn prepare_i420_input(
         &mut self,
         frame: &CapturedFrame,
@@ -190,7 +212,7 @@ impl OpenH264Encoder {
     ) -> Result<I420Layout, AppError> {
         if frame.width < target_w || frame.height < target_h {
             return Err(AppError::Media(format!(
-                "OpenH264 输入帧尺寸 {}x{} 小于目标编码尺寸 {target_w}x{target_h}",
+                "The OpenH264 input frame size {}x{} is smaller than the target encoding size {target_w}x{target_h}",
                 frame.width, frame.height
             )));
         }
@@ -213,12 +235,14 @@ impl OpenH264Encoder {
             PixelFormat::I420 => {
                 if frame.width != target_w || frame.height != target_h {
                     return Err(AppError::Media(format!(
-                        "OpenH264 I420 输入需正偶数尺寸，实际 {}x{}",
+                        "OpenH264 I420 input needs positive even dimensions, actual {}x{}",
                         frame.width, frame.height
                     )));
                 }
                 if frame.data.len() < layout.total_len {
-                    return Err(AppError::Media("输入 I420 帧长度不足".to_owned()));
+                    return Err(AppError::Media(
+                        "The input I420 frame is too short".to_owned(),
+                    ));
                 }
                 self.i420_scratch.clear();
                 self.i420_scratch
@@ -226,7 +250,7 @@ impl OpenH264Encoder {
             }
             other => {
                 return Err(AppError::Media(format!(
-                    "OpenH264 软编码暂不支持像素格式 {other:?}"
+                    "OpenH264 software encoding does not support pixel format {other:?} yet"
                 )));
             }
         }
@@ -249,7 +273,8 @@ impl VideoEncoder for OpenH264Encoder {
     }
 
     fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
-        // OpenH264 软编原生输出 Constrained Baseline 兼容码流，记录档次提示保持统一状态语义。
+        // OpenH264 software encoding natively outputs a Constrained Baseline compatible bitstream,
+        // and the profile hint is recorded to keep the state semantics uniform.
         self.h264_profile_hint = hint;
     }
 
@@ -257,7 +282,8 @@ impl VideoEncoder for OpenH264Encoder {
         self.force_next_keyframe = true;
     }
 
-    /// 编码前冲刷已到期的延期重配，再按当前帧尺寸执行常规输入转换与编码。
+    /// Flushes due deferred reconfigurations before encoding, then runs the normal input conversion
+    /// and encode at the current frame size.
     fn encode(
         &mut self,
         frame: &CapturedFrame,
@@ -267,14 +293,15 @@ impl VideoEncoder for OpenH264Encoder {
         self.flush_pending_reconfigure_at(started)?;
         if frame.width < 2 || frame.height < 2 {
             return Err(AppError::Media(format!(
-                "OpenH264 输入帧分辨率过小：{}x{}",
+                "The OpenH264 input frame resolution is too small: {}x{}",
                 frame.width, frame.height
             )));
         }
         let target_w = frame.width & !1;
         let target_h = frame.height & !1;
         if target_w != self.config.width || target_h != self.config.height {
-            // 分辨率重建必须继承尚未生效的 pending 码率，避免用旧 config 覆盖已经请求的降码率。
+            // A resolution rebuild must inherit the pending bitrate not yet in effect, so the old
+            // config cannot overwrite an already requested bitrate decrease.
             let mut next_cfg = self.pending_config.as_ref().unwrap_or(&self.config).clone();
             next_cfg.width = target_w;
             next_cfg.height = target_h;
@@ -310,7 +337,7 @@ impl VideoEncoder for OpenH264Encoder {
         let bitstream = self
             .encoder
             .encode_at(&yuv, timestamp)
-            .map_err(|err| AppError::Media(format!("OpenH264 编码失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("OpenH264 encoding failed: {err}")))?;
 
         out.clear();
         bitstream.write_vec(out);
@@ -332,14 +359,15 @@ impl VideoEncoder for OpenH264Encoder {
     }
 }
 
-/// 基于 OpenH264 的低延迟软件 H.264 解码器，输出标准 BGRA8 画面供渲染层直接消费。
+/// OpenH264-based low-latency software H.264 decoder, outputting standard BGRA8 pictures for the
+/// render layer to consume directly.
 pub struct OpenH264Decoder {
     decoder: Decoder,
     color_space: ColorSpace,
 }
 
 impl OpenH264Decoder {
-    /// 创建立即冲刷单帧的低延迟 OpenH264 解码器。
+    /// Creates a low-latency OpenH264 decoder that flushes each frame immediately.
     pub fn new() -> Result<Self, AppError> {
         let decoder = build_openh264_decoder()?;
         Ok(Self {
@@ -366,7 +394,7 @@ impl VideoDecoder for OpenH264Decoder {
         let decoded = self
             .decoder
             .decode(&packet.payload)
-            .map_err(|err| AppError::Media(format!("OpenH264 解码失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("OpenH264 decoding failed: {err}")))?;
 
         let Some(yuv) = decoded else {
             return Ok(None);
@@ -412,11 +440,15 @@ impl VideoDecoder for OpenH264Decoder {
     }
 }
 
-/// 按实时远控屏幕共享参数构建底层 OpenH264 编码器实例。
+/// Builds the underlying OpenH264 encoder instance with real-time remote control screen sharing
+/// parameters.
 ///
-/// 采用 60 秒长 GOP（配合按需 `RequestIdr`）消除旧 2 秒周期 I 帧呼吸糊屏，并提升至 `Complexity::Medium`
-/// 改善桌面文字锐度；`ScreenContentRealTime` 模式不支持 `adaptive_quantization`，保持关闭避免驱动告警。
-/// 码率统一经生产契约 `clamp_encoder_bitrate_bps` 归一，尊重多屏共享低于 256 kbps 的分摊预算。
+/// Uses a 60-second long GOP (with on-demand `RequestIdr`) to remove the old 2-second periodic
+/// I-frame breathing blur, and raises to `Complexity::Medium`
+/// to improve desktop text sharpness; `ScreenContentRealTime` mode does not support
+/// `adaptive_quantization`, so it stays off to avoid driver warnings.
+/// The bitrate is normalized uniformly through the production contract `clamp_encoder_bitrate_bps`,
+/// respecting split multi-display budgets below 256 kbps.
 fn build_openh264_encoder(cfg: &EncoderConfig) -> Result<Encoder, AppError> {
     let bps = clamp_encoder_bitrate_bps(cfg.bitrate_kbps);
     let fps = f32::from(cfg.target_fps.clamp(1, 240));
@@ -439,14 +471,15 @@ fn build_openh264_encoder(cfg: &EncoderConfig) -> Result<Encoder, AppError> {
         .debug(false);
 
     Encoder::with_api_config(OpenH264API::from_source(), oh_cfg)
-        .map_err(|err| AppError::Media(format!("初始化 OpenH264 编码器失败：{err}")))
+        .map_err(|err| AppError::Media(format!("Failed to initialize the OpenH264 encoder: {err}")))
 }
 
-/// 构建带 `Flush::Flush` 低延迟单帧输出模式的底层 OpenH264 解码器。
+/// Builds the underlying OpenH264 decoder with the `Flush::Flush` low-latency single-frame output
+/// mode.
 fn build_openh264_decoder() -> Result<Decoder, AppError> {
     let dec_cfg = DecoderConfig::new()
         .flush_after_decode(Flush::Flush)
         .debug(false);
     Decoder::with_api_config(OpenH264API::from_source(), dec_cfg)
-        .map_err(|err| AppError::Media(format!("初始化 OpenH264 解码器失败：{err}")))
+        .map_err(|err| AppError::Media(format!("Failed to initialize the OpenH264 decoder: {err}")))
 }

@@ -112,24 +112,24 @@ mod macos {
 
         cx.set_menus(vec![
             Menu::new("nnDesk").items([
-                MenuItem::os_submenu("服务", SystemMenuType::Services),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("隐藏 nnDesk", HideApp),
+                MenuItem::action("Hide nnDesk", HideApp),
                 MenuItem::separator(),
-                MenuItem::action("退出 nnDesk", QuitApp),
+                MenuItem::action("Quit nnDesk", QuitApp),
             ]),
-            Menu::new("编辑").items([
-                MenuItem::os_action("撤销", EditUndo, OsAction::Undo),
-                MenuItem::os_action("重做", EditRedo, OsAction::Redo),
+            Menu::new("Edit").items([
+                MenuItem::os_action("Revoked", EditUndo, OsAction::Undo),
+                MenuItem::os_action("Redo", EditRedo, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action("剪切", EditCut, OsAction::Cut),
-                MenuItem::os_action("复制", EditCopy, OsAction::Copy),
-                MenuItem::os_action("粘贴", EditPaste, OsAction::Paste),
-                MenuItem::os_action("全选", EditSelectAll, OsAction::SelectAll),
+                MenuItem::os_action("Cut", EditCut, OsAction::Cut),
+                MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
+                MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
+                MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
             ]),
-            Menu::new("窗口").items([
-                MenuItem::action("最小化", MinimizeActiveWindow),
-                MenuItem::action("关闭窗口", CloseActiveWindow),
+            Menu::new("Window").items([
+                MenuItem::action("Minimize", MinimizeActiveWindow),
+                MenuItem::action("Close window", CloseActiveWindow),
             ]),
         ]);
     }

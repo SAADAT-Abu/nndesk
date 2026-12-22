@@ -249,7 +249,7 @@ impl Actor {
                         )
                         .await
                         {
-                            tracing::warn!(%error, "取消单应用请求失败");
+                            tracing::warn!(%error, "Failed to cancel the single app request");
                             write_failed = true;
                         }
                     }
@@ -271,7 +271,7 @@ impl Actor {
                         )
                         .await
                         {
-                            tracing::warn!(%error, "解绑单应用窗口失败");
+                            tracing::warn!(%error, "Failed to unbind the single app window");
                             write_failed = true;
                         }
                     }

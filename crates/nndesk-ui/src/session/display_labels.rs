@@ -33,7 +33,11 @@ pub fn is_exclusive_virtual_display(display: &DisplayDescriptor, physical_count:
     display.is_virtual
         && (physical_count == 0
             || display.name.contains("独占虚拟屏")
-            || display.name.contains("超级屏"))
+            || display.name.contains("超级屏")
+            || {
+                let lower = display.name.to_ascii_lowercase();
+                lower.contains("dedicated virtual display") || lower.contains("super display")
+            })
 }
 
 /// 有完整拓扑时，无头多屏不能共用单屏的独占推断，否则关闭副屏会还原整套显示器。
@@ -88,17 +92,17 @@ pub fn format_display_tab_title(
     is_exclusive_virtual: bool,
 ) -> String {
     if is_exclusive_virtual {
-        return "独占虚拟屏".to_owned();
+        return "Dedicated virtual display".to_owned();
     }
     if display.is_virtual {
-        return format!("虚拟屏 {}", virtual_ordinal.max(1));
+        return format!("Virtual display {}", virtual_ordinal.max(1));
     }
     let base = display_tab_label(display);
-    if base.starts_with("显示屏 ") {
+    if base.starts_with("Display ") || base.starts_with("显示屏 ") {
         return base;
     }
     let num = list_index.saturating_add(1);
-    format!("显示屏 {num} ({base})")
+    format!("Display {num} ({base})")
 }
 
 /// 格式化单块显示器友好标签：虚拟屏默认返回 `独占虚拟屏`，Win32 内核路径 `\\.\DISPLAY<N>` 及通用占位名
@@ -106,13 +110,17 @@ pub fn format_display_tab_title(
 /// 若协议上报真实 EDID `model_name` 或名称尾部附带型号则拼接为 `显示屏 <N> (<型号>)`。
 pub fn display_tab_label(display: &DisplayDescriptor) -> String {
     if display.is_virtual {
-        if let Some(rest) = display.name.trim().strip_prefix("虚拟屏") {
+        let name = display.name.trim();
+        if let Some(rest) = name
+            .strip_prefix("虚拟屏")
+            .or_else(|| name.strip_prefix("Virtual display"))
+        {
             let suffix = rest.trim();
             if !suffix.is_empty() {
-                return format!("虚拟屏 {suffix}");
+                return format!("Virtual display {suffix}");
             }
         }
-        return "独占虚拟屏".to_owned();
+        return "Dedicated virtual display".to_owned();
     }
     let edid_model = display
         .model_name
@@ -121,9 +129,9 @@ pub fn display_tab_label(display: &DisplayDescriptor) -> String {
     let trimmed = display.name.trim();
     if let Some((num, tail)) = parse_generic_display_name(trimmed, display.id) {
         if let Some(model) = edid_model.or_else(|| extract_clean_model_suffix(tail)) {
-            return format!("显示屏 {num} ({model})");
+            return format!("Display {num} ({model})");
         }
-        return format!("显示屏 {num}");
+        return format!("Display {num}");
     }
     edid_model.unwrap_or(trimmed).to_owned()
 }

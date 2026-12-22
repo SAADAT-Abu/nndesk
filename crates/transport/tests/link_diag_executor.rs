@@ -1,4 +1,5 @@
-//! 1.5s 无感双向链路诊断执行器（`xorshift64` 抗压缩上下行测速 + `LinkDiagReport`）端到端集成测试。
+//! End-to-end integration tests of the 1.5s unobtrusive two-way link diagnostics executor
+//! (`xorshift64` compression-resistant up/down speed test + `LinkDiagReport`).
 //!
 //! @author kongweiguang
 
@@ -15,9 +16,12 @@ use nndesk_transport::{
     run_standalone_link_diagnostics,
 };
 
-/// 验证 1.5s 无感双向链路诊断执行器在真实双端 `IrohTransportEndpoint` 环回会话上：
-/// - 严格在 1.5s 预算内完成 RTT/抖动、`xorshift64` 上行突发与下行突发三阶段测量；
-/// - 产出真实非零上下行吞吐（Mbps）、远端 `PeerNetEnvSnapshot` 并与领域层 `diagnose_link` 无缝闭环。
+/// Verifies that on a real two-sided `IrohTransportEndpoint` loopback session the 1.5s unobtrusive
+/// two-way link diagnostics executor:
+/// - completes the three measurement stages of RTT/jitter, `xorshift64` upload burst and download
+///   burst strictly within the 1.5s budget;
+/// - produces real non-zero up/down throughput (Mbps) and the remote `PeerNetEnvSnapshot`, closing
+///   the loop seamlessly with the domain layer's `diagnose_link`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_disruptive_bidirectional_diagnostics_completes_within_budget_and_feeds_domain_engine()
 {
@@ -118,7 +122,8 @@ async fn non_disruptive_bidirectional_diagnostics_completes_within_budget_and_fe
         Some("Mihomo (198.18.0.1)")
     );
 
-    // 同时验证已有控制接收泵场景的 run_live_session_diagnostics + DiagProbeRouter 复用路径。
+    // Also verifies the reuse path of run_live_session_diagnostics + DiagProbeRouter for the case
+    // with an existing control receive pump.
     let router = DiagProbeRouter::new();
     let pump_router = router.clone();
     let pump_peer = Arc::clone(&client_peer);

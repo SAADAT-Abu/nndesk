@@ -1,4 +1,5 @@
-//! 被控端（Host）会话编排、准入鉴权、多槽位虚拟屏与流协商模块导出。
+//! Exports for the host session orchestration, admission authentication, multi-slot virtual display
+//! and stream negotiation modules.
 //!
 //! @author kongweiguang
 

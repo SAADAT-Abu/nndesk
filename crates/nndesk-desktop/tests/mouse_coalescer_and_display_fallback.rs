@@ -61,7 +61,9 @@ fn h264_software_caps() -> CodecCapabilities {
 /// `win_sendinput_worker.rs:55` 生产真实 UIPI 拦截原因及其经 `AppError::PermissionDenied` 格式化后的完整线缆原文（含 `"管理员提权窗口"`）。
 const REAL_UIPI_DENIED_REASON: &str =
     "SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
-const REAL_UIPI_WIRE_FULL_TEXT: &str =
+const REAL_UIPI_WIRE_FULL_TEXT: &str = "Permission limited: SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
+/// UIPI rejection text as sent by hosts that predate the English translation.
+const LEGACY_UIPI_WIRE_FULL_TEXT: &str =
     "权限受限：SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
 
 /// 可按开关模拟生产真实 `SendInput / UIPI` 权限拦截的零桌面副作用输入注入器。
@@ -166,8 +168,11 @@ fn execute_input_elevation_covers_non_windows_already_running_install_and_uac_ca
     assert!(should_activate_uac_warning_for_rejection(Some(
         REAL_UIPI_WIRE_FULL_TEXT
     )));
+    assert!(should_activate_uac_warning_for_rejection(Some(
+        LEGACY_UIPI_WIRE_FULL_TEXT
+    )));
     assert!(!should_activate_uac_warning_for_rejection(Some(
-        "观看模式会话禁止请求启用被控端高权限系统服务"
+        "View-only sessions cannot request enabling the host elevated system service"
     )));
     assert!(!should_activate_uac_warning_for_rejection(Some(
         "启用被控端高权限系统服务未完成：系统控制权限不足：用户取消了管理员权限确认（UAC）"
@@ -184,7 +189,7 @@ fn execute_input_elevation_covers_non_windows_already_running_install_and_uac_ca
     // 1. 非 Windows 平台诚实拒绝；2. 服务已运行则免弹 UAC 直接成功
     assert!(execute_input_elevation_with(false, || Ok(state_of(false)), no_uac).is_err());
     let already = execute_input_elevation_with(true, || Ok(state_of(true)), no_uac).unwrap();
-    assert!(already.contains("系统服务已在运行"));
+    assert!(already.contains("system service is already running"));
 
     // 3. 服务未安装 -> 受控拉起安装成功 -> 回读 Running
     let (installed_flag, install_calls) = (AtomicBool::new(false), AtomicUsize::new(0));
@@ -199,7 +204,7 @@ fn execute_input_elevation_covers_non_windows_already_running_install_and_uac_ca
     )
     .expect("install ok");
     assert_eq!(install_calls.load(Ordering::SeqCst), 1);
-    assert!(installed_ok.contains("已安装并启动"));
+    assert!(installed_ok.contains("installed and started"));
 
     // 4. 被控端用户取消 UAC 时返回清晰中文说明
     let cancel_uac = || {
@@ -553,7 +558,7 @@ async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_cl
         .wait_for_ack(SystemControlKind::EnableHostService)
         .await;
     assert!(!elev_ack.accepted);
-    assert!(elev_ack.detail.unwrap_or_default().contains("观看模式"));
+    assert!(elev_ack.detail.unwrap_or_default().contains("View-only"));
     assert!(!h_vo.viewer.uac_warning());
     h_vo.teardown().await;
 
@@ -622,7 +627,7 @@ async fn failed_virtual_display_attach_reclaims_only_unconfirmed_screen() {
             "第 {attempt} 次未确认挂载必须回执失败：{ack:?}"
         );
         assert!(
-            ack.detail.unwrap_or_default().contains("同步"),
+            ack.detail.unwrap_or_default().contains("sync"),
             "失败原因必须提示尚未完成同步"
         );
         assert!(

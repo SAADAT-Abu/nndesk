@@ -317,9 +317,13 @@ impl MainConsoleView {
         let (lan_connect_credential_input, lan_connect_sub) =
             quick_assist_lan_connect::init_lan_connect_input(window, cx);
 
-        let account_username_input = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
-        let account_password_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
+        let account_username_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+        let account_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Password")
+                .masked(true)
+        });
         let account_invite_code_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(account_view::UNKNOWN_INVITE_PLACEHOLDER)
         });
@@ -385,7 +389,7 @@ impl MainConsoleView {
         };
         let server_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://nndesk.example.com 或 192.168.1.10:8787")
+                .placeholder("https://nndesk.example.com or 192.168.1.10:8787")
                 .default_value(initial_server_url.clone())
         });
         let account_last_server_url = initial_server_url.trim().to_owned();
@@ -436,18 +440,18 @@ impl MainConsoleView {
         };
         let custom_relay_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://relay.example.com（多个地址以逗号分隔）")
+                .placeholder("https://relay.example.com (separate multiple addresses with commas)")
                 .default_value(custom_relay_default)
         });
 
         let rename_device_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的设备显示名称"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter a new device display name"));
         let quick_app_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：VS Code / Edge"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("For example: VS Code / Edge"));
         let quick_app_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(r"C:\Program Files\... 或 msedge.exe")
+            InputState::new(window, cx).placeholder(r"C:\Program Files\... or msedge.exe")
         });
-        let quick_app_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用…"));
+        let quick_app_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps…"));
         let quick_app_sub = cx.subscribe_in(
             &quick_app_search,
             window,

@@ -115,9 +115,11 @@ impl Render for HostControlledBannerView {
             .max()
             .unwrap_or(0);
         let summary = match self.controllers.first() {
-            Some(first) if count > 1 => format!("{} 等 {count} 台正在远控", first.client_name),
-            Some(first) => format!("正在被 {} 远控", first.client_name),
-            None => "本机远控已结束".to_owned(),
+            Some(first) if count > 1 => {
+                format!("{} and {count} devices are controlling", first.client_name)
+            }
+            Some(first) => format!("Being controlled by {}", first.client_name),
+            None => "Remote control of this computer has ended".to_owned(),
         };
         let expand_cb = Arc::clone(&self.on_expand_console);
 
@@ -180,7 +182,7 @@ impl Render for HostControlledBannerView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Maximize2)
-                            .label("详情")
+                            .label("Details")
                             .titlebar_interactive()
                             .on_click(cx.listener(move |_, _, _, _| {
                                 (expand_cb)();
@@ -190,7 +192,7 @@ impl Render for HostControlledBannerView {
                         Button::new("host-banner-disconnect")
                             .danger()
                             .xsmall()
-                            .label("断开")
+                            .label("Disconnect")
                             .titlebar_interactive()
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let _ = view.bridge.disconnect_all_incoming_controllers();

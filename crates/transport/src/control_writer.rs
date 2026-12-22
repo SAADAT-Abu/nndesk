@@ -1,4 +1,5 @@
-//! 业务和主流信令分别排队，调用方撤销等待也不会取消半帧。@author kongweiguang
+//! Business and main stream signalling are queued separately, so a caller abandoning its wait never
+//! cancels a half frame. @author kongweiguang
 
 use crate::control_plane::ControlPlane;
 use nndesk_application::AppError;
@@ -29,7 +30,8 @@ pub(crate) struct ControlWriter {
 }
 
 impl ControlWriter {
-    /// 业务 FIFO 保留切换顺序，独立信令泵在直连写满时仍能刷新主流上的累计确认。
+    /// The business FIFO keeps cutover order, and the separate signalling pump can still flush
+    /// cumulative acks on the main stream while the direct path is full.
     pub(crate) fn start(
         control: Arc<ControlPlane>,
         shutdown: CancellationToken,
@@ -97,7 +99,8 @@ impl ControlWriter {
         )
     }
 
-    /// 主路径信令必须绕过可能被直连流控暂停的业务队列。
+    /// Main path signalling must bypass the business queue, which may be paused by direct path flow
+    /// control.
     fn lane(&self, op: &WriteOp) -> &mpsc::Sender<Request> {
         if matches!(op, WriteOp::Message(ControlMessage::P2pUpgradeSignal(_))) {
             &self.signals
@@ -106,24 +109,26 @@ impl ControlWriter {
         }
     }
 
-    /// 同步入队保留容量上限，调用方可立即响应过载。
+    /// Synchronous enqueue keeps a capacity cap, so callers can react to overload immediately.
     pub(crate) fn enqueue(&self, message: ControlMessage) -> bool {
         let op = WriteOp::Message(message);
         self.lane(&op).try_send((op, None)).is_ok()
     }
 
-    /// 应答只表示完整帧写入或路由恢复完成，丢弃应答接收端不会破坏顺序。
+    /// A reply only means the complete frame was written or the route was restored; dropping the
+    /// reply receiver does not break ordering.
     pub(crate) async fn submit(&self, op: WriteOp) -> Result<(), AppError> {
         let (send, recv) = oneshot::channel();
         self.lane(&op)
             .send((op, Some(send)))
             .await
-            .map_err(|_| AppError::Transport("控制写队列已关闭".into()))?;
+            .map_err(|_| AppError::Transport("The control write queue is closed".into()))?;
         recv.await
-            .map_err(|_| AppError::Transport("控制写任务已关闭".into()))?
+            .map_err(|_| AppError::Transport("The control write task is closed".into()))?
     }
 
-    /// 信令与业务分别保序，调用方都可等到完整帧写入结束。
+    /// Signalling and business traffic each keep their order, and callers can both wait until the
+    /// complete frame is written.
     pub(crate) async fn write(&self, message: ControlMessage) -> Result<(), AppError> {
         self.submit(WriteOp::Message(message)).await
     }

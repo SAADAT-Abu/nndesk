@@ -155,13 +155,13 @@ fn security_status_is_single_source_of_truth_across_platforms_and_protection_sta
     let win_unprotected = resolve_security_status(false, false, false, true);
     assert_eq!(win_unprotected.level, SecurityStatusLevel::Attention);
     assert_eq!(win_unprotected.icon, IconName::ShieldAlert);
-    assert_eq!(win_unprotected.badge_label, "建议防护");
+    assert_eq!(win_unprotected.badge_label, "Protection recommended");
 
     // macOS / Linux 原生不支持防窥且未开启自动锁屏 -> 克制中性 ShieldKeyhole「加密连接」
     let mac_standard = resolve_security_status(false, false, false, false);
     assert_eq!(mac_standard.level, SecurityStatusLevel::Standard);
     assert_eq!(mac_standard.icon, IconName::ShieldKeyhole);
-    assert_eq!(mac_standard.badge_label, "加密连接");
+    assert_eq!(mac_standard.badge_label, "Encrypted connection");
 
     // 任一主动防护项开启（防窥 / 断开自动锁屏 / 锁定远端键鼠）-> 翠绿 ShieldCheck「已防护」
     for (priv_on, lock_disc, lock_in) in [
@@ -172,7 +172,7 @@ fn security_status_is_single_source_of_truth_across_platforms_and_protection_sta
         let protected = resolve_security_status(priv_on, lock_disc, lock_in, false);
         assert_eq!(protected.level, SecurityStatusLevel::Protected);
         assert_eq!(protected.icon, IconName::ShieldCheck);
-        assert_eq!(protected.badge_label, "已防护");
+        assert_eq!(protected.badge_label, "Protected");
     }
 }
 
@@ -212,8 +212,8 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(conn_model.bandwidth_label, "--");
     assert_eq!(conn_model.loss_label, "--");
     assert_eq!(conn_model.loss_severity, MetricSeverity::Normal);
-    assert_eq!(conn_model.channel_label, "正在连接…");
-    assert_eq!(conn_model.remote_addr_row_label, "被控端 IP：");
+    assert_eq!(conn_model.channel_label, "Connecting…");
+    assert_eq!(conn_model.remote_addr_row_label, "Host IP: ");
 
     // 2. 直连高延迟/高丢包必须降级为 1 格 Poor（红），绝不能继续亮绿格
     let poor_direct = TelemetrySnapshot {
@@ -249,7 +249,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
         client_version: "0.1.9",
     });
     assert!(relay_model.channel_is_relay);
-    assert_eq!(relay_model.remote_addr_row_label, "中继节点：");
+    assert_eq!(relay_model.remote_addr_row_label, "Relay node: ");
     assert_eq!(relay_model.remote_ip_label, "relay.nndesk.example");
 
     // 4. 完整详情模型校验（macOS 被控端 SCK + H.265 4:4:4 HDR10 + 双端真实 IP）
@@ -306,34 +306,34 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(model.loss_severity, MetricSeverity::Normal);
     assert_eq!(model.channel_label, "UDP P2P");
     assert!(!model.channel_is_relay);
-    assert_eq!(model.remote_addr_row_label, "被控端 IP：");
+    assert_eq!(model.remote_addr_row_label, "Host IP: ");
     assert_eq!(model.remote_ip_label, "42.228.230.99");
     assert_eq!(model.local_ip_label, "61.183.115.202");
     assert_eq!(model.client_version_label, "v0.1.9");
     assert_eq!(model.local_os_label, "Windows 64-bit");
     assert_eq!(model.remote_os_label, "macOS");
     assert_eq!(model.resolution_label, "2560×1440 (2K)");
-    assert_eq!(model.codec_accel_label, "硬编 / 硬解");
+    assert_eq!(model.codec_accel_label, "HW encode / HW decode");
     assert_eq!(model.codec_mode_label, "H.265 (HEVC) · 4:4:4 · HDR10");
     assert_eq!(model.capture_method_label, "SCK");
 
     let summary = model.format_copy_summary();
     for expected in [
-        "网络延时：18 ms",
-        "帧延时：27.0 ms",
-        "帧率：60 fps",
-        "带宽占用：343 Kbps",
-        "丢包率：0.0%",
-        "加密通道：UDP P2P",
-        "被控端 IP：42.228.230.99",
-        "控制端 IP：61.183.115.202",
-        "客户端版本：v0.1.9",
-        "控制端系统：Windows 64-bit",
-        "被控端系统：macOS",
-        "画面分辨率：2560×1440 (2K)",
-        "编解码器：硬编 / 硬解",
-        "编码模式：H.265 (HEVC) · 4:4:4 · HDR10",
-        "采集方式：SCK",
+        "Network latency: 18 ms",
+        "Frame latency: 27.0 ms",
+        "Frame rate: 60 fps",
+        "Bandwidth: 343 Kbps",
+        "Packet loss: 0.0%",
+        "Encrypted channel: UDP P2P",
+        "Host IP: 42.228.230.99",
+        "Controller IP: 61.183.115.202",
+        "Client version: v0.1.9",
+        "Controller OS: Windows 64-bit",
+        "Host OS: macOS",
+        "Video resolution: 2560×1440 (2K)",
+        "Codec: HW encode / HW decode",
+        "Encoding mode: H.265 (HEVC) · 4:4:4 · HDR10",
+        "Capture method: SCK",
     ] {
         assert!(
             summary.contains(expected),
@@ -361,7 +361,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
         local_arch: "aarch64",
         client_version: "0.1.9",
     });
-    assert_eq!(sw_model.codec_accel_label, "软编 / 软解");
+    assert_eq!(sw_model.codec_accel_label, "SW encode / SW decode");
     assert_eq!(sw_model.capture_method_label, "DXGI");
     assert_eq!(sw_model.local_os_label, "macOS Apple Silicon");
     assert_eq!(sw_model.loss_severity, MetricSeverity::Critical);
@@ -379,8 +379,12 @@ fn waiting_first_frame_card_shows_elevation_button_only_for_eligible_windows_ses
         WAITING_FIRST_FRAME_COPY, should_show_waiting_frame_elevation_button,
     };
 
-    assert!(WAITING_FIRST_FRAME_COPY.contains("锁屏"));
-    assert!(WAITING_FIRST_FRAME_COPY.contains("解锁后会自动出画"));
+    assert!(
+        WAITING_FIRST_FRAME_COPY.contains("lock screen"),
+        "{}",
+        WAITING_FIRST_FRAME_COPY
+    );
+    assert!(WAITING_FIRST_FRAME_COPY.contains("video appears automatically after unlocking"));
 
     assert!(should_show_waiting_frame_elevation_button(
         Some(DeviceOs::Windows),
@@ -429,8 +433,8 @@ fn passive_session_link_diag_model_never_fabricates_remote_peer_or_cgnat_warning
     let model = LinkDiagPanelModel::build_passive_session(&passive, false, None);
     assert_eq!(model.tone, DiagVisualTone::Neutral);
     assert_eq!(model.remote_env_line, None);
-    assert!(model.headline.contains("加密中继"));
-    assert!(!model.headline.contains("大内网"));
+    assert!(model.headline.contains("ncrypted relay"));
+    assert!(!model.headline.contains("Carrier-grade NAT"));
 }
 
 /// 回归测试：终态阶段（`Failed` / `Closed`）严禁通过顶栏角标或门禁入口打开端口映射管理模态框。

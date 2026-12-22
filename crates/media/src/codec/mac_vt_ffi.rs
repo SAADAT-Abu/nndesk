@@ -1,6 +1,8 @@
-//! macOS VideoToolbox / CoreMedia / CoreVideo / CoreFoundation 纯 Rust 薄 FFI 绑定：
-//! 零新增第三方 crate，直接链接系统 Framework，提供引用计数安全的 `CfRef` / `SendCvPixelBuffer`、
-//! 字典构造器、`0.5s` 浮点窗口 `DataRateLimits` 属性写入及色彩空间常量映射。
+//! Pure Rust thin FFI bindings for macOS VideoToolbox / CoreMedia / CoreVideo / CoreFoundation:
+//! no new third-party crates, linking system Frameworks directly, providing reference-count-safe
+//! `CfRef` / `SendCvPixelBuffer`,
+//! dictionary builders, writing the `0.5s` float window `DataRateLimits` property and color space
+//! constant mapping.
 //!
 //! @author kongweiguang
 
@@ -44,13 +46,14 @@ pub type CmSampleBufferRef = *mut c_void;
 pub type VtCompressionSessionRef = *mut c_void;
 pub type VtDecompressionSessionRef = *mut c_void;
 
-// CoreFoundation 数值与字符串编码常量。
+// CoreFoundation number and string encoding constants.
 pub const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 pub const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 pub const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
-// CoreMedia 视频标准与 CoreVideo 像素格式 FourCC 常量（含双平面 4:4:4 `444v`/`444f` 与 10-bit `P010`）。
+// CoreMedia video standard and CoreVideo pixel format FourCC constants (including two-plane 4:4:4
+// `444v`/`444f` and 10-bit `P010`).
 pub const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
 pub const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = u32::from_be_bytes(*b"hvc1");
 pub const K_CV_PIXEL_FORMAT_TYPE_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
@@ -64,7 +67,7 @@ pub const K_CV_PIXEL_FORMAT_TYPE_P010_FULL: u32 = u32::from_be_bytes(*b"xf20");
 pub const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 pub const K_VT_ENCODE_INFO_FRAME_DROPPED: u32 = 1 << 1;
 
-/// CoreMedia `CMTime` ABI 布局（24 字节）。
+/// CoreMedia `CMTime` ABI layout (24 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CmTime {
@@ -74,7 +77,7 @@ pub struct CmTime {
     pub epoch: i64,
 }
 
-/// CoreMedia 无效时间戳常量（与 `kCMTimeInvalid` 位表示完全一致）。
+/// CoreMedia invalid timestamp constant (bit-identical to `kCMTimeInvalid`).
 pub const CM_TIME_INVALID: CmTime = CmTime {
     value: 0,
     timescale: 0,
@@ -82,7 +85,7 @@ pub const CM_TIME_INVALID: CmTime = CmTime {
     epoch: 0,
 };
 
-/// VideoToolbox 编码输出回调签名。
+/// VideoToolbox encode output callback signature.
 pub type VtCompressionOutputCallback = unsafe extern "C" fn(
     output_callback_ref_con: *mut c_void,
     source_frame_ref_con: *mut c_void,
@@ -91,7 +94,7 @@ pub type VtCompressionOutputCallback = unsafe extern "C" fn(
     sample_buffer: CmSampleBufferRef,
 );
 
-/// VideoToolbox 解码输出回调签名。
+/// VideoToolbox decode output callback signature.
 pub type VtDecompressionOutputCallback = unsafe extern "C" fn(
     decompression_output_ref_con: *mut c_void,
     source_frame_ref_con: *mut c_void,
@@ -102,7 +105,7 @@ pub type VtDecompressionOutputCallback = unsafe extern "C" fn(
     presentation_duration: CmTime,
 );
 
-/// VideoToolbox 解码回调注册结构（`VTDecompressionOutputCallbackRecord`）。
+/// VideoToolbox decode callback registration struct (`VTDecompressionOutputCallbackRecord`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VtDecompressionOutputCallbackRecord {

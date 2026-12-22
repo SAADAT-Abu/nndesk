@@ -45,7 +45,7 @@ impl UnsupportedWindowFitBackend {
     fn unsupported() -> InfraError {
         InfraError::Unsupported {
             feature: "window_fit",
-            reason: "当前平台不支持活动窗口就地自适应".to_owned(),
+            reason: "This platform does not support in-place active window fitting".to_owned(),
         }
     }
 }

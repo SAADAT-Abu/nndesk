@@ -296,19 +296,19 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                                 args.session.remember_profile(profile);
                                 debug!(
                                     ?failed_codec_switch,
-                                    "主控端无法解码当前编码流，已发送有界 H.264 回退协商请求"
+                                    "The controller cannot decode the current encoded stream; sent a bounded H.264 fallback negotiation request"
                                 );
                             }
                             Ok(Err(err)) => {
                                 debug!(
                                     ?failed_codec_switch,
-                                    "主控端 H.264 回退协商请求发送失败：{err}"
+                                    "Failed to send the controller H.264 fallback negotiation request: {err}"
                                 );
                             }
                             Err(_) => {
                                 debug!(
                                     ?failed_codec_switch,
-                                    "主控端 H.264 回退协商请求发送超时"
+                                    "Sending the controller H.264 fallback negotiation request timed out"
                                 );
                             }
                         }
@@ -364,7 +364,7 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                         local_addr,
                     };
                     if let Err(err) = args.session.orchestrator.record_telemetry(args.generation, snapshot) {
-                        debug!("遥测写入因会话代次变化终止：{err}");
+                        debug!("Telemetry writing ended because the session generation changed: {err}");
                         break;
                     }
                 }

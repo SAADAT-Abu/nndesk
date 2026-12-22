@@ -34,11 +34,11 @@ fn only_matching_pending_operation_can_apply_result() {
 fn successful_write_and_clear_have_distinct_final_notices() {
     let (kind, text) = unattended_password_result_notice(false, &Ok(()));
     assert_eq!(kind, NoticeKind::Success);
-    assert_eq!(text, "无人值守密码已保存");
+    assert_eq!(text, "Unattended password saved");
 
     let (kind, text) = unattended_password_result_notice(true, &Ok(()));
     assert_eq!(kind, NoticeKind::Success);
-    assert_eq!(text, "无人值守密码已清除");
+    assert_eq!(text, "Unattended password cleared");
 }
 
 /// 验证保存失败保留重试提示，而清除失败仅展示原因且不附带输入保留文案。
@@ -46,14 +46,17 @@ fn successful_write_and_clear_have_distinct_final_notices() {
 fn failed_write_and_clear_preserve_actionable_error_and_retry_copy() {
     let (kind, text) = unattended_password_result_notice(false, &Err("Vault 拒绝写入".to_owned()));
     assert_eq!(kind, NoticeKind::Error);
-    assert!(text.contains("保存无人值守密码失败"));
+    assert!(text.contains("Failed to save the unattended password"));
     assert!(text.contains("Vault 拒绝写入"));
-    assert!(text.contains("保留输入后重试"));
+    assert!(text.contains("Keep your input and retry"));
 
     let (kind, text) = unattended_password_result_notice(true, &Err("旧凭据仍存在".to_owned()));
     assert_eq!(kind, NoticeKind::Error);
-    assert_eq!(text, "清除无人值守密码失败：旧凭据仍存在");
-    assert!(!text.contains("保留输入后重试"));
+    assert_eq!(
+        text,
+        "Failed to clear the unattended password: 旧凭据仍存在"
+    );
+    assert!(!text.contains("Keep your input and retry"));
 }
 
 #[test]
@@ -65,41 +68,41 @@ fn timeout_notice_does_not_duplicate_retry_prompt_and_busy_button_label_tracks_i
     assert_eq!(kind, NoticeKind::Error);
     assert_eq!(
         text,
-        "保存无人值守密码失败：服务确认超时：后台系统服务未在限时内响应，请保留输入后重试"
+        "Failed to save the unattended password: 服务确认超时：后台系统服务未在限时内响应. Keep your input and retry"
     );
-    assert_eq!(text.matches("请保留输入后重试").count(), 1);
+    assert_eq!(text.matches("Keep your input and retry").count(), 1);
 
     assert_eq!(
         unattended_password_button_label(false, false, false),
-        "保存密码"
+        "Save password"
     );
     assert_eq!(
         unattended_password_button_label(false, false, true),
-        "更新密码"
+        "Update password"
     );
     assert_eq!(
         unattended_password_button_label(false, true, false),
-        "保存密码"
+        "Save password"
     );
     assert_eq!(
         unattended_password_button_label(false, true, true),
-        "更新密码"
+        "Update password"
     );
     assert_eq!(
         unattended_password_button_label(true, false, false),
-        "保存中…"
+        "Saving…"
     );
     assert_eq!(
         unattended_password_button_label(true, false, true),
-        "保存中…"
+        "Saving…"
     );
     assert_eq!(
         unattended_password_button_label(true, true, false),
-        "清除中…"
+        "Clearing…"
     );
     assert_eq!(
         unattended_password_button_label(true, true, true),
-        "清除中…"
+        "Clearing…"
     );
 }
 
@@ -108,11 +111,11 @@ fn timeout_notice_does_not_duplicate_retry_prompt_and_busy_button_label_tracks_i
 fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
     assert_eq!(
         unattended_password_placeholder(false),
-        "请输入至少 6 位无人值守密码"
+        "Please enter an unattended password of at least 6 characters"
     );
     assert_eq!(
         unattended_password_placeholder(true),
-        "输入新密码以更新（至少 6 位）"
+        "Enter a new password to update (at least 6 characters)"
     );
 
     // 1. 关闭允许外部设备接入：禁用策略切换并隐藏密码配置区，已设历史密码时展示紧凑清理行
@@ -127,13 +130,13 @@ fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
                 p,
                 SecurityAuthSectionPresentation {
                     mode_controls_disabled: true,
-                    subtitle: "开启「允许外部设备接入」后生效",
+                    subtitle: "Takes effect after enabling “Allow external device access”",
                     subtitle_is_warning: false,
                     show_password_section: false,
                     password_status_label: if configured {
-                        "已设置无人值守密码"
+                        "Unattended password set"
                     } else {
-                        "尚未设置密码"
+                        "No password set yet"
                     },
                     password_status_is_warning: false,
                     show_clear_button: false,
@@ -153,10 +156,10 @@ fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
         describe_security_auth_section(true, AssistAuthMode::UnattendedOnly, false),
         SecurityAuthSectionPresentation {
             mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
+            subtitle: "Choose temporary PIN only, unattended password only, or allow both for verifying access",
             subtitle_is_warning: false,
             show_password_section: true,
-            password_status_label: "尚未设置密码，外部设备当前无法验证连接",
+            password_status_label: "No password set yet; external devices cannot verify connections now",
             password_status_is_warning: true,
             show_clear_button: false,
             show_inactive_password_manage_row: false,
@@ -168,10 +171,10 @@ fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
         describe_security_auth_section(true, AssistAuthMode::UnattendedOnly, true),
         SecurityAuthSectionPresentation {
             mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
+            subtitle: "Choose temporary PIN only, unattended password only, or allow both for verifying access",
             subtitle_is_warning: false,
             show_password_section: true,
-            password_status_label: "已设置无人值守密码",
+            password_status_label: "Unattended password set",
             password_status_is_warning: false,
             show_clear_button: true,
             show_inactive_password_manage_row: false,
@@ -183,10 +186,10 @@ fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
         describe_security_auth_section(true, AssistAuthMode::Both, false),
         SecurityAuthSectionPresentation {
             mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
+            subtitle: "Choose temporary PIN only, unattended password only, or allow both for verifying access",
             subtitle_is_warning: false,
             show_password_section: true,
-            password_status_label: "尚未设置密码",
+            password_status_label: "No password set yet",
             password_status_is_warning: false,
             show_clear_button: false,
             show_inactive_password_manage_row: false,
@@ -196,10 +199,10 @@ fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
         describe_security_auth_section(true, AssistAuthMode::Both, true),
         SecurityAuthSectionPresentation {
             mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
+            subtitle: "Choose temporary PIN only, unattended password only, or allow both for verifying access",
             subtitle_is_warning: false,
             show_password_section: true,
-            password_status_label: "已设置无人值守密码",
+            password_status_label: "Unattended password set",
             password_status_is_warning: false,
             show_clear_button: true,
             show_inactive_password_manage_row: false,
@@ -213,13 +216,13 @@ fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
             p,
             SecurityAuthSectionPresentation {
                 mode_controls_disabled: false,
-                subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
+                subtitle: "Choose temporary PIN only, unattended password only, or allow both for verifying access",
                 subtitle_is_warning: false,
                 show_password_section: false,
                 password_status_label: if configured {
-                    "已设置无人值守密码"
+                    "Unattended password set"
                 } else {
-                    "尚未设置密码"
+                    "No password set yet"
                 },
                 password_status_is_warning: false,
                 show_clear_button: false,
@@ -245,7 +248,10 @@ fn in_memory_bridge_validates_unattended_password_with_trim_and_char_count() {
         let err = bridge
             .set_unattended_password(invalid)
             .expect_err("不足 6 位字符（含多字节字符与空白填充）应被拒绝");
-        assert!(err.contains("至少需要 6 位"), "unexpected error: {err}");
+        assert!(
+            err.contains("at least 6 characters"),
+            "unexpected error: {err}"
+        );
         assert!(!bridge.unattended_password_configured());
     }
 

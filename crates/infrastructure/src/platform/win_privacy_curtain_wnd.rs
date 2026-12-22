@@ -56,7 +56,7 @@ pub(crate) fn init_window_classes_and_cmd_hwnd() -> Result<(HINSTANCE, HWND), In
     // SAFETY: 获取当前进程模块句柄。
     let module = unsafe { GetModuleHandleW(None) }.map_err(|err| InfraError::SystemControl {
         action: "privacy_screen",
-        reason: format!("获取当前模块句柄失败：{err}"),
+        reason: format!("Failed to get the current module handle: {err}"),
     })?;
     let hinstance = HINSTANCE::from(module);
     let curtain_class = to_wide_null("NNDeskPrivacyCurtainWnd");
@@ -100,7 +100,7 @@ pub(crate) fn init_window_classes_and_cmd_hwnd() -> Result<(HINSTANCE, HWND), In
     }
     .map_err(|err| InfraError::SystemControl {
         action: "privacy_screen",
-        reason: format!("创建隐私防窥隐藏命令窗口失败：{err}"),
+        reason: format!("Failed to create the hidden privacy command window: {err}"),
     })?;
     Ok((hinstance, cmd_hwnd))
 }
@@ -153,7 +153,7 @@ pub(crate) fn spawn_curtain_windows_for_all_monitors(
                 return Err(cleanup(
                     &mut created,
                     pending_reclaim,
-                    &format!("创建全屏防窥窗口失败：{err}"),
+                    &format!("Failed to create the full-screen privacy window: {err}"),
                 ));
             }
         };
@@ -164,14 +164,14 @@ pub(crate) fn spawn_curtain_windows_for_all_monitors(
             return Err(cleanup(
                 &mut created,
                 pending_reclaim,
-                &format!("设置防窥窗口不透明度失败：{err}"),
+                &format!("Failed to set the privacy window opacity: {err}"),
             ));
         }
         if let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDE_FROM_CAPTURE) } {
             return Err(cleanup(
                 &mut created,
                 pending_reclaim,
-                &format!("启用 WDA_EXCLUDEFROMCAPTURE 失败（需 Win10 2004+）：{err}"),
+                &format!("Enabling WDA_EXCLUDEFROMCAPTURE failed (requires Win10 2004+): {err}"),
             ));
         }
         // SAFETY: 置顶无焦点呈现并立即同步绘制。
@@ -255,7 +255,9 @@ pub(crate) fn destroy_curtain_windows(curtain_hwnds: &mut Vec<HWND>) -> Result<(
         *curtain_hwnds = failed;
         Err(InfraError::SystemControl {
             action: "privacy_screen",
-            reason: format!("销毁防窥幕布窗口失败（保留 {remaining} 个窗口句柄供重试）"),
+            reason: format!(
+                "Destroying the privacy curtain windows failed ({remaining} window handles kept for retry)"
+            ),
         })
     }
 }
@@ -279,7 +281,7 @@ fn enumerate_active_monitor_rects() -> Result<Vec<RECT>, InfraError> {
     if !enumerated || state.incomplete {
         return Err(InfraError::SystemControl {
             action: "privacy_screen",
-            reason: "枚举显示监视器不完整，已拒绝只覆盖部分屏幕".to_owned(),
+            reason: "The display monitor enumeration is incomplete; refused to cover only some of the screens".to_owned(),
         });
     }
     if state.rects.is_empty() {
@@ -382,7 +384,7 @@ fn sync_curtain_rect_to_monitor(hwnd: HWND) -> Result<(), InfraError> {
     if !unsafe { GetMonitorInfoW(hmonitor, &mut info).as_bool() } {
         return Err(InfraError::SystemControl {
             action: "privacy_screen",
-            reason: "DPI 变化后读取监视器信息失败".to_owned(),
+            reason: "Failed to read the monitor info after the DPI change".to_owned(),
         });
     }
     let rect = info.rcMonitor;
@@ -402,7 +404,7 @@ fn sync_curtain_rect_to_monitor(hwnd: HWND) -> Result<(), InfraError> {
     }
     .map_err(|err| InfraError::SystemControl {
         action: "privacy_screen",
-        reason: format!("DPI 变化后同步幕布窗口几何失败：{err}"),
+        reason: format!("Failed to sync the curtain window geometry after the DPI change: {err}"),
     })
 }
 

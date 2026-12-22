@@ -19,14 +19,14 @@ const PHASES: [P2pUpgradePhase; 5] = [
 #[test]
 fn hud_badge_reports_actual_path_in_every_phase() {
     for (path, label) in [
-        (TransportPathKind::Connecting, "连接中…"),
-        (TransportPathKind::DirectWan, "P2P 直连"),
-        (TransportPathKind::DirectLan, "P2P 局域网"),
-        (TransportPathKind::Relay, "加密中转"),
+        (TransportPathKind::Connecting, "Connecting…"),
+        (TransportPathKind::DirectWan, "P2P direct"),
+        (TransportPathKind::DirectLan, "P2P LAN"),
+        (TransportPathKind::Relay, "Encrypted relay"),
     ] {
         for phase in PHASES {
             let suffix = (path == TransportPathKind::Relay && phase == P2pUpgradePhase::Probing)
-                .then_some("· 穿透中");
+                .then_some("· traversing");
             assert_eq!(
                 format_hud_path_badge(path, phase),
                 (label, suffix),
@@ -63,18 +63,28 @@ fn popover(
 #[test]
 fn relay_action_matches_phase_and_copy_summary() {
     for (phase, status, label, disabled) in [
-        (P2pUpgradePhase::Idle, "直连未建立", "尝试切换 P2P", false),
-        (P2pUpgradePhase::Probing, "后台穿透中…", "穿透中…", true),
+        (
+            P2pUpgradePhase::Idle,
+            "Direct connection not established",
+            "Try switching to P2P",
+            false,
+        ),
+        (
+            P2pUpgradePhase::Probing,
+            "Traversing in background…",
+            "Traversing…",
+            true,
+        ),
         (
             P2pUpgradePhase::Cooldown,
-            "后台维护重试中",
-            "尝试切换 P2P",
+            "Retrying background maintenance",
+            "Try switching to P2P",
             false,
         ),
         (
             P2pUpgradePhase::UpgradedDirect,
-            "直连未建立",
-            "尝试切换 P2P",
+            "Direct connection not established",
+            "Try switching to P2P",
             false,
         ),
     ] {
@@ -90,10 +100,10 @@ fn relay_action_matches_phase_and_copy_summary() {
         );
         let summary = model.format_copy_summary();
         assert_eq!(
-            summary.contains("· 穿透中"),
+            summary.contains("· traversing"),
             phase == P2pUpgradePhase::Probing
         );
-        assert!(!summary.contains("已升级直连"));
+        assert!(!summary.contains("upgraded to direct"));
     }
 }
 
@@ -119,9 +129,9 @@ fn relay_diagnostics_are_concise_and_never_leak_addresses() {
         client_version: "test",
     });
     let action = model.p2p_upgrade_action.expect("普通中继应展示操作");
-    assert_eq!(action.diagnostic, "本轮探测超时");
+    assert_eq!(action.diagnostic, "This probe round timed out");
     let summary = model.format_copy_summary();
-    assert!(summary.contains("P2P 探测诊断：本轮探测超时"));
+    assert!(summary.contains("P2P probe diagnostics: This probe round timed out"));
     assert!(!summary.contains("203.0.113.9") && !summary.contains("第2轮"));
 }
 
@@ -140,7 +150,7 @@ fn popover_hides_inapplicable_actions() {
     for phase in PHASES {
         let forced = popover(TransportPathKind::Relay, phase, true);
         assert_eq!(forced.p2p_upgrade_action, None);
-        assert!(!forced.format_copy_summary().contains("· 穿透中"));
+        assert!(!forced.format_copy_summary().contains("· traversing"));
         for path in [
             TransportPathKind::DirectWan,
             TransportPathKind::DirectLan,
@@ -150,7 +160,7 @@ fn popover_hides_inapplicable_actions() {
                 let model = popover(path, phase, forced);
                 assert_eq!(model.p2p_upgrade_action, None, "{path:?} {phase:?}");
                 assert_eq!(
-                    model.format_copy_summary().contains("已升级直连"),
+                    model.format_copy_summary().contains("upgraded to direct"),
                     path != TransportPathKind::Connecting
                         && phase == P2pUpgradePhase::UpgradedDirect
                 );
@@ -178,20 +188,20 @@ fn optimistic_action_and_path_feedback() {
     };
     let action = P2pUpgradeActionModel::for_path(&relay, false, true).unwrap();
     assert!(action.button_disabled);
-    assert_eq!(action.button_label, "穿透中…");
+    assert_eq!(action.button_label, "Traversing…");
     let mut pending = Some(now);
     let mut saw = false;
     assert_eq!(
         path_banner(&relay, &direct, false, &mut pending, &mut saw, now).as_deref(),
-        Some("已切换至 P2P 直连（延迟 80ms → 12ms）")
+        Some("Switched to a P2P direct connection (latency 80ms → 12ms)")
     );
     assert_eq!(
         path_banner(&relay, &direct, false, &mut pending, &mut saw, now).as_deref(),
-        Some("已自动切换至 P2P 直连（延迟 80ms → 12ms）")
+        Some("Switched to a P2P direct connection automatically (latency 80ms → 12ms)")
     );
     assert_eq!(
         path_banner(&direct, &relay, false, &mut pending, &mut saw, now).as_deref(),
-        Some("直连链路波动，已无缝切回加密中转")
+        Some("The direct link fluctuated; switched back to the encrypted relay seamlessly")
     );
     assert!(path_banner(&direct, &relay, true, &mut pending, &mut saw, now).is_none());
     for observed in [true, false] {
@@ -210,7 +220,9 @@ fn optimistic_action_and_path_feedback() {
         };
         assert_eq!(
             path_banner(&relay, &relay, false, &mut pending, &mut saw, next).as_deref(),
-            Some("本次直连穿透未成功，当前继续使用加密中转")
+            Some(
+                "This direct traversal attempt did not succeed; continuing with the encrypted relay"
+            )
         );
         assert!(pending.is_none() && !saw);
     }
@@ -243,7 +255,7 @@ fn connecting_intermediate_preserves_relay_to_direct_feedback_once() {
     assert!(auto.observe(&connecting, false, now).is_none());
     assert_eq!(
         auto.observe(&direct, false, now).as_deref(),
-        Some("已自动切换至 P2P 直连（延迟 80ms → 12ms）")
+        Some("Switched to a P2P direct connection automatically (latency 80ms → 12ms)")
     );
     assert!(
         auto.observe(&direct, false, now).is_none(),
@@ -259,7 +271,7 @@ fn connecting_intermediate_preserves_relay_to_direct_feedback_once() {
     );
     assert_eq!(
         manual.observe(&direct, false, now).as_deref(),
-        Some("已切换至 P2P 直连（延迟 80ms → 12ms）")
+        Some("Switched to a P2P direct connection (latency 80ms → 12ms)")
     );
     assert!(!manual.manual_p2p_upgrade_pending());
     assert!(manual.observe(&direct, false, now).is_none());
@@ -291,7 +303,7 @@ fn connecting_intermediate_preserves_direct_to_relay_fallback_once() {
     assert!(state.observe(&connecting, false, now).is_none());
     assert_eq!(
         state.observe(&relay, false, now).as_deref(),
-        Some("直连链路波动，已无缝切回加密中转")
+        Some("The direct link fluctuated; switched back to the encrypted relay seamlessly")
     );
     assert!(
         state.observe(&relay, false, now).is_none(),
@@ -338,7 +350,7 @@ fn manual_p2p_probe_survives_connecting_and_reports_fallback_once() {
         state
             .observe(&relay, false, now + Duration::from_secs(1))
             .as_deref(),
-        Some("本次直连穿透未成功，当前继续使用加密中转")
+        Some("This direct traversal attempt did not succeed; continuing with the encrypted relay")
     );
     assert!(
         state
@@ -355,7 +367,7 @@ fn manual_p2p_probe_survives_connecting_and_reports_fallback_once() {
         timed_out
             .observe(&relay, false, now + Duration::from_secs(12))
             .as_deref(),
-        Some("本次直连穿透未成功，当前继续使用加密中转")
+        Some("This direct traversal attempt did not succeed; continuing with the encrypted relay")
     );
 }
 
@@ -387,7 +399,7 @@ fn reset_clears_stale_settled_path_and_manual_pending() {
     );
     assert_eq!(
         state.observe(&direct, false, now).as_deref(),
-        Some("已自动切换至 P2P 直连（延迟 80ms → 4ms）")
+        Some("Switched to a P2P direct connection automatically (latency 80ms → 4ms)")
     );
 }
 
@@ -425,7 +437,7 @@ fn manual_p2p_probe_crossing_connecting_settles_immediately_on_relay_cooldown() 
     );
     assert_eq!(
         state.observe(&relay_cooldown, false, now).as_deref(),
-        Some("本次直连穿透未成功，当前继续使用加密中转"),
+        Some("This direct traversal attempt did not succeed; continuing with the encrypted relay"),
         "回落 Relay/Cooldown 时必须立即结算失败，不等待 12 秒兜底超时"
     );
     assert!(!state.manual_p2p_upgrade_pending());

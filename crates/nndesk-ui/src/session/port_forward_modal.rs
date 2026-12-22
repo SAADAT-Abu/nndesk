@@ -109,9 +109,9 @@ pub(crate) fn render(
         list = list.child(empty_state(
             theme,
             IconName::Network,
-            "暂无端口映射规则",
+            "No port forwarding rules",
             Some(SharedString::from(
-                "点击上方快捷服务模板或输入端口即可在当前远控会话内即刻开通转发",
+                "Click a quick service template above or enter ports to start forwarding immediately within the current remote control session",
             )),
         ));
     } else {
@@ -165,7 +165,7 @@ pub(crate) fn render(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
                                         .truncate()
-                                        .child(format!("端口映射 · {}", view.device_name)),
+                                        .child(format!("Port forwarding · {}", view.device_name)),
                                 ),
                         )
                         .child(
@@ -201,9 +201,9 @@ pub(crate) fn render(
                                                 .text_size(theme.text_sm)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.foreground)
-                                                .child("新建本地→远端转发"),
+                                                .child("New local → remote forward"),
                                         )
-                                        .child(soft_tag(theme, "TCP · 支持内网跳板")),
+                                        .child(soft_tag(theme, "TCP · supports internal network jump hosts")),
                                 )
                                 .child(templates_row)
                                 .child(
@@ -212,13 +212,13 @@ pub(crate) fn render(
                                         .flex_row()
                                         .gap(px(8.0))
                                         .child(labeled_input(
-                                            "规则名称",
+                                            "Rule name",
                                             &view.pf_name_input,
                                             None,
                                             theme,
                                         ))
                                         .child(labeled_input(
-                                            "本地端口",
+                                            "Local port",
                                             &view.pf_local_port_input,
                                             Some(116.0),
                                             theme,
@@ -247,7 +247,7 @@ pub(crate) fn render(
                                                                 .text_size(px(11.0))
                                                                 .text_color(theme.muted)
                                                                 .truncate()
-                                                                .child("远端主机 / 内网 IP"),
+                                                                .child("Remote host / internal IP"),
                                                         )
                                                         .when(is_lan_jump, |hdr| {
                                                             hdr.child(
@@ -257,7 +257,7 @@ pub(crate) fn render(
                                                                     .cursor_pointer()
                                                                     .text_size(px(10.5))
                                                                     .text_color(theme.accent)
-                                                                    .child("切回本机")
+                                                                    .child("Switch back to local")
                                                                     .on_click(cx.listener(
                                                                         |view, _, window, cx| {
                                                                             view.pf_remote_host_input
@@ -277,7 +277,7 @@ pub(crate) fn render(
                                                 .child(Input::new(&view.pf_remote_host_input)),
                                         )
                                         .child(labeled_input(
-                                            "远端端口",
+                                            "Remote port",
                                             &view.pf_remote_port_input,
                                             Some(116.0),
                                             theme,
@@ -308,7 +308,7 @@ pub(crate) fn render(
                                             .child(
                                                 Button::new("sess-pf-use-rec")
                                                     .xsmall()
-                                                    .label(format!("改用 {rec}"))
+                                                    .label(format!("Use {rec} instead"))
                                                     .on_click(cx.listener(
                                                         move |view, _, window, cx| {
                                                             view.pf_local_port_input.update(
@@ -343,9 +343,9 @@ pub(crate) fn render(
                                         .disabled(view.port_forward_busy)
                                         .icon(IconName::Plus)
                                         .label(if view.port_forward_busy {
-                                            "正在开通映射…"
+                                            "Starting forwarding…"
                                         } else {
-                                            "添加并启动映射"
+                                            "Add and start forwarding"
                                         })
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.submit_session_port_forward(window, cx);
@@ -365,17 +365,17 @@ pub(crate) fn render(
                                 .ghost()
                                 .small()
                                 .icon(IconName::RefreshCw)
-                                .label("刷新状态")
+                                .label("Refresh status")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.port_forward_rules = view.bridge.port_forward_rules();
                                     view.show_banner_with_tone(
                                         BannerTone::Info,
-                                        "已刷新端口映射运行状态",
+                                        "Port forwarding status refreshed",
                                         cx,
                                     );
                                 })),
                         )
-                        .child(Button::new("sess-pf-done").small().label("完成").on_click(
+                        .child(Button::new("sess-pf-done").small().label("Done").on_click(
                             cx.listener(|view, _, window, cx| {
                                 view.close_session_port_forward_modal(window, cx);
                             }),

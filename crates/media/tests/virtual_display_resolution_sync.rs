@@ -1,5 +1,6 @@
-//! Bug #1 回归测试：虚拟显示器分辨率同步、DXGI/DEVMODE 几何交叉核验、
-//! 轮询落稳状态机、`SendInput` 虚拟桌面边界失配自愈对齐与 `HostMediaRunner` 实际采集尺寸上报。
+//! Bug #1 regression tests: virtual display resolution sync, DXGI/DEVMODE geometry cross-check,
+//! the polling settle state machine, `SendInput` virtual desktop bounds mismatch self-healing
+//! alignment and `HostMediaRunner` actual capture size reporting.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -33,7 +34,7 @@ use nndesk_media::{
     },
 };
 
-/// 构造用于单测的虚拟显示器快照条目。
+/// Builds a virtual display snapshot entry for unit tests.
 fn make_virtual_display(
     id: u16,
     name: &str,
@@ -58,9 +59,12 @@ fn make_virtual_display(
     }
 }
 
-/// 回归验证：当 DXGI `DesktopCoordinates` 残留虚拟屏切换前的大尺寸 `3456x2234`，
-/// 而 GDI `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 已回落为 `1920x1080` 时，
-/// 必须立即采用 `DEVMODEW` 的真实当前尺寸；同时保留非 DPI 感知下的缩小逻辑坐标。
+/// Regression check: when DXGI `DesktopCoordinates` still holds the large `3456x2234` from before
+/// the virtual display switch,
+/// while GDI `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` has already fallen back to
+/// `1920x1080`,
+/// the real current size from `DEVMODEW` must be adopted immediately, while keeping the downscaled
+/// logical coordinates under non-DPI awareness.
 #[test]
 fn resolve_dxgi_output_geometry_corrects_stale_oversized_rect_and_keeps_dpi_virtualized() {
     assert_eq!(
@@ -71,7 +75,8 @@ fn resolve_dxgi_output_geometry_corrects_stale_oversized_rect_and_keeps_dpi_virt
         resolve_dxgi_output_geometry((0, 0, 0, 0), Some((0, 0, 1920, 1080))),
         (0, 0, 1920, 1080)
     );
-    // DPI 缩放 150% 下逻辑坐标 1280x720 <= 物理 1920x1080，不应被覆盖。
+    // Under 150% DPI scaling the logical coordinates 1280x720 <= physical 1920x1080, and should not
+    // be overridden.
     assert_eq!(
         resolve_dxgi_output_geometry((0, 0, 1280, 720), Some((0, 0, 1920, 1080))),
         (0, 0, 1280, 720)
@@ -82,8 +87,9 @@ fn resolve_dxgi_output_geometry_corrects_stale_oversized_rect_and_keeps_dpi_virt
     );
 }
 
-/// 回归验证：`VirtualDisplaySettleTracker` 吸收 MttVDD 驱动重载期间 `3456x2234 -> 1920x1080`
-/// 的瞬态抖动，仅在连续 2 轮观测到稳定 `1920x1080` 时返回已落稳。
+/// Regression check: `VirtualDisplaySettleTracker` absorbs the transient `3456x2234 -> 1920x1080`
+/// jitter during an MttVDD driver reload,
+/// returning settled only after observing a stable `1920x1080` for 2 consecutive rounds.
 #[test]
 fn virtual_display_settle_tracker_absorbs_transient_fallback_mode() {
     let mut tracker = VirtualDisplaySettleTracker::new(2);
@@ -100,8 +106,10 @@ fn virtual_display_settle_tracker_absorbs_transient_fallback_mode() {
     assert!(tracker.observe(Some(&settled)));
 }
 
-/// 回归验证：复现 Bug #1（1920x1080 主屏 + 实际 1920x1080 扩展虚拟屏被误缓存为 3456x2234），
-/// 确认边界失配检测命中且 `resolve_display_rect_aligned` 消除 1.80x~2.06x 右下角线性鼠标漂移。
+/// Regression check: reproduces Bug #1 (a 1920x1080 primary + an actual 1920x1080 extended virtual
+/// display wrongly cached as 3456x2234),
+/// confirming the bounds mismatch detection hits and `resolve_display_rect_aligned` removes the
+/// 1.80x~2.06x bottom-right linear mouse drift.
 #[test]
 fn sendinput_bounds_mismatch_detection_and_clamping_eliminates_proportional_mouse_drift() {
     let mut stale_displays = HashMap::new();
@@ -146,12 +154,14 @@ fn sendinput_bounds_mismatch_detection_and_clamping_eliminates_proportional_mous
         }
     );
 
-    // 扩展屏中心点 (0.5, 0.5) 映射到 3840x1080 虚拟桌面应落在 x=75% (49151)、y=50% (32768)，零 1.8x/2.06x 漂移。
+    // The extended display center (0.5, 0.5) mapped onto the 3840x1080 virtual desktop should land
+    // at x=75% (49151), y=50% (32768), with zero 1.8x/2.06x drift.
     let (vx, vy) = map_normalized_to_virtual_desktop(aligned, live_vdesk, 32_768, 32_768);
     assert!((vx - 49_156).abs() <= 16, "expected ~49156, got {vx}");
     assert!((vy - 32_768).abs() <= 16, "expected ~32768, got {vy}");
 
-    // 单屏缓存过期（3456x2234 vs 实时 1920x1080）也必须直接对齐至 live_vdesk。
+    // A stale single-display cache (3456x2234 vs live 1920x1080) must also align directly to
+    // live_vdesk.
     let mut single_stale = HashMap::new();
     single_stale.insert(
         0,
@@ -183,7 +193,8 @@ fn sendinput_bounds_mismatch_detection_and_clamping_eliminates_proportional_mous
     );
 }
 
-/// 回归验证：分辨率漂移判定正确识别 3456x2234 vs 1920x1080，且忽略 1px 奇偶对齐差异。
+/// Regression check: the resolution drift decision correctly recognizes 3456x2234 vs 1920x1080,
+/// ignoring 1px even/odd alignment differences.
 #[test]
 fn is_display_resolution_drifted_distinguishes_real_mismatch_from_even_alignment() {
     assert!(is_display_resolution_drifted(3456, 2234, 1920, 1080));
@@ -269,8 +280,10 @@ impl VideoEncoder for DummyEncoder {
     }
 }
 
-/// 回归验证：`HostMediaRunner::captured_display_dimensions` 原子上报真实采集帧的 `(display_id, width, height)`，
-/// 供宿主机控制面在虚拟屏发生静默分辨率回退时触发拓扑自愈广播。
+/// Regression check: `HostMediaRunner::captured_display_dimensions` atomically reports
+/// `(display_id, width, height)` of real capture frames,
+/// for the host control plane to trigger a topology self-healing broadcast when a virtual display
+/// silently falls back in resolution.
 #[test]
 fn host_media_runner_reports_actual_captured_display_dimensions() {
     let emitted = Arc::new(AtomicUsize::new(0));
@@ -308,7 +321,8 @@ fn host_media_runner_reports_actual_captured_display_dimensions() {
         .expect("shutdown HostMediaRunner");
 }
 
-/// 固定每块屏宽度，便于区分目标屏与整个虚拟桌面的坐标范围。
+/// Fixes each display's width, making it easy to tell the target display's coordinate range from
+/// the whole virtual desktop's.
 fn bounds(width: u32) -> VirtualDesktopBounds {
     VirtualDesktopBounds {
         left: 0,
@@ -318,7 +332,8 @@ fn bounds(width: u32) -> VirtualDesktopBounds {
     }
 }
 
-/// 广播前的更新和失败重试后的重复更新均不能证明旧输入已排空，只有新会话可重新绑定冲突编号。
+/// Neither updates before the broadcast nor repeated updates after a failed retry prove old input
+/// has drained; only a new session can rebind conflicting numbers.
 #[test]
 fn topology_push_and_retry_cannot_authorize_late_click_on_reused_id() {
     let primary = make_virtual_display(0, "A", 0, 0, 1920, 1080);
@@ -351,7 +366,8 @@ fn topology_push_and_retry_cannot_authorize_late_click_on_reused_id() {
     );
 }
 
-/// 自愈只能核对已知设备，扩屏时 A 的最右像素仍在 A 内，待广播后才允许新编号定位。
+/// Self-healing can only check known devices; when extending displays A's rightmost pixel is still
+/// inside A, and new numbers may only be addressed after the broadcast.
 #[test]
 fn extension_does_not_stretch_the_only_cached_monitor() {
     let primary = make_virtual_display(0, "A", 0, 0, 1920, 1080);
@@ -378,7 +394,8 @@ fn extension_does_not_stretch_the_only_cached_monitor() {
     );
 }
 
-/// 连续探测与空快照都不能遗忘旧绑定，否则整组拔换后第二次探测就会误点新设备。
+/// Neither consecutive probes nor empty snapshots may forget old bindings, or after a whole set is
+/// swapped the second probe would click the new device by mistake.
 #[test]
 fn empty_intersection_does_not_bootstrap_replacement() {
     let mut cache = DisplayInputTopologyCache::default();
@@ -399,7 +416,8 @@ mod pointer {
     use nndesk_application::ports::media::InputInjector;
     use nndesk_media::input::win_sendinput::{PointerIntent, PointerPlan, WinSendInputInjector};
 
-    /// 实时监视器与仍返回旧矩形的 DXGI 冲突时，不能继续拖动，也不能对每条移动重新枚举。
+    /// When the live monitor conflicts with DXGI still returning the old rect, dragging must not
+    /// continue, and it must not re-enumerate for every move.
     #[test]
     fn contradicting_live_probe_throttles_stale_dxgi_during_drag() {
         let now = Instant::now();
@@ -428,7 +446,8 @@ mod pointer {
         assert!(injector.take_topology_resync_requested());
     }
 
-    /// 按住 B 拖动时即使联合边界不变，第一条移动也必须识别 B 被替代或与 A 交换位置。
+    /// While dragging with B held, even if the combined bounds are unchanged, the first move must
+    /// recognize that B was replaced or swapped positions with A.
     #[test]
     fn first_drag_move_revalidates_the_pressed_device_inside_cooldown() {
         let now = Instant::now();
@@ -487,7 +506,9 @@ mod pointer {
         }
     }
 
-    /// 暂时枚举不到原屏时禁止点击替代设备，原设备恢复后无需等待控制通道广播。
+    /// While the original display temporarily cannot be enumerated clicking the replacement device
+    /// is forbidden, and after the original device recovers there is no need to wait for a control
+    /// channel broadcast.
     #[test]
     fn original_device_recovers_after_transient_empty_intersection() {
         let now = Instant::now();
@@ -518,7 +539,8 @@ mod pointer {
         );
     }
 
-    /// 一次完整枚举已经核验全部屏，交替移动不应每条都重扫；失败后整份旧快照失效。
+    /// One full enumeration has verified every display, so alternating moves should not rescan each
+    /// time; after a failure the whole old snapshot is invalidated.
     #[test]
     fn alternating_moves_share_only_a_verified_desktop_snapshot() {
         let now = Instant::now();
@@ -567,7 +589,8 @@ mod pointer {
         );
     }
 
-    /// 广播可能与注入器的探测交错，旧快照不能抹掉刚产生的重同步请求或让移动沿用旧边界。
+    /// A broadcast may interleave with the injector's probes, so an old snapshot cannot erase a
+    /// just-raised resync request or let moves keep the old bounds.
     #[test]
     fn extension_during_move_cooldown_requires_fresh_bounds_and_preserves_request() {
         let now = Instant::now();
@@ -600,7 +623,8 @@ mod pointer {
         );
     }
 
-    /// 使用生产注入器的派发前决策，验证同边界拔换时点击不借用上一次移动的验证结果。
+    /// Uses the production injector's pre-dispatch decision, verifying that on a same-bounds swap a
+    /// click does not borrow the previous move's verification result.
     #[test]
     fn click_rechecks_identity_during_cooldown_and_after_broadcast() {
         let now = Instant::now();
@@ -661,7 +685,8 @@ mod pointer {
         }
     }
 
-    /// 枚举失败后不能再用旧矩形，已按下的键仍需原地释放，下一次有效核验可恢复单屏。
+    /// After an enumeration failure the old rect can no longer be used, keys already pressed must
+    /// still release in place, and the next valid check can restore the single display.
     #[test]
     fn failed_enumeration_only_allows_held_release_until_revalidated() {
         let now = Instant::now();
@@ -706,8 +731,11 @@ mod pointer {
     }
 }
 
-/// 回归验证（评审意见 1）：拔屏后编号复用（A=0,B=1,C=2 拔除 B 后 C 变为 1）与编号消失两种延迟点击：
-/// 必须按稳定设备名核对，无法确认时暂停定位输入（返回 `None`）并触发重同步，绝不误点 C 或回退主屏 A。
+/// Regression check (review comment 1): two kinds of delayed clicks, number reuse after unplugging
+/// a display (A=0,B=1,C=2, and after removing B, C becomes 1) and a number disappearing:
+/// they must be checked by stable device name, and when that cannot be confirmed positioned input
+/// is paused (returning `None`) and a resync triggered, never clicking C by mistake or falling back
+/// to primary display A.
 #[test]
 fn display_input_cache_blocks_delayed_click_on_reused_or_removed_display_id() {
     use nndesk_media::input::DisplayInputTopologyCache;
@@ -733,7 +761,7 @@ fn display_input_cache_blocks_delayed_click_on_reused_or_removed_display_id() {
     ];
     cache.update_displays(initial);
 
-    // 移除 B 后，系统重枚举：A=0，C 顺移复用编号 1
+    // After removing B the system re-enumerates: A=0, and C shifts to reuse number 1
     let after_unplug = vec![
         DisplayInfo {
             id: 0,
@@ -760,13 +788,15 @@ fn display_input_cache_blocks_delayed_click_on_reused_or_removed_display_id() {
         width: 3840,
         height: 1080,
     };
-    // 1. 编号复用场景：延迟到达的原 B 点击（display_id = 1）必须被暂停，绝不能落到复用编号 1 的 C 上
+    // 1. Number reuse scenario: a delayed click originally for B (display_id = 1) must be paused,
+    //    never landing on C which reuses number 1
     assert_eq!(
         cache.resolve_input_target(1, live_vdesk),
         None,
         "已拔除屏幕 B 的旧编号 1 绝不能被顺移后的 C 顶替"
     );
-    // 2. 原 C（客户端旧编号 2）按稳定设备名仍映射到 C 最新位置 (1920, 0, 1920, 1080)
+    // 2. The original C (old client number 2) still maps by stable device name to C's latest
+    //    position (1920, 0, 1920, 1080)
     assert_eq!(
         cache.resolve_input_target(2, live_vdesk),
         Some(DesktopRect {
@@ -776,14 +806,17 @@ fn display_input_cache_blocks_delayed_click_on_reused_or_removed_display_id() {
             height: 1080,
         })
     );
-    // 3. 编号完全消失/未知场景（display_id = 9）：绝不回退主屏 A，暂停输入并要求重同步
+    // 3. Number fully gone/unknown scenario (display_id = 9): never fall back to primary display A;
+    //    pause input and request a resync
     assert!(cache.take_needs_resync());
     assert_eq!(cache.resolve_input_target(9, live_vdesk), None);
     assert!(cache.needs_resync());
 }
 
-/// 回归验证（评审意见 3）：桌面总边界不变场景（左主屏 2560x1440，右副屏顶边对齐从 1920x1080 变为 1920x720，
-/// 虚拟桌面总边界仍为 4480x1440）下，单屏模式刷新后分窗控制副屏必须按新高度 720 精准定位。
+/// Regression check (review comment 3): with unchanged total desktop bounds (left primary
+/// 2560x1440, right secondary top-aligned changing from 1920x1080 to 1920x720,
+/// total virtual desktop bounds still 4480x1440), after a single-display mode refresh the
+/// split-window controlled secondary display must be positioned exactly by the new height 720.
 #[test]
 fn display_input_cache_updates_sub_display_height_when_virtual_desktop_bounds_unchanged() {
     use nndesk_media::input::DisplayInputTopologyCache;
@@ -815,7 +848,8 @@ fn display_input_cache_updates_sub_display_height_when_virtual_desktop_bounds_un
     };
     assert!(cache.matches_virtual_desktop(unchanged_vdesk));
 
-    // 右侧副屏高度从 1080 变为 720，总边界 4480x1440 不变；通过单屏实时模式刷新更新副屏矩形
+    // The right secondary display height changes from 1080 to 720 with total bounds 4480x1440
+    // unchanged; the secondary display rect is updated through the single-display live mode refresh
     let updated_rect = DesktopRect {
         left: 2560,
         top: 0,
@@ -831,7 +865,8 @@ fn display_input_cache_updates_sub_display_height_when_virtual_desktop_bounds_un
         .expect("sub-display rect");
     assert_eq!(resolved, updated_rect);
     let (vx, vy) = map_normalized_to_virtual_desktop(resolved, unchanged_vdesk, u16::MAX, u16::MAX);
-    // 副屏右下角应映射到全局虚拟桌面 y = 719 / 1439 ≈ 32745（而非旧高度 1079 对应的 ~49139）
+    // The bottom-right corner of the secondary display should map to global virtual desktop y = 719
+    // / 1439 ~ 32745 (not ~49139 for the old height 1079)
     let expected_vy = ((719.0 / 1439.0) * f64::from(u16::MAX)).round() as i32;
     assert_eq!(vx, i32::from(u16::MAX));
     assert!((vy - expected_vy).abs() <= 1);

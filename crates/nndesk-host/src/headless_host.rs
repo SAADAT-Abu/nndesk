@@ -231,7 +231,9 @@ impl HeadlessHostRuntime {
                 if !config.loopback_only
                     && let Err(err) = sys_vdisp.startup_self_heal()
                 {
-                    warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+                    warn!(
+                        "The headless host failed to restore the previous virtual display state in the startup self-check: {err}"
+                    );
                 }
                 let trait_vdisp: Arc<dyn VirtualDisplayPort> = sys_vdisp.clone();
                 (trait_vdisp, Some(sys_vdisp))
@@ -313,7 +315,7 @@ impl HeadlessHostRuntime {
             tokio::task::spawn_blocking(move || probe_local_codecs_isolated(Some(&root), false))
                 .await
                 .map_err(|err| {
-                    AppError::Internal(format!("后台隔离探测本机编解码能力失败：{err}"))
+                    AppError::Internal(format!("Isolated background probing of this computer's codec capabilities failed: {err}"))
                 })?
         } else if !effective_hw_pref {
             let guard_state = if !hardware_codec_user_enabled {
@@ -397,12 +399,14 @@ impl HeadlessHostRuntime {
             {
                 Ok(mdns) => {
                     if let Err(err) = initialize_lan_advertising(mdns.as_ref(), &settings).await {
-                        warn!("无头被控端 mDNS 广播初始化失败：{err}");
+                        warn!("Headless host mDNS broadcast initialization failed: {err}");
                     }
                     Some(mdns)
                 }
                 Err(err) => {
-                    warn!("无头被控端 mDNS 发现初始化失败，已降级继续运行：{err}");
+                    warn!(
+                        "Headless host mDNS discovery initialization failed; continuing in degraded mode: {err}"
+                    );
                     None
                 }
             }
@@ -438,7 +442,9 @@ impl HeadlessHostRuntime {
             }
             Ok(_) => false,
             Err(err) => {
-                warn!("加载加密 Vault 无人值守挑战密钥失败：{err}");
+                warn!(
+                    "Failed to load the unattended challenge key from the encrypted Vault: {err}"
+                );
                 false
             }
         };
@@ -534,7 +540,9 @@ impl HeadlessHostRuntime {
         ) {
             Ok(mgr) => Some(mgr),
             Err(err) => {
-                warn!("初始化无头被控端云端同步管理器失败，降级为纯局域网/票据模式：{err}");
+                warn!(
+                    "Failed to initialize the headless host cloud sync manager; degrading to LAN/ticket-only mode: {err}"
+                );
                 None
             }
         };
@@ -615,7 +623,7 @@ impl HeadlessHostRuntime {
             displays = displays.len(),
             hw_encoder = codec_report.has_hardware_encoder(),
             root = %host.layout.root().display(),
-            "NNDesk 无头被控端主机已就绪并开始监听入站连接"
+            "The NNDesk headless host is ready and listening for inbound connections"
         );
         Ok(host)
     }

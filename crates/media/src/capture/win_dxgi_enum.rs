@@ -1,5 +1,7 @@
-//! Windows DXGI 物理/IddCx 虚拟显示器枚举、Win32 CCD EDID 真实显示器型号读取、
-//! 系统 DPI 缩放比例提取与 `GetCursorInfo` 全局光标状态只读查询辅助模块。
+//! Windows helper module for enumerating DXGI physical/IddCx virtual displays, reading real display
+//! models from Win32 CCD EDID,
+//! extracting the system DPI scale and read-only queries of the global cursor state through
+//! `GetCursorInfo`.
 //!
 //! @author kongweiguang
 
@@ -44,7 +46,8 @@ pub use crate::capture::{
     normalize_monitor_model_name, resolve_dxgi_output_geometry, should_include_dxgi_adapter_output,
 };
 
-/// 内部输出绑定条目，将对外稳定 `display_id` 映射到 DXGI 适配器与输出索引。
+/// Internal output binding entry, mapping the stable public `display_id` to the DXGI adapter and
+/// output index.
 #[derive(Clone, Debug)]
 pub(crate) struct OutputBinding {
     pub info: DisplayInfo,
@@ -52,7 +55,7 @@ pub(crate) struct OutputBinding {
     pub output_index: u32,
 }
 
-/// 操作系统全局光标实时快照（由 Win32 `GetCursorInfo` 二次校验读取）。
+/// Live snapshot of the OS global cursor (read through Win32 `GetCursorInfo` for the second check).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct OsCursorSnapshot {
     pub showing: bool,
@@ -60,7 +63,8 @@ pub(crate) struct OsCursorSnapshot {
     pub screen_y: i32,
 }
 
-/// 枚举当前 Windows 主机所有活跃 DXGI 显示器（包含物理 GPU 与 IddCx 间接显示虚拟屏适配器）。
+/// Enumerates every active DXGI display on the current Windows host (including physical GPUs and
+/// IddCx indirect display virtual display adapters).
 pub fn enumerate_dxgi_displays() -> Result<Vec<DisplayInfo>, AppError> {
     Ok(collect_output_bindings()?
         .into_iter()
@@ -68,13 +72,15 @@ pub fn enumerate_dxgi_displays() -> Result<Vec<DisplayInfo>, AppError> {
         .collect())
 }
 
-/// GDI 显示适配器元数据（以小写 `DeviceName` 建索引，供 DXGI 输出交叉核验虚拟屏标记）。
+/// GDI display adapter metadata (indexed by lowercase `DeviceName`, for DXGI outputs to cross-check
+/// the virtual display flag).
 struct GdiAdapterMeta {
     device_string: String,
     device_id: String,
 }
 
-/// 当前活跃显示模式摘要（GDI 桌面坐标、物理像素宽高与刷新率）。
+/// Summary of the current active display mode (GDI desktop coordinates, physical pixel width/height
+/// and refresh rate).
 struct CurrentDisplayMode {
     pos_x: i32,
     pos_y: i32,
@@ -83,14 +89,20 @@ struct CurrentDisplayMode {
     refresh_hz: u16,
 }
 
-/// 遍历 DXGI 适配器与输出，收集稳定编号后的显示器拓扑信息（含 IddCx 虚拟屏、EDID 真实型号与系统 DPI 缩放比）。
+/// Walks DXGI adapters and outputs, collecting stably numbered display topology information
+/// (including IddCx virtual displays, real EDID models and the system DPI scale).
 ///
-/// 设计原因与约束：
-/// 1. 分两轮扫描 DXGI 适配器（第 0 轮扫描非软件标志物理/硬件渲染适配器保持 `0..k` 稳定编号，
-///    第 1 轮放开 `DXGI_ADAPTER_FLAG_SOFTWARE` 扫描 IddCx 间接显示虚拟屏适配器并按 GDI `DeviceName` 去重），
-///    彻底修复虚拟屏落在软件标志适配器上时枚举漏失或黑屏的问题；
-/// 2. 通过 Win32 CCD `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME)` 提取显示器 EDID
-///    真实友好型号（如 `Q27G2G3R4B`），填入 `DisplayInfo.model_name`，保留 `DisplayInfo.name` 为 GDI 设备名供切分辨率使用。
+/// Design and constraints:
+/// 1. DXGI adapters are scanned in two passes (pass 0 scans physical/hardware render adapters
+///    without the software flag, keeping stable `0..k` numbering,
+///    pass 1 allows `DXGI_ADAPTER_FLAG_SOFTWARE` to scan IddCx indirect display virtual display
+///    adapters, deduped by GDI `DeviceName`),
+///    fully fixing missed enumeration or black screens when a virtual display sits on a
+///    software-flagged adapter;
+/// 2. the display's real EDID friendly model (such as `Q27G2G3R4B`) is extracted through Win32 CCD
+///    `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME)`
+///    and filled into `DisplayInfo.model_name`, keeping `DisplayInfo.name` as the GDI device name
+///    for resolution switching.
 pub(crate) fn collect_output_bindings() -> Result<Vec<OutputBinding>, AppError> {
     let gdi_adapters = collect_gdi_adapter_map();
     let ccd_models = collect_ccd_monitor_model_map();
@@ -98,10 +110,10 @@ pub(crate) fn collect_output_bindings() -> Result<Vec<OutputBinding>, AppError> 
     let mut claimed_devices = HashSet::<String>::new();
     let mut next_id = 0u16;
 
-    // SAFETY: 标准 DXGI 工厂与适配器/输出只读枚举。
+    // SAFETY: standard DXGI factory and read-only adapter/output enumeration.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()
-            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 failed: {err}")))?;
 
         for software_pass in [false, true] {
             let mut adapter_index = 0u32;
@@ -110,11 +122,11 @@ pub(crate) fn collect_output_bindings() -> Result<Vec<OutputBinding>, AppError> 
                     Ok(a) => a,
                     Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
                     Err(err) => {
-                        return Err(AppError::Media(format!("EnumAdapters1 失败：{err}")));
+                        return Err(AppError::Media(format!("EnumAdapters1 failed: {err}")));
                     }
                 };
                 let adesc = adapter.GetDesc1().map_err(|err| {
-                    AppError::Media(format!("IDXGIAdapter1::GetDesc1 失败：{err}"))
+                    AppError::Media(format!("IDXGIAdapter1::GetDesc1 failed: {err}"))
                 })?;
                 let is_software = (adesc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
                 if is_software != software_pass {
@@ -129,7 +141,7 @@ pub(crate) fn collect_output_bindings() -> Result<Vec<OutputBinding>, AppError> 
                         Ok(o) => o,
                         Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
                         Err(err) => {
-                            return Err(AppError::Media(format!("EnumOutputs 失败：{err}")));
+                            return Err(AppError::Media(format!("EnumOutputs failed: {err}")));
                         }
                     };
                     if let Ok(odesc) = output.GetDesc()
@@ -204,14 +216,15 @@ pub(crate) fn collect_output_bindings() -> Result<Vec<OutputBinding>, AppError> 
     Ok(results)
 }
 
-/// 通过 Win32 CCD (`QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`) 构建
-/// 小写 GDI 设备名（如 `\\.\display1`）到 EDID 友好型号名称（如 `Q27G2G3R4B`）的映射表。
+/// Builds a mapping from lowercase GDI device names (such as `\\.\display1`) to EDID friendly model
+/// names (such as `Q27G2G3R4B`)
+/// through Win32 CCD (`QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`).
 fn collect_ccd_monitor_model_map() -> HashMap<String, String> {
     let mut map = HashMap::new();
     for attempt in 0..3 {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
-        // SAFETY: 标准 Win32 CCD 缓冲区尺寸只读查询。
+        // SAFETY: a standard read-only Win32 CCD buffer size query.
         let size_rc = unsafe {
             GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
@@ -220,7 +233,7 @@ fn collect_ccd_monitor_model_map() -> HashMap<String, String> {
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        // SAFETY: `paths` 与 `modes` 容量严格匹配 `path_count` / `mode_count`。
+        // SAFETY: the capacities of `paths` and `modes` exactly match `path_count` / `mode_count`.
         let query_rc = unsafe {
             QueryDisplayConfig(
                 QDC_ONLY_ACTIVE_PATHS,
@@ -258,10 +271,11 @@ fn collect_ccd_monitor_model_map() -> HashMap<String, String> {
                 },
                 ..Default::default()
             };
-            // SAFETY: 两个请求结构的 `header.type` 与 `header.size` 均严格初始化。
+            // SAFETY: `header.type` and `header.size` of both request structs are initialized
+            // strictly.
             let src_ok = unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) }
                 == ERROR_SUCCESS.0 as i32;
-            // SAFETY: 同上，读取目标连接器 EDID 友好型号名称。
+            // SAFETY: as above, reading the EDID friendly model name of the target connector.
             let dst_ok = unsafe { DisplayConfigGetDeviceInfo(&mut dst_name.header) }
                 == ERROR_SUCCESS.0 as i32;
             if !src_ok || !dst_ok {
@@ -280,7 +294,8 @@ fn collect_ccd_monitor_model_map() -> HashMap<String, String> {
     map
 }
 
-/// 枚举本机 GDI 显示适配器并构建小写 `DeviceName` -> 适配器描述/ID 映射表。
+/// Enumerates the local GDI display adapters and builds a lowercase `DeviceName` -> adapter
+/// description/ID mapping table.
 fn collect_gdi_adapter_map() -> HashMap<String, GdiAdapterMeta> {
     const MAX_ADAPTERS: u32 = 128;
     let mut map = HashMap::new();
@@ -289,7 +304,8 @@ fn collect_gdi_adapter_map() -> HashMap<String, GdiAdapterMeta> {
             cb: size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
-        // SAFETY: `device` 已清零并设置准确结构体大小 `cb`，`lpdevice` 为 `None` 表示按序号只读枚举适配器。
+        // SAFETY: `device` is zeroed with the exact struct size set in `cb`, and `lpdevice` `None`
+        // means enumerating adapters read-only by index.
         let ok = unsafe { EnumDisplayDevicesW(None, dev_num, &mut device, 0) };
         if !ok.as_bool() {
             break;
@@ -309,12 +325,16 @@ fn collect_gdi_adapter_map() -> HashMap<String, GdiAdapterMeta> {
     map
 }
 
-/// 综合对照 DXGI 适配器描述、GDI 适配器元数据及 `0..16` 活跃子监视器条目，返回 `(is_virtual, fallback_model_name)`。
+/// Cross-references the DXGI adapter description, GDI adapter metadata and the `0..16` active child
+/// monitor entries, returning `(is_virtual, fallback_model_name)`.
 ///
-/// 设计原因与约束：
-/// - Windows 同一 `\\.\DISPLAYx` 下可能残留 `StateFlags` 未置 `DISPLAY_DEVICE_ACTIVE`（`0x0000_0001`）的旧监视器记录；
-///   因此必须遍历 `0..16` 收集全部子监视器并交由 `evaluate_output_virtual_and_fallback_label` 优先选取真实活跃条目，
-///   使用 `nndesk_domain::classify_virtual_driver` 精确判定 `is_virtual`，杜绝物理笔记本内屏被误判为超级屏。
+/// Design and constraints:
+/// - under the same Windows `\\.\DISPLAYx` there may be leftover old monitor records whose
+///   `StateFlags` lack `DISPLAY_DEVICE_ACTIVE` (`0x0000_0001`);
+///   so all child monitors in `0..16` must be collected and handed to
+///   `evaluate_output_virtual_and_fallback_label`, which prefers the real active entry,
+///   deciding `is_virtual` precisely with `nndesk_domain::classify_virtual_driver`, so a physical
+///   laptop panel is never misjudged as a super display.
 fn inspect_output_virtual_and_label(
     device_name: &str,
     device_name_wide: &[u16],
@@ -328,7 +348,8 @@ fn inspect_output_virtual_and_label(
             cb: size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
-        // SAFETY: `device_name_wide` 来自 `DXGI_OUTPUT_DESC::DeviceName`（以 NUL 结尾的 UTF-16 缓冲区）。
+        // SAFETY: `device_name_wide` comes from `DXGI_OUTPUT_DESC::DeviceName` (a NUL-terminated
+        // UTF-16 buffer).
         let has_monitor = unsafe {
             EnumDisplayDevicesW(
                 PCWSTR(device_name_wide.as_ptr()),
@@ -354,13 +375,15 @@ fn inspect_output_virtual_and_label(
     crate::capture::evaluate_output_virtual_and_fallback_label(adapter_desc, gdi_adapter, &monitors)
 }
 
-/// 查询指定 GDI 显示设备的当前物理像素宽度与刷新率（失败时返回 `None`）。
+/// Queries the current physical pixel width and refresh rate of a given GDI display device (returns
+/// `None` on failure).
 fn query_current_display_mode(device_name: &[u16]) -> Option<CurrentDisplayMode> {
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    // SAFETY: `device_name` 来自 `DXGI_OUTPUT_DESC::DeviceName`（以 NUL 结尾的宽字符数组）。
+    // SAFETY: `device_name` comes from `DXGI_OUTPUT_DESC::DeviceName` (a NUL-terminated wide
+    // character array).
     let ok = unsafe {
         EnumDisplaySettingsExW(
             PCWSTR(device_name.as_ptr()),
@@ -379,7 +402,8 @@ fn query_current_display_mode(device_name: &[u16]) -> Option<CurrentDisplayMode>
         } else {
             60
         };
-    // SAFETY: `dmPosition` 属于 `DEVMODEW` 显示分支成员，调用 `EnumDisplaySettingsExW` 成功后该分支有效。
+    // SAFETY: `dmPosition` is a member of the display branch of `DEVMODEW`, which is valid after
+    // `EnumDisplaySettingsExW` succeeds.
     let (pos_x, pos_y) = unsafe {
         (
             mode.Anonymous1.Anonymous2.dmPosition.x,
@@ -395,13 +419,15 @@ fn query_current_display_mode(device_name: &[u16]) -> Option<CurrentDisplayMode>
     })
 }
 
-/// 查询指定显示器的实际缩放百分比（`100..=300` 并吸附至标准档位）：
-/// 优先使用 `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`，并在 DPI 虚拟化进程下结合物理/逻辑宽度比值兜底。
+/// Queries a given display's actual scale percentage (`100..=300`, snapped to standard steps):
+/// prefers `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`, with the physical/logical width ratio as a
+/// fallback for DPI-virtualized processes.
 fn query_display_scale_percent(monitor: HMONITOR, physical_width: u32, logical_width: u32) -> u16 {
     let dpi_scale = if !monitor.0.is_null() {
         let mut dpi_x = 0u32;
         let mut dpi_y = 0u32;
-        // SAFETY: `monitor` 来自当前活跃 `DXGI_OUTPUT_DESC::Monitor` 句柄，输出参数为本地可变引用。
+        // SAFETY: `monitor` comes from the currently active `DXGI_OUTPUT_DESC::Monitor` handle, and
+        // the output parameter is a local mutable reference.
         let ok = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
         if ok.is_ok() && dpi_x >= 96 {
             let raw = ((u64::from(dpi_x) * 100 + 48) / 96) as u32;
@@ -425,14 +451,16 @@ fn query_display_scale_percent(monitor: HMONITOR, physical_width: u32, logical_w
     dpi_scale.unwrap_or(100)
 }
 
-/// 通过 Win32 `GetCursorInfo` 读取系统全局光标可见性（`CURSOR_SHOWING`）与虚拟桌面坐标，
-/// 供 NVIDIA 驱动拖拽窗口误报 `PointerPosition.Visible = false` 时做零开销二次交叉校验。
+/// Reads the system global cursor visibility (`CURSOR_SHOWING`) and virtual desktop coordinates
+/// through Win32 `GetCursorInfo`,
+/// for a zero-cost second cross-check when the NVIDIA driver misreports
+/// `PointerPosition.Visible = false` while dragging windows.
 pub(crate) fn query_os_cursor_snapshot() -> Option<OsCursorSnapshot> {
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: `cbSize` 已按结构大小精确初始化。
+    // SAFETY: `cbSize` is initialized exactly to the struct size.
     unsafe {
         if GetCursorInfo(&mut ci).is_ok() {
             Some(OsCursorSnapshot {
@@ -446,13 +474,13 @@ pub(crate) fn query_os_cursor_snapshot() -> Option<OsCursorSnapshot> {
     }
 }
 
-/// 将以 NUL 结尾的 UTF-16 固定缓冲转换为 Rust `String`。
+/// Converts a NUL-terminated fixed UTF-16 buffer into a Rust `String`.
 pub(crate) fn utf16_null_terminated(buf: &[u16]) -> String {
     let end = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// 返回当前 UNIX 微秒时间戳，用于端到端帧延迟测量。
+/// Returns the current UNIX timestamp in microseconds, for end-to-end frame latency measurement.
 pub(crate) fn now_unix_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

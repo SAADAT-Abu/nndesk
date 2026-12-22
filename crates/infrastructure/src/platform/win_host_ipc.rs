@@ -363,7 +363,7 @@ pub fn decode_host_secret_b64(encoded: &str) -> Result<Vec<u8>, InfraError> {
         .decode(encoded.trim())
         .map_err(|err| InfraError::InvalidInput {
             field: "secret_b64",
-            reason: format!("控制面 Base64 载荷解码失败：{err}"),
+            reason: format!("Failed to decode the control plane Base64 payload: {err}"),
         })
 }
 
@@ -377,7 +377,7 @@ pub fn endpoint_id_from_ed25519_seed(seed: &[u8; 32]) -> Result<EndpointIdentity
     }
     EndpointIdentity::parse(hex).map_err(|err| InfraError::InvalidInput {
         field: "ed25519_seed",
-        reason: format!("推导节点 EndpointIdentity 失败：{err}"),
+        reason: format!("Failed to derive the node EndpointIdentity: {err}"),
     })
 }
 
@@ -385,13 +385,13 @@ pub fn endpoint_id_from_ed25519_seed(seed: &[u8; 32]) -> Result<EndpointIdentity
 pub fn encode_host_ipc_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, InfraError> {
     let payload = serde_json::to_vec(msg).map_err(|err| InfraError::InvalidInput {
         field: "ipc_frame",
-        reason: format!("序列化控制面消息失败：{err}"),
+        reason: format!("Failed to serialize the control plane message: {err}"),
     })?;
     if payload.is_empty() || payload.len() > MAX_HOST_CONTROL_IPC_FRAME_BYTES {
         return Err(InfraError::InvalidInput {
             field: "ipc_frame",
             reason: format!(
-                "控制面帧长度超出安全范围：{} 字节（上限 {} 字节）",
+                "The control plane frame length is out of the safe range: {} bytes (limit {} bytes)",
                 payload.len(),
                 MAX_HOST_CONTROL_IPC_FRAME_BYTES
             ),
@@ -408,28 +408,28 @@ pub fn decode_host_ipc_frame<T: DeserializeOwned>(framed: &[u8]) -> Result<T, In
     if framed.len() < 4 {
         return Err(InfraError::InvalidInput {
             field: "ipc_frame",
-            reason: "控制面帧长度不足 4 字节帧头".to_owned(),
+            reason: "The control plane frame is shorter than the 4-byte frame header".to_owned(),
         });
     }
     let len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
     if len == 0 || len > MAX_HOST_CONTROL_IPC_FRAME_BYTES {
         return Err(InfraError::InvalidInput {
             field: "ipc_frame",
-            reason: format!("非法控制面帧长度：{len}"),
+            reason: format!("Invalid control plane frame length: {len}"),
         });
     }
     if framed.len() != 4 + len {
         return Err(InfraError::InvalidInput {
             field: "ipc_frame",
             reason: format!(
-                "控制面帧载荷长度不匹配：声明 {len} 字节，实际 {} 字节",
+                "Control plane frame payload length mismatch: declared {len} bytes, actual {} bytes",
                 framed.len().saturating_sub(4)
             ),
         });
     }
     serde_json::from_slice(&framed[4..]).map_err(|err| InfraError::InvalidInput {
         field: "ipc_frame",
-        reason: format!("反序列化控制面消息失败：{err}"),
+        reason: format!("Failed to deserialize the control plane message: {err}"),
     })
 }
 
@@ -443,11 +443,11 @@ where
     writer
         .write_all(&framed)
         .await
-        .map_err(|err| InfraError::storage_io("写入控制面命名管道帧", err))?;
+        .map_err(|err| InfraError::storage_io("Writing the control plane named pipe frame", err))?;
     writer
         .flush()
         .await
-        .map_err(|err| InfraError::storage_io("刷新控制面命名管道缓冲", err))
+        .map_err(|err| InfraError::storage_io("Flushing the control plane named pipe buffer", err))
 }
 
 /// 异步读取一条带 4 字节长度前缀的控制面 JSON 帧；遇到正常 EOF 时返回 `Ok(None)`。
@@ -459,24 +459,28 @@ where
     let len = match reader.read_u32_le().await {
         Ok(n) => n as usize,
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("读取控制面命名管道帧长", err)),
+        Err(err) => {
+            return Err(InfraError::storage_io(
+                "Reading the control plane named pipe frame length",
+                err,
+            ));
+        }
     };
     if len == 0 || len > MAX_HOST_CONTROL_IPC_FRAME_BYTES {
         return Err(InfraError::InvalidInput {
             field: "ipc_frame",
-            reason: format!("非法控制面帧长度：{len}"),
+            reason: format!("Invalid control plane frame length: {len}"),
         });
     }
     let mut buf = vec![0u8; len];
-    reader
-        .read_exact(&mut buf)
-        .await
-        .map_err(|err| InfraError::storage_io("读取控制面命名管道载荷", err))?;
+    reader.read_exact(&mut buf).await.map_err(|err| {
+        InfraError::storage_io("Reading the control plane named pipe payload", err)
+    })?;
     serde_json::from_slice(&buf)
         .map(Some)
         .map_err(|err| InfraError::InvalidInput {
             field: "ipc_frame",
-            reason: format!("反序列化控制面消息失败：{err}"),
+            reason: format!("Failed to deserialize the control plane message: {err}"),
         })
 }
 
@@ -495,7 +499,7 @@ pub async fn send_host_control_request(
         let _ = (pipe_name, request, timeout);
         Err(InfraError::Unsupported {
             feature: "send_host_control_request",
-            reason: "当前平台不支持 Windows 后台系统服务控制面命名管道".to_owned(),
+            reason: "This platform does not support the Windows background system service control plane named pipe".to_owned(),
         })
     }
 }

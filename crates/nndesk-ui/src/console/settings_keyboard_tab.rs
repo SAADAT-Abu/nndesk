@@ -46,15 +46,17 @@ pub(crate) fn render_keyboard_tab(
             .gap(px(10.0))
             .child(section_header(
                 theme,
-                "功能快捷键",
-                Some(SharedString::from("本地最高优先级保留，绝不误传远端")),
+                "Shortcuts",
+                Some(SharedString::from(
+                    "Reserved locally with top priority, never passed to the remote",
+                )),
             ))
             .child(
                 Button::new("settings-reset-keybinds")
                     .ghost()
                     .xsmall()
                     .icon(IconName::RotateCw)
-                    .label("还原默认按键")
+                    .label("Restore default keys")
                     .on_click(cx.listener(|view, _, _, cx| {
                         if view.commit_ui_prefs_change(
                             |p| p.mac_key_mapping = MacKeyMapping::default(),
@@ -62,11 +64,15 @@ pub(crate) fn render_keyboard_tab(
                         ) {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "已还原默认快捷键与 macOS 键位映射",
+                                "Restored the default shortcuts and macOS key mapping",
                                 cx,
                             );
                         } else if let Some(err) = view.settings_save_error.clone() {
-                            view.show_notice(NoticeKind::Error, format!("还原失败：{err}"), cx);
+                            view.show_notice(
+                                NoticeKind::Error,
+                                format!("Restore failed: {err}"),
+                                cx,
+                            );
                         }
                     })),
             ),
@@ -100,14 +106,14 @@ pub(crate) fn render_keyboard_tab(
                 .gap(px(10.0))
                 .child(section_header(
                     theme,
-                    "跨平台 macOS 按键映射",
+                    "Cross-platform macOS key mapping",
                     Some(SharedString::from(
-                        "Windows / Linux 与 macOS 互控时自动双向转换修饰键",
+                        "Converts modifier keys both ways automatically when Windows / Linux and macOS control each other",
                     )),
                 ))
                 .child(choice_button(
                     "settings-mac-swap-preset",
-                    "智能互换 Ctrl ↔ ⌘",
+                    "Smart swap Ctrl ↔ ⌘",
                     swap_active,
                     theme,
                     cx.listener(move |view, _, _, cx| {
@@ -120,20 +126,20 @@ pub(crate) fn render_keyboard_tab(
                             view.show_notice(
                                 NoticeKind::Info,
                                 if swap_active {
-                                    "已恢复直觉映射（Win → ⌘、Ctrl → ⌃）"
+                                    "Restored the intuitive mapping (Win → ⌘, Ctrl → ⌃)"
                                 } else {
-                                    "已启用智能互换（Ctrl ↔ ⌘，保持复制粘贴肌肉记忆）"
+                                    "Smart swap enabled (Ctrl ↔ ⌘, keeping copy and paste muscle memory)"
                                 },
                                 cx,
                             );
                         } else if let Some(err) = view.settings_save_error.clone() {
-                            view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);
+                            view.show_notice(NoticeKind::Error, format!("Switch failed: {err}"), cx);
                         }
                     }),
                 )),
         )
         .child(mac_modifier_row(
-            "Win / Super 键映射为",
+            "Map Win / Super key to",
             "settings-mac-win",
             mapping.win_key,
             true,
@@ -144,7 +150,7 @@ pub(crate) fn render_keyboard_tab(
             cx,
         ))
         .child(mac_modifier_row(
-            "Alt 键映射为",
+            "Map Alt key to",
             "settings-mac-alt",
             mapping.alt_key,
             true,
@@ -155,7 +161,7 @@ pub(crate) fn render_keyboard_tab(
             cx,
         ))
         .child(mac_modifier_row(
-            "Ctrl 键映射为",
+            "Map Ctrl key to",
             "settings-mac-ctrl",
             mapping.ctrl_key,
             false,
@@ -206,7 +212,7 @@ fn mac_modifier_row(
 
     setting_row(
         label,
-        "远控 macOS 会话内自动映射生效",
+        "Mapping takes effect automatically in remote macOS sessions",
         border_bottom,
         theme,
         group.into_any_element(),

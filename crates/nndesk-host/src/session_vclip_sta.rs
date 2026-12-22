@@ -116,7 +116,7 @@ mod win_sta {
                         thread_id,
                     }),
                     Err(err) => {
-                        warn!("启动无头宿主虚拟文件 OLE STA 剪贴板线程失败：{err}");
+                        warn!("Failed to start the headless host virtual file OLE STA clipboard thread: {err}");
                         None
                     }
                 }
@@ -146,7 +146,9 @@ mod win_sta {
                                 active = Some((session_token, session));
                             }
                             Err(err) => {
-                                warn!("无头被控端挂载主控端虚拟文件至 OLE 剪贴板失败：{err}")
+                                warn!(
+                                    "The headless host failed to mount the controller's virtual files to the OLE clipboard: {err}"
+                                )
                             }
                         }
                     }
@@ -286,7 +288,7 @@ impl HostVirtualClipboardMount {
             if !is_windows_interactive_desktop_session() {
                 debug!(
                     offer_id,
-                    "当前进程运行于 Windows Session 0 服务会话，禁止调用 OLE 剪贴板，已跳过主控端虚拟文件挂载"
+                    "This process runs in the Windows Session 0 service session where the OLE clipboard is forbidden; skipped mounting the controller's virtual files"
                 );
                 return;
             }
@@ -332,7 +334,9 @@ impl HostVirtualClipboardMount {
                     }
                 }
                 Err(err) => {
-                    tracing::warn!("无头被控端挂载 macOS 延迟虚拟文件承诺失败：{err}");
+                    tracing::warn!(
+                        "The headless host failed to mount the macOS deferred virtual file promise: {err}"
+                    );
                 }
             }
         }

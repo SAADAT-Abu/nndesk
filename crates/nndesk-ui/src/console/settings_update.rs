@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// 跳转官方 GitHub Releases 页面的全仓统一按钮文案，消除各状态碎片化命名。
-pub(crate) const RELEASE_PAGE_BUTTON_LABEL: &str = "前往发布页";
+pub(crate) const RELEASE_PAGE_BUTTON_LABEL: &str = "Go to releases page";
 
 /// 渲染「关于」分页内的应用内签名自更新卡片，依据 `UpdateStatusSnapshot` 状态机展示对应信息与操作。
 pub(crate) fn render_update_card(
@@ -97,12 +97,14 @@ pub(crate) fn render_update_card(
                 .gap(px(12.0))
                 .child(div().flex_1().min_w_0().child(section_header(
                     theme,
-                    "应用更新",
-                    Some(SharedString::from("Ed25519 签名清单 · SHA-256 完整性校验")),
+                    "App updates",
+                    Some(SharedString::from(
+                        "Ed25519 signed manifest · SHA-256 integrity check",
+                    )),
                 )))
                 .child(mono_meta_badge(
                     theme,
-                    SharedString::from(format!("当前版本 {current_version}")),
+                    SharedString::from(format!("Current version {current_version}")),
                 )),
         )
         .child(body)
@@ -118,7 +120,7 @@ fn render_unconfigured_body(
     let reason = unavailable_reason
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .unwrap_or("当前构建未配置更新信任根，请前往 GitHub Releases 获取新版本")
+        .unwrap_or("This build has no update trust root configured. Please get new versions from GitHub Releases")
         .to_owned();
 
     div()
@@ -176,12 +178,12 @@ fn render_idle_or_up_to_date_body(
         Some(ts) => (
             IconName::CircleCheck,
             theme.success,
-            format!("当前已是最新版本 · 检查于 {ts}"),
+            format!("You are on the latest version · checked at {ts}"),
         ),
         None => (
             IconName::Shield,
             theme.muted,
-            "点击“检查更新”获取最新版本并自动校验官方签名清单".to_owned(),
+            "Click “Check for updates” to get the latest version and verify the official signed manifest automatically".to_owned(),
         ),
     };
 
@@ -224,7 +226,7 @@ fn render_idle_or_up_to_date_body(
                     Button::new("settings-update-check")
                         .small()
                         .icon(IconName::RefreshCw)
-                        .label("检查更新")
+                        .label("Check for updates")
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.check_for_updates();
                             run_update_action(view, res, cx);
@@ -255,14 +257,16 @@ fn render_checking_body(theme: ThemeTokens) -> AnyElement {
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("正在拉取官方签名更新清单并校验版本元数据…"),
+                .child(
+                    "Fetching the official signed update manifest and verifying version metadata…",
+                ),
         )
         .child(
             Button::new("settings-update-checking")
                 .small()
                 .disabled(true)
                 .icon(IconName::RefreshCw)
-                .label("正在检查…"),
+                .label("Checking…"),
         )
         .into_any_element()
 }
@@ -289,11 +293,11 @@ fn render_available_body(
     let published = info.published_at.trim();
     let tag_trimmed = info.release_tag.trim();
     let meta_suffix = if !published.is_empty() {
-        format!("发布于 {published}")
+        format!("Published {published}")
     } else if !tag_trimmed.is_empty() && tag_trimmed != version_tag {
         tag_trimmed.to_owned()
     } else {
-        "已通过 Ed25519 签名清单校验".to_owned()
+        "Passed Ed25519 signed manifest verification".to_owned()
     };
 
     let note_lines = summarize_release_notes(info.notes);
@@ -303,7 +307,7 @@ fn render_available_body(
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("包含稳定性与性能优化，下载完成后将自动校验 SHA-256 摘要。"),
+                .child("Includes stability and performance improvements; the SHA-256 digest is verified automatically after download."),
         );
     } else {
         for line in note_lines {
@@ -326,7 +330,7 @@ fn render_available_body(
                     .primary()
                     .small()
                     .icon(IconName::Download)
-                    .label("下载更新")
+                    .label("Download update")
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.download_update();
                         run_update_action(view, res, cx);
@@ -347,7 +351,7 @@ fn render_available_body(
             .manual_update_reason
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .unwrap_or("当前安装形态不支持应用内自动覆盖，请前往 GitHub Releases 手动下载安装");
+            .unwrap_or("This installation type does not support in-app automatic updates. Please download and install manually from GitHub Releases");
         div()
             .flex()
             .flex_col()
@@ -424,7 +428,7 @@ fn render_available_body(
                                         .text_size(theme.text_sm)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
-                                        .child(format!("发现新版本 {version_tag}")),
+                                        .child(format!("New version available: {version_tag}")),
                                 )
                                 .child(mono_meta_badge(theme, SharedString::from(size_label))),
                         )
@@ -453,7 +457,7 @@ pub(crate) fn run_update_action(
     view.update_panel
         .sync_with_snapshot(&view.update_status, suppress_auto_open);
     if view.update_panel.take_up_to_date_notice() {
-        view.show_notice(NoticeKind::Success, "当前已是最新版本", cx);
+        view.show_notice(NoticeKind::Success, "You are on the latest version", cx);
     }
     if let Err(err) = result {
         view.show_notice(NoticeKind::Error, err, cx);

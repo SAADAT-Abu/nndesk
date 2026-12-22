@@ -43,13 +43,15 @@ where
                 .is_ok()
             {
                 task.abort();
-                Err("等待后台异步操作响应超时".into())
+                Err("Timed out waiting for the background async operation response".into())
             } else {
                 receiver
                     .recv()
-                    .unwrap_or_else(|_| Err("后台异步运行时已关闭".into()))
+                    .unwrap_or_else(|_| Err("The background async runtime is closed".into()))
             }
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("后台异步运行时已关闭".into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("The background async runtime is closed".into())
+        }
     }
 }

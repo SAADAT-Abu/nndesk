@@ -163,7 +163,9 @@ async fn user_disconnect_during_teardown_skips_remote_failure_recording() {
     let finish_coordinator = Arc::clone(&coordinator);
     let finish_task = tokio::spawn(async move {
         finish_coordinator
-            .finish_remote_termination("远端已停止发送画面，连接已中断".to_owned())
+            .finish_remote_termination(
+                "The remote stopped sending video; the connection was interrupted".to_owned(),
+            )
             .await
     });
 

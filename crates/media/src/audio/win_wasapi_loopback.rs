@@ -1,6 +1,8 @@
-//! Windows 原生 WASAPI Loopback 实时采集工作线程：
-//! 协调 `win_wasapi_activate` 完成进程排除环回或端点环回初始化，运行 10ms 事件驱动循环，
-//! 执行 `AUDCLNT_BUFFERFLAGS_SILENT` 脏样本强制清零、静默保活泵送与 10ms 超时主动补零帧。
+//! Windows native WASAPI loopback real-time capture worker thread:
+//! coordinates `win_wasapi_activate` to finish process exclusion loopback or endpoint loopback
+//! initialization, runs a 10ms event-driven loop,
+//! forcibly zeroes dirty `AUDCLNT_BUFFERFLAGS_SILENT` samples, pumps the silent keepalive and
+//! actively pads zero frames on a 10ms timeout.
 //!
 //! @author kongweiguang
 
@@ -45,34 +47,37 @@ use crate::audio::{
     },
 };
 
-/// 采集工作线程有界停机等待上限。
+/// Bounded shutdown wait cap for the capture worker thread.
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
-/// 采集侧已分帧 PCM 块队列上限（6 × 10ms = 60ms）。
+/// Cap of the capture side's framed PCM block queue (6 x 10ms = 60ms).
 const MAX_QUEUED_PCM_CHUNKS: usize = 6;
 
-/// 采集线程向编码器交付的 10ms 48kHz 双声道浮点块。
+/// 10ms 48kHz stereo float block delivered by the capture thread to the encoder.
 pub(crate) struct CapturedPcmChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
 }
 
-/// 采集工作线程独占的 PCM 块队列及其丢弃计数，避免工作线程函数参数膨胀。
+/// PCM block queue owned exclusively by the capture worker thread and its drop count, keeping the
+/// worker thread function's parameters from swelling.
 struct WasapiChunkQueue {
     tx: Sender<CapturedPcmChunk>,
     rx_for_drop: Receiver<CapturedPcmChunk>,
     dropped_chunks: Arc<AtomicU64>,
 }
 
-/// 当前生效的 WASAPI Loopback 工作模式。
+/// Currently effective WASAPI loopback working mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WasapiLoopbackMode {
-    /// Win10 20348+ 进程树排除环回（排除当前 NNDesk 进程树音频，消除虚拟麦自激回声）。
+    /// Win10 20348+ process tree exclusion loopback (excluding the current NNDesk process tree
+    /// audio, removing virtual mic self-excited echo).
     ProcessExcludeSelf,
-    /// 常规渲染端点环回（用于指定具体输出设备或低版本系统平滑回退）。
+    /// Regular render endpoint loopback (for specifying a particular output device or a smooth
+    /// fallback on older systems).
     EndpointLoopback,
 }
 
-/// Win32 `HANDLE` 自动关闭守卫。
+/// Auto-closing guard for a Win32 `HANDLE`.
 struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
@@ -85,7 +90,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// 专用线程 MTA COM 守卫。
+/// MTA COM guard for a dedicated thread.
 struct MtaGuard(bool);
 
 impl Drop for MtaGuard {
@@ -96,7 +101,7 @@ impl Drop for MtaGuard {
     }
 }
 
-/// Windows 原生 WASAPI Loopback 会话句柄。
+/// Windows native WASAPI loopback session handle.
 pub(crate) struct WasapiLoopbackStream {
     rx: Receiver<CapturedPcmChunk>,
     stop: Arc<AtomicBool>,
@@ -107,13 +112,16 @@ pub(crate) struct WasapiLoopbackStream {
 }
 
 impl WasapiLoopbackStream {
-    /// 启动指向默认渲染端点（`endpoint_id = None`）或指定 WASAPI Endpoint ID 的环回采集线程。
+    /// Starts a loopback capture thread pointed at the default render endpoint
+    /// (`endpoint_id = None`) or a given WASAPI Endpoint ID.
     pub fn start(
         endpoint_id: Option<&str>,
         invalidated: Arc<AtomicBool>,
     ) -> Result<Self, AppError> {
-        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|err| AppError::Media(format!("创建 WASAPI 停止事件失败：{err}")))?;
+        let stop_event =
+            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|err| {
+                AppError::Media(format!("Failed to create the WASAPI stop event: {err}"))
+            })?;
         let stop_event_raw = stop_event.0 as isize;
         let (tx, rx) = bounded::<CapturedPcmChunk>(MAX_QUEUED_PCM_CHUNKS);
         let rx_for_drop = rx.clone();
@@ -131,7 +139,9 @@ impl WasapiLoopbackStream {
         let worker = thread::Builder::new()
             .name("nndesk-wasapi-loopback".to_owned())
             .spawn(move || {
-                // SAFETY: `stop_event_raw` 为上方新创建的手动重置事件句柄，移交工作线程独占生命周期并在退出时关闭。
+                // SAFETY: `stop_event_raw` is the manual reset event handle newly created above,
+                // handed over to the worker thread to own its lifetime exclusively and closed on
+                // exit.
                 let owned_stop = OwnedHandle(HANDLE(stop_event_raw as *mut c_void));
                 run_wasapi_loopback_worker(
                     target_id,
@@ -142,7 +152,9 @@ impl WasapiLoopbackStream {
                     init_tx,
                 );
             })
-            .map_err(|err| AppError::Media(format!("启动 WASAPI Loopback 线程失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!("Failed to start the WASAPI Loopback thread: {err}"))
+            })?;
 
         match init_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(mode)) => Ok(Self {
@@ -164,23 +176,24 @@ impl WasapiLoopbackStream {
                 }
                 let _ = worker.join();
                 Err(AppError::Timeout(
-                    "初始化 Windows WASAPI Loopback 超时".to_owned(),
+                    "Initializing Windows WASAPI Loopback timed out".to_owned(),
                 ))
             }
         }
     }
 
-    /// 返回当前生效的环回模式。
+    /// Returns the currently effective loopback mode.
     pub const fn mode(&self) -> WasapiLoopbackMode {
         self.mode
     }
 
-    /// 返回 10ms PCM 块接收通道。
+    /// Returns the 10ms PCM block receive channel.
     pub fn receiver(&self) -> &Receiver<CapturedPcmChunk> {
         &self.rx
     }
 
-    /// 返回采集队列满载时为保留最新音频而丢弃的旧 PCM 块累计数。
+    /// Returns the cumulative count of old PCM blocks dropped to keep the newest audio when the
+    /// capture queue was full.
     pub fn dropped_chunks(&self) -> u64 {
         self.dropped_chunks.load(Ordering::Relaxed)
     }
@@ -208,7 +221,8 @@ impl Drop for WasapiLoopbackStream {
     }
 }
 
-/// 独立 MTA 线程执行 WASAPI Loopback 初始化、静默保活与 10ms 连续采集循环。
+/// Runs WASAPI loopback initialization, silent keepalive and the 10ms continuous capture loop on a
+/// separate MTA thread.
 fn run_wasapi_loopback_worker(
     target_endpoint_id: Option<String>,
     stop_event: OwnedHandle,
@@ -221,7 +235,7 @@ fn run_wasapi_loopback_worker(
     let _mta = MtaGuard(hr == S_OK || hr == S_FALSE);
     if hr != S_OK && hr != S_FALSE {
         let _ = init_tx.send(Err(AppError::Media(format!(
-            "WASAPI Loopback 线程 CoInitializeEx(MTA) 失败：{hr:?}"
+            "WASAPI Loopback thread CoInitializeEx(MTA) failed: {hr:?}"
         ))));
         return;
     }
@@ -231,7 +245,7 @@ fn run_wasapi_loopback_worker(
             Ok(e) => e,
             Err(err) => {
                 let _ = init_tx.send(Err(AppError::Media(format!(
-                    "创建 IMMDeviceEnumerator 失败：{err}"
+                    "Failed to create IMMDeviceEnumerator: {err}"
                 ))));
                 return;
             }
@@ -258,7 +272,7 @@ fn run_wasapi_loopback_worker(
         Ok(ev) => OwnedHandle(ev),
         Err(err) => {
             let _ = init_tx.send(Err(AppError::Media(format!(
-                "创建 WASAPI 采集事件失败：{err}"
+                "Failed to create the WASAPI capture event: {err}"
             ))));
             return;
         }
@@ -288,7 +302,7 @@ fn run_wasapi_loopback_worker(
 
     if let Err(err) = unsafe { cap.audio_client.Start() } {
         let _ = init_tx.send(Err(AppError::Media(format!(
-            "启动 WASAPI Loopback 流失败：{err}"
+            "Failed to start the WASAPI Loopback stream: {err}"
         ))));
         return;
     }
@@ -321,8 +335,10 @@ fn run_wasapi_loopback_worker(
     let frame_interval_src_frames =
         ((cap.src_rate as usize) * usize::from(OPUS_AUDIO_FRAME_MS) / 1000).max(1);
     let mut last_audio_activity = Instant::now();
-    // IAudioClock::GetPosition 返回的是设备时钟 tick，并非固定等于采样帧；
-    // 必须用同一流的 GetFrequency 换算，否则会把每次 10ms 时钟推进误判成数百帧缺口。
+    // IAudioClock::GetPosition returns device clock ticks, which are not necessarily equal to
+    // sample frames;
+    // they must be converted with the same stream's GetFrequency, otherwise each 10ms clock advance
+    // would be misjudged as a gap of hundreds of frames.
     let clock_frequency = query_audio_clock_frequency(cap.audio_clock.as_ref()).unwrap_or(0);
     let mut last_clock_position = query_audio_clock_position(cap.audio_clock.as_ref());
     let stream_epoch_us = now_unix_micros();
@@ -383,7 +399,8 @@ fn run_wasapi_loopback_worker(
                 let is_silent =
                     (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
                 if is_silent {
-                    // 命中 AUDCLNT_BUFFERFLAGS_SILENT 时驱动缓冲可能残留陈旧音频，强制写精确 0.0。
+                    // When AUDCLNT_BUFFERFLAGS_SILENT is set the driver buffer may hold stale
+                    // audio, so exact 0.0 is written forcibly.
                     raw_f32.resize(total_src_samples, 0.0);
                 } else {
                     decode_wasapi_buffer_to_f32(
@@ -420,8 +437,10 @@ fn run_wasapi_loopback_worker(
                 last_clock_position = Some(pos);
             }
         } else {
-            // 仅在确认设备时间轴真实推进（或持续多拍无时钟超时）时才补静音，
-            // 避免把瞬时调度超时误判为静音而插入假零洞造成爆音。
+            // Silence is padded only once the device timeline is confirmed to have really advanced
+            // (or several ticks pass without the clock while timing out),
+            // so a momentary scheduling timeout is not misjudged as silence and a fake zero hole
+            // inserted, causing pops.
             let now = Instant::now();
             let clock_pos = query_audio_clock_position(cap.audio_clock.as_ref());
             let confirmed_gap_src_frames = match (clock_pos, last_clock_position) {
@@ -485,7 +504,8 @@ fn run_wasapi_loopback_worker(
     }
 }
 
-/// 将 WASAPI 原始字节缓冲安全解码为 `f32` 样本并清零异常非有限浮点数。
+/// Safely decodes the WASAPI raw byte buffer into `f32` samples, zeroing abnormal non-finite
+/// floats.
 fn decode_wasapi_buffer_to_f32(
     data_ptr: *const u8,
     total_samples: usize,
@@ -513,7 +533,8 @@ fn decode_wasapi_buffer_to_f32(
             }
         }
         WasapiSampleEncoding::Pcm24Packed => {
-            // 24-bit 小端紧凑有符号整数：符号扩展至 32-bit 后按 `2^23 - 1` 归一化。
+            // 24-bit little-endian packed signed integer: sign-extended to 32-bit, then normalized
+            // by `2^23 - 1`.
             for i in 0..total_samples {
                 let off = i * 3;
                 let b0 = unsafe { *data_ptr.add(off) };
@@ -533,8 +554,10 @@ fn decode_wasapi_buffer_to_f32(
     }
 }
 
-/// 从暂存缓冲按 `10ms` 定长切片发送到有界通道；时间戳由单调采样帧计数线性推进，
-/// 消除调度唤醒抖动导致的突发墙钟时间戳；消费端断开时返回 `false`。
+/// Sends fixed-length `10ms` slices from the staging buffer to the bounded channel; timestamps
+/// advance linearly by the monotonic sample frame count,
+/// removing burst wall clock timestamps caused by scheduling wakeup jitter; returns `false` when
+/// the consumer disconnects.
 fn drain_pending_chunks(
     pending: &mut Vec<f32>,
     frame_samples: usize,
@@ -556,8 +579,9 @@ fn drain_pending_chunks(
             timestamp_us,
         };
         let mut delivered = false;
-        // 队列满时丢弃最旧块并重试当前新鲜块；极端并发仍无法投递时显式计数，
-        // 绝不静默丢新块或把队列积压转嫁给编码器。
+        // When the queue is full the oldest block is dropped and the current fresh block retried;
+        // if it still cannot be delivered under extreme concurrency it is counted explicitly,
+        // never silently dropping the new block or shifting the queue backlog onto the encoder.
         for _ in 0..(MAX_QUEUED_PCM_CHUNKS + 2) {
             match tx.try_send(chunk) {
                 Ok(()) => {
@@ -580,23 +604,27 @@ fn drain_pending_chunks(
     true
 }
 
-/// 查询 WASAPI 设备时钟当前原始 tick 位置（失败时返回 `None`，由调用方回退到持续超时确认）。
+/// Queries the current raw tick position of the WASAPI device clock (returns `None` on failure, and
+/// the caller falls back to sustained timeout confirmation).
 fn query_audio_clock_position(clock: Option<&IAudioClock>) -> Option<u64> {
     let clock = clock?;
     let mut position = 0u64;
-    // SAFETY: `position` 为有效栈上 u64 输出参数，`clock` 在捕获会话存活期间有效。
+    // SAFETY: `position` is a valid u64 output parameter on the stack, and `clock` is valid while
+    // the capture session is alive.
     unsafe { clock.GetPosition(&mut position, None) }.ok()?;
     Some(position)
 }
 
-/// 查询 WASAPI 设备时钟 tick 频率（Hz）；返回 0/失败时调用方使用有界墙钟超时兜底。
+/// Queries the WASAPI device clock tick frequency (Hz); on 0/failure the caller uses a bounded wall
+/// clock timeout fallback.
 fn query_audio_clock_frequency(clock: Option<&IAudioClock>) -> Option<u64> {
     let clock = clock?;
-    // SAFETY: `clock` 在捕获会话存活期间有效，GetFrequency 无额外输出缓冲。
+    // SAFETY: `clock` is valid while the capture session is alive, and GetFrequency has no extra
+    // output buffer.
     unsafe { clock.GetFrequency() }.ok().filter(|&hz| hz > 0)
 }
 
-/// 返回当前 UNIX 微秒时间戳。
+/// Returns the current UNIX timestamp in microseconds.
 fn now_unix_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

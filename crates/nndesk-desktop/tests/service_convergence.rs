@@ -502,7 +502,7 @@ async fn endpoint_mismatch_blocks_subsequent_config_push_and_never_leaks_credent
         .update_config(secret_patch_1)
         .await
         .expect_err("Endpoint 不匹配时 update_config 必须返回错误");
-    assert!(err.contains("不一致"), "{err}");
+    assert!(err.contains("does not match"), "{err}");
     let recorded = join.await.expect("join update_config mismatch");
     assert_eq!(recorded.len(), 1);
     assert!(!client.is_online());
@@ -930,7 +930,7 @@ async fn stale_poll_before_endpoint_rejected_or_reconnect_cannot_overwrite_newer
         .retry_connect_await()
         .await
         .expect_err("wrong endpoint must fail retry_connect_await");
-    assert!(err.contains("不一致"), "{err}");
+    assert!(err.contains("does not match"), "{err}");
     srv_1.await.expect("join mismatch pipe 1");
     assert!(!client.is_online());
 

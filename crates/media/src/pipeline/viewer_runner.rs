@@ -1,7 +1,10 @@
-//! 主控端专用高优先级解码管线线程（`ViewerMediaRunner`）：
-//! 通过有界 `crossbeam-channel` 零阻塞接收编码帧，驱动 `VideoDecoder` 写入深度=1 的 `AtomicLatestFrameSlot`；
-//! 解码报错、入站满队丢包、冲刷后孤立 P 帧返回 `Ok(None)` 或跨编解码器切换失败时立即触发 `on_idr_needed` 请求恢复，
-//! 在未真正解出 IDR 关键帧前每 `500ms` 自动周期催促自愈，连续报错 ≥3 次自动原地热重建解码器。
+//! Dedicated high priority controller decode pipeline thread (`ViewerMediaRunner`):
+//! receives encoded frames without blocking through a bounded `crossbeam-channel`, driving
+//! `VideoDecoder` to write into the depth=1 `AtomicLatestFrameSlot`;
+//! decode errors, inbound full-queue drops, orphan P frames returning `Ok(None)` after a flush or a
+//! failed cross-codec switch immediately trigger `on_idr_needed` to request recovery,
+//! it nudges self-healing every `500ms` until an IDR keyframe is really decoded, and >=3
+//! consecutive errors hot rebuild the decoder in place automatically.
 //!
 //! @author kongweiguang
 
@@ -37,20 +40,24 @@ use crate::{
     },
 };
 
-/// 连续解码报错触发解码器原地热重建的阈值（≥3 次）。
+/// Threshold (>=3) of consecutive decode errors that triggers a hot in-place decoder rebuild.
 pub const DECODER_REBUILD_ERROR_THRESHOLD: u32 = 3;
 
-/// 解码线程进入 `awaiting_idr` 等待态后，自动周期催促 `on_idr_needed` 的间隔（500ms）。
+/// Interval (500ms) of automatically nudging `on_idr_needed` once the decode thread enters the
+/// `awaiting_idr` wait state.
 pub const VIEWER_IDR_STALL_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 解码器需要远端立即补发 IDR 关键帧（或重协商）时的无耦合通知回调。
+/// Decoupled notification callback for when the decoder needs the remote to resend an IDR keyframe
+/// (or renegotiate) immediately.
 pub type ViewerIdrNeededCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// 解码器原地重建闭包签名：输入 `(codec, prefer_hardware)` 返回全新解码器实例。
+/// Signature of the decoder in-place rebuild closure: takes `(codec, prefer_hardware)` and returns
+/// a brand-new decoder instance.
 pub type DecoderRebuilder =
     Box<dyn FnMut(VideoCodecKind, bool) -> Result<Box<dyn VideoDecoder>, AppError> + Send>;
 
-/// 主控端解码管线运行统计快照（含单帧编码+解码微秒耗时，供 HUD 计算 `ms frm.`）。
+/// Controller decode pipeline runtime statistics snapshot (including the per-frame encode+decode
+/// microsecond time, for the HUD to compute `ms frm.`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ViewerMediaStats {
     pub decoded_frames: u64,
@@ -60,22 +67,25 @@ pub struct ViewerMediaStats {
     pub overwritten_decoded_frames: u64,
     pub last_encode_time_us: u32,
     pub last_decode_time_us: u32,
-    /// 最近一次成功解码时实际解码器的编码标准。
+    /// The codec standard of the actual decoder at the most recent successful decode.
     pub active_codec: Option<VideoCodecKind>,
-    /// 当前实际解码器是否运行在硬件加速路径。
+    /// Whether the current actual decoder runs on the hardware accelerated path.
     pub decoder_hardware: bool,
-    /// 最近一帧成功解码确认的色度抽样。
+    /// Chroma subsampling confirmed by the most recent successfully decoded frame.
     pub active_chroma: Option<ChromaSubsampling>,
-    /// 最近一帧成功解码确认的色深（HDR10 为 Bit10）。
+    /// Bit depth confirmed by the most recent successfully decoded frame (Bit10 for HDR10).
     pub active_color_depth: Option<ColorDepth>,
-    /// 当前已安装解码线程的实际编码标准（可能早于首帧成功解码更新）。
+    /// The actual codec standard of the currently installed decode thread (possibly updated before
+    /// the first successful decode).
     pub decoder_codec: Option<VideoCodecKind>,
-    /// 当前运行器启动/重建时安装的硬件解码偏好，供控制面校验偏好切换是否已真正落到该解码器。
+    /// The hardware decode preference installed when the current runner started/rebuilt, for the
+    /// control plane to check whether a preference switch really reached this decoder.
     pub prefer_hardware: bool,
 }
 
 impl ViewerMediaStats {
-    /// 计算最近一帧端到端编码+解码处理耗时 `ms frm.`（毫秒）。
+    /// Computes the most recent frame's end-to-end encode+decode processing time `ms frm.`
+    /// (milliseconds).
     pub fn frame_delay_ms(&self) -> f32 {
         compute_frame_delay_ms(self.last_encode_time_us, self.last_decode_time_us)
     }
@@ -89,19 +99,20 @@ pub(crate) struct SharedViewerCounters {
     pub(crate) overwritten_decoded_frames: AtomicU64,
     pub(crate) last_encode_time_us: AtomicU32,
     pub(crate) last_decode_time_us: AtomicU32,
-    /// 0 = 未解码，1 = H.264，2 = HEVC，3 = AV1。
+    /// 0 = not decoded, 1 = H.264, 2 = HEVC, 3 = AV1.
     pub(crate) active_codec: AtomicU32,
-    /// 当前已安装解码器类型（用于控制面重建决策，避免与最近解码帧混淆）。
+    /// The currently installed decoder type (for control plane rebuild decisions, so it is not
+    /// confused with the most recently decoded frame).
     pub(crate) installed_codec: AtomicU32,
     pub(crate) decoder_hardware: AtomicBool,
-    /// 0 = 未知，1 = 4:2:0，2 = 4:4:4。
+    /// 0 = unknown, 1 = 4:2:0, 2 = 4:4:4.
     pub(crate) active_chroma: AtomicU32,
     pub(crate) active_hdr10: AtomicBool,
     pub(crate) prefer_hardware: AtomicBool,
 }
 
 impl SharedViewerCounters {
-    /// 创建零初值的无锁主控端解码统计计数器集合。
+    /// Creates the zero-initialized set of lock-free controller decode statistics counters.
     fn new(prefer_hardware: bool) -> Self {
         Self {
             decoded_frames: AtomicU64::new(0),
@@ -120,7 +131,7 @@ impl SharedViewerCounters {
         }
     }
 
-    /// 编码标准映射为单字原子编码，供无锁跨线程读取。
+    /// Maps the codec standard to a single atomic code, for lock-free cross-thread reads.
     fn codec_to_u32(codec: VideoCodecKind) -> u32 {
         match codec {
             VideoCodecKind::H264 => 1,
@@ -138,7 +149,8 @@ impl SharedViewerCounters {
         }
     }
 
-    /// 记录一帧实际解码成功后的编码器与帧头色彩真值。
+    /// Records the encoder and frame header color truth after a frame actually decoded
+    /// successfully.
     pub(crate) fn record_decoded_format(
         &self,
         codec: VideoCodecKind,
@@ -155,14 +167,16 @@ impl SharedViewerCounters {
         self.active_hdr10.store(is_hdr10, Ordering::Release);
     }
 
-    /// 记录当前已安装到解码线程的编码器类型，供控制面判断是否需要重建解码器，
-    /// 避免仅凭最近成功解码帧的编码误拆已经完成切换的数据面。
+    /// Records the encoder type currently installed on the decode thread, for the control plane to
+    /// decide whether the decoder needs rebuilding,
+    /// avoiding tearing down a data plane that already finished switching based only on the codec
+    /// of the most recently decoded frame.
     pub(crate) fn record_installed_codec(&self, codec: Option<VideoCodecKind>) {
         self.installed_codec
             .store(codec.map_or(0, Self::codec_to_u32), Ordering::Release);
     }
 
-    /// 采样一份当前时刻的无锁主控端统计快照。
+    /// Samples a lock-free controller statistics snapshot at the current moment.
     fn snapshot(&self) -> ViewerMediaStats {
         ViewerMediaStats {
             decoded_frames: self.decoded_frames.load(Ordering::Relaxed),
@@ -194,7 +208,7 @@ impl SharedViewerCounters {
     }
 }
 
-/// 主控端独立解码 OS 线程运行器。
+/// Controller dedicated decode OS thread runner.
 pub struct ViewerMediaRunner {
     input_tx: Sender<ViewerCommand>,
     latest_slot: Arc<AtomicLatestFrameSlot<DecodedFrame>>,
@@ -208,7 +222,8 @@ pub struct ViewerMediaRunner {
 }
 
 impl ViewerMediaRunner {
-    /// 启动高优先级解码 OS 线程；连续解码失败 ≥3 次时默认通过 `DecoderFactory::create` 原地热重建解码器。
+    /// Starts the high priority decode OS thread; after >=3 consecutive decode failures it hot
+    /// rebuilds the decoder in place through `DecoderFactory::create` by default.
     pub fn spawn(
         decoder: Box<dyn VideoDecoder>,
         input_queue_depth: usize,
@@ -222,7 +237,7 @@ impl ViewerMediaRunner {
         )
     }
 
-    /// 启动带自定义原地重建工厂的高优先级解码线程。
+    /// Starts the high priority decode thread with a custom in-place rebuild factory.
     pub fn spawn_with_rebuilder(
         decoder: Box<dyn VideoDecoder>,
         input_queue_depth: usize,
@@ -239,8 +254,10 @@ impl ViewerMediaRunner {
         )
     }
 
-    /// 启动无初始解码器的懒启动解码线程：首个合法视频包到达后再按实际编码标准创建解码器。
-    /// 设计原因：初始协商为 HEVC 但本机 HEVC 解码器不可用时，仍能等待宿主降级后的 H.264 帧而非断开连接。
+    /// Starts a lazily started decode thread with no initial decoder: the decoder is created by the
+    /// actual codec standard once the first valid video packet arrives.
+    /// Design: when the initial negotiation is HEVC but the local HEVC decoder is unavailable, it
+    /// can still wait for H.264 frames after the host degrades instead of disconnecting.
     pub fn spawn_lazy(
         prefer_hardware: bool,
         input_queue_depth: usize,
@@ -254,7 +271,7 @@ impl ViewerMediaRunner {
         )
     }
 
-    /// 启动带自定义重建工厂的无初始解码器懒启动解码线程。
+    /// Starts a lazily started decode thread with no initial decoder and a custom rebuild factory.
     pub fn spawn_lazy_with_rebuilder(
         prefer_hardware: bool,
         input_queue_depth: usize,
@@ -270,7 +287,8 @@ impl ViewerMediaRunner {
         )
     }
 
-    /// 统一启动解码线程：允许解码器延迟到首个匹配视频包到达时再创建。
+    /// Unified decode thread startup: allows deferring decoder creation until the first matching
+    /// video packet arrives.
     fn spawn_internal(
         decoder: Option<Box<dyn VideoDecoder>>,
         initial_prefer_hardware: bool,
@@ -320,7 +338,11 @@ impl ViewerMediaRunner {
                 elevate_current_thread_priority();
                 run_viewer_loop(ctx);
             })
-            .map_err(|err| AppError::Media(format!("启动主控端解码线程失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Media(format!(
+                    "Failed to start the controller decode thread: {err}"
+                ))
+            })?;
 
         Ok(Self {
             input_tx,
@@ -335,7 +357,8 @@ impl ViewerMediaRunner {
         })
     }
 
-    /// 注册或更新解码需要 IDR 时的通知回调；若绑定前已处于等待 IDR 态则立即触发一次。
+    /// Registers or updates the notification callback for when decoding needs an IDR; if it was
+    /// already waiting for an IDR before binding, it fires once immediately.
     pub fn set_on_idr_needed(&self, callback: ViewerIdrNeededCallback) {
         let immediate = Arc::clone(&callback);
         if let Ok(mut guard) = self.on_idr_needed.lock() {
@@ -346,22 +369,25 @@ impl ViewerMediaRunner {
         }
     }
 
-    /// 原子消费一次解码线程上报的“急需 IDR / 重协商自愈”信号。
+    /// Atomically consumes one "IDR urgently needed / renegotiation self-healing" signal reported
+    /// by the decode thread.
     pub fn take_decoder_idr_request(&self) -> bool {
         self.needs_idr.swap(false, Ordering::AcqRel)
     }
 
-    /// 查询当前是否因跨编解码器热切换失败而处于显式阻断恢复态（返回被阻断的目标编码类型）。
+    /// Queries whether it is currently in the explicit blocking recovery state because a
+    /// cross-codec hot switch failed (returning the blocked target codec type).
     pub fn failed_codec_switch(&self) -> Option<VideoCodecKind> {
         self.codec_switch_state.blocked_codec()
     }
 
-    /// 返回累计发生的跨编解码器切换失败次数。
+    /// Returns the cumulative count of cross-codec switch failures.
     pub fn codec_switch_failures(&self) -> u64 {
         self.codec_switch_state.failure_count()
     }
 
-    /// 零阻塞向解码线程投递一帧压缩包；队列满时计入丢弃并置位 IDR 恢复标志。
+    /// Delivers one compressed packet to the decode thread without blocking; when the queue is full
+    /// it counts a drop and sets the IDR recovery flag.
     pub fn try_submit_encoded(&self, packet: EncodedFrame) -> bool {
         match self.input_tx.try_send(ViewerCommand::Packet(packet)) {
             Ok(()) => true,
@@ -376,33 +402,36 @@ impl ViewerMediaRunner {
         }
     }
 
-    /// 通知解码器清空内部参考帧缓存与最新帧槽。
+    /// Tells the decoder to clear its internal reference frame cache and the latest-frame slot.
     pub fn request_flush(&self) {
         let _ = self.latest_slot.clear();
         let _ = self.input_tx.try_send(ViewerCommand::Flush);
     }
 
-    /// 返回共享的深度=1 最新解码帧槽引用。
+    /// Returns a reference to the shared depth=1 latest decoded frame slot.
     pub fn latest_frame_slot(&self) -> Arc<AtomicLatestFrameSlot<DecodedFrame>> {
         Arc::clone(&self.latest_slot)
     }
 
-    /// 返回当前解码统计快照。
+    /// Returns the current decode statistics snapshot.
     pub fn stats(&self) -> ViewerMediaStats {
         self.counters.snapshot()
     }
 
-    /// 返回最新一帧真实端到端编码+解码处理耗时 `ms frm.`（毫秒）。
+    /// Returns the latest frame's real end-to-end encode+decode processing time `ms frm.`
+    /// (milliseconds).
     pub fn last_frame_delay_ms(&self) -> f32 {
         self.stats().frame_delay_ms()
     }
 
-    /// 在给定 `ShutdownDeadline` 内优雅停止解码线程并回收硬件解码器。
+    /// Gracefully stops the decode thread within the given `ShutdownDeadline` and reclaims the
+    /// hardware decoder.
     pub fn shutdown(&mut self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         self.stop_runner(deadline)
     }
 
-    /// 向解码工作线程发送停机信号并在截止时间预算内等待其汇合退出。
+    /// Sends the shutdown signal to the decode worker thread and waits for it to join within the
+    /// deadline budget.
     fn stop_runner(&mut self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         self.stop_flag.store(true, Ordering::Release);
         self.latest_slot.close();
@@ -412,7 +441,8 @@ impl ViewerMediaRunner {
 }
 
 impl Drop for ViewerMediaRunner {
-    /// 析构兜底：确保未显式调用 `shutdown` 时也在有界超时内关闭主控端解码线程。
+    /// Drop fallback: makes sure the controller decode thread is closed within a bounded timeout
+    /// even when `shutdown` was not called explicitly.
     fn drop(&mut self) {
         let _ = self.stop_runner(ShutdownDeadline::from_timeout(Duration::from_secs(2)));
     }
@@ -425,7 +455,8 @@ struct ViewerLoopContext {
     runtime: ViewerDecodeRuntime,
 }
 
-/// 主控端独立解码工作线程主事件循环：合并队列追平、阻断异构编码包、驱动解码与 IDR 自愈闭环。
+/// Main event loop of the controller dedicated decode worker thread: merges queue catch-up, blocks
+/// heterogeneous codec packets, and drives the decode and IDR self-healing closed loop.
 fn run_viewer_loop(ctx: ViewerLoopContext) {
     let ViewerLoopContext {
         input_rx,

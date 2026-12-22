@@ -141,19 +141,20 @@ impl Plane3VirtualFileChunkSource {
                 if let Some(active) = self.cancel_slots[file_index].take_active_for_abort() {
                     self.dispatch_stream_cancel(
                         active,
-                        "等待远端 Plane 3 文件分块超过 15 秒，已中止子流",
+                        "Waited more than 15 seconds for a remote Plane 3 file chunk; aborted the substream",
                     );
                 }
                 Err(VirtualFileError::TimedOut {
                     file_index,
-                    reason: "等待远端 Plane 3 文件分块超过 15 秒".to_owned(),
+                    reason: "Waited more than 15 seconds for a remote Plane 3 file chunk"
+                        .to_owned(),
                 })
             }
             Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                 handle.abort();
                 Err(VirtualFileError::Disconnected {
                     file_index,
-                    reason: "本地异步运行时已退出".to_owned(),
+                    reason: "The local async runtime has exited".to_owned(),
                 })
             }
         }
@@ -201,7 +202,7 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
                     let transport =
                         (transport_provider)().ok_or_else(|| VirtualFileError::Disconnected {
                             file_index,
-                            reason: "远控会话已断开".to_owned(),
+                            reason: "The remote control session disconnected".to_owned(),
                         })?;
                     open_pull_cursor_at(
                         transport,
@@ -217,7 +218,7 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
                     let transport =
                         (transport_provider)().ok_or_else(|| VirtualFileError::Disconnected {
                             file_index,
-                            reason: "远控会话已断开".to_owned(),
+                            reason: "The remote control session disconnected".to_owned(),
                         })?;
                     open_pull_cursor_at(
                         transport,
@@ -243,7 +244,10 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
             }
         }
         if let Some(handle) = self.cancel_slots[file_index].mark_cancelled_and_take() {
-            self.dispatch_stream_cancel(handle, "本地取消虚拟文件流式拉取");
+            self.dispatch_stream_cancel(
+                handle,
+                "Locally cancelled the virtual file streaming pull",
+            );
         } else if let Some(c) = next_cursor {
             self.runtime.spawn(async move {
                 let _ = c.stream.close().await;
@@ -263,7 +267,10 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
             .get(file_index)
             .and_then(|slot| slot.mark_cancelled_and_take())
         {
-            self.dispatch_stream_cancel(handle, "本地取消虚拟文件流式拉取");
+            self.dispatch_stream_cancel(
+                handle,
+                "Locally cancelled the virtual file streaming pull",
+            );
         }
         if let Some(tok) = self.cancel_tokens.get(file_index) {
             tok.cancel();

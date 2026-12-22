@@ -1,5 +1,6 @@
-//! 编码器码率预算单一真值源回归测试：验证多屏低份额（106/51 kbps）不被抬高、VBV 比例化地板，
-//! 以及 OpenH264 / MF / NVENC / VideoToolbox 后端换算口径一致。
+//! Regression tests for the single source of truth of encoder bitrate budgets: verifies
+//! multi-display low shares (106/51 kbps) are not raised, the proportional VBV floor,
+//! and consistent conversion conventions across the OpenH264 / MF / NVENC / VideoToolbox backends.
 //!
 //! @author kongweiguang
 
@@ -14,7 +15,7 @@ use nndesk_media::codec::{
     resolve_encoder_vbv_bytes,
 };
 
-/// 构造用于低码率回归的最小合法编码配置。
+/// Builds a minimal legal encode config for low bitrate regressions.
 fn low_rate_config(bitrate_kbps: u32) -> EncoderConfig {
     EncoderConfig {
         width: 320,
@@ -27,7 +28,8 @@ fn low_rate_config(bitrate_kbps: u32) -> EncoderConfig {
     }
 }
 
-/// 共享码率归一必须保留多屏均分后的 106/51 kbps，仅钳制 0 与超过 500 Mbps 的越界值。
+/// Shared bitrate normalization must keep the 106/51 kbps after multi-display splitting, clamping
+/// only 0 and out-of-range values above 500 Mbps.
 #[test]
 fn shared_bitrate_resolution_preserves_divided_shares_and_bounds() {
     assert_eq!(MIN_ENCODER_BITRATE_KBPS, 32);
@@ -56,7 +58,8 @@ fn shared_bitrate_resolution_preserves_divided_shares_and_bounds() {
     assert_eq!(resolve_encoder_bitrate_bps(u32::MAX), 500_000_000);
 }
 
-/// 共享 VBV 与峰值码率必须随低份额同比收缩，不再被旧 64 KiB / 512 Kbits 地板反向放大。
+/// Shared VBV and peak bitrate must shrink proportionally with low shares, no longer amplified
+/// backwards by the old 64 KiB / 512 Kbits floor.
 #[test]
 fn shared_rate_control_budget_scales_proportionally_for_low_shares() {
     for kbps in [51u32, 106] {
@@ -77,7 +80,8 @@ fn shared_rate_control_budget_scales_proportionally_for_low_shares() {
         assert!(vbv_bits < 524_288);
     }
 
-    // 256 kbps 按 0.5s 比例得到 16,000 字节 / 128,000 bits，字节与 bit 口径严格 8 倍对齐。
+    // 256 kbps at a 0.5s ratio gives 16,000 bytes / 128,000 bits, with the byte and bit conventions
+    // aligned strictly by a factor of 8.
     assert_eq!(resolve_encoder_vbv_bytes(256), 16_000);
     assert_eq!(resolve_encoder_vbv_bits(256), 128_000);
     assert_eq!(
@@ -85,13 +89,14 @@ fn shared_rate_control_budget_scales_proportionally_for_low_shares() {
         resolve_encoder_vbv_bits(256)
     );
 
-    // 0 归一至 32 kbps 地板，且峰值/VBV 同样按同一归一值推导。
+    // 0 normalizes to the 32 kbps floor, and peak/VBV are derived from the same normalized value.
     assert_eq!(resolve_encoder_bitrate_bps(0), 32_000);
     assert_eq!(resolve_encoder_max_bitrate_bps(0), 48_000);
     assert_eq!(resolve_encoder_vbv_bytes(0), 8_192);
     assert_eq!(resolve_encoder_vbv_bits(0), 65_536);
 
-    // 上限对齐 600 Mbps 突发与 16 MB VBV，字节/bit 上限严格 8 倍一致。
+    // The upper bound aligns with the 600 Mbps burst and 16 MB VBV, with byte/bit caps strictly
+    // consistent by a factor of 8.
     assert_eq!(
         resolve_encoder_max_bitrate_bps(MAX_ENCODER_BITRATE_KBPS),
         600_000_000
@@ -106,7 +111,8 @@ fn shared_rate_control_budget_scales_proportionally_for_low_shares() {
     );
 }
 
-/// OpenH264 软编入口必须直接接受多屏低份额配置而不拒绝或抬高记录值。
+/// The OpenH264 software encode entry must accept multi-display low share configs directly without
+/// rejecting or raising the recorded value.
 #[test]
 fn openh264_backend_accepts_low_multi_display_shares() {
     use nndesk_media::codec::sw_openh264::OpenH264Encoder;
@@ -118,7 +124,8 @@ fn openh264_backend_accepts_low_multi_display_shares() {
     }
 }
 
-/// macOS DataRateLimits 的 0.5s / 1.35x 计算必须使用共享归一后的同一 kbps 与 bps 真值。
+/// The 0.5s / 1.35x computation of macOS DataRateLimits must use the same kbps and bps truth after
+/// shared normalization.
 #[test]
 fn mac_vt_data_rate_limit_uses_resolved_encoder_share() {
     use nndesk_media::codec::mac_vt_policy::{
@@ -137,14 +144,16 @@ fn mac_vt_data_rate_limit_uses_resolved_encoder_share() {
         (mean_bps * 135) / 800
     );
 
-    // 0 不再落入旧的独立下限或 1 字节语义，而是与共享编码器地板完全一致。
+    // 0 no longer falls into the old separate lower bound or 1-byte semantics, matching the shared
+    // encoder floor exactly.
     assert_eq!(
         compute_data_rate_limit(resolve_encoder_bitrate_kbps(0)),
         compute_data_rate_limit(32)
     );
 }
 
-/// Windows MF 与 NVENC 后端预算辅助函数必须产出与共享真值源逐项一致的均值、峰值与 VBV。
+/// The Windows MF and NVENC backend budget helpers must produce mean, peak and VBV matching the
+/// shared source of truth item by item.
 #[cfg(windows)]
 #[test]
 fn windows_mf_and_nvenc_backends_use_shared_bitrate_budget() {

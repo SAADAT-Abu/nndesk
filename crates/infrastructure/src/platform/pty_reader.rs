@@ -244,7 +244,7 @@ pub(crate) fn run_pty_reader_loop(
             }
             Err(err) => {
                 if !closing.load(Ordering::SeqCst) {
-                    exit_reason = Some(format!("PTY 输出流结束：{err}"));
+                    exit_reason = Some(format!("PTY output stream ended: {err}"));
                 }
                 break;
             }

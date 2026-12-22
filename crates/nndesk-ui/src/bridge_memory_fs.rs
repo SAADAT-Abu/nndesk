@@ -22,21 +22,21 @@ pub(in crate::bridge) fn default_local_fs() -> HashMap<String, Vec<RemoteFsEntry
         String::new(),
         vec![
             RemoteFsEntry {
-                name: "本地磁盘 (C:)".to_owned(),
+                name: "Local Disk (C:)".to_owned(),
                 path: r"C:\".to_owned(),
                 kind: RemoteFsEntryKind::Drive,
                 size_bytes: 0,
                 modified_unix_secs: 0,
             },
             RemoteFsEntry {
-                name: "桌面".to_owned(),
+                name: "Desktop".to_owned(),
                 path: r"C:\Users\Local\Desktop".to_owned(),
                 kind: RemoteFsEntryKind::Directory,
                 size_bytes: 0,
                 modified_unix_secs: 1_735_000_000,
             },
             RemoteFsEntry {
-                name: "下载".to_owned(),
+                name: "Downloads".to_owned(),
                 path: r"C:\Users\Local\Downloads".to_owned(),
                 kind: RemoteFsEntryKind::Directory,
                 size_bytes: 0,
@@ -113,21 +113,21 @@ pub(in crate::bridge) fn default_remote_fs() -> HashMap<String, Vec<RemoteFsEntr
         String::new(),
         vec![
             RemoteFsEntry {
-                name: "系统盘 (C:)".to_owned(),
+                name: "System Disk (C:)".to_owned(),
                 path: r"C:\".to_owned(),
                 kind: RemoteFsEntryKind::Drive,
                 size_bytes: 0,
                 modified_unix_secs: 0,
             },
             RemoteFsEntry {
-                name: "工作盘 (D:)".to_owned(),
+                name: "Work Disk (D:)".to_owned(),
                 path: r"D:\".to_owned(),
                 kind: RemoteFsEntryKind::Drive,
                 size_bytes: 0,
                 modified_unix_secs: 0,
             },
             RemoteFsEntry {
-                name: "桌面".to_owned(),
+                name: "Desktop".to_owned(),
                 path: r"C:\Users\Remote\Desktop".to_owned(),
                 kind: RemoteFsEntryKind::Directory,
                 size_bytes: 0,
@@ -187,7 +187,7 @@ pub(in crate::bridge) fn list_fs_dir(
     let entries = fs_tree
         .get(&normalized)
         .cloned()
-        .ok_or_else(|| format!("目录不存在：{path}"))?;
+        .ok_or_else(|| format!("Directory does not exist: {path}"))?;
     let parent = compute_parent_path(&normalized);
     Ok(FsDirectoryListing {
         path: normalized,
@@ -209,20 +209,20 @@ pub(in crate::bridge) fn create_fs_dir(
         || trimmed.contains('/')
         || trimmed.contains('\\')
     {
-        return Err("文件夹名称不合法，不能包含路径分隔符".to_owned());
+        return Err("Invalid folder name: it cannot contain path separators".to_owned());
     }
     let normalized_parent = normalize_fs_path(parent_path);
     if normalized_parent.is_empty() {
-        return Err("不能在「此电脑」根视图直接新建文件夹".to_owned());
+        return Err("Cannot create a folder directly in the “This PC” root view".to_owned());
     }
     let children = fs_tree
         .get_mut(&normalized_parent)
-        .ok_or_else(|| format!("父目录不存在：{parent_path}"))?;
+        .ok_or_else(|| format!("Parent directory does not exist: {parent_path}"))?;
     if children
         .iter()
         .any(|entry| entry.name.eq_ignore_ascii_case(trimmed))
     {
-        return Err(format!("文件夹「{trimmed}」已存在"));
+        return Err(format!("Folder “{trimmed}” already exists"));
     }
     let created_path = join_mock_path(&normalized_parent, trimmed);
     children.push(RemoteFsEntry {
@@ -245,14 +245,14 @@ pub(in crate::bridge) fn enqueue_dir_transfers(
     target_dir: String,
 ) -> Result<Vec<TransferProgressItem>, String> {
     if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
+        return Err("Target device not found".to_owned());
     }
     if source_paths.is_empty() {
-        return Err("请至少选择一个待传输文件".to_owned());
+        return Err("Please select at least one file to transfer".to_owned());
     }
     let target_trimmed = target_dir.trim();
     if target_trimmed.is_empty() {
-        return Err("目标目录不能为空".to_owned());
+        return Err("The target directory cannot be empty".to_owned());
     }
     let now = Utc::now();
     let mut created = Vec::new();

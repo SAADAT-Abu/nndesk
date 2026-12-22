@@ -103,7 +103,11 @@ impl HeadlessDisplayCoordinator {
         let hz = refresh_hz.clamp(30, 120);
         let acquired = tokio::task::spawn_blocking(move || port.acquire_headless_session(w, h, hz))
             .await
-            .map_err(|err| AppError::Internal(format!("申请无头虚拟主屏任务异常：{err}")))??;
+            .map_err(|err| {
+                AppError::Internal(format!(
+                    "The task requesting the headless virtual primary display failed: {err}"
+                ))
+            })??;
         if acquired.is_some() {
             *self
                 .deferred_reclaim_epoch
@@ -176,7 +180,7 @@ impl HeadlessDisplayCoordinator {
             Ok(Some(epoch)) => epoch,
             Ok(None) => return,
             Err(err) => {
-                warn!(%session_id, "释放无头自动虚拟屏引用失败：{err}");
+                warn!(%session_id, "Failed to release the headless automatic virtual display reference: {err}");
                 return;
             }
         };
@@ -184,7 +188,7 @@ impl HeadlessDisplayCoordinator {
             info!(
                 %session_id,
                 epoch,
-                "已释放无头会话引用；因开启「断开远控后保留虚拟显示器」，暂缓回收空闲无头主虚拟屏"
+                "Released the headless session reference; because “Keep virtual displays after remote control disconnects” is on, reclaiming the idle headless primary virtual display is deferred"
             );
             return;
         }
@@ -263,7 +267,7 @@ impl HeadlessDisplayCoordinator {
         debug!(
             epoch,
             grace_secs = grace.as_secs(),
-            "已调度无头虚拟主屏延迟回收"
+            "Scheduled deferred reclaim of the headless virtual primary display"
         );
         tokio::spawn(async move {
             tokio::select! {
@@ -280,7 +284,7 @@ impl HeadlessDisplayCoordinator {
             if Self::defer_reclaim_if_kept(&deferred_reclaim_epoch, epoch, &should_keep) {
                 debug!(
                     epoch,
-                    "宽限期内用户重新开启「断开远控后保留虚拟显示器」，取消无头虚拟主屏回收"
+                    "The user turned “Keep virtual displays after remote control disconnects” back on during the grace period; cancelled reclaiming the headless virtual primary display"
                 );
                 return;
             }
@@ -290,12 +294,25 @@ impl HeadlessDisplayCoordinator {
             })
             .await;
             match res {
-                Ok(Ok(true)) => info!(epoch, "无头自动虚拟主屏宽限期满且无活跃会话，已自动回收"),
+                Ok(Ok(true)) => info!(
+                    epoch,
+                    "The headless automatic virtual primary display grace period expired with no active sessions; reclaimed automatically"
+                ),
                 Ok(Ok(false)) => {
-                    debug!(epoch, active_now, "无头虚拟屏延迟回收被新会话或新代际取消")
+                    debug!(
+                        epoch,
+                        active_now,
+                        "Deferred reclaim of the headless virtual display was cancelled by a new session or generation"
+                    )
                 }
-                Ok(Err(err)) => warn!(epoch, "无头自动虚拟主屏延迟回收失败：{err}"),
-                Err(err) => warn!(epoch, "无头自动虚拟主屏延迟回收阻塞任务异常：{err}"),
+                Ok(Err(err)) => warn!(
+                    epoch,
+                    "Deferred reclaim of the headless automatic virtual primary display failed: {err}"
+                ),
+                Err(err) => warn!(
+                    epoch,
+                    "The blocking task for deferred reclaim of the headless automatic virtual primary display failed: {err}"
+                ),
             }
         });
     }
@@ -334,7 +351,7 @@ pub(crate) async fn wait_and_publish_headless_displays(
     }
     if latest.is_empty() {
         return Err(AppError::Media(
-            "已启动虚拟显示器，但系统在预期时间内未识别到可用屏幕，请检查虚拟显示器驱动状态后重试"
+            "The virtual display was started, but the system did not detect a usable screen in the expected time. Please check the virtual display driver status and retry"
                 .to_owned(),
         ));
     }
@@ -381,7 +398,7 @@ pub(super) async fn prepare_headless_display_after_auth(
         Ok(true) => {
             let latest = wait_and_publish_headless_displays(orchestrator, peer).await?;
             let first = latest.first().ok_or_else(|| {
-                AppError::Media("无头虚拟主屏挂载后未枚举到可用显示器".to_owned())
+                AppError::Media("No usable display was enumerated after mounting the headless virtual primary display".to_owned())
             })?;
             record.negotiated.display_id = first.id;
             effective_deps.displays = latest;
@@ -397,5 +414,7 @@ pub(super) async fn prepare_headless_display_after_auth(
 pub fn map_headless_mount_failure(err: &AppError) -> AppError {
     let raw = err.to_string();
     let detail = nndesk_application::strip_redundant_media_error_prefix(&raw);
-    AppError::Media(format!("无头桌面宿主自动挂载虚拟主屏失败：{detail}"))
+    AppError::Media(format!(
+        "The headless desktop host failed to mount the virtual primary display automatically: {detail}"
+    ))
 }

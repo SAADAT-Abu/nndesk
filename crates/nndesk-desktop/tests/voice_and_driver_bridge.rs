@@ -144,7 +144,11 @@ fn desktop_paired_virtual_mic_opens_matched_render_and_switches_capture_id() {
     .expect("route should be present");
 
     assert_eq!(res.0.opened_render, "Steam Streaming Microphone (Render)");
-    assert!(res.1.contains("Steam 虚拟声卡"));
+    assert!(
+        res.1.contains("virtual sound card") && res.1.contains("Steam"),
+        "{}",
+        res.1
+    );
     let selectors = ep.activated_selectors.lock().unwrap().clone();
     assert_eq!(selectors, vec![Some("wasapi-capture-steam".to_owned())]);
 }
@@ -171,7 +175,7 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
             driver_name: "MttVDD".to_owned(),
         },
         virtual_audio: VirtualAudioDriverHealth::Ready {
-            family_name: "Steam 虚拟声卡".to_owned(),
+            family_name: "Steam virtual sound card".to_owned(),
             render_device_name: "Steam Streaming Microphone".to_owned(),
             capture_device_name: "Steam Streaming Microphone".to_owned(),
         },
@@ -182,7 +186,7 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
             id: "mtt_vdd".to_owned(),
             display_name: "MttVDD".to_owned(),
             ready: true,
-            detail: Some("支持动态插拔与高刷虚拟屏".to_owned()),
+            detail: Some("Supports hot-plug and high refresh rate virtual displays".to_owned()),
         }],
         available_audio_drivers: vec![InfraPairedVirtualMicRoute {
             family: InfraVirtualAudioFamily::SteamStreaming,
@@ -203,7 +207,10 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
     );
     assert_eq!(ready_snap.virtual_display.available_drivers.len(), 1);
     assert_eq!(ready_snap.virtual_audio.readiness, DriverReadiness::Ready);
-    assert_eq!(ready_snap.virtual_audio.driver_label, "Steam 虚拟声卡");
+    assert_eq!(
+        ready_snap.virtual_audio.driver_label,
+        "Steam virtual sound card"
+    );
     assert!(!ready_snap.virtual_audio.can_enable_steam_audio);
     assert_eq!(
         ready_snap.virtual_audio.vb_cable_url.as_deref(),
@@ -335,7 +342,7 @@ fn syncs_host_capabilities_live_from_driver_report() {
             driver_name: "MttVDD".to_owned(),
         },
         virtual_audio: VirtualAudioDriverHealth::Ready {
-            family_name: "VB-Cable 虚拟声卡".to_owned(),
+            family_name: "VB-Cable virtual sound card".to_owned(),
             render_device_name: "CABLE Input".to_owned(),
             capture_device_name: "CABLE Output".to_owned(),
         },
@@ -447,14 +454,14 @@ fn desktop_host_mute_state_and_voice_intercom_hint_match_expectation() {
 
     assert_eq!(
         format_voice_intercom_opened_detail(true, None),
-        "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音）"
+        "Voice chat on (note: the host is muted, so unmute it first if the other side should hear)"
     );
     assert_eq!(
         format_voice_intercom_opened_detail(false, None),
-        "已开启被控端扬声器语音对讲"
+        "Host speaker voice chat on"
     );
     let virtual_hint = format_voice_intercom_opened_detail(true, Some("VB-Audio Virtual Cable"));
-    assert!(virtual_hint.contains("当前被控端已静音"));
+    assert!(virtual_hint.contains("the host is muted"));
     assert!(virtual_hint.contains("VB-Audio Virtual Cable"));
 }
 
@@ -477,7 +484,7 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
         },
         virtual_audio: VirtualAudioDriverHealth::Ready {
-            family_name: "UU 远程虚拟音频".to_owned(),
+            family_name: "UU Remote virtual audio".to_owned(),
             render_device_name: "扬声器 (UU远程虚拟音频设备)".to_owned(),
             capture_device_name: "麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
         },
@@ -489,7 +496,7 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
                 id: "mtt_vdd".to_owned(),
                 display_name: "Virtual Display Driver (MttVDD)".to_owned(),
                 ready: true,
-                detail: Some("支持动态插拔与高刷虚拟屏".to_owned()),
+                detail: Some("Supports hot-plug and high refresh rate virtual displays".to_owned()),
             },
             DetectedVirtualDisplayDriver {
                 id: "parsec_vdd".to_owned(),
@@ -527,8 +534,8 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
         chosen.virtual_display.driver_label,
         "Parsec Virtual Display Adapter"
     );
-    assert!(chosen.virtual_display.detail.contains("当前生效"));
-    assert_eq!(chosen.virtual_audio.driver_label, "ToDesk 虚拟音频");
+    assert!(chosen.virtual_display.detail.contains("In effect"));
+    assert_eq!(chosen.virtual_audio.driver_label, "ToDesk virtual audio");
     assert!(chosen.virtual_audio.detail.contains("ToDesk Virtual Audio"));
     assert!(
         chosen.virtual_audio.can_enable_steam_audio,
@@ -542,9 +549,14 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
         offline_fallback
             .virtual_display
             .detail
-            .contains("已自动回退")
+            .contains("fell back automatically")
     );
-    assert!(offline_fallback.virtual_audio.detail.contains("已自动回退"));
+    assert!(
+        offline_fallback
+            .virtual_audio
+            .detail
+            .contains("fell back automatically")
+    );
 
     // 3. 偏好驱动权限受限时给出精准「权限受限」回退提示，并验证音频下拉短标签清晰无冗余
     let mut restricted_report = report.clone();
@@ -560,12 +572,9 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
         });
     let restricted_snap =
         map_driver_health_to_snapshot_with_prefs(&restricted_report, Some("mtt_vdd"), None);
-    assert!(
-        restricted_snap
-            .virtual_display
-            .detail
-            .contains("原选驱动权限受限，已自动回退")
-    );
+    assert!(restricted_snap.virtual_display.detail.contains(
+        "The previously selected driver has limited permissions; fell back automatically"
+    ));
     assert!(
         restricted_snap
             .virtual_audio

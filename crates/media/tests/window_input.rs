@@ -15,7 +15,8 @@ use nndesk_protocol::{
     MouseButton, NormalizedCoord,
 };
 
-/// 物理外框已经计入 DPI，不能因为屏幕缩放再乘一次。
+/// The physical outer frame already accounts for DPI, and must not be multiplied again for screen
+/// scaling.
 #[test]
 fn physical_negative_monitors_and_offscreen_padding() {
     let desktop = VirtualDesktopBounds {
@@ -48,7 +49,8 @@ fn physical_negative_monitors_and_offscreen_padding() {
     assert!(map_point(Rect::default(), NormalizedCoord::default(), desktop).is_none());
 }
 
-/// 窗口移动或缩放后拖拽坐标必须按新外框映射，不能用旧缓存矩形把抬起事件投到窗外。
+/// After a window moves or resizes, drag coordinates must be mapped by the new outer frame, never
+/// using the old cached rect to send release events outside the window.
 #[test]
 fn resized_window_maps_drag_to_fresh_bounds() {
     let desktop = VirtualDesktopBounds {
@@ -77,7 +79,7 @@ fn resized_window_maps_drag_to_fresh_bounds() {
     assert_ne!(old_pixel, fresh_pixel);
 }
 
-/// HID 优先时也要按实际注入的键检查组合。
+/// Even when HID takes priority, combinations must be checked by the key actually injected.
 #[test]
 fn system_switches_blocked_with_hid_and_scancodes() {
     for (scan, flags) in [
@@ -103,7 +105,7 @@ fn system_switches_blocked_with_hid_and_scancodes() {
     ));
 }
 
-/// 被动悬停、抬键/抬鼠标、空滚轮与强制释放不得申请输入归属。
+/// Passive hover, key/mouse up, empty scroll and forced release must not claim input ownership.
 #[test]
 fn passive_pointer_and_tail_events_never_claim_ownership() {
     let pos = NormalizedCoord::default();
@@ -149,7 +151,8 @@ fn passive_pointer_and_tail_events_never_claim_ownership() {
     assert!(claims_input_ownership(&Event::Text { text: "x".into() }));
 }
 
-/// UIPI 提权窗口只映射为遮挡，不冒充安全桌面；硬屏障原因逐项原样保留。
+/// Elevated UIPI windows are only mapped to occlusion, not posing as the secure desktop; hard
+/// barrier reasons are kept as-is item by item.
 #[test]
 fn outcome_wire_mapping_separates_integrity_from_secure_desktop() {
     assert_eq!(
@@ -178,7 +181,8 @@ fn outcome_wire_mapping_separates_integrity_from_secure_desktop() {
     assert!(WindowInputOutcome::Injected.injected());
 }
 
-/// 输入授权矩阵直接验证 InputTarget 会实时消费强归属校验，而不是只信任实例有效。
+/// The input authorization matrix verifies directly that InputTarget consumes the strong ownership
+/// check live, rather than only trusting that the instance is valid.
 #[test]
 fn input_target_relationship_matrix_rejects_weak_modal_and_sibling_windows() {
     use nndesk_application::{
@@ -270,7 +274,8 @@ fn input_target_relationship_matrix_rejects_weak_modal_and_sibling_windows() {
     assert!(!target.allows(hwnd(15)), "未登记窗口不得获得输入授权");
 }
 
-/// 隔离测试用系统事实与发现适配器，始终视指定窗口集在前台且未最小化，绝不触碰真实系统输入。
+/// System facts and discovery adapter for isolated tests, always treating the given window set as
+/// in the foreground and not minimized, never touching real system input.
 struct TestWindowSystem {
     rect: Rect,
     foreground: std::sync::atomic::AtomicU64,
@@ -396,8 +401,9 @@ fn test_input_target(
     }
 }
 
-/// B-02：旧协议（`input_epoch == 0`）窗口换代重绑必须拒绝迁移并立即释放旧持键，
-/// 仅非零且一致的 `input_epoch` 允许迁移保留持键。
+/// B-02: an old protocol (`input_epoch == 0`) window generation rebind must refuse migration and
+/// release old held keys immediately,
+/// and only a non-zero, consistent `input_epoch` allows migrating while keeping held keys.
 #[test]
 fn legacy_zero_epoch_rebind_rejects_migration_and_releases_held_keys() {
     use nndesk_application::host::standalone_app::WindowSession;
@@ -446,7 +452,8 @@ fn legacy_zero_epoch_rebind_rejects_migration_and_releases_held_keys() {
     assert_eq!(outcome, WindowInputOutcome::Injected);
     assert_eq!(coord.held_window_input(session_id), Some((7, slot1, gen1)));
 
-    // 尺寸变更引起目录换代换槽，旧协议下 input_epoch == 0 不得迁移到新绑定。
+    // A size change causes a directory generation and slot change, and under the old protocol
+    // input_epoch == 0 must not migrate to the new binding.
     let win2 = test_discovered_window(7, 1001, 1024);
     session.reconcile([win2]);
     let second = session.catalog().next().unwrap().clone();
@@ -486,8 +493,9 @@ fn legacy_zero_epoch_rebind_rejects_migration_and_releases_held_keys() {
     assert_eq!(coord.held_window_input(session_id), None);
 }
 
-/// B-03：同会话双窗口 A/B，A 持键期间 B 软阻塞或非桌面硬暂停绝不误放 A 的持键；
-/// 桌面锁屏会话级屏障立即释放 A。
+/// B-03: two windows A/B in the same session; while A holds keys, a soft block or non-desktop hard
+/// pause of B must never release A's held keys by mistake;
+/// a desktop lock screen session-level barrier releases A immediately.
 #[test]
 fn single_window_pause_never_releases_sibling_held_inputs_in_same_session() {
     use nndesk_application::host::standalone_app::WindowSession;
@@ -539,7 +547,8 @@ fn single_window_pause_never_releases_sibling_held_inputs_in_same_session() {
         Some((10, slot_a, gen_a))
     );
 
-    // B 窗口发生软阻塞（FocusLost/Occluded）或单窗硬暂停（Minimized/CaptureError）：定向释放 B 不得影响 A。
+    // Window B hits a soft block (FocusLost/Occluded) or a single-window hard pause
+    // (Minimized/CaptureError): the targeted release of B must not affect A.
     let mut b_release_batches = Vec::new();
     let released_b = coord
         .release_app_window_with_sink(session_id, 20, |len| {
@@ -555,7 +564,8 @@ fn single_window_pause_never_releases_sibling_held_inputs_in_same_session() {
     );
     assert_eq!(coord.owner(), &owner_a);
 
-    // 桌面锁屏 / UAC 全局屏障触发会话级释放：立即释放 A 的持键并清零归属。
+    // A desktop lock screen / UAC global barrier triggers a session-level release: A's held keys
+    // are released immediately and the ownership cleared.
     let mut global_release_batches = Vec::new();
     let released_session = coord
         .release_app_session_with_sink(session_id, |len| {
@@ -569,7 +579,9 @@ fn single_window_pause_never_releases_sibling_held_inputs_in_same_session() {
     assert_eq!(coord.owner(), &InputOwner::None);
 }
 
-/// 跨归属接管时若目标窗口缓存几何略滞后于系统实时外框，应先刷新外框再校验，避免首次接管误退回 `GeometryChanged`。
+/// When taking over across ownerships, if the target window's cached geometry lags slightly behind
+/// the system's live outer frame, the outer frame should be refreshed before checking, so the first
+/// takeover does not wrongly return `GeometryChanged`.
 #[test]
 fn takeover_refreshes_stale_target_geometry_before_check() {
     use nndesk_application::host::standalone_app::WindowSession;

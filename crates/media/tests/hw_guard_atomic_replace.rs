@@ -1,4 +1,5 @@
-//! 硬编熔断文件原子替换失败回归：原有效记录必须逐字节保留。
+//! Regression for a failed atomic replacement of the hardware encode circuit breaker file: the
+//! original valid record must be kept byte for byte.
 //!
 //! @author kongweiguang
 

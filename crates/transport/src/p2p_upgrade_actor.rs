@@ -1,4 +1,5 @@
-//! 单会话升级状态机。持续自适应维护重试，网络变化/手动请求可提前唤醒；撤销许可阻止过时切换。
+//! Per-session upgrade state machine. Continuously retries adaptive maintenance; network
+//! changes/manual requests can wake it early, and a revocation permit blocks stale cutovers.
 //! @author kongweiguang
 
 use crate::{
@@ -26,29 +27,37 @@ use std::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-/// 单轮升级总预算：信令、打洞、握手、切换与回退清理全部计入同一截止时间，
-/// 保证「10s→30s→90s→300s」维护序列在控制流背压下仍有明确上界（审计 P1-07）。
+/// Total budget for one upgrade round: signalling, hole punching, handshake, cutover and fallback
+/// cleanup all count toward the same deadline,
+/// so the "10s->30s->90s->300s" maintenance sequence still has a clear upper bound under control
+/// stream backpressure (audit P1-07).
 const ROUND_BUDGET: Duration = Duration::from_secs(30);
-/// 控制写端（切换/回退/中止信令）单次等待预算：超时即视为控制流不可用。
+/// Per-wait budget of the control writer (cutover/fallback/abort signalling): a timeout means the
+/// control stream is unavailable.
 const CONTROL_WRITE_BUDGET: Duration = Duration::from_secs(5);
-/// 网络变化最小重试冷却：VPN / 虚拟网卡 / 易变 IPv6 抖动不得反复重置维护进度（审计 P1-08）。
+/// Minimum retry cooldown after a network change: VPN / virtual adapter / volatile IPv6 jitter must
+/// not keep resetting maintenance progress (audit P1-08).
 const NETWORK_CHANGE_MIN_COOLDOWN: Duration = Duration::from_secs(15);
-/// Idle / Cooldown 等待期巡查原生直连接管的最短节拍，确保直连生效后及时清零历史退避预算。
+/// Minimum tick for checking native direct takeover during Idle / Cooldown waits, so the historical
+/// backoff budget is cleared promptly once direct takes effect.
 const NATIVE_DIRECT_WAIT_RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct OobUpgradeTimingConfig {
-    /// 仅隔离环回端点可模拟中继触发条件，生产路径始终查询 Iroh。
+    /// Only isolated loopback endpoints may simulate the relay trigger condition; the production
+    /// path always queries Iroh.
     pub exercise_loopback_relay: bool,
     pub initial_delay: Duration,
     pub backoff: [Duration; 3],
-    /// 连续失败超过三级退避后进入的长时间稳态维护间隔。
+    /// Long steady-state maintenance interval entered after consecutive failures exceed three
+    /// backoff levels.
     pub maintenance_interval: Duration,
     pub direct_heartbeat_interval: Duration,
     pub direct_blackhole_timeout: Duration,
 }
 impl Default for OobUpgradeTimingConfig {
-    /// 能力协商完成后快速首试，失败按 10s→30s→90s→300s 持续维护，永不永久停摆。
+    /// Tries quickly right after capability negotiation, and on failure keeps maintaining at
+    /// 10s->30s->90s->300s, never stopping permanently.
     fn default() -> Self {
         Self {
             exercise_loopback_relay: false,
@@ -78,13 +87,15 @@ struct UpgradePolicy {
 }
 
 impl UpgradePolicy {
-    /// 双端能力与本机强制中继策略共同决定是否仍有升级资格。
+    /// Both sides' capabilities and the local forced relay policy together decide whether upgrades
+    /// are still eligible.
     fn enabled(self) -> bool {
         !self.local_force_relay && self.remote_bits & FEAT_OOB_P2P_UPGRADE != 0
     }
 }
 
-/// 升级许可：携带策略代次，撤销后任何已排队切换栅栏与路由发布都立即失效。
+/// Upgrade permit: carries the policy generation, and once revoked every queued cutover fence and
+/// route publication becomes invalid immediately.
 #[derive(Clone)]
 pub(crate) struct CutoverPermit {
     policy: tokio::sync::watch::Receiver<UpgradePolicy>,
@@ -92,7 +103,8 @@ pub(crate) struct CutoverPermit {
 }
 
 impl CutoverPermit {
-    /// 在持锁发布临界区调用：策略被撤销或强制中继打开后立即返回 `None`。
+    /// Called inside the publication critical section while holding the lock: returns `None`
+    /// immediately once the policy is revoked or forced relay is turned on.
     pub(crate) fn if_current<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
         let policy = self.policy.borrow();
         if !policy.enabled() || policy.revocation != self.revocation {
@@ -111,14 +123,16 @@ enum Start {
     Offer(Signal),
 }
 
-/// 升级轮次正常收敛的两种结果：交付本端直连，或探测期间原生路径已直连接管。
+/// The two normal outcomes of an upgrade round: this side's direct path is delivered, or the native
+/// path took over directly during probing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RoundCompletion {
     Upgraded,
     NativeDirect,
 }
 
-/// 活跃路径三态分类：明确区分已选中直连、已选中中继与尚未选路的 `Connecting`。
+/// Three-state classification of the active path: clearly distinguishes a selected direct path, a
+/// selected relay and the not-yet-selected `Connecting`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ActivePathClass {
     Relay,
@@ -126,7 +140,8 @@ enum ActivePathClass {
     Connecting,
 }
 
-/// 等待期路径观察结果：区分无变化、原生直连接管与直连回落中继，避免中继状态误报直连接管。
+/// Path observation result during waits: distinguishes no change, native direct takeover and direct
+/// falling back to relay, so a relay state is never reported as a direct takeover.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaitingPathOutcome {
     Unchanged,
@@ -135,25 +150,32 @@ enum WaitingPathOutcome {
 }
 
 impl WaitingPathOutcome {
-    /// 返回该结果对应的准确诊断文案；无变化时不更新诊断，返回中继时绝不使用原生直连接管文案。
+    /// Returns the exact diagnostic text for this result; no change does not update diagnostics,
+    /// and a return to relay never uses the native direct takeover text.
     fn diagnostic(self) -> Option<&'static str> {
         match self {
             Self::Unchanged => None,
-            Self::NativeDirect => Some("原生直连接管；等待回退自动维护"),
-            Self::ReturnedToRelay => Some("直连已回退中继；等待自动维护"),
+            Self::NativeDirect => {
+                Some("Native direct took over; waiting for the fallback automatic maintenance")
+            }
+            Self::ReturnedToRelay => {
+                Some("Direct fell back to relay; waiting for automatic maintenance")
+            }
         }
     }
 }
 
-/// 等待期路径观察器：记录最后一次稳定观察到的 Relay / Direct，
-/// `Connecting` 瞬态不覆盖历史证据，确保 Direct 快速回落到 Relay 时仍能发现期间发生过原生直连接管。
+/// Path observer during waits: records the last stably observed Relay / Direct;
+/// the `Connecting` transient does not overwrite historical evidence, so when Direct quickly falls
+/// back to Relay a native direct takeover in between is still noticed.
 #[derive(Clone, Copy, Debug, Default)]
 struct WaitingPathTracker {
     last_observed: Option<ActivePathClass>,
 }
 
 impl WaitingPathTracker {
-    /// 观察一次等待期路径并返回三态结果：当前 Direct 为原生接管，此前 Direct 且现在 Relay 为回落中继。
+    /// Observes the path once during a wait and returns the three-state result: Direct now means
+    /// native takeover, Direct before and Relay now means fell back to relay.
     fn observe(&mut self, active: ActivePathClass) -> WaitingPathOutcome {
         let previous = self.last_observed;
         if matches!(active, ActivePathClass::Relay | ActivePathClass::Direct) {
@@ -168,13 +190,15 @@ impl WaitingPathTracker {
         }
     }
 
-    /// 进入探测轮次或新的等待窗口时清空旧证据，避免跨轮次误收敛。
+    /// Clears old evidence when entering a probe round or a new wait window, avoiding false
+    /// convergence across rounds.
     fn reset(&mut self) {
         self.last_observed = None;
     }
 }
 
-/// 轮次结算后的统一调度结果：驱动失败预算、诊断文案、撤销信令与退避节奏。
+/// Unified scheduling result after a round is settled: drives the failure budget, diagnostic text,
+/// revocation signalling and backoff pace.
 struct RoundSettlement {
     reason: &'static str,
     started_direct: bool,
@@ -193,7 +217,8 @@ pub(crate) struct P2pUpgradeController {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// 将活跃路径类型与隔离演练开关归约为三态，禁止把 `Connecting` 误判为原生直连。
+/// Reduces the active path type and the isolation drill switch to three states, never treating
+/// `Connecting` as native direct.
 fn classify_active_path_kind(
     path_kind: TransportPathKind,
     exercise_relay: bool,
@@ -208,30 +233,35 @@ fn classify_active_path_kind(
     }
 }
 
-/// 读取当前已选活跃路径并分类：仅将 `is_selected()` 的直连视为原生直连接管，
-/// 未选中候选路径本身归约为 `Connecting`。
+/// Reads and classifies the currently selected active path: only a direct path with `is_selected()`
+/// counts as a native direct takeover,
+/// and unselected candidate paths themselves reduce to `Connecting`.
 fn classify_active_path(session: &SidecarMux, exercise_relay: bool) -> ActivePathClass {
     classify_active_path_kind(inspect_active_path_kind(&session.primary), exercise_relay)
 }
 
-/// 判断当前是否仍处于可执行 OOB 升级的中继态。
+/// Returns whether the connection is still in a relay state where the OOB upgrade can run.
 fn is_relayed_now(session: &SidecarMux, exercise_relay: bool) -> bool {
     classify_active_path(session, exercise_relay) == ActivePathClass::Relay
 }
 
-/// 统一评估 `activate()` 两处切换栅栏检查点：
-/// 已选直连返回 `NativeDirect` 成功收敛，已选中继继续，`Connecting` 视为本轮取消而非直连接管。
+/// Evaluates both cutover fence checkpoints of `activate()` uniformly:
+/// a selected direct path returns `NativeDirect` as successful convergence, a selected relay
+/// continues, and `Connecting` counts as this round being cancelled rather than a direct takeover.
 fn evaluate_activation_checkpoint(
     active: ActivePathClass,
 ) -> Result<Option<RoundCompletion>, AppError> {
     match active {
         ActivePathClass::Relay => Ok(None),
         ActivePathClass::Direct => Ok(Some(RoundCompletion::NativeDirect)),
-        ActivePathClass::Connecting => Err(AppError::Cancelled("原生路径连接中".into())),
+        ActivePathClass::Connecting => {
+            Err(AppError::Cancelled("Connecting on the native path".into()))
+        }
     }
 }
 
-/// 对端点当前通告地址做确定性签名：只有真实集合变化才算一次网络变化。
+/// Deterministically signs the endpoint's currently announced addresses: only a real change of the
+/// set counts as a network change.
 fn address_signature(addr: &iroh::EndpointAddr) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut items: Vec<String> = addr.addrs.iter().map(ToString::to_string).collect();
@@ -242,35 +272,41 @@ fn address_signature(addr: &iroh::EndpointAddr) -> u64 {
     hasher.finish()
 }
 
-/// 网络变化是否已过最小冷却：冷却期内只合并通知，不改写维护节拍。
+/// Whether a network change has passed the minimum cooldown: during the cooldown notifications are
+/// only merged without rewriting the maintenance pace.
 fn network_change_allowed(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|previous| {
         now.saturating_duration_since(previous) >= NETWORK_CHANGE_MIN_COOLDOWN
     })
 }
 
-/// 等待期重试状态的可变视图：把失败计数、触发文案与下一轮时刻打包，
-/// 避免收敛函数参数膨胀，同时保持 actor 局部变量的所有权不变。
+/// Mutable view of the retry state during waits: bundles the failure count, trigger text and next
+/// round time,
+/// keeping the convergence function's parameter list small while the actor's local variables keep
+/// their ownership.
 struct WaitingRetryBudget<'a> {
     failures: &'a mut usize,
     trigger: &'a mut &'static str,
     next: &'a mut Instant,
 }
 
-/// 等待期原生直连接管收敛：清零旧失败预算与退避节拍，将下一轮恢复为自动首试，
-/// 避免未来回退 Relay 时继承历史惩罚；`initial_delay` 至少保留 1ms 防止 `next` 立即过期空转。
+/// Native direct takeover convergence during waits: clears the old failure budget and backoff pace
+/// and restores the next round to the automatic first try,
+/// so a later fallback to Relay does not inherit historical penalties; `initial_delay` keeps at
+/// least 1ms so `next` does not expire immediately and spin.
 fn converge_waiting_retry_budget(
     budget: WaitingRetryBudget<'_>,
     now: Instant,
     initial_delay: Duration,
 ) {
     *budget.failures = 0;
-    *budget.trigger = "自动首试";
+    *budget.trigger = "Automatic first try";
     *budget.next = now + initial_delay.max(Duration::from_millis(1));
 }
 
-/// 在 Idle / Cooldown 等待期统一观察路径并执行收敛：
-/// 只有等待阶段才消费路径证据；Active round 由 `RoundCompletion::NativeDirect` 结算负责。
+/// Observes the path and runs convergence uniformly during Idle / Cooldown waits:
+/// only the wait stage consumes path evidence; an active round is settled by
+/// `RoundCompletion::NativeDirect`.
 fn reconcile_waiting_path(
     stage: Stage,
     tracker: &mut WaitingPathTracker,
@@ -292,15 +328,18 @@ fn reconcile_waiting_path(
     outcome
 }
 
-/// 将等待期路径结果写入诊断文案：仅 NativeDirect / ReturnedToRelay 更新，且各自使用准确措辞。
+/// Writes the wait-stage path result into the diagnostic text: only NativeDirect / ReturnedToRelay
+/// update it, each with its exact wording.
 fn update_waiting_path_diagnostic(diagnostic: &Mutex<String>, outcome: WaitingPathOutcome) {
     if let Some(message) = outcome.diagnostic() {
         *diagnostic.lock().unwrap() = message.to_owned();
     }
 }
 
-/// 将路径事件映射为等待期可观察的活跃路径分类；Selected 事件优先使用事件携带地址,
-/// 避免事件已经回落到 Relay 后再用当前快照丢失刚才发生的 Direct 选路。
+/// Maps path events to the active path classification observable during waits; Selected events
+/// prefer the address carried by the event,
+/// so after the event has already fallen back to Relay, the current snapshot does not lose the
+/// Direct selection that just happened.
 fn classify_path_event(
     event: &PathEvent,
     session: &SidecarMux,
@@ -319,31 +358,38 @@ fn classify_path_event(
     }
 }
 
-/// 拉取下一条路径事件供 `select!` 竞争；流结束返回 `None`，调用方须关闭该分支避免立即就绪空转。
+/// Pulls the next path event to race in `select!`; returns `None` when the stream ends, and the
+/// caller must close that branch to avoid an immediately ready spin.
 async fn next_path_event(stream: &mut std::pin::Pin<Box<PathEventStream>>) -> Option<PathEvent> {
     std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
 }
 
-/// 创建等待期巡检节拍：必须持久持有并设置 `MissedTickBehavior::Delay`，
-/// 防止其他高优先级分支 `continue` 时反复重建 timer 导致巡检饥饿。
+/// Creates the wait-stage patrol tick: it must be held persistently with
+/// `MissedTickBehavior::Delay`,
+/// so other high-priority branches doing `continue` do not keep rebuilding the timer and starve the
+/// patrol.
 fn waiting_path_reconcile_interval() -> tokio::time::Interval {
     let mut interval = tokio::time::interval(NATIVE_DIRECT_WAIT_RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
 }
 
-/// 原生直连接管：提升撤销代次，令已排队或被占用的切换许可立即失效，
-/// 防止过时 `WriteOp::Cutover` 在回退前安装直连写端（审计 P1-09）。
+/// Native direct takeover: raises the revocation generation so queued or occupied cutover permits
+/// become invalid immediately,
+/// preventing a stale `WriteOp::Cutover` from installing the direct writer before the fallback
+/// (audit P1-09).
 fn revoke_pending_cutover(policy: &tokio::sync::watch::Sender<UpgradePolicy>) {
     policy.send_modify(|policy| {
         policy.revocation = policy.revocation.wrapping_add(1);
     });
 }
 
-/// 统一结算升级轮次结果。
+/// Settles the upgrade round result uniformly.
 ///
-/// 设计原因：原生直连接管意味着目标已收敛，不得按错误累加 `failures` 或发送 `Abort`，
-/// 否则后续从直连回退到 Relay 时会陷入 30s/90s/300s 长退避；策略撤销导致的失败不计入预算。
+/// Design: a native direct takeover means the target has converged, so `failures` must not be
+/// incremented as an error and `Abort` must not be sent,
+/// otherwise a later fallback from direct to Relay would fall into the 30s/90s/300s long backoff;
+/// failures caused by policy revocation do not count toward the budget.
 fn settle_round_result(
     result: Result<RoundCompletion, AppError>,
     failures: &mut usize,
@@ -353,7 +399,7 @@ fn settle_round_result(
         Ok(RoundCompletion::NativeDirect) => {
             *failures = 0;
             RoundSettlement {
-                reason: "原生直连接管",
+                reason: "Native direct took over",
                 started_direct: true,
                 send_abort: false,
                 reset_trigger: true,
@@ -362,7 +408,7 @@ fn settle_round_result(
         Ok(RoundCompletion::Upgraded) => {
             *failures = 0;
             RoundSettlement {
-                reason: "直连回退",
+                reason: "Direct fallback",
                 started_direct: true,
                 send_abort: false,
                 reset_trigger: true,
@@ -383,7 +429,8 @@ fn settle_round_result(
 }
 
 impl P2pUpgradeController {
-    /// 在端点生成会话时捕获身份与策略，演员生命周期受主连接关闭令牌约束。
+    /// Captures the identity and policy when the endpoint creates the session, and the actor's
+    /// lifetime is bound by the main connection's close token.
     pub(crate) fn start(
         mux: Arc<SidecarMux>,
         ctx: RoundContext,
@@ -405,19 +452,21 @@ impl P2pUpgradeController {
         let actor = state.clone();
         let session = mux.clone();
         let exercise_relay = timing.exercise_loopback_relay;
-        // 演员任务内部需要引用同一 watch 发送端提升撤销代次，因此克隆而非移入。
+        // The actor task needs to reference the same watch sender to raise the revocation
+        // generation, so it is cloned rather than moved.
         let policy_in_task = policy.clone();
         let task = tokio::spawn(async move {
             let mut owned_sidecar = None;
             let run = async {
                 let mut failures = 0usize;
                 let mut rounds = 0u64;
-                let mut trigger: &'static str = "首次自动";
+                let mut trigger: &'static str = "First automatic";
                 let mut next = Instant::now() + timing.initial_delay;
                 let mut previous_policy = *policy_rx.borrow();
                 let mut recent: VecDeque<u64> = VecDeque::new();
                 let mut addresses = ctx.endpoint.read().unwrap().endpoint.watch_addr();
-                // 先消费初始快照，避免未初始化 watcher 的 updated/changed 立即就绪导致空转。
+                // Consumes the initial snapshot first, so an uninitialized watcher's
+                // updated/changed being immediately ready does not cause a spin.
                 let mut seen_address_signature = address_signature(&addresses.get());
                 let mut last_network_change: Option<Instant> = None;
                 let mut network_generation = ctx.endpoint.read().unwrap().stun.generation();
@@ -434,12 +483,13 @@ impl P2pUpgradeController {
                         && (!previous_policy.enabled()
                             || current_policy.revocation != previous_policy.revocation)
                     {
-                        // 能力刚协商完成或策略恢复：不等待完整首轮延迟，快速发起一次。
+                        // Capabilities just negotiated or the policy restored: start one round
+                        // quickly without waiting for the full first-round delay.
                         let fast = timing.initial_delay.min(Duration::from_millis(400));
                         next = next.min(Instant::now() + fast);
                         if current_policy.revocation != previous_policy.revocation {
                             failures = 0;
-                            trigger = "策略恢复";
+                            trigger = "Policy restored";
                         }
                     }
                     previous_policy = current_policy;
@@ -452,8 +502,10 @@ impl P2pUpgradeController {
                             if effective {
                                 seen_address_signature = signature;
                             }
-                            // 全部条件共用同一冷却：等效重复通知与抖动会被自然合并，
-                            // 不会反复把维护进度拉回早期档位（审计 P1-08）。
+                            // All conditions share the same cooldown: equivalent repeated
+                            // notifications and jitter are merged naturally,
+                            // without repeatedly pulling maintenance progress back to the early
+                            // tiers (audit P1-08).
                             if watching
                                 && effective
                                 && rounds > 0
@@ -461,7 +513,7 @@ impl P2pUpgradeController {
                             {
                                 last_network_change = Some(Instant::now());
                                 next = Instant::now();
-                                trigger = "网络地址变化";
+                                trigger = "Network address changed";
                             }
                             continue;
                         }
@@ -473,7 +525,7 @@ impl P2pUpgradeController {
                             {
                                 last_network_change = Some(Instant::now());
                                 next = Instant::now();
-                                trigger = "网络观测变化";
+                                trigger = "Network observation changed";
                             }
                             continue;
                         }
@@ -483,11 +535,12 @@ impl P2pUpgradeController {
                         }
                         request = starts.recv() => match request {
                             Some((Start::Manual, revocation)) => {
-                                // 人工重试立即清零指数退避，下一次失败重新从快速档开始。
+                                // A manual retry clears the exponential backoff immediately, so the
+                                // next failure starts again from the fast tier.
                                 failures = 0;
-                                (None, Some(revocation), Some("手动重试"))
+                                (None, Some(revocation), Some("Manual retry"))
                             }
-                            Some((Start::Offer(msg), revocation)) => (Some(msg), Some(revocation), Some("对端发起")),
+                            Some((Start::Offer(msg), revocation)) => (Some(msg), Some(revocation), Some("Peer initiated")),
                             None => break,
                         },
                         _ = wait_reconcile.tick(), if policy_rx.borrow().enabled() => {
@@ -563,7 +616,7 @@ impl P2pUpgradeController {
                             }
                             *stage = Stage::Probing;
                             waiting_paths.reset();
-                            (None, None, Some(if failures == 0 { "自动首试" } else { "维护重试" }))
+                            (None, None, Some(if failures == 0 { "Automatic first try" } else { "Maintenance retry" }))
                         }
                     };
 
@@ -608,14 +661,17 @@ impl P2pUpgradeController {
                     }
                     recent.push_back(id);
                     rounds += 1;
-                    *actor.diagnostic.lock().unwrap() = format!("第{rounds}轮 {trigger} 探测中");
+                    *actor.diagnostic.lock().unwrap() =
+                        format!("Round {rounds}: {trigger} probing");
                     let permit = CutoverPermit {
                         policy: policy_rx.clone(),
                         revocation: policy_snapshot.revocation,
                     };
                     let round = async {
-                        // 只给探测/握手/切换前阶段设总预算：成功接管后的 `serve` 必须持续整个直连会话，
-                        // 绝不能被维护周期截断（审计 P1-07）。
+                        // A total budget is only set for the stages before
+                        // probing/handshake/cutover: `serve` after a successful takeover must last
+                        // the whole direct session,
+                        // and must never be cut short by the maintenance period (audit P1-07).
                         let sidecar = tokio::time::timeout(
                             ROUND_BUDGET,
                             ctx.establish(
@@ -633,7 +689,11 @@ impl P2pUpgradeController {
                             ),
                         )
                         .await
-                        .map_err(|_| AppError::Timeout("升级探测与握手超出总预算".into()))??;
+                        .map_err(|_| {
+                            AppError::Timeout(
+                                "Upgrade probing and handshake exceeded the total budget".into(),
+                            )
+                        })??;
                         owned_sidecar = Some(sidecar.0.clone());
                         activate(
                             &session, &actor, &mut rx, id, initiator, sidecar, &timing, permit,
@@ -643,7 +703,7 @@ impl P2pUpgradeController {
                     let result = tokio::select! {
                         biased;
                         _ = wait_for_revocation(&mut policy_rx, policy_snapshot.revocation) => {
-                            Err(AppError::Cancelled("升级许可已撤销".into()))
+                            Err(AppError::Cancelled("The upgrade permit was revoked".into()))
                         }
                         _ = native_direct(&session, exercise_relay) => {
                             Ok(RoundCompletion::NativeDirect)
@@ -651,7 +711,8 @@ impl P2pUpgradeController {
                         result = round => result,
                     };
                     if matches!(&result, Ok(RoundCompletion::NativeDirect)) {
-                        // 无论由 watcher 还是 activate 检查点发现原生直连，都统一撤销已排队切换许可（审计 P1-09）。
+                        // Whether native direct is found by the watcher or an activate checkpoint,
+                        // queued cutover permits are revoked uniformly (audit P1-09).
                         revoke_pending_cutover(&policy_in_task);
                     }
                     restore_primary(&session, owned_sidecar.as_deref());
@@ -685,14 +746,14 @@ impl P2pUpgradeController {
                                 &session,
                                 Signal::Abort {
                                     session_nonce: id,
-                                    reason: "升级轮次结束".into(),
+                                    reason: "Upgrade round finished".into(),
                                 },
                             ),
                         )
                         .await;
                     }
                     if settlement.reset_trigger {
-                        trigger = "自动首试";
+                        trigger = "Automatic first try";
                     }
                     let (reason, started_direct) = (settlement.reason, settlement.started_direct);
                     if let Some(sidecar) = owned_sidecar.as_ref() {
@@ -712,18 +773,21 @@ impl P2pUpgradeController {
                     };
                     let retry = if policy_rx.borrow().enabled() {
                         if !initiator {
-                            "等待对端发起".to_owned()
+                            "Waiting for the peer to initiate".to_owned()
                         } else if delay >= Duration::from_secs(1) {
-                            format!("{}秒后继续维护复查，地址变化可提前", delay.as_secs())
+                            format!(
+                                "Maintenance recheck continues in {} seconds; address changes can bring it forward",
+                                delay.as_secs()
+                            )
                         } else {
-                            format!("{}毫秒后继续重试", delay.as_millis())
+                            format!("Retrying again in {} milliseconds", delay.as_millis())
                         }
                     } else {
-                        "策略已撤销自动升级".to_owned()
+                        "The policy revoked the automatic upgrade".to_owned()
                     };
-                    let summary = format!("第{rounds}轮 {reason}；{retry}");
+                    let summary = format!("Round {rounds}: {reason}; {retry}");
                     tracing::info!(%summary, "直连路径状态");
-                    *actor.diagnostic.lock().unwrap() = format!("{reason}；{retry}");
+                    *actor.diagnostic.lock().unwrap() = format!("{reason}; {retry}");
                     next = Instant::now() + delay;
                 }
             };
@@ -750,7 +814,8 @@ impl P2pUpgradeController {
             task: tokio::sync::Mutex::new(Some(task)),
         }
     }
-    /// 多个关闭请求共享同一次 join；预算耗尽时仍等待中止析构以保证端口已释放。
+    /// Multiple close requests share the same join; when the budget runs out it still waits for the
+    /// abort destructor so the port is guaranteed released.
     pub(crate) async fn join(
         &self,
         deadline: nndesk_application::ShutdownDeadline,
@@ -765,14 +830,18 @@ impl P2pUpgradeController {
                 task.abort();
                 let _ = task.await;
                 restore_primary(&self.mux, None);
-                Err(AppError::Timeout("等待直连升级任务关闭超时".into()))
+                Err(AppError::Timeout(
+                    "Timed out waiting for the direct upgrade task to close".into(),
+                ))
             }
         };
         *slot = None;
         result
     }
 
-    /// 对端能力缺失时优先报告不可用，避免旧端点展示无效入口；持续维护期间保持冷却而非永久耗尽。
+    /// When peer capabilities are missing, unavailability is reported first so old endpoints do not
+    /// show a useless entry; during continuous maintenance it stays in cooldown rather than being
+    /// permanently exhausted.
     pub(crate) fn phase(&self) -> P2pUpgradePhase {
         if !self.policy.borrow().enabled() {
             return P2pUpgradePhase::Unavailable;
@@ -784,7 +853,7 @@ impl P2pUpgradeController {
             Stage::Cooldown => P2pUpgradePhase::Cooldown,
         }
     }
-    /// 能力、连接存活与阶段在预留轮次时共同检查。
+    /// Capabilities, connection liveness and stage are checked together when reserving a round.
     fn reserve(&self, start: Start) -> bool {
         let mut stage = self.state.stage.lock().unwrap();
         let policy = *self.policy.borrow();
@@ -803,19 +872,22 @@ impl P2pUpgradeController {
         *stage = Stage::Probing;
         true
     }
-    /// 只有主动端允许人工触发。
+    /// Only the active side may trigger manually.
     pub(crate) fn trigger(&self) -> bool {
         self.initiator && self.reserve(Start::Manual)
     }
-    /// 初始强制中继是拨号约束，远端消息不能覆盖；运行时附加约束由 watch 唤醒并提升撤销代次。
+    /// The initial forced relay is a dial constraint that remote messages cannot override; runtime
+    /// added constraints wake via watch and raise the revocation generation.
     pub(crate) fn force_relay(&self, enabled: bool) {
         self.update_policy(|policy| policy.local_force_relay = self.force || enabled);
     }
-    /// 仅在本端能力帧实际通告后记录对端能力位，避免单边启用。
+    /// Peer capability bits are only recorded after this side's capability frame was actually
+    /// announced, avoiding one-sided enabling.
     pub(crate) fn remote_capabilities(&self, bits: u64) {
         self.update_policy(|policy| policy.remote_bits = bits);
     }
-    /// 即使撤销后立即恢复，代次也确保运行中的旧轮次被取消。
+    /// Even if restored immediately after revocation, the generation ensures the running old round
+    /// is cancelled.
     fn update_policy(&self, update: impl FnOnce(&mut UpgradePolicy)) {
         self.policy.send_if_modified(|policy| {
             let previous = *policy;
@@ -829,22 +901,34 @@ impl P2pUpgradeController {
     }
 }
 
-/// 将失败原因压缩为可展示的脱敏短语，避免在遥测中泄露地址或冗长底层文本。
+/// Compresses failure reasons into a displayable redacted phrase, so telemetry never leaks
+/// addresses or long low-level text.
 fn upgrade_failure_reason(err: &AppError) -> &'static str {
     match err {
-        AppError::Cancelled(reason) if reason.contains("强制中继") || reason.contains("撤销") => {
-            "策略撤销"
+        AppError::Cancelled(reason)
+            if reason.contains("强制中继")
+                || reason.contains("撤销")
+                || reason.to_ascii_lowercase().contains("forced relay")
+                || reason.to_ascii_lowercase().contains("revoked") =>
+        {
+            "Policy revoked"
         }
-        AppError::Cancelled(reason) if reason.contains("原生直连") => "原生直连接管",
-        AppError::Cancelled(_) => "本轮取消",
-        AppError::Timeout(_) => "探测或握手超时",
-        AppError::InvalidState(_) => "候选或信令无效",
-        AppError::Transport(_) => "传输验证失败",
-        _ => "升级未完成",
+        AppError::Cancelled(reason)
+            if reason.contains("原生直连")
+                || reason.to_ascii_lowercase().contains("native direct") =>
+        {
+            "Native direct took over"
+        }
+        AppError::Cancelled(_) => "This round cancelled",
+        AppError::Timeout(_) => "Probing or handshake timed out",
+        AppError::InvalidState(_) => "Invalid candidates or signaling",
+        AppError::Transport(_) => "Transport verification failed",
+        _ => "Upgrade not finished",
     }
 }
 
-/// 忽略无害的重复或附加能力变化，只在资格真正撤销时结束当前轮次。
+/// Ignores harmless repeated or additional capability changes, ending the current round only when
+/// eligibility is really revoked.
 async fn wait_for_revocation(
     policy: &mut tokio::sync::watch::Receiver<UpgradePolicy>,
     revocation: u64,
@@ -860,7 +944,8 @@ async fn wait_for_revocation(
     }
 }
 
-/// 原生路径连续稳定两次后才取消侧车升级，避免短暂选路波动打断探测。
+/// The sidecar upgrade is only cancelled after the native path is stable twice in a row, so brief
+/// path selection fluctuations do not interrupt probing.
 async fn native_direct(session: &SidecarMux, exercise: bool) {
     if exercise {
         std::future::pending::<()>().await;
@@ -879,7 +964,8 @@ async fn native_direct(session: &SidecarMux, exercise: bool) {
     }
 }
 
-/// 先终止直连 I/O 并恢复主路由，让排空等待不阻塞业务回退。
+/// Stops direct I/O and restores the main route first, so draining does not block the business
+/// fallback.
 fn restore_primary(
     session: &SidecarMux,
     sidecar: Option<&crate::oob_quic_sidecar::DirectQuicSidecar>,
@@ -892,7 +978,8 @@ fn restore_primary(
     }
 }
 
-/// 两侧均消费同代次的主流栅栏并核验许可后才交付直连业务，保留本轮套接字用于回退。
+/// Direct business traffic is delivered only after both sides consume the same generation's main
+/// stream fence and verify the permit, keeping this round's sockets for fallback.
 #[allow(clippy::too_many_arguments)]
 async fn activate(
     session: &SidecarMux,
@@ -911,7 +998,7 @@ async fn activate(
     let (sidecar, stream, recv) = sidecar;
     permit
         .if_current(|| ())
-        .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
+        .ok_or_else(|| AppError::Cancelled("The upgrade permit was revoked".into()))?;
     if let Some(completion) = evaluate_activation_checkpoint(classify_active_path(
         session,
         timing.exercise_loopback_relay,
@@ -924,7 +1011,8 @@ async fn activate(
     } else {
         marker(rx, id).await?
     };
-    // 切换栅栏写入同样必须有界：控制流背压时不得无限期占住本轮。
+    // Cutover fence writes must also be bounded: under control stream backpressure they must not
+    // hold this round indefinitely.
     tokio::time::timeout(
         CONTROL_WRITE_BUDGET,
         session
@@ -938,9 +1026,9 @@ async fn activate(
             }),
     )
     .await
-    .map_err(|_| AppError::Timeout("切换栅栏写入超出预算".into()))??;
+    .map_err(|_| AppError::Timeout("Writing the switch fence exceeded the budget".into()))??;
     if initiator && marker(rx, id).await? != epoch {
-        return Err(AppError::InvalidState("切换代次不匹配".into()));
+        return Err(AppError::InvalidState("Switch generation mismatch".into()));
     }
     if let Some(completion) = evaluate_activation_checkpoint(classify_active_path(
         session,
@@ -950,28 +1038,32 @@ async fn activate(
     }
     permit
         .if_current(|| session.switch(QuicConn::Noq(connection)))
-        .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
+        .ok_or_else(|| AppError::Cancelled("The upgrade permit was revoked".into()))?;
     *state.stage.lock().unwrap() = Stage::ActiveDirect;
     session.serve(&sidecar, id, recv, timing).await;
     Ok(RoundCompletion::Upgraded)
 }
 
-/// 同一主控制流上的消息类型和轮号必须同时匹配。
+/// The message type and round number on the same main control stream must both match.
 async fn marker(rx: &mut mpsc::Receiver<Signal>, id: u64) -> Result<u32, AppError> {
     match receive(rx, id).await? {
         Signal::DirectSwitchReady { switch_epoch, .. } => Ok(switch_epoch),
-        _ => Err(AppError::InvalidState("缺少主流切换栅栏".into())),
+        _ => Err(AppError::InvalidState(
+            "Missing the main stream switch fence".into(),
+        )),
     }
 }
 
 impl IrohPeerTransport {
-    /// 端点已绑定本地策略，此处仅记录对端实际通告的能力位。
+    /// The endpoint has already bound the local policy; this only records the capability bits the
+    /// peer actually announced.
     pub fn configure_p2p_upgrade(&self, bits: u64) {
         if let Some(actor) = &self.upgrade {
             actor.remote_capabilities(bits);
         }
     }
-    /// 业务接收泵只投递信令，网络等待完全由单飞 actor 持有。
+    /// The business receive pump only delivers signalling, and network waits are held entirely by
+    /// the single-flight actor.
     pub fn handle_p2p_upgrade_signal(&self, msg: Signal) {
         if let Some(actor) = &self.upgrade
             && actor.policy.borrow().enabled()
@@ -985,7 +1077,7 @@ impl IrohPeerTransport {
             }
         }
     }
-    /// 只关闭直连，供链路复位与运行态验证共用。
+    /// Only closes the direct path, shared by link reset and runtime verification.
     pub fn close_direct_path(&self) -> bool {
         if let (_, QuicConn::Noq(conn)) = self.mux.route.snapshot() {
             conn.close(0u32.into(), b"reset direct path");
@@ -994,7 +1086,8 @@ impl IrohPeerTransport {
             false
         }
     }
-    /// 采样路由、阶段来自当前会话，供 HUD 与 ABR 共用；中继冷却期附带最近一次脱敏原因。
+    /// The sampled route and stage come from the current session, shared by the HUD and ABR; during
+    /// relay cooldown the latest redacted reason is attached.
     pub(crate) fn sample_active(
         &self,
         tracker: &mut ConnectionStatsTracker,
@@ -1002,15 +1095,16 @@ impl IrohPeerTransport {
         let (epoch, conn) = self.mux.route.snapshot();
         let mut stats = tracker.sample_route(&conn, epoch);
         stats.p2p_upgrade_phase = self.p2p_upgrade_phase();
-        // 强制中转的界面状态必须来自底层真实选路，绝不能只按拨号开关声称“已中转”。
+        // The UI state of forced relay must come from the real underlying path selection, never
+        // claiming "relayed" based only on the dial switch.
         if let Some(state) = self.force_relay_path_state() {
             let note = match state {
                 crate::force_relay::RelayOnlyState::BackupIpPath => {
-                    Some("强制中转降级：底层已出现备用直连路径")
+                    Some("Forced relay downgraded: a standby direct path appeared underneath")
                 }
-                crate::force_relay::RelayOnlyState::Violated => {
-                    Some("强制中转失效：已检测到直连业务并断开连接")
-                }
+                crate::force_relay::RelayOnlyState::Violated => Some(
+                    "Forced relay broken: direct traffic was detected and the connection was closed",
+                ),
                 crate::force_relay::RelayOnlyState::RelayOnly
                 | crate::force_relay::RelayOnlyState::Finished => None,
             };

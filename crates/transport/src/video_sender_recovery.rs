@@ -1,5 +1,7 @@
-//! 发送端选择阶段恢复协调器：统一拥有 IDR 需求状态、延迟关键帧、首帧排空保护抑制与出队恢复裁决，
-//! 供生产视频发送循环与整形链路确定性回归测试共用同一状态转换，避免测试绕过真实协调逻辑。
+//! Sender selection stage recovery coordinator: owns the IDR demand state, delayed keyframes, first
+//! frame drain protection suppression and dequeue recovery verdict,
+//! so the production video send loop and the deterministic shaping link regression tests share the
+//! same state transitions and tests cannot bypass the real coordination logic.
 //!
 //! @author kongweiguang
 
@@ -16,14 +18,18 @@ use crate::{
     video_queue::{QueuedVideoFrame, VideoFrameBacklog},
 };
 
-/// 协调器处理刚出队帧后的确定性选择结果。
+/// Deterministic selection result after the coordinator handles a just-dequeued frame.
 #[derive(Debug)]
 pub enum SenderFrameSelection {
-    /// 首帧完整 IDR 仍在排空：当前关键帧已存入延迟槽等待后续合并/发送。
+    /// The first complete IDR is still draining: the current keyframe has been stored in the delay
+    /// slot to be merged/sent later.
     Deferred,
-    /// 当前帧因参考链等待 IDR 被跳过（含无法修复断链的旧/非修复关键帧），并已按节流状态轮询恢复回调。
+    /// The current frame was skipped because the reference chain is waiting for an IDR (including
+    /// old/non-repairing keyframes that cannot fix the break), and the recovery callback has been
+    /// polled per the throttle state.
     SkippedDelta,
-    /// 帧可进入预算等待与写流阶段，同时携带其是否真正修复了参考链。
+    /// The frame can enter the budget wait and stream write stage, carrying whether it really
+    /// repaired the reference chain.
     Ready {
         frame: QueuedVideoFrame,
         is_keepalive: bool,
@@ -31,26 +37,32 @@ pub enum SenderFrameSelection {
     },
 }
 
-/// 延迟关键帧在每轮发送前重新解析的结果。
+/// Result of re-resolving the delayed keyframe before each send round.
 #[derive(Debug)]
 pub enum SenderDeferredOutcome {
-    /// 当前没有延迟关键帧。
+    /// There is currently no delayed keyframe.
     Idle,
-    /// 首帧完整 IDR 仍在排空，延迟关键帧继续保留并等待再次评估。
+    /// The first complete IDR is still draining; the delayed keyframe stays and waits to be
+    /// evaluated again.
     StillDraining,
-    /// 队列已出现更新 IDR，旧延迟关键帧按正常替换记账并丢弃。
+    /// A newer IDR has appeared in the queue; the old delayed keyframe is accounted as a normal
+    /// replacement and dropped.
     Superseded,
-    /// 等待期间参考链再次断裂，延迟关键帧已无法修复当前断链，必须丢弃并维持 IDR 请求。
+    /// The reference chain broke again while waiting; the delayed keyframe can no longer repair the
+    /// current break, so it must be dropped and the IDR request kept.
     Stale,
-    /// 保护已结束，延迟关键帧刷新入队时间后进入发送选择。
+    /// Protection has ended; the delayed keyframe has its enqueue time refreshed and enters send
+    /// selection.
     Ready {
         frame: QueuedVideoFrame,
         is_keepalive: bool,
     },
 }
 
-/// 发送端选择阶段恢复协调器：集中管理 `SenderIdrDemandState` 与延迟关键帧，
-/// 消除发送循环中散落的抑制开关、回调同步和出队恢复特判，确保每轮只保留一个待触发恢复需求。
+/// Sender selection stage recovery coordinator: centrally manages `SenderIdrDemandState` and
+/// delayed keyframes,
+/// removing the suppression switches, callback syncing and dequeue recovery special cases scattered
+/// through the send loop, so each round keeps only one pending recovery demand.
 #[derive(Debug, Default)]
 pub struct SenderRecoveryCoordinator {
     idr_state: SenderIdrDemandState,
@@ -58,27 +70,32 @@ pub struct SenderRecoveryCoordinator {
 }
 
 impl SenderRecoveryCoordinator {
-    /// 创建初始健康、无恢复回调抑制且无延迟关键帧的协调器。
+    /// Creates a coordinator in the initial healthy state, with no recovery callback suppression
+    /// and no delayed keyframe.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 返回内部 IDR 需求状态机只读引用，供发送循环与回归测试核对跳过/节流状态。
+    /// Returns a read-only reference to the internal IDR demand state machine, for the send loop
+    /// and regression tests to check the skip/throttle state.
     pub fn idr_state(&self) -> &SenderIdrDemandState {
         &self.idr_state
     }
 
-    /// 返回当前是否处于首帧 IDR 排空保护导致的恢复回调抑制期。
+    /// Returns whether recovery callbacks are currently suppressed by the first frame IDR drain
+    /// protection.
     pub fn is_recovery_suppressed(&self) -> bool {
         self.idr_state.is_recovery_suppressed()
     }
 
-    /// 返回当前是否存在等待首帧排空结束后再评估的关键帧。
+    /// Returns whether there is a keyframe waiting to be evaluated once the first frame finishes
+    /// draining.
     pub fn has_deferred_keyframe(&self) -> bool {
         self.deferred_keyframe.is_some()
     }
 
-    /// 统一同步共享跳过标志原子位，并在需要时触发外部 IDR 请求回调。
+    /// Syncs the shared skip flag atomic uniformly, firing the external IDR request callback when
+    /// needed.
     fn sync_and_fire(
         &self,
         shared_skip_flag: &AtomicBool,
@@ -94,8 +111,10 @@ impl SenderRecoveryCoordinator {
         should_fire
     }
 
-    /// 每轮发送循环开始时的统一门控：按队列首帧排空态与延迟关键帧设置回调抑制，
-    /// 轮询已到期的节流尾沿/催促回调并同步共享跳过标志；返回本次是否触发回调。
+    /// Unified gate at the start of each send loop round: sets callback suppression by the queue's
+    /// first frame drain state and delayed keyframes,
+    /// polls due throttle trailing edge/nag callbacks and syncs the shared skip flag; returns
+    /// whether a callback fired this time.
     pub fn begin_cycle(
         &mut self,
         backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -113,8 +132,9 @@ impl SenderRecoveryCoordinator {
         self.sync_and_fire(shared_skip_flag, fire, on_idr_needed)
     }
 
-    /// 在首帧排空确认/延迟关键帧清空后解除保护抑制，并立即重评估累计的恢复需求；
-    /// 保护结束瞬间只触发一次合并后的回调，绝不产生 0ms 空转。
+    /// Lifts the protective suppression once the first frame drain is confirmed/the delayed
+    /// keyframe is cleared, and immediately re-evaluates accumulated recovery demands;
+    /// at the instant protection ends only one merged callback fires, never producing a 0ms spin.
     pub fn release_protection_if_ready(
         &mut self,
         backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -134,7 +154,8 @@ impl SenderRecoveryCoordinator {
         self.sync_and_fire(shared_skip_flag, fire, on_idr_needed)
     }
 
-    /// 轮询节流尾沿与持续等待催促回调，并同步共享跳过标志。
+    /// Polls the throttle trailing edge and the continuous wait nag callback, and syncs the shared
+    /// skip flag.
     pub fn poll_scheduled_callback(
         &mut self,
         now: Instant,
@@ -145,12 +166,14 @@ impl SenderRecoveryCoordinator {
         self.sync_and_fire(shared_skip_flag, fire, on_idr_needed)
     }
 
-    /// 返回当前队列空闲时下一次恢复回调或催促唤醒的正等待时长（保护抑制期间返回 `None`）。
+    /// Returns the positive wait until the next recovery callback or nag wakeup while the queue is
+    /// idle (`None` during protective suppression).
     pub fn next_wakeup_delay(&self, now: Instant) -> Option<Duration> {
         self.idr_state.next_wakeup_delay(now)
     }
 
-    /// 记录一次 GoP/参考链断裂事件并驱动统一回调抑制与节流状态机；返回本次是否触发回调。
+    /// Records one GoP/reference chain break event and drives the unified callback suppression and
+    /// throttle state machine; returns whether a callback fired this time.
     pub fn note_gop_broken(
         &mut self,
         now: Instant,
@@ -161,7 +184,8 @@ impl SenderRecoveryCoordinator {
         self.sync_and_fire(shared_skip_flag, fire, on_idr_needed)
     }
 
-    /// 消费队列维护或原子出队产生的断链裁决并驱动恢复回调状态机；返回本次是否触发回调。
+    /// Consumes a break verdict produced by queue maintenance or atomic dequeue and drives the
+    /// recovery callback state machine; returns whether a callback fired this time.
     pub fn recover_from_queue_break(
         &mut self,
         chain_broken: bool,
@@ -176,8 +200,11 @@ impl SenderRecoveryCoordinator {
         }
     }
 
-    /// 持续断链下拒绝旧/非修复关键帧时维持恢复请求：
-    /// 已处于跳过态则轮询节流尾沿，否则记录一次断链并按既有节流规则触发回调，绝不静默丢失 IDR 需求。
+    /// Keeps the recovery request when refusing old/non-repairing keyframes under a continuing
+    /// break:
+    /// if already in the skip state it polls the throttle trailing edge, otherwise it records one
+    /// break and fires the callback per the existing throttle rules, never silently losing the IDR
+    /// demand.
     pub fn maintain_idr_request_for_stale_keyframe(
         &mut self,
         now: Instant,
@@ -192,32 +219,40 @@ impl SenderRecoveryCoordinator {
         shared_skip_flag.store(true, Ordering::Release);
     }
 
-    /// 路径代次切换时彻底清理旧 epoch 的延迟关键帧与恢复状态：
-    /// 旧链路上缓存的首帧延迟关键帧绝不能再污染新链路首帧，必须丢弃并立即置位新 IDR 需求；
-    /// 同时清除旧节流窗口与排空抑制，让下一次循环立即触发一次干净 IDR 请求并保持跳过标志一致。
+    /// Fully clears the old epoch's delayed keyframe and recovery state on a path generation
+    /// switch:
+    /// a first frame delayed keyframe cached on the old link must never pollute the new link's
+    /// first frame, so it is dropped and a new IDR demand set immediately;
+    /// the old throttle window and drain suppression are cleared too, so the next loop fires one
+    /// clean IDR request immediately and the skip flag stays consistent.
     pub fn on_route_epoch_reset(&mut self, now: Instant, shared_skip_flag: &AtomicBool) {
         self.deferred_keyframe = None;
         self.idr_state.reset_for_route_epoch(now);
         shared_skip_flag.store(true, Ordering::Release);
     }
 
-    /// 预算暂停时清空延迟关键帧并替换为全新健康 IDR 状态机：旧节流计时、断链跳过和催促回调全部失效，
-    /// 暂停期间即使外部误走一轮门控也不会产生 IDR 回调；共享跳过标志同步清零，避免编码侧继续被旧断链锁定。
+    /// On a budget pause, the delayed keyframe is cleared and replaced with a brand-new healthy IDR
+    /// state machine: old throttle timers, break skipping and nag callbacks all become invalid,
+    /// so even if the gate runs a round by mistake during the pause no IDR callback is produced;
+    /// the shared skip flag is cleared too, so the encoder is not kept locked by the old break.
     pub(crate) fn on_budget_paused(&mut self, shared_skip_flag: &AtomicBool) {
         self.deferred_keyframe = None;
         self.idr_state = SenderIdrDemandState::new();
         shared_skip_flag.store(false, Ordering::Release);
     }
 
-    /// 预算恢复时重新进入断链/跳过增量状态：复用路由代次的干净 IDR 重置语义，
-    /// 让下一轮 `begin_cycle` 只触发一次立即恢复请求，后续仍受既有 150ms 节流与 500ms 催促状态机约束。
+    /// On a budget resume, the break/skip delta state is entered again: reusing the clean IDR reset
+    /// semantics of the route generation,
+    /// the next `begin_cycle` fires only one immediate recovery request, with later ones still
+    /// bound by the existing 150ms throttle and 500ms nag state machine.
     pub(crate) fn on_budget_resumed(&mut self, now: Instant, shared_skip_flag: &AtomicBool) {
         self.idr_state.reset_for_route_epoch(now);
         shared_skip_flag.store(true, Ordering::Release);
     }
 
-    /// 关键帧完成出队确认时更新需求状态：只有真正修复参考链的新 IDR 才解除跳过与待触发需求，
-    /// 旧保留/延迟 IDR 必须保留现有断链恢复状态。
+    /// Updates the demand state when a keyframe's dequeue is confirmed: only a new IDR that really
+    /// repairs the reference chain lifts the skip and pending demand,
+    /// while old retained/delayed IDRs must keep the existing break recovery state.
     pub fn on_keyframe_dequeued(&mut self, repairs_chain: bool, shared_skip_flag: &AtomicBool) {
         if repairs_chain {
             self.idr_state.on_keyframe_dequeued();
@@ -227,7 +262,8 @@ impl SenderRecoveryCoordinator {
         }
     }
 
-    /// 关键帧完整写入流后更新需求状态：只有真正修复参考链的新 IDR 才清除断链等待计时器。
+    /// Updates the demand state once a keyframe is fully written to the stream: only a new IDR that
+    /// really repairs the reference chain clears the break wait timer.
     pub fn on_keyframe_sent(&mut self, repairs_chain: bool, shared_skip_flag: &AtomicBool) {
         if repairs_chain {
             self.idr_state.on_keyframe_sent();
@@ -237,9 +273,12 @@ impl SenderRecoveryCoordinator {
         }
     }
 
-    /// 处理刚出队的视频帧：只要队列仍处于持续断链且当前关键帧不够新（`!repairs_chain`），
-    /// 就直接拒绝发送并维持 IDR 请求，与一次性 `drop_broke_reference_chain` 通知是否已消费无关；
-    /// 只有真正修复参考链的关键帧才允许进入首帧排空延迟或普通写入路径。
+    /// Handles a just-dequeued video frame: as long as the queue is still in a continuing break and
+    /// the current keyframe is not new enough (`!repairs_chain`),
+    /// sending is refused directly and the IDR request kept, regardless of whether the one-shot
+    /// `drop_broke_reference_chain` notification was consumed;
+    /// only a keyframe that really repairs the reference chain may enter the first frame drain
+    /// delay or the ordinary write path.
     pub fn handle_dequeued_frame(
         &mut self,
         backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -284,8 +323,10 @@ impl SenderRecoveryCoordinator {
         }
     }
 
-    /// 记录一帧完整写入流后的生产状态转换：关键帧触发首帧排空保护与需求状态更新，
-    /// 随后在队列锁内累计发送指标，保证发送循环与测试复用同一条成功路径。
+    /// Records the production state transition after a frame is fully written to the stream:
+    /// keyframes trigger first frame drain protection and demand state updates,
+    /// then send metrics are accumulated under the queue lock, so the send loop and tests reuse the
+    /// same success path.
     pub fn record_frame_write_success(
         &mut self,
         backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -306,8 +347,10 @@ impl SenderRecoveryCoordinator {
         guard.record_sent_with_kind(is_keepalive);
     }
 
-    /// 每轮发送前重新解析延迟关键帧：首帧排空未结束时继续保留待下一轮；
-    /// 若队列已有更新 IDR 则按正常替换清理，否则刷新入队时间后返回可发送帧。
+    /// Re-resolves the delayed keyframe before each send round: while the first frame drain is not
+    /// finished it is kept for the next round;
+    /// if the queue already has a newer IDR it is cleaned up as a normal replacement, otherwise its
+    /// enqueue time is refreshed and it is returned as sendable.
     pub fn resolve_deferred_keyframe(
         &mut self,
         backlog: &Arc<StdMutex<VideoFrameBacklog>>,
@@ -328,14 +371,16 @@ impl SenderRecoveryCoordinator {
             guard.record_superseded_by_keyframe();
             return SenderDeferredOutcome::Superseded;
         }
-        // 发布前必须重新确认参考链：等待期间若发生新丢帧，旧 deferred IDR 可能已经不够新。
+        // The reference chain must be reconfirmed before publishing: if a new frame was lost while
+        // waiting, the old deferred IDR may no longer be new enough.
         let repairs_chain = guard.acknowledge_reference_chain_keyframe(&frame);
         drop(guard);
         if !repairs_chain {
             return SenderDeferredOutcome::Stale;
         }
         let mut frame = frame;
-        // 仅因等待首帧排空而延迟，不应把等待耗时计入宽松关键帧预算导致误弃。
+        // A delay caused only by waiting for the first frame to drain should not count the waiting
+        // time toward the relaxed keyframe budget and cause a wrong drop.
         frame.enqueued_at = now;
         SenderDeferredOutcome::Ready {
             frame,

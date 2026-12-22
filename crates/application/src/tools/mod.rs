@@ -1,4 +1,5 @@
-//! Plane 3 辅助工具用例编排导出（文件传输、双向虚拟剪贴板目录树与 `8 MiB` 窗口流、端口映射与纯 Rust 终端网格模型）。
+//! Exports for Plane 3 helper tool use cases (file transfer, two-way virtual clipboard directory
+//! tree and `8 MiB` window stream, port mapping and the pure Rust terminal grid model).
 //!
 //! @author kongweiguang
 

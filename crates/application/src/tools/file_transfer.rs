@@ -1,4 +1,5 @@
-//! 文件传输用例编排服务：通过 Plane 3 低优先级流分块续传，强制接收端 BLAKE3 实测回执确认后才标记完成。
+//! File transfer use case service: resumable chunked transfer over the Plane 3 low-priority stream,
+//! marked complete only after the receiver confirms a measured BLAKE3 receipt.
 //!
 //! @author kongweiguang
 
@@ -27,7 +28,8 @@ use crate::{
     },
 };
 
-/// 可中断文件分块上传的参数集合，避免长参数列表造成的调用歧义。
+/// Parameter set for an interruptible chunked file upload, avoiding ambiguity from a long parameter
+/// list.
 pub struct SendBytesOptions {
     pub file_name: String,
     pub local_path: String,
@@ -36,32 +38,36 @@ pub struct SendBytesOptions {
     pub cancel_flag: Arc<AtomicBool>,
 }
 
-/// 文件传输编排服务：管理任务列表、分块发送、接收重组与双向 BLAKE3 完整性校验闭环。
+/// File transfer orchestration service: manages the task list, chunked sending, receive reassembly
+/// and the two-way BLAKE3 integrity check loop.
 #[derive(Default)]
 pub struct FileTransferService {
     tasks: Mutex<BTreeMap<TransferId, TransferTask>>,
 }
 
 impl FileTransferService {
-    /// 创建空的文件传输编排服务。
+    /// Creates an empty file transfer orchestration service.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 列出全部文件传输任务快照，供主控制台右侧文件传输抽屉展示。
+    /// Lists snapshots of every file transfer task, for the file transfer drawer on the right of
+    /// the main console.
     pub fn list_tasks(&self) -> Vec<TransferTask> {
         let guard = self.tasks.lock().expect("transfer tasks mutex poisoned");
         guard.values().cloned().collect()
     }
 
-    /// 查询单个传输任务状态。
+    /// Queries the status of a single transfer task.
     pub fn get_task(&self, id: TransferId) -> Option<TransferTask> {
         let guard = self.tasks.lock().expect("transfer tasks mutex poisoned");
         guard.get(&id).cloned()
     }
 
-    /// 经本地 `VirtualClipboardShelf` 校验授权后，按 `8 MiB` 滑动窗口响应对端 `StreamRangeRequest`
-    /// （内置 `tokio::select!` 并发监听对端 `Cancel` / 流重置，取消时 0ms 关闭本地文件句柄）。
+    /// After authorization is checked against the local `VirtualClipboardShelf`, answers the peer's
+    /// `StreamRangeRequest` with an `8 MiB` sliding window
+    /// (with built-in `tokio::select!` concurrently watching for peer `Cancel` / stream reset,
+    /// closing the local file handle within 0ms on cancellation).
     pub async fn serve_shelf_stream_range_request(
         &self,
         shelf: &VirtualClipboardShelf,
@@ -98,7 +104,8 @@ impl FileTransferService {
         .await
     }
 
-    /// 对已完成上层安全守卫鉴权的本地文件响应 `8 MiB` 窗口 `StreamRangeRequest`。
+    /// Answers an `8 MiB` window `StreamRangeRequest` for a local file that already passed the
+    /// upper-layer security guard authorization.
     pub async fn serve_authorized_stream_range(
         &self,
         stream: &dyn BulkStream,
@@ -108,7 +115,8 @@ impl FileTransferService {
         serve_virtual_stream_range(stream, params, local_cancel).await
     }
 
-    /// 通过 `BulkStream` 分块发送载荷并等待对端完成 BLAKE3 校验后的最终 `Ack`，任何故障均落入 `Failed` 终态。
+    /// Sends the payload in chunks through `BulkStream` and waits for the peer's final `Ack` after
+    /// its BLAKE3 check; any failure ends in the `Failed` terminal state.
     pub async fn send_bytes(
         &self,
         stream: &dyn BulkStream,
@@ -133,8 +141,10 @@ impl FileTransferService {
         .await
     }
 
-    /// 支持协同取消令牌与预注册回调的可中断分块发送：每块发送前检查 `cancel_flag`，
-    /// 被用户取消时向对端发送 `FileTransferFrame::Cancel` 并将任务状态落为 `Cancelled`。
+    /// Interruptible chunked sending with a cooperative cancel token and pre-registered callback:
+    /// `cancel_flag` is checked before each chunk,
+    /// and when cancelled by the user a `FileTransferFrame::Cancel` is sent to the peer and the
+    /// task state becomes `Cancelled`.
     pub async fn send_bytes_with_cancel(
         &self,
         stream: &dyn BulkStream,
@@ -178,25 +188,28 @@ impl FileTransferService {
         Ok(task)
     }
 
-    /// 外部将指定非终态任务标记为已取消，确保抽屉与任务表立即可见取消态。
+    /// Externally marks the given non-terminal task as cancelled, so the drawer and task table show
+    /// the cancelled state immediately.
     pub fn mark_cancelled(&self, id: TransferId) -> Result<TransferTask, AppError> {
         let mut guard = self.tasks.lock().expect("transfer tasks mutex poisoned");
         let task = guard
             .get_mut(&id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到文件传输任务 {id}")))?;
+            .ok_or_else(|| AppError::NotFound(format!("File transfer task {id} not found")))?;
         if matches!(
             task.state,
             TransferState::Completed | TransferState::Cancelled | TransferState::Failed
         ) {
             return Err(AppError::InvalidState(
-                "传输任务已处于终态，无法取消".to_owned(),
+                "The transfer task is already in a final state and cannot be cancelled".to_owned(),
             ));
         }
         task.transition_to(TransferState::Cancelled, Utc::now())?;
         Ok(task.clone())
     }
 
-    /// 接收端处理单条文件传输流：先验偏移与长度边界再写入缓冲区，独立重算 BLAKE3 并回发最终 `Ack`/`Reject`。
+    /// Receiver handling of a single file transfer stream: validates offset and length bounds
+    /// before writing to the buffer, independently recomputes BLAKE3 and replies with the final
+    /// `Ack`/`Reject`.
     pub async fn receive_bytes(
         &self,
         stream: &dyn BulkStream,
@@ -221,7 +234,7 @@ impl FileTransferService {
                 ),
                 other => {
                     return Err(AppError::Transport(format!(
-                        "期望 FileTransferFrame::Offer，收到 {other:?}"
+                        "Expected FileTransferFrame::Offer, got {other:?}"
                     )));
                 }
             };
@@ -255,7 +268,8 @@ impl FileTransferService {
         }
     }
 
-    /// 执行发送端握手、分块传输与等待接收端校验回执的内部闭环（支持分块间隙检测取消）。
+    /// Internal loop for the sender handshake, chunked transfer and waiting for the receiver's
+    /// verification receipt (detects cancellation between chunks).
     async fn run_send_loop(
         &self,
         stream: &dyn BulkStream,
@@ -264,9 +278,9 @@ impl FileTransferService {
         cancel_flag: &AtomicBool,
     ) -> Result<(), AppError> {
         let task_id = task.id;
-        let blake3_hash = task
-            .expected_blake3
-            .ok_or_else(|| AppError::Internal("上传任务缺少 BLAKE3 期望摘要".to_owned()))?;
+        let blake3_hash = task.expected_blake3.ok_or_else(|| {
+            AppError::Internal("The upload task is missing the expected BLAKE3 digest".to_owned())
+        })?;
         stream
             .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Offer {
                 transfer_id: task_id,
@@ -285,12 +299,12 @@ impl FileTransferService {
             })) if transfer_id == task_id => resume_offset.min(data.len() as u64),
             Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => {
                 return Err(AppError::PermissionDenied(format!(
-                    "对端拒绝接收文件：{reason}"
+                    "The peer refused to receive the file: {reason}"
                 )));
             }
             other => {
                 return Err(AppError::Transport(format!(
-                    "文件传输握手收到非预期响应：{other:?}"
+                    "The file transfer handshake received an unexpected response: {other:?}"
                 )));
             }
         };
@@ -305,7 +319,7 @@ impl FileTransferService {
         let step = task.chunk_size as usize;
         while offset < data.len() {
             if cancel_flag.load(Ordering::Acquire) {
-                let reason = "用户取消了文件传输".to_owned();
+                let reason = "The user cancelled the file transfer".to_owned();
                 let _ = stream
                     .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
                         transfer_id: task_id,
@@ -337,7 +351,8 @@ impl FileTransferService {
             }))
             .await?;
 
-        // 严格等待接收端独立完成 BLAKE3 校验并回发最终 Ack，绝不伪造发送端成功态。
+        // Strictly waits for the receiver to independently complete its BLAKE3 check and reply with
+        // the final Ack, never faking a sender success state.
         match stream.recv_frame().await? {
             Some(BulkFrame::FileTransfer(FileTransferFrame::Ack {
                 transfer_id,
@@ -350,9 +365,9 @@ impl FileTransferService {
             Some(BulkFrame::FileTransfer(FileTransferFrame::Reject {
                 transfer_id,
                 reason,
-            })) if transfer_id == task_id => {
-                Err(AppError::Transport(format!("接收端校验失败：{reason}")))
-            }
+            })) if transfer_id == task_id => Err(AppError::Transport(format!(
+                "The receiver verification failed: {reason}"
+            ))),
             Some(BulkFrame::FileTransfer(FileTransferFrame::Cancel {
                 transfer_id,
                 reason,
@@ -362,12 +377,13 @@ impl FileTransferService {
                 Err(AppError::Cancelled(reason))
             }
             other => Err(AppError::Transport(format!(
-                "等待接收端终验确认收到非预期帧：{other:?}"
+                "Waiting for the receiver's final verification confirmation received an unexpected frame: {other:?}"
             ))),
         }
     }
 
-    /// 执行接收端响应、边界预检、分块组装与 BLAKE3 终验回执的内部闭环。
+    /// Internal loop for the receiver response, bound prechecks, chunk assembly and final BLAKE3
+    /// verification receipt.
     async fn run_receive_loop(
         &self,
         stream: &dyn BulkStream,
@@ -393,7 +409,7 @@ impl FileTransferService {
                     let expected_offset = buffer.len() as u64;
                     let end_offset = offset.checked_add(data.len() as u64);
                     if offset != expected_offset || end_offset.is_none_or(|end| end > total_bytes) {
-                        let reason = "收到乱序或超出声明总长度的非法文件分块".to_owned();
+                        let reason = "Received an out-of-order file chunk or one beyond the declared total length".to_owned();
                         let _ = stream
                             .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
                                 transfer_id,
@@ -402,7 +418,8 @@ impl FileTransferService {
                             .await;
                         return Err(AppError::Transport(reason));
                     }
-                    // 仅在严格通过偏移和总长度校验后才拷贝数据，避免恶意超大块撑爆内存。
+                    // Data is copied only after strictly passing the offset and total length
+                    // checks, so a malicious oversized chunk cannot exhaust memory.
                     buffer.extend_from_slice(&data);
                     task.record_progress(buffer.len() as u64, Utc::now())?;
                     self.store_task(task.clone());
@@ -437,15 +454,20 @@ impl FileTransferService {
                     return Err(AppError::Cancelled(reason));
                 }
                 other => {
-                    return Err(AppError::Transport(format!("收到非预期传输帧：{other:?}")));
+                    return Err(AppError::Transport(format!(
+                        "Received an unexpected transfer frame: {other:?}"
+                    )));
                 }
             }
         }
 
-        Err(AppError::Transport("文件传输流在完成前意外中断".to_owned()))
+        Err(AppError::Transport(
+            "The file transfer stream was interrupted unexpectedly before completing".to_owned(),
+        ))
     }
 
-    /// 统一将尚未进入终态的失败任务落库为 `Failed`，杜绝异常路径遗留僵尸任务。
+    /// Uniformly records failed tasks not yet terminal as `Failed`, so error paths never leave
+    /// zombie tasks.
     fn fail_and_persist(&self, task: &mut TransferTask, reason: String) {
         if !matches!(
             task.state,
@@ -456,7 +478,7 @@ impl FileTransferService {
         self.store_task(task.clone());
     }
 
-    /// 覆盖写入任务表快照。
+    /// Overwrites the task table snapshot.
     fn store_task(&self, task: TransferTask) {
         let mut guard = self.tasks.lock().expect("transfer tasks mutex poisoned");
         guard.insert(task.id, task);

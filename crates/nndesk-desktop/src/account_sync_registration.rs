@@ -22,10 +22,10 @@ impl AccountSyncManager {
         let registration_mode = RegistrationMode::parse(&health.registration_mode);
         let relay_status = match (&health.relay_url, effective_qad_port) {
             (Some(url), Some(port)) => {
-                format!("自建中继就绪：{url}（QAD UDP {port}）")
+                format!("Self-hosted relay ready: {url} (QAD UDP {port})")
             }
-            (Some(url), None) => format!("自建中继就绪：{url}"),
-            (None, _) => "纯目录模式（未开启内置中继）".to_owned(),
+            (Some(url), None) => format!("Self-hosted relay ready: {url}"),
+            (None, _) => "Directory only mode (built-in relay not enabled)".to_owned(),
         };
         Ok(ServerProbeResult {
             latency_ms,

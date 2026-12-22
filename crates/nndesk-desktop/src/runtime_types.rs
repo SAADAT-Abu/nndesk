@@ -535,7 +535,9 @@ impl DesktopRuntime {
                 false,
             )
         {
-            warn!("设置保存失败回滚被控端策略与设备名失败：{err}");
+            warn!(
+                "Failed to roll back the host policy and device name after a settings save failure: {err}"
+            );
         }
         self.notify_theme_changed(confirmed.theme, confirmed.reduce_motion);
     }
@@ -569,7 +571,7 @@ impl DesktopRuntime {
                     let target_auto = job.draft.launch_on_startup;
                     tokio::task::spawn_blocking(move || prefs.apply_auto_start(target_auto))
                         .await
-                        .map_err(|err| format!("后台执行开机自启写入任务异常：{err}"))??;
+                        .map_err(|err| format!("The background task writing start-at-login failed: {err}"))??;
                     auto_start_applied = true;
                 }
                 match self
@@ -586,10 +588,10 @@ impl DesktopRuntime {
                                 prefs.apply_auto_start(prev_auto)
                             })
                             .await
-                            .map_err(|e| format!("后台回滚开机自启任务异常：{e}"))
+                            .map_err(|e| format!("The background task rolling back start-at-login failed: {e}"))
                             .and_then(|r| r)
                             {
-                                warn!("设置写盘失败后回滚开机自启状态失败：{rollback_err}");
+                                warn!("Failed to roll back the start-at-login state after the settings write failed: {rollback_err}");
                             }
                         }
                         Err(err.to_string())
@@ -610,7 +612,7 @@ impl DesktopRuntime {
                         .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint)
                         .await
                     {
-                        warn!("异步应用自定义中继策略失败：{err}");
+                        warn!("Failed to apply the custom relay policy asynchronously: {err}");
                     }
                     if let Some(ref svc) = self.service_host {
                         svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
@@ -630,14 +632,16 @@ impl DesktopRuntime {
                         )
                         .await
                     {
-                        warn!("后台设置保存后更新局域网 mDNS 广播状态失败：{err}");
+                        warn!(
+                            "Failed to update the LAN mDNS broadcast state after saving settings in the background: {err}"
+                        );
                     }
                     let _ = self
                         .window_cmd_tx
                         .send(WindowCommand::RefreshConsoleSnapshots);
                 }
                 Err(err) => {
-                    warn!("后台异步落盘设置失败：{err}");
+                    warn!("Failed to save settings asynchronously in the background: {err}");
                     let user_err = err.clone();
                     match self.settings_store.load().await {
                         Ok(mut authoritative) => {
@@ -649,7 +653,9 @@ impl DesktopRuntime {
                             self.restore_confirmed_settings_transaction(authoritative);
                         }
                         Err(load_err) => {
-                            warn!("设置落盘失败后从磁盘重读权威配置失败：{load_err}");
+                            warn!(
+                                "Failed to reread the authoritative config from disk after the settings save failed: {load_err}"
+                            );
                             let confirmed = self.last_confirmed_settings();
                             self.restore_confirmed_settings_transaction(confirmed);
                         }
@@ -779,7 +785,7 @@ impl DesktopRuntime {
                 }
                 for dev in sanitized_legacy {
                     if let Err(err) = repo.save_device_details(&dev).await {
-                        tracing::warn!("保存设备名称失败：{err}");
+                        tracing::warn!("Failed to save the device name: {err}");
                     }
                 }
             });
@@ -927,7 +933,7 @@ impl DesktopRuntime {
         }
         self.resolve_device_record(device_id)
             .map(|dev| dev.name)
-            .unwrap_or_else(|| "远端设备".to_owned())
+            .unwrap_or_else(|| "Remote device".to_owned())
     }
 
     /// 标记指定设备的独立持久化远程终端窗口已打开（引用计数持有轻量 Plane 0+3 连接）。

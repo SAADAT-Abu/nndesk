@@ -40,34 +40,34 @@ fn resolve_render_role_endpoint(
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) }.map_err(|err| {
         InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("获取 {role_label} 默认音频输出设备失败：{err}"),
+            reason: format!("Failed to get the {role_label} default audio output device: {err}"),
         }
     })?;
     let id_ptr = unsafe { device.GetId() }.map_err(|err| InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: format!("读取 {role_label} 默认音频输出设备 ID 失败：{err}"),
+        reason: format!("Failed to read the {role_label} default audio output device ID: {err}"),
     })?;
     let id_guard = OwnedCoTaskMem(id_ptr);
     let endpoint_id =
         unsafe { id_guard.0.to_string() }.map_err(|err| InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("解析 {role_label} 音频端点 ID 字符串失败：{err}"),
+            reason: format!("Failed to parse the {role_label} audio endpoint ID string: {err}"),
         })?;
     if endpoint_id.trim().is_empty() {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("{role_label} 默认音频输出端点 ID 为空"),
+            reason: format!("The {role_label} default audio output endpoint ID is empty"),
         });
     }
     let volume: IAudioEndpointVolume =
         unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|err| InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("激活 {role_label} IAudioEndpointVolume 失败：{err}"),
+            reason: format!("Failed to activate the {role_label} IAudioEndpointVolume: {err}"),
         })?;
     let original_muted = unsafe { volume.GetMute() }
         .map_err(|err| InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("读取 {role_label} 扬声器静音状态失败：{err}"),
+            reason: format!("Failed to read the {role_label} speaker mute state: {err}"),
         })?
         .as_bool();
     Ok(RenderEndpointTarget {
@@ -100,13 +100,16 @@ fn collect_render_endpoint_targets(
         // 任一角色基线不完整都必须中止，不能只静音成功读取的半个端点集合。
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("默认渲染音频端点基线不完整：{}", errors.join("；")),
+            reason: format!(
+                "The default render audio endpoint baseline is incomplete: {}",
+                errors.join("; ")
+            ),
         });
     }
     if targets.is_empty() {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "未找到可用的默认音频输出端点".to_owned(),
+            reason: "No usable default audio output endpoint was found".to_owned(),
         });
     }
     Ok(targets)
@@ -127,7 +130,7 @@ fn capture_render_endpoint_snapshot() -> Result<RenderEndpointSnapshot, InfraErr
     }
     .map_err(|err| InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: format!("创建 IMMDeviceEnumerator 失败：{err}"),
+        reason: format!("Failed to create IMMDeviceEnumerator: {err}"),
     })?;
     let targets = collect_render_endpoint_targets(&enumerator)?;
     Ok(RenderEndpointSnapshot {
@@ -169,13 +172,13 @@ pub(crate) fn capture_and_mute_default_render_audio(
         else {
             return Err(InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: format!("端点 {endpoint_id} 不在本次接管集合中"),
+                reason: format!("Endpoint {endpoint_id} is not in this takeover set"),
             });
         };
         unsafe { target.volume.SetMute(target_muted, ptr::null()) }.map_err(|err| {
             InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: format!("设置端点 {endpoint_id} 静音失败：{err}"),
+                reason: format!("Failed to mute endpoint {endpoint_id}: {err}"),
             }
         })
     })
@@ -190,18 +193,22 @@ fn resolve_saved_render_endpoint(
     let device = unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.map_err(|err| {
         InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("按端点标识解析设备 {endpoint_id} 失败：{err}"),
+            reason: format!("Failed to resolve device {endpoint_id} by endpoint identifier: {err}"),
         }
     })?;
     let volume: IAudioEndpointVolume =
         unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|err| InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("激活端点 {endpoint_id} IAudioEndpointVolume 失败：{err}"),
+            reason: format!(
+                "Failed to activate IAudioEndpointVolume for endpoint {endpoint_id}: {err}"
+            ),
         })?;
     let original_muted = unsafe { volume.GetMute() }
         .map_err(|err| InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("读取端点 {endpoint_id} 当前静音态失败：{err}"),
+            reason: format!(
+                "Failed to read the current mute state of endpoint {endpoint_id}: {err}"
+            ),
         })?
         .as_bool();
     Ok(RenderEndpointTarget {
@@ -219,7 +226,7 @@ pub(crate) fn apply_saved_render_audio_endpoints(
     if endpoints.is_empty() {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "保存的 Windows 音频端点基线为空".to_owned(),
+            reason: "The saved Windows audio endpoint baseline is empty".to_owned(),
         });
     }
     let _com_guard = ComInitGuard::init_mta()?;
@@ -228,7 +235,7 @@ pub(crate) fn apply_saved_render_audio_endpoints(
     }
     .map_err(|err| InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: format!("创建 IMMDeviceEnumerator 失败：{err}"),
+        reason: format!("Failed to create IMMDeviceEnumerator: {err}"),
     })?;
     // 所有端点必须先成功解析并读取当前值，任何缺失都拒绝写入，避免半个基线被修改。
     let targets = endpoints
@@ -247,13 +254,13 @@ pub(crate) fn apply_saved_render_audio_endpoints(
         else {
             return Err(InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: format!("端点 {endpoint_id} 不在本次接管集合中"),
+                reason: format!("Endpoint {endpoint_id} is not in this takeover set"),
             });
         };
         unsafe { target.volume.SetMute(target_muted, ptr::null()) }.map_err(|err| {
             InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: format!("设置端点 {endpoint_id} 静音失败：{err}"),
+                reason: format!("Failed to mute endpoint {endpoint_id}: {err}"),
             }
         })
     })?;
@@ -273,7 +280,7 @@ pub(crate) fn restore_default_render_audio_endpoints(
     }
     .map_err(|err| InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: format!("创建 IMMDeviceEnumerator 失败：{err}"),
+        reason: format!("Failed to create IMMDeviceEnumerator: {err}"),
     })?;
     let mut failures = Vec::new();
     for (endpoint_id, original_muted) in endpoints {
@@ -283,7 +290,7 @@ pub(crate) fn restore_default_render_audio_endpoints(
                 InfraError::SystemControl {
                     action: "host_audio_mute",
                     reason: format!(
-                        "恢复端点 {endpoint_id} 原始静音态 {original_muted} 失败：{err}"
+                        "Restoring the original mute state {original_muted} of endpoint {endpoint_id} failed: {err}"
                     ),
                 }
             })
@@ -297,7 +304,10 @@ pub(crate) fn restore_default_render_audio_endpoints(
     } else {
         Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("恢复 Windows 输出端点静音基线失败：{}", failures.join("；")),
+            reason: format!(
+                "Restoring the Windows output endpoint mute baseline failed: {}",
+                failures.join("; ")
+            ),
         })
     }
 }

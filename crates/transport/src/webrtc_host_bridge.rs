@@ -1,16 +1,26 @@
-//! 桌面被控端可选（`feature = "webrtc-host"`）纯 Rust Sans-IO `str0m` WebRTC P2P 升级桥。
+//! Optional (`feature = "webrtc-host"`) pure Rust Sans-IO `str0m` WebRTC P2P upgrade bridge for the
+//! desktop host.
 //!
-//! 方案 B 架构与自愈保障：
-//! 1. 零安装浏览器主控端先经同源 `iroh-relay` WebSocket 完成 Ed25519 + 密码/PIN 标准 Plane 0 握手，
-//!    随后在已鉴权通道内下发 `ControlMessage::WebRtcSignal { kind: Offer, .. }`；
-//! 2. 桌面被控端调用 `WebRtcHostBridge::accept_offer` 绑定物理网卡 IPv4、原生公网 IPv6 与同端口 STUN `srflx`，
-//!    立即回传 `Answer`；
-//! 3. **1.8 秒初始憋帧（`WEBRTC_INITIAL_VIDEO_HOLD`）**：收到 `Offer` 后的前 `1.8s` 内若 P2P 仍在连通中，
-//!    `should_hold_relay_video()` 返回 `true` 暂缓向中继灌入巨型首帧 IDR，一旦 `nndesk-media` 就绪即 0 中继流量直出；
-//! 4. 软超时后恢复中继视频，继续 ICE 并在三条通道就绪后携带新 IDR 热升级。
-//! 5. **有序可靠 `ChannelBufferedAmountLow` 端到端异步背压 + 视频 PR-SCTP 15KiB 分片自愈**：
-//!    `nndesk-ctrl` / `nndesk-bulk` 通过 `send_control` / `send_bulk_frame` 提供真正 `.await` 流控背压（零静默丢块），
-//!    `nndesk-media` 走 `ordered = false, maxRetransmits = 0`，丢片即按 `display_id` 锁死 P 帧直至新 IDR 自愈。
+//! Option B architecture and self-healing guarantees:
+//! 1. the zero-install browser viewer first completes the standard Ed25519 + password/PIN Plane 0
+//!    handshake over the same-origin `iroh-relay` WebSocket,
+//!    then sends `ControlMessage::WebRtcSignal { kind: Offer, .. }` within the authenticated
+//!    channel;
+//! 2. the desktop host calls `WebRtcHostBridge::accept_offer` to bind physical NIC IPv4, native
+//!    public IPv6 and a same-port STUN `srflx`,
+//!    replying with the `Answer` immediately;
+//! 3. **1.8-second initial frame hold (`WEBRTC_INITIAL_VIDEO_HOLD`)**: within the first `1.8s`
+//!    after receiving the `Offer`, if P2P is still connecting,
+//!    `should_hold_relay_video()` returns `true` to hold off pushing the huge first IDR into the
+//!    relay, and once `nndesk-media` is ready it goes out directly with zero relay traffic;
+//! 4. after the soft timeout relay video resumes, ICE continues, and once all three channels are
+//!    ready it hot-upgrades with a new IDR.
+//! 5. **Ordered reliable `ChannelBufferedAmountLow` end-to-end async backpressure + video PR-SCTP
+//!    15KiB fragment self-healing**:
+//!    `nndesk-ctrl` / `nndesk-bulk` provide real `.await` flow control backpressure through
+//!    `send_control` / `send_bulk_frame` (no silent chunk drops),
+//!    while `nndesk-media` uses `ordered = false, maxRetransmits = 0`, locking P-frames per
+//!    `display_id` on fragment loss until a new IDR heals it.
 //!
 //! @author kongweiguang
 
@@ -54,20 +64,23 @@ pub use crate::{
     },
 };
 
-/// 收到浏览器 WebRTC `Offer` 后的初始视频憋帧窗口（1.8 秒）。
+/// Initial video hold window after receiving the browser's WebRTC `Offer` (1.8 seconds).
 pub const WEBRTC_INITIAL_VIDEO_HOLD: Duration = Duration::from_millis(1_800);
-/// 软回退只恢复中继视频，后台协商仍受独立硬截止时间约束。
+/// The soft fallback only resumes relay video; background negotiation is still bound by a separate
+/// hard deadline.
 pub const WEBRTC_SOFT_FALLBACK_TIMEOUT: Duration = Duration::from_millis(2_500);
-/// `nndesk-media` 部分可靠通道开始主动丢弃增量 P 帧的 SCTP 缓冲水位（1 MiB，允许 2K/4K 完整 IDR 通过）。
+/// SCTP buffer watermark (1 MiB) at which the `nndesk-media` partially reliable channel starts
+/// actively dropping delta P-frames (allowing complete 2K/4K IDRs through).
 pub const WEBRTC_MEDIA_BACKPRESSURE_BYTES: usize = 1024 * 1024;
-/// 后台 ICE 协商硬清理上限（15 秒）。
+/// Hard cleanup cap of background ICE negotiation (15 seconds).
 pub const WEBRTC_HARD_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
 const RELIABLE_COMMAND_CHANNEL_CAPACITY: usize = 512;
 
-/// `WebRtcHostBridge` 启动参数。
+/// `WebRtcHostBridge` startup parameters.
 #[derive(Clone, Debug)]
 pub struct WebRtcHostBridgeConfig {
-    /// 是否在主物理 IPv4 候选套接字上执行快速同端口 STUN `srflx` 探测（离线环回单测可设为 `false`）。
+    /// Whether to run a fast same-port STUN `srflx` probe on the primary physical IPv4 candidate
+    /// socket (may be set to `false` for offline loopback unit tests).
     pub enable_stun: bool,
     pub initial_hold_duration: Duration,
     pub soft_fallback_timeout: Duration,
@@ -87,26 +100,30 @@ impl Default for WebRtcHostBridgeConfig {
     }
 }
 
-/// 从 WebRTC DataChannels 解码上送给被控端业务层的入站强类型事件。
+/// Strongly typed inbound events decoded from WebRTC DataChannels and delivered to the host
+/// business layer.
 #[derive(Debug)]
 pub enum WebRtcInboundEvent {
-    /// `nndesk-ctrl` 收到一条已知 Plane 0 控制消息（`Ping`/`Pong` 已在底层自动快路处理）。
+    /// `nndesk-ctrl` received a known Plane 0 control message (`Ping`/`Pong` are already handled on
+    /// the low-level fast path).
     Control(ControlMessage),
-    /// `nndesk-media` 收到一条 Plane 1 音频或输入 Datagram。
+    /// `nndesk-media` received a Plane 1 audio or input datagram.
     Datagram(DatagramPacket),
-    /// `nndesk-media` 重组并校验通过的一帧完整视频包。
+    /// A complete video packet reassembled and validated by `nndesk-media`.
     Video(IncomingVideoFrame),
-    /// `nndesk-bulk` 收到一条带子流 ID 的 Plane 3 批量帧（文件传输/目录/终端/端口转发）。
+    /// `nndesk-bulk` received a Plane 3 bulk frame with a substream ID (file
+    /// transfer/directory/terminal/port forwarding).
     Bulk {
         kind: BulkChannelKind,
         stream_id: u32,
         frame: BulkFrame,
     },
-    /// P2P 达到 2.5s 软超时或运行期 ICE 断开，通知上层无缝切回 `iroh-relay` QUIC 四平面。
+    /// P2P hit the 2.5s soft timeout or ICE disconnected at runtime, telling upper layers to switch
+    /// back seamlessly to the `iroh-relay` QUIC four planes.
     FallbackToRelay { reason: String },
 }
 
-/// 桌面被控端持有的 WebRTC P2P 数据面桥接句柄（轻量 `Clone`，线程安全）。
+/// WebRTC P2P data plane bridge handle held by the desktop host (lightweight `Clone`, thread-safe).
 #[derive(Clone)]
 pub struct WebRtcHostBridge {
     reliable_cmd_tx: mpsc::Sender<ReliableBridgeCmd>,
@@ -129,9 +146,10 @@ pub struct WebRtcHostBridge {
 }
 
 impl WebRtcHostBridge {
-    /// 接受浏览器主控端通过已鉴权 Plane 0 发来的 SDP `Offer`：
-    /// 绑定物理网卡 IPv4 + 公网 IPv6 + 同端口 STUN `srflx`，立即向 `signal_out_tx` 投递 `WebRtcSignalKind::Answer`
-    /// 并拉起后台 `str0m` Sans-IO 事件循环。
+    /// Accepts the SDP `Offer` the browser viewer sent over the authenticated Plane 0:
+    /// binds physical NIC IPv4 + public IPv6 + a same-port STUN `srflx`, posts
+    /// `WebRtcSignalKind::Answer` to `signal_out_tx` immediately
+    /// and starts the background `str0m` Sans-IO event loop.
     pub async fn accept_offer(
         offer_sdp: &str,
         signal_out_tx: mpsc::Sender<ControlMessage>,
@@ -140,7 +158,9 @@ impl WebRtcHostBridge {
         config: WebRtcHostBridgeConfig,
     ) -> Result<(Self, String), AppError> {
         let offer = SdpOffer::from_sdp_string(offer_sdp).map_err(|err| {
-            AppError::Transport(format!("解析浏览器 WebRTC SDP Offer 失败：{err}"))
+            AppError::Transport(format!(
+                "Failed to parse the browser WebRTC SDP Offer: {err}"
+            ))
         })?;
 
         let started_at = Instant::now();
@@ -148,7 +168,9 @@ impl WebRtcHostBridge {
         let (sockets, srflx_candidate) =
             bind_host_ice_sockets(&mut rtc, config.enable_stun).await?;
         let answer = rtc.sdp_api().accept_offer(offer).map_err(|err| {
-            AppError::Transport(format!("str0m 生成 WebRTC SDP Answer 失败：{err}"))
+            AppError::Transport(format!(
+                "str0m failed to generate the WebRTC SDP Answer: {err}"
+            ))
         })?;
         let answer_sdp = answer.to_sdp_string();
 
@@ -222,7 +244,8 @@ impl WebRtcHostBridge {
         ))
     }
 
-    /// 硬回退以独立的持久通知唤醒事件循环，可靠业务队列过载也能撤销会话。
+    /// The hard fallback wakes the event loop with a separate persistent notification, so the
+    /// session can be revoked even when the reliable business queue is overloaded.
     pub fn handle_signal(&self, kind: WebRtcSignalKind, payload: &str) {
         match kind {
             WebRtcSignalKind::IceCandidate => {
@@ -242,7 +265,8 @@ impl WebRtcHostBridge {
         }
     }
 
-    /// 判断当前时刻被控端是否应处于 `1.8s` 初始憋帧窗口（暂缓向 `iroh-relay` 写入首帧视频，等待 P2P 就绪）。
+    /// Returns whether the host should currently be in the `1.8s` initial hold window (holding off
+    /// writing the first video frame to `iroh-relay` while waiting for P2P).
     pub fn should_hold_relay_video_at(&self, now: Instant) -> bool {
         self.is_alive()
             && !self.is_media_ready()
@@ -250,53 +274,59 @@ impl WebRtcHostBridge {
             && now.saturating_duration_since(self.started_at) < self.initial_hold_duration
     }
 
-    /// 以当前单调时钟判定是否处于 `1.8s` 初始憋帧期。
+    /// Decides by the current monotonic clock whether the `1.8s` initial hold period is active.
     pub fn should_hold_relay_video(&self) -> bool {
         self.should_hold_relay_video_at(Instant::now())
     }
 
-    /// 软超时仅在所有通道就绪前有效，终止状态由独立标志承载。
+    /// The soft timeout only applies before every channel is ready; the terminal state is carried
+    /// by a separate flag.
     pub fn is_soft_fallback_active(&self) -> bool {
         self.soft_delayed.load(Ordering::Acquire)
     }
 
-    /// 返回底层 `str0m` 会话循环是否仍在运行。
+    /// Returns whether the underlying `str0m` session loop is still running.
     pub fn is_alive(&self) -> bool {
         !self.hard_terminated.load(Ordering::Acquire)
     }
 
-    /// 返回 `nndesk-ctrl` DataChannel 是否已就绪可收发控制帧。
+    /// Returns whether the `nndesk-ctrl` DataChannel is ready to send and receive control frames.
     pub fn is_control_ready(&self) -> bool {
         self.is_alive()
             && self.ctrl_ready.load(Ordering::Acquire)
             && !self.is_soft_fallback_active()
     }
 
-    /// 返回 `nndesk-media`（PR-SCTP `ordered=false, maxRetransmits=0`）是否已就绪可直发音视频。
+    /// Returns whether `nndesk-media` (PR-SCTP `ordered=false, maxRetransmits=0`) is ready to send
+    /// audio and video directly.
     pub fn is_media_ready(&self) -> bool {
         self.is_alive()
             && self.media_ready.load(Ordering::Acquire)
             && !self.is_soft_fallback_active()
     }
 
-    /// 返回 `nndesk-bulk` DataChannel 是否已就绪可承载 64KiB 流式文件与终端批量帧。
+    /// Returns whether the `nndesk-bulk` DataChannel is ready to carry 64KiB streaming files and
+    /// terminal bulk frames.
     pub fn is_bulk_ready(&self) -> bool {
         self.is_alive()
             && self.bulk_ready.load(Ordering::Acquire)
             && !self.is_soft_fallback_active()
     }
 
-    /// 只有浏览器契约要求的三条通道均可用，双方才能同时结束升级。
+    /// Only when all three channels the browser contract requires are available can both sides
+    /// finish the upgrade together.
     pub fn is_p2p_upgraded(&self) -> bool {
         self.is_control_ready() && self.is_media_ready() && self.is_bulk_ready()
     }
 
-    /// 返回启动阶段同端口原位探测到的 STUN `srflx` 公网候选（若启用且探测命中）。
+    /// Returns the STUN `srflx` public candidate probed in place on the same port at startup (if
+    /// enabled and the probe hit).
     pub fn gathered_srflx_candidate(&self) -> Option<SocketAddr> {
         self.srflx_candidate
     }
 
-    /// 返回指定屏幕当前是否因分片丢弃/队列背压处于“锁死 P 帧等待 IDR”状态。
+    /// Returns whether a given display is currently in the "P-frames locked waiting for IDR" state
+    /// due to fragment drops/queue backpressure.
     pub fn is_display_pframe_locked(&self, display_id: u16) -> bool {
         self.pframe_locks
             .lock()
@@ -304,12 +334,14 @@ impl WebRtcHostBridge {
             .is_locked(display_id)
     }
 
-    /// 返回最近采样到的真实 ICE / DataChannel `Ping`/`Pong` 往返延迟（毫秒）。
+    /// Returns the latest sampled real ICE / DataChannel `Ping`/`Pong` round-trip latency
+    /// (milliseconds).
     pub fn rtt_ms(&self) -> u32 {
         self.rtt_ms.load(Ordering::Relaxed)
     }
 
-    /// 返回当前 WebRTC P2P 链路实时更新的完整连接统计与平滑抖动 `(PeerConnectionStats, jitter_ms)`。
+    /// Returns the live full connection statistics and smoothed jitter of the current WebRTC P2P
+    /// link `(PeerConnectionStats, jitter_ms)`.
     pub fn stats_with_jitter(&self) -> Option<(PeerConnectionStats, f32)> {
         if !self.is_control_ready() && !self.is_media_ready() {
             return None;
@@ -322,14 +354,17 @@ impl WebRtcHostBridge {
         Some((guard.stats.clone(), guard.jitter_ms))
     }
 
-    /// 分配被控端发起的 `nndesk-bulk` 偶数子流 ID（`2, 4, 6...`，与浏览器端奇数子流 ID 严格无碰撞）。
+    /// Allocates an even `nndesk-bulk` substream ID initiated by the host (`2, 4, 6...`, never
+    /// colliding with the browser's odd substream IDs).
     pub fn allocate_host_bulk_stream_id(&self) -> u32 {
         self.next_even_bulk_stream_id
             .fetch_add(2, Ordering::Relaxed)
     }
 
-    /// 经 `nndesk-ctrl` 异步发送控制消息并等待 `ChannelBufferedAmountLow` 端到端背压放行（零丢块）；
-    /// 通道尚未就绪或已回退时返回 `Ok(false)` 供调用方无缝回退 QUIC Plane 0。
+    /// Sends a control message asynchronously over `nndesk-ctrl` and waits for the
+    /// `ChannelBufferedAmountLow` end-to-end backpressure release (zero chunk drops);
+    /// returns `Ok(false)` when the channel is not ready yet or has fallen back, so the caller can
+    /// fall back seamlessly to QUIC Plane 0.
     pub async fn send_control(&self, message: &ControlMessage) -> Result<bool, AppError> {
         if !self.is_control_ready() {
             return Ok(false);
@@ -354,7 +389,8 @@ impl WebRtcHostBridge {
         }
     }
 
-    /// 非阻塞入队 `nndesk-ctrl` 控制消息（内部进入无损 `ReliableChannelTxQueue` 分片续写，绝不半截丢片）。
+    /// Non-blockingly enqueues an `nndesk-ctrl` control message (internally entering the lossless
+    /// `ReliableChannelTxQueue` for fragmented continued writes, never dropping half fragments).
     pub fn try_send_control(&self, message: &ControlMessage) -> Result<bool, AppError> {
         if !self.is_control_ready() {
             return Ok(false);
@@ -366,8 +402,10 @@ impl WebRtcHostBridge {
             .is_ok())
     }
 
-    /// 经 `nndesk-bulk` 异步发送多路复用批量帧并等待 `ChannelBufferedAmountLow` 端到端背压放行：
-    /// 即使连续发送数十 MiB/GiB 大文件也严格保序无损且内存恒定有界；通道未就绪时返回 `Ok(false)`。
+    /// Sends a multiplexed bulk frame asynchronously over `nndesk-bulk` and waits for the
+    /// `ChannelBufferedAmountLow` end-to-end backpressure release:
+    /// even sending tens of MiB/GiB of large files back to back stays strictly ordered and lossless
+    /// with constant bounded memory; returns `Ok(false)` when the channel is not ready.
     pub async fn send_bulk_frame(
         &self,
         kind: BulkChannelKind,
@@ -397,7 +435,8 @@ impl WebRtcHostBridge {
         }
     }
 
-    /// 非阻塞入队 `nndesk-bulk` 批量帧（保留同步调用兼容，内部进入无损 `ReliableChannelTxQueue` 分片续写）。
+    /// Non-blockingly enqueues an `nndesk-bulk` bulk frame (keeping synchronous call compatibility,
+    /// internally entering the lossless `ReliableChannelTxQueue` for fragmented continued writes).
     pub fn try_send_bulk_frame(
         &self,
         kind: BulkChannelKind,
@@ -417,9 +456,12 @@ impl WebRtcHostBridge {
             .is_ok())
     }
 
-    /// 尝试经 `nndesk-media` 发送音频或输入 Datagram，并等待 SCTP writer 的逐包结果。
-    /// 队列满/未就绪立即返回 `Ok(false)`；已入队但 writer 背压或写失败也返回 `false`，
-    /// 调用方因此可诚实回退 QUIC，而不是把“进入 mpsc”误报为“已进入 SCTP”。
+    /// Attempts to send an audio or input datagram over `nndesk-media`, waiting for the SCTP
+    /// writer's per-packet result.
+    /// Returns `Ok(false)` immediately when the queue is full/not ready; it also returns `false`
+    /// when enqueued but the writer hits backpressure or fails to write,
+    /// so the caller can honestly fall back to QUIC instead of misreporting "entered mpsc" as
+    /// "entered SCTP".
     pub async fn try_send_datagram(&self, packet: &DatagramPacket) -> Result<bool, AppError> {
         if !self.is_media_ready() {
             return Ok(false);
@@ -447,7 +489,8 @@ impl WebRtcHostBridge {
         match ack_rx.await {
             Ok(accepted) => Ok(accepted),
             Err(_) => {
-                // event loop 在尚未处理该命令时退出；writer 已处理时会通过 ack 返回明确结果。
+                // The event loop exited before handling the command; once the writer has handled
+                // it, an explicit result comes back through the ack.
                 if is_audio {
                     self.audio_datagram_drops.fetch_add(1, Ordering::Relaxed);
                 }
@@ -456,13 +499,15 @@ impl WebRtcHostBridge {
         }
     }
 
-    /// 返回因 `nndesk-media` 命令队列满载/关闭而被拒绝的音频 Datagram 累计次数。
+    /// Returns the cumulative number of audio datagrams refused because the `nndesk-media` command
+    /// queue was full/closed.
     pub fn audio_datagram_drops(&self) -> u64 {
         self.audio_datagram_drops.load(Ordering::Relaxed)
     }
 
-    /// 尝试通过 `nndesk-media`（`ordered=false, maxRetransmits=0`）发送视频帧：
-    /// 锁死态屏幕增量 P 帧在入口零拷贝丢弃并按节流催促新 IDR，完整写出新 IDR 后自动解锁。
+    /// Attempts to send a video frame over `nndesk-media` (`ordered=false, maxRetransmits=0`):
+    /// delta P-frames of a locked display are dropped zero-copy at the entry with a throttled nag
+    /// for a new IDR, unlocking automatically once a new IDR is fully written.
     pub fn try_send_video_frame(
         &self,
         header: &VideoFrameHeader,
@@ -521,7 +566,8 @@ impl WebRtcHostBridge {
         Ok(true)
     }
 
-    /// 主动关闭 WebRTC P2P 桥并释放全部本地 ICE UDP 套接字与挂起背压任务。
+    /// Actively closes the WebRTC P2P bridge and releases every local ICE UDP socket and pending
+    /// backpressure task.
     pub fn shutdown(&self) {
         self.hard_terminated.store(true, Ordering::Release);
         self.ctrl_ready.store(false, Ordering::Release);

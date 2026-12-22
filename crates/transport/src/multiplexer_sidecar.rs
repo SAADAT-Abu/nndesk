@@ -1,4 +1,5 @@
-//! 热切换共享路由与直连入站泵，原有批量流始终保留打开时的连接。@author kongweiguang
+//! Hot-switched shared routing and direct inbound pumps; existing bulk streams always keep the
+//! connection they were opened on. @author kongweiguang
 
 use crate::{
     control_ingress::ControlIngress,
@@ -19,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 const HEARTBEAT: &[u8] = b"\xffNNDesk/sidecar/live";
 
-/// 计算旁路直连的失活阈值：短阈值保持原值快速回退，长阈值按 RTT 放宽但封顶 4 秒。
+/// Computes the inactivity threshold of the sidecar direct path: short thresholds stay as-is for
+/// fast fallback, long thresholds are relaxed by RTT but capped at 4 seconds.
 pub(crate) fn direct_inactivity_timeout(
     blackhole_timeout: std::time::Duration,
     rtt: std::time::Duration,
@@ -34,7 +36,8 @@ pub(crate) fn direct_inactivity_timeout(
     }
 }
 
-/// 仅在 QUIC 入站计数增长时按套接字真实收包时刻续期，计数未变不续期，租约撤销则终止监测。
+/// Renews by the socket's real receive time only when the QUIC inbound counter grows; no renewal
+/// when the count is unchanged, and monitoring ends when the lease is revoked.
 pub(crate) fn renew_direct_last_seen(
     last_seen: tokio::time::Instant,
     last_count: u64,
@@ -47,7 +50,8 @@ pub(crate) fn renew_direct_last_seen(
     received_at.map(|received_at| last_seen.max(received_at))
 }
 
-/// 到达或超过失活阈值即判定失效，精确覆盖阈值时刻的边界。
+/// Reaching or exceeding the inactivity threshold means failure, covering the boundary exactly at
+/// the threshold instant.
 pub(crate) fn direct_inactivity_reached(
     last_seen: tokio::time::Instant,
     timeout: std::time::Duration,
@@ -56,7 +60,8 @@ pub(crate) fn direct_inactivity_reached(
     now >= last_seen + timeout
 }
 
-/// 以入站 QUIC 计数监测静默丢包，失活截止时刻独立于发包节拍，避免超时后再等一轮心跳。
+/// Monitors silent loss with the inbound QUIC counter; the inactivity deadline is independent of
+/// the send tick, so it never waits another heartbeat after the timeout.
 async fn watch_direct(
     sidecar: &DirectQuicSidecar,
     heartbeat_interval: std::time::Duration,
@@ -72,7 +77,8 @@ async fn watch_direct(
         let timeout = direct_inactivity_timeout(blackhole_timeout, sidecar.rtt());
         let deadline = last_seen + timeout;
         let heartbeat_due = tokio::time::timeout_at(deadline, tick.tick()).await.is_ok();
-        // 先核对该连接的入站计数，再按套接字收包时间续期，避免轮询间隔和调度延迟叠加。
+        // Checks the connection's inbound counter first, then renews by the socket receive time, so
+        // polling intervals and scheduling delays do not add up.
         let count = conn.stats().udp_rx.datagrams;
         if count != last_count {
             let Some(renewed) =
@@ -96,7 +102,8 @@ async fn watch_direct(
     }
 }
 
-/// 路由代次等待竞争的统一结果：区分被代次切换中断的操作与正常完成的操作。
+/// Unified result of racing against the route generation wait: distinguishes operations interrupted
+/// by a generation switch from normally completed ones.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RouteEpochOutcome<T> {
     Completed(T),
@@ -110,7 +117,8 @@ pub(crate) struct MediaRoute {
 }
 
 impl MediaRoute {
-    /// 初次绑定使用零代次，之后每次路径变更都单调递增。
+    /// The first binding uses generation zero, and every later path change increases it
+    /// monotonically.
     pub(crate) fn new(conn: Connection) -> Self {
         let (epoch_tx, _) = tokio::sync::watch::channel(0);
         Self {
@@ -118,16 +126,19 @@ impl MediaRoute {
             epoch_tx: Arc::new(epoch_tx),
         }
     }
-    /// 快照在任何网络等待前释放锁。
+    /// The snapshot releases the lock before any network wait.
     pub(crate) fn snapshot(&self) -> (u64, QuicConn) {
         self.state.read().unwrap().clone()
     }
-    /// 仅读取当前路由代次，供显示槽位入队时在不克隆连接的前提下标记帧所属 epoch。
+    /// Reads only the current route generation, so display slots can tag a frame's epoch when
+    /// enqueueing without cloning the connection.
     pub(crate) fn epoch(&self) -> u64 {
         self.state.read().unwrap().0
     }
-    /// 在同一写锁内发布新路由与代次并广播 watch 信号，确保 `snapshot` 与代次等待者观察顺序一致，
-    /// 避免先观察到新代次后等待旧代次而空转的竞态。
+    /// Publishes the new route and generation and broadcasts the watch signal within the same write
+    /// lock, so `snapshot` and generation waiters observe a consistent order,
+    /// avoiding the race where a new generation is observed first and then the old one is waited
+    /// on, spinning for nothing.
     pub(crate) fn publish(&self, conn: QuicConn) -> u64 {
         let mut state = self.state.write().unwrap();
         let epoch = state.0 + 1;
@@ -135,8 +146,10 @@ impl MediaRoute {
         self.epoch_tx.send_replace(epoch);
         epoch
     }
-    /// 等待路由代次相对 `known_epoch` 发生变化；若调用时已经变化则立即返回，
-    /// 供阻塞中的视频打开流、预算等待和写入统一用 `select!` 竞争中断。
+    /// Waits for the route generation to change relative to `known_epoch`; returns immediately if
+    /// it has already changed at call time,
+    /// so blocked video stream opens, budget waits and writes can all race against the interrupt
+    /// with `select!`.
     pub(crate) async fn wait_epoch_change(&self, known_epoch: u64) {
         let mut rx = self.epoch_tx.subscribe();
         if *rx.borrow_and_update() != known_epoch {
@@ -153,9 +166,12 @@ impl MediaRoute {
     }
 }
 
-/// 在路由代次变化时立即丢弃阻塞操作并返回 `RouteChanged`。
-/// 设计原因：旧链路 QUIC 拥塞会让 `open_uni`、发送预算等待或受守卫写入长时间挂起，
-/// 单纯依赖内部轮询或超时会延迟路径切换；统一竞争 watch 代次信号可在 epoch 变化瞬间恢复发送循环。
+/// Drops the blocked operation immediately when the route generation changes and returns
+/// `RouteChanged`.
+/// Design: QUIC congestion on the old link can leave `open_uni`, the send budget wait or guarded
+/// writes hanging for long,
+/// and relying only on internal polling or timeouts would delay the path switch; racing against the
+/// watch generation signal uniformly resumes the send loop the instant the epoch changes.
 pub(crate) async fn run_until_route_epoch<T, F>(
     route: &MediaRoute,
     known_epoch: u64,
@@ -193,13 +209,18 @@ pub(crate) struct SidecarMux {
 }
 
 impl SidecarMux {
-    /// 发布新路由代次并同步隔离全部活跃显示队列，再唤醒发送协程。
-    /// 设计取舍：即时 IDR 回调完全收归发送循环的 `SenderIdrDemandState::begin_cycle`，
-    /// 因为 route watch 会让阻塞中的 open_uni/budget/write 微秒级回到循环顶部；
-    /// 这里不再重复 `callbacks.fire`，避免与发送循环 epoch reset 双发 IDR 请求。
+    /// Publishes the new route generation, isolates every active display queue synchronously, then
+    /// wakes the send tasks.
+    /// Trade-off: the immediate IDR callback is handled entirely by the send loop's
+    /// `SenderIdrDemandState::begin_cycle`,
+    /// because the route watch brings blocked open_uni/budget/write back to the top of the loop
+    /// within microseconds;
+    /// `callbacks.fire` is no longer repeated here, avoiding double IDR requests together with the
+    /// send loop's epoch reset.
     pub(crate) fn switch(&self, conn: QuicConn) -> u64 {
-        // 回调槽位由 VideoSendHub 的发送协程持有并在 begin_cycle 触发；
-        // SidecarMux 保留该字段以兼容组合根构造，但 switch 不再直接 fire。
+        // The callback slot is held by VideoSendHub's send task and fired in begin_cycle;
+        // SidecarMux keeps the field for compatibility with the composition root's construction,
+        // but switch no longer fires directly.
         let _ = &self.callbacks;
         let epoch = self.route.publish(conn);
         self.video.reset_backlogs_for_epoch(epoch);
@@ -207,7 +228,8 @@ impl SidecarMux {
         epoch
     }
 
-    /// 直连读泵与失活监测共用同一轮旁路租约，关闭直连不会关闭主流队列。
+    /// The direct read pump and inactivity monitor share the same sidecar lease, and closing the
+    /// direct path does not close the main stream queue.
     pub(crate) async fn serve(
         &self,
         sidecar: &DirectQuicSidecar,
@@ -232,7 +254,8 @@ impl SidecarMux {
     }
 }
 
-/// 单条路径退出只终结自身接收泵，主路径仍负责会话终态。
+/// A single path exiting only ends its own receive pump; the main path is still responsible for the
+/// session's terminal state.
 pub(crate) async fn pump_datagrams(
     conn: QuicConn,
     tx: mpsc::Sender<DatagramItem>,

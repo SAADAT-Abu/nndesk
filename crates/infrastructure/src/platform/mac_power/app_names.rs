@@ -1,29 +1,34 @@
-//! macOS `.app` 英文显示名解析：`InfoPlist.strings`（文本 / UTF-16 / 二进制 plist）与
-//! `InfoPlist.loctable`（二进制或 XML plist）中的 `CFBundleDisplayName` / `CFBundleName`。
+//! Resolution of macOS `.app` English display names: `CFBundleDisplayName` / `CFBundleName` in
+//! `InfoPlist.strings` (text / UTF-16 / binary plist) and
+//! `InfoPlist.loctable` (binary or XML plist).
 //!
-//! 设计取舍：全部解析函数为纯函数（输入字节、输出名称），不依赖 macOS API，可在任意平台用假数据测试；
-//! 不引入 plist 依赖，仅实现所需子集（字符串与字典），遇到无法识别的结构一律返回 `None` 而非猜测。
+//! Design trade-off: every parse function is pure (bytes in, name out), independent of macOS APIs,
+//! testable with fake data on any platform;
+//! no plist dependency is added, only the needed subset (strings and dictionaries) is implemented,
+//! and unrecognized structures always return `None` instead of guessing.
 //!
 //! @author kongweiguang
 
 use std::{fs, path::Path};
 
-/// 允许读取的本地化资源文件大小上限，避免异常大文件拖慢枚举。
+/// Size cap of localized resource files allowed to be read, so abnormally large files do not slow
+/// down enumeration.
 const MAX_RESOURCE_BYTES: u64 = 1024 * 1024;
 
-/// 二进制 plist 解析的最大嵌套深度。
+/// Maximum nesting depth of binary plist parsing.
 const MAX_PLIST_DEPTH: usize = 6;
 
-/// `InfoPlist.loctable` 中视为英文的语言键，按优先级排序。
+/// Language keys in `InfoPlist.loctable` treated as English, in priority order.
 const ENGLISH_LANGUAGE_KEYS: [&str; 5] = ["en", "English", "en_US", "en_GB", "Base"];
 
-/// 英文本地化资源目录名，按优先级排序。
+/// English localized resource directory names, in priority order.
 const ENGLISH_LPROJ_DIRS: [&str; 3] = ["en.lproj", "English.lproj", "Base.lproj"];
 
-/// 展示名键优先于内部名键。
+/// Display name keys take priority over internal name keys.
 const NAME_KEYS: [&str; 2] = ["CFBundleDisplayName", "CFBundleName"];
 
-/// 轻量 plist 值：仅保留字符串与字典，其余类型折叠为 `Other`。
+/// Lightweight plist value: only strings and dictionaries are kept, and other types fold into
+/// `Other`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlistValue {
     Str(String),
@@ -32,7 +37,7 @@ pub enum PlistValue {
 }
 
 impl PlistValue {
-    /// 在字典值中按键查找子值；非字典返回 `None`。
+    /// Looks up a child value by key in a dictionary value; returns `None` for non-dictionaries.
     pub fn get(&self, key: &str) -> Option<&PlistValue> {
         match self {
             Self::Dict(items) => items.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -40,7 +45,7 @@ impl PlistValue {
         }
     }
 
-    /// 读取字符串值。
+    /// Reads a string value.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(text) => Some(text.as_str()),
@@ -49,7 +54,8 @@ impl PlistValue {
     }
 }
 
-/// 读取 `.app` 包内英文本地化的 `CFBundleDisplayName` / `CFBundleName`，缺失或无法解析返回 `None`。
+/// Reads the English localized `CFBundleDisplayName` / `CFBundleName` inside a `.app` bundle,
+/// returning `None` when missing or unparsable.
 pub fn read_app_english_name(app_dir: &Path) -> Option<String> {
     let resources = app_dir.join("Contents").join("Resources");
     for lproj in ENGLISH_LPROJ_DIRS {
@@ -64,7 +70,7 @@ pub fn read_app_english_name(app_dir: &Path) -> Option<String> {
     parse_loctable_english_name(&loctable)
 }
 
-/// 读取不超过上限的资源文件字节。
+/// Reads the bytes of a resource file not exceeding the cap.
 fn read_limited(path: &Path) -> Option<Vec<u8>> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_RESOURCE_BYTES {
@@ -73,7 +79,8 @@ fn read_limited(path: &Path) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
-/// 解析 `InfoPlist.strings` 字节（UTF-8 / UTF-16 带 BOM / 二进制 plist）中的应用英文名。
+/// Parses the app's English name from `InfoPlist.strings` bytes (UTF-8 / UTF-16 with BOM / binary
+/// plist).
 pub fn parse_info_plist_strings_name(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(b"bplist00") {
         return pick_name(&parse_bplist(bytes)?);
@@ -88,7 +95,8 @@ pub fn parse_info_plist_strings_name(bytes: &[u8]) -> Option<String> {
     })
 }
 
-/// 解析 `InfoPlist.loctable`（二进制或 XML plist，顶层为 语言 -> 字典）中的应用英文名。
+/// Parses the app's English name from `InfoPlist.loctable` (binary or XML plist, top level language
+/// -> dictionary).
 pub fn parse_loctable_english_name(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(b"bplist00") {
         let root = parse_bplist(bytes)?;
@@ -105,7 +113,7 @@ pub fn parse_loctable_english_name(bytes: &[u8]) -> Option<String> {
     })
 }
 
-/// 从字典值中按 `CFBundleDisplayName` > `CFBundleName` 取非空字符串。
+/// Takes a non-empty string from a dictionary value by `CFBundleDisplayName` > `CFBundleName`.
 fn pick_name(dict: &PlistValue) -> Option<String> {
     NAME_KEYS.iter().find_map(|key| {
         dict.get(key)
@@ -116,7 +124,7 @@ fn pick_name(dict: &PlistValue) -> Option<String> {
     })
 }
 
-/// 将字节按 BOM 解码为文本（UTF-8 / UTF-16LE / UTF-16BE），无法解码返回 `None`。
+/// Decodes bytes into text by BOM (UTF-8 / UTF-16LE / UTF-16BE), returning `None` when undecodable.
 fn decode_text(bytes: &[u8]) -> Option<String> {
     let decode_utf16 = |body: &[u8], big_endian: bool| -> Option<String> {
         if !body.len().is_multiple_of(2) {
@@ -146,7 +154,8 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// 解析旧式 `.strings` 文本（`"key" = "value";`，支持注释、转义与无引号标识符）为键值对列表。
+/// Parses old-style `.strings` text (`"key" = "value";`, supporting comments, escapes and unquoted
+/// identifiers) into a list of key/value pairs.
 pub fn parse_strings_pairs(text: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut pos = 0usize;
@@ -175,7 +184,7 @@ pub fn parse_strings_pairs(text: &str) -> Vec<(String, String)> {
     pairs
 }
 
-/// 跳过空白、`/* */` 与 `//` 注释。
+/// Skips whitespace, `/* */` and `//` comments.
 fn skip_blank_and_comments(chars: &[char], pos: &mut usize) {
     loop {
         while chars.get(*pos).is_some_and(|c| c.is_whitespace()) {
@@ -201,7 +210,8 @@ fn skip_blank_and_comments(chars: &[char], pos: &mut usize) {
     }
 }
 
-/// 读取一个引号字符串或无引号标识符，无法读取时不移动游标并返回 `None`。
+/// Reads a quoted string or unquoted identifier, without moving the cursor and returning `None`
+/// when it cannot read one.
 fn read_strings_token(chars: &[char], pos: &mut usize) -> Option<String> {
     match chars.get(*pos)? {
         '"' => {
@@ -249,7 +259,8 @@ fn read_strings_token(chars: &[char], pos: &mut usize) -> Option<String> {
     }
 }
 
-/// 定位 `<key>KEY</key>` 之后的第一个 `<dict>…</dict>` 内部文本（不支持嵌套同名字典，足以覆盖 loctable）。
+/// Locates the inner text of the first `<dict>...</dict>` after `<key>KEY</key>` (nested same-named
+/// dictionaries are not supported, which is enough for loctable).
 fn xml_dict_after_key<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let marker = format!("<key>{key}</key>");
     let after = &text[text.find(&marker)? + marker.len()..];
@@ -259,12 +270,13 @@ fn xml_dict_after_key<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// 定位 `<key>KEY</key>` 之后紧随的 `<string>…</string>` 并反转义实体，空串视为缺失。
+/// Locates the `<string>...</string>` right after `<key>KEY</key>` and unescapes entities, treating
+/// an empty string as missing.
 fn xml_string_after_key(text: &str, key: &str) -> Option<String> {
     let marker = format!("<key>{key}</key>");
     let after = &text[text.find(&marker)? + marker.len()..];
     let start = after.find("<string>")?;
-    // 键后若先出现下一个 `<key>`，说明该键的值不是字符串。
+    // If the next `<key>` appears first after the key, that key's value is not a string.
     if after.find("<key>").is_some_and(|k| k < start) {
         return None;
     }
@@ -274,7 +286,7 @@ fn xml_string_after_key(text: &str, key: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// 反转义 XML 五个预定义实体。
+/// Unescapes the five predefined XML entities.
 fn unescape_xml(raw: &str) -> String {
     raw.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -283,7 +295,8 @@ fn unescape_xml(raw: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// 解析二进制 plist（`bplist00`）为轻量值树；格式非法、越界或嵌套过深返回 `None`。
+/// Parses a binary plist (`bplist00`) into a lightweight value tree; returns `None` for illegal
+/// formats, out-of-bounds access or too deep nesting.
 pub fn parse_bplist(bytes: &[u8]) -> Option<PlistValue> {
     if !bytes.starts_with(b"bplist00") || bytes.len() < 8 + 32 {
         return None;
@@ -308,7 +321,7 @@ pub fn parse_bplist(bytes: &[u8]) -> Option<PlistValue> {
     reader.object(top_object, 0)
 }
 
-/// 大端无符号整数解码（最多 8 字节）。
+/// Big-endian unsigned integer decoding (at most 8 bytes).
 fn be_uint(slice: &[u8]) -> Option<usize> {
     if slice.is_empty() || slice.len() > 8 {
         return None;
@@ -317,7 +330,7 @@ fn be_uint(slice: &[u8]) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
-/// 二进制 plist 读取上下文。
+/// Binary plist read context.
 struct BplistReader<'a> {
     bytes: &'a [u8],
     offset_size: usize,
@@ -327,7 +340,7 @@ struct BplistReader<'a> {
 }
 
 impl BplistReader<'_> {
-    /// 按对象索引解析一个对象；所有切片访问均做边界检查。
+    /// Parses one object by object index; every slice access is bounds checked.
     fn object(&self, index: usize, depth: usize) -> Option<PlistValue> {
         if depth > MAX_PLIST_DEPTH || index >= self.num_objects {
             return None;
@@ -377,7 +390,8 @@ impl BplistReader<'_> {
         }
     }
 
-    /// 读取对象长度：低半字节小于 15 直接为长度，否则后随一个整数对象；返回（长度, 负载起点）。
+    /// Reads an object length: a low nibble under 15 is the length directly, otherwise an integer
+    /// object follows; returns (length, payload start).
     fn length(&self, offset: usize, info: usize) -> Option<(usize, usize)> {
         if info != 0x0F {
             return Some((info, offset + 1));
@@ -395,7 +409,7 @@ impl BplistReader<'_> {
         Some((value, start + width))
     }
 
-    /// 读取字典对象负载中第 `slot` 个对象引用。
+    /// Reads the `slot`th object reference in a dictionary object payload.
     fn reference(&self, body: usize, slot: usize) -> Option<usize> {
         let start = body.checked_add(slot.checked_mul(self.ref_size)?)?;
         be_uint(self.bytes.get(start..start.checked_add(self.ref_size)?)?)

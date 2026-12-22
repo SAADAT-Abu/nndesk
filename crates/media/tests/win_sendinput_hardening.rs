@@ -1,15 +1,19 @@
-//! Windows `SendInput` 硬化回归测试：
-//! 覆盖自注入 `NNDESK_INJECTED_EXTRA_INFO` 标识、专用零窗口线程 `nndesk-win-input` 懒启动与优雅回收、
-//! 200ms 主动桌面跟随与 `SendInput == 0` 即刻重同步重试、UTF-16 代理对不断帧、
-//! `Pause`/`PrintScreen`/`ScrollLock` 虚拟键与 `MapVirtualKeyW` `wVk + wScan` 双填充、
-//! 以及命中窗口 + 前台焦点窗口双路防闪烁 UIPI 判定。
+//! Windows `SendInput` hardening regression tests:
+//! covers the self-injection `NNDESK_INJECTED_EXTRA_INFO` marker, lazy startup and graceful
+//! reclamation of the dedicated windowless thread `nndesk-win-input`,
+//! 200ms active desktop following with immediate resync retry on `SendInput == 0`, unbroken UTF-16
+//! surrogate pairs,
+//! `Pause`/`PrintScreen`/`ScrollLock` virtual keys and dual `wVk + wScan` filling through
+//! `MapVirtualKeyW`,
+//! and the two-path anti-flicker UIPI decision over the hit window + foreground focus window.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
 
 use nndesk_media::input::NNDESK_INJECTED_EXTRA_INFO;
 
-/// 验证跨平台自注入标识魔数精确等于 `"NNDS"` (`0x4E4E_4453`)，供低级键鼠钩子防环回共享。
+/// Verifies the cross-platform self-injection marker magic equals exactly `"NNDS"` (`0x4E4E_4453`),
+/// shared by low-level keyboard/mouse hooks against loopback.
 #[test]
 fn injected_extra_info_constant_matches_nnds_magic() {
     assert_eq!(NNDESK_INJECTED_EXTRA_INFO, 0x4E4E_4453);
@@ -44,14 +48,16 @@ mod windows_hardening_tests {
         KEYEVENTF_SCANCODE, MOUSEEVENTF_MOVE, VIRTUAL_KEY,
     };
 
-    /// 从已知为键盘类型的 `INPUT` 中安全提取 `KEYBDINPUT` 载荷。
+    /// Safely extracts the `KEYBDINPUT` payload from an `INPUT` known to be of keyboard type.
     fn extract_ki(input: INPUT) -> KEYBDINPUT {
         assert_eq!(input.r#type, INPUT_KEYBOARD);
-        // SAFETY: 上方已断言 `r#type == INPUT_KEYBOARD`，读取 `ki` 分支安全。
+        // SAFETY: `r#type == INPUT_KEYBOARD` was asserted above, so reading the `ki` branch is
+        // safe.
         unsafe { input.Anonymous.ki }
     }
 
-    /// 验证键盘与鼠标 `INPUT` 构造器统一写入 `dwExtraInfo = NNDESK_INJECTED_EXTRA_INFO`。
+    /// Verifies the keyboard and mouse `INPUT` constructors uniformly write
+    /// `dwExtraInfo = NNDESK_INJECTED_EXTRA_INFO`.
     #[test]
     fn build_keyboard_and_mouse_inputs_stamp_injected_extra_info() {
         let ki = extract_ki(build_keyboard_input(
@@ -63,12 +69,15 @@ mod windows_hardening_tests {
 
         let mouse = build_mouse_input(10, -5, 0, MOUSEEVENTF_MOVE);
         assert_eq!(mouse.r#type, INPUT_MOUSE);
-        // SAFETY: `mouse.r#type == INPUT_MOUSE`，读取 `mi` 联合体分支安全有效。
+        // SAFETY: `mouse.r#type == INPUT_MOUSE`, so reading the `mi` union branch is safe and
+        // valid.
         let mi = unsafe { mouse.Anonymous.mi };
         assert_eq!(mi.dwExtraInfo, NNDESK_INJECTED_EXTRA_INFO);
     }
 
-    /// 验证 UTF-16 Unicode 注入规划：BMP 单码元成对按下抬起，Emoji 与扩展汉字代理对连续按下后再逆序抬起，绝不在中间插入 KEYUP。
+    /// Verifies UTF-16 Unicode injection planning: single BMP code units press and release in
+    /// pairs, while surrogate pairs of Emoji and extended CJK characters press consecutively and
+    /// then release in reverse order, never inserting a KEYUP in between.
     #[test]
     fn unicode_surrogate_pairs_emit_contiguous_keydown_before_keyup() {
         assert!(plan_unicode_text_inputs("").is_empty());
@@ -91,7 +100,7 @@ mod windows_hardening_tests {
                 (0xD83D, false),
             ]
         );
-        // CJK 扩展 B '𠀀' (U+20000 -> high 0xD840, low 0xDC00) 与混合文本
+        // CJK Extension B '𠀀' (U+20000 -> high 0xD840, low 0xDC00) and mixed text
         assert_eq!(
             plan_unicode_text_inputs("中🚀𠀀!"),
             vec![
@@ -111,7 +120,8 @@ mod windows_hardening_tests {
         );
     }
 
-    /// 验证 `Pause`、`PrintScreen`、`ScrollLock` 均精准路由至 `VirtualKey` 路径并正确设置 `extended` 标志。
+    /// Verifies `Pause`, `PrintScreen` and `ScrollLock` are all routed precisely to the
+    /// `VirtualKey` path with the `extended` flag set correctly.
     #[test]
     fn special_system_keys_route_through_virtual_key_fallbacks() {
         let pause = resolve_win_key(0, Some(usage::PAUSE));
@@ -160,7 +170,8 @@ mod windows_hardening_tests {
         assert!(!ki_scroll_up.dwFlags.contains(KEYEVENTF_SCANCODE));
     }
 
-    /// 验证扫描码路径通过 `MapVirtualKeyW(..., MAPVK_VSC_TO_VK_EX)` 同步填入 `wVk` 并保留 `wScan + KEYEVENTF_SCANCODE`。
+    /// Verifies the scancode path fills `wVk` in sync through
+    /// `MapVirtualKeyW(..., MAPVK_VSC_TO_VK_EX)` while keeping `wScan + KEYEVENTF_SCANCODE`.
     #[test]
     fn scancode_path_populates_both_wvk_and_wscan_with_extended_support() {
         let expected_a_vk = scancode_to_virtual_key(0x1E, false);
@@ -178,7 +189,7 @@ mod windows_hardening_tests {
         assert!(!ki_a.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
         assert_eq!(ki_a.dwExtraInfo, NNDESK_INJECTED_EXTRA_INFO);
 
-        // 左右修饰键区分：LCtrl (0x1D, false) -> 0xA2，RCtrl (0x1D, true) -> 0xA3。
+        // Left/right modifier distinction: LCtrl (0x1D, false) -> 0xA2, RCtrl (0x1D, true) -> 0xA3.
         let ki_lctrl = extract_ki(win_key_action_to_input(WinKeyAction {
             key: ResolvedWinKey::Scancode {
                 code: 0x1D,
@@ -203,7 +214,7 @@ mod windows_hardening_tests {
                 .contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)
         );
 
-        // 扩展方向键：Left Arrow (0x4B, true) -> VK_LEFT (0x25)。
+        // Extended arrow key: Left Arrow (0x4B, true) -> VK_LEFT (0x25).
         let ki_left = extract_ki(win_key_action_to_input(WinKeyAction {
             key: ResolvedWinKey::Scancode {
                 code: 0x4B,
@@ -219,7 +230,7 @@ mod windows_hardening_tests {
                 .contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY)
         );
 
-        // 未映射扫描码（0xFF）回退保持 `VIRTUAL_KEY(0)` 且保留 `wScan`。
+        // An unmapped scancode (0xFF) falls back to `VIRTUAL_KEY(0)` while keeping `wScan`.
         let ki_unmapped = extract_ki(win_key_action_to_input(WinKeyAction {
             key: ResolvedWinKey::Scancode {
                 code: 0xFF,
@@ -231,7 +242,8 @@ mod windows_hardening_tests {
         assert_eq!(ki_unmapped.wScan, 0xFF);
     }
 
-    /// 验证 200ms 桌面跟随节流状态机与 `SendInput == 0` 无视节流立即重同步重试机制。
+    /// Verifies the 200ms desktop following throttle state machine and the immediate resync retry
+    /// on `SendInput == 0` that ignores the throttle.
     #[test]
     fn desktop_sync_throttle_follows_200ms_cadence_and_retries_immediately_on_zero_sent() {
         assert_eq!(DF_ALLOWOTHERACCOUNTHOOK_FLAG, 0x0001);
@@ -252,7 +264,8 @@ mod windows_hardening_tests {
             1u32
         };
 
-        // 1. 首次提交主动同步一次；200ms 节流窗口内（50ms、199ms）零额外同步；满 200ms 自动触发第 2 次同步。
+        // 1. The first submit actively syncs once; within the 200ms throttle window (50ms, 199ms)
+        //    there are zero extra syncs; at 200ms the 2nd sync triggers automatically.
         run_input_batch_with_desktop_follow(&mut throttle, t0, bump_sync, bump_send_ok)
             .expect("首帧注入应成功");
         assert_eq!((sync_calls.get(), send_calls.get()), (1, 1));
@@ -277,7 +290,8 @@ mod windows_hardening_tests {
         .expect("满 200ms 周期注入应成功");
         assert_eq!((sync_calls.get(), send_calls.get()), (2, 4));
 
-        // 2. 冷却期内（t0 + 250ms）首次 SendInput 返回 0：无视节流立即重同步并重试一次自愈成功。
+        // 2. Within the cooldown (t0 + 250ms) the first SendInput returns 0: ignoring the throttle
+        //    it resyncs immediately and one retry self-heals successfully.
         let attempt = Cell::new(0usize);
         run_input_batch_with_desktop_follow(
             &mut throttle,
@@ -293,7 +307,8 @@ mod windows_hardening_tests {
         .expect("重同步桌面后重试应自愈成功");
         assert_eq!((sync_calls.get(), send_calls.get()), (3, 6));
 
-        // 3. 首次与重同步重试均返回 0 时精确上报 PermissionDenied。
+        // 3. When both the first attempt and the resync retry return 0, PermissionDenied is
+        //    reported exactly.
         let denied = run_input_batch_with_desktop_follow(
             &mut throttle,
             t0 + Duration::from_millis(300),
@@ -310,7 +325,8 @@ mod windows_hardening_tests {
         assert_eq!((sync_calls.get(), send_calls.get()), (4, 8));
     }
 
-    /// 验证专用零窗口输入线程 `nndesk-win-input` 按需懒启动、线程隔离复用与 `Drop` 毫秒级优雅回收。
+    /// Verifies the dedicated windowless input thread `nndesk-win-input` lazily starts on demand,
+    /// is reused with thread isolation and is reclaimed gracefully within milliseconds on `Drop`.
     #[test]
     fn dedicated_zero_window_worker_spawns_lazily_and_joins_cleanly_on_drop() {
         let caller_tid = std::thread::current().id();
@@ -352,8 +368,11 @@ mod windows_hardening_tests {
         }
     }
 
-    /// 验证命中窗口 + 前台焦点窗口双路防闪烁 UIPI 检测：
-    /// 前台为高完整性任务管理器时，即便鼠标滑出窗口边缘落到普通桌面壁纸上，仍持续报告 UIPI 拦截不闪烁。
+    /// Verifies the two-path anti-flicker UIPI detection over the hit window + foreground focus
+    /// window:
+    /// while the foreground is a high integrity Task Manager, even when the mouse slides off the
+    /// window edge onto the ordinary desktop wallpaper, a UIPI block keeps being reported without
+    /// flicker.
     #[test]
     fn dual_uipi_point_and_foreground_probe_eliminates_banner_flicker() {
         let medium = WinProcessPrivilege {
@@ -412,7 +431,8 @@ mod windows_hardening_tests {
             TargetPrivilegeProbe::Resolved(high),
         ));
 
-        // 驱动 `UipiTargetProbe` 模拟真实鼠标滑出任务管理器边缘场景（带 PID 缓存命中验证）。
+        // Drives `UipiTargetProbe` to simulate a real mouse sliding off the Task Manager edge (with
+        // PID cache hit verification).
         let (self_pid, explorer_pid, taskmgr_pid) = (10u32, 100u32, 200u32);
         let probe_calls = Cell::new(0usize);
         let mut detector = UipiTargetProbe::new();
@@ -425,7 +445,7 @@ mod windows_hardening_tests {
             }
         };
 
-        // 阶段 A：前台与光标均为任务管理器 -> 拦截。
+        // Phase A: both the foreground and the cursor are on Task Manager -> blocked.
         assert!(matches!(
             detector.check_dual_pids_with(
                 self_pid,
@@ -438,7 +458,8 @@ mod windows_hardening_tests {
         ));
         assert_eq!(probe_calls.get(), 1);
 
-        // 阶段 B：前台仍为任务管理器，鼠标滑出 1px 到桌面壁纸 -> 继续拦截不闪烁！
+        // Phase B: the foreground is still Task Manager and the mouse slides 1px onto the desktop
+        // wallpaper -> still blocked without flicker!
         assert!(matches!(
             detector.check_dual_pids_with(
                 self_pid,
@@ -451,7 +472,8 @@ mod windows_hardening_tests {
         ));
         assert_eq!(probe_calls.get(), 2);
 
-        // 阶段 C：桌面成为前台且鼠标在桌面 -> 恢复 `Ok(())`，且双 PID 均命中缓存零新调用。
+        // Phase C: the desktop becomes the foreground with the mouse on the desktop -> back to
+        // `Ok(())`, with both PIDs hitting the cache and zero new calls.
         assert!(
             detector
                 .check_dual_pids_with(
@@ -465,7 +487,8 @@ mod windows_hardening_tests {
         );
         assert_eq!(probe_calls.get(), 2);
 
-        // 阶段 D：SYSTEM 或 uiAccess=true 进程调用双路检测零探针直通 `Ok(())`。
+        // Phase D: a SYSTEM or uiAccess=true process calling the two-path detection passes straight
+        // through to `Ok(())` with zero probes.
         let sys_calls = Cell::new(0usize);
         for privileged in [system, medium_uiaccess] {
             assert!(
@@ -480,7 +503,9 @@ mod windows_hardening_tests {
         assert_eq!(sys_calls.get(), 0);
     }
 
-    /// 验证部分 `SendInput` 注入严格推进剩余切片偏移、绝不重复发前缀也不静默丢失尾部抬起事件，且失败同步遵守 50ms 冷却防风暴。
+    /// Verifies partial `SendInput` injection strictly advances the remaining slice offset, never
+    /// resending the prefix or silently losing trailing release events, and that failure syncs
+    /// respect the 50ms cooldown against storms.
     #[test]
     fn partial_sendinput_advances_offset_without_dropping_tail_and_throttles_failed_sync() {
         let mut throttle = DesktopSyncThrottle::default();
@@ -489,7 +514,9 @@ mod windows_hardening_tests {
         let mut step = 0usize;
         let mut sync_calls = 0usize;
 
-        // 模拟 6 元素批次（如修饰键抬起或代理对序列）：第 1 步送出 2 项 -> 第 2 步遇切桌面返回 0 -> 重同步后送出 3 项 -> 第 3 步送出最后 1 项。
+        // Simulates a 6-element batch (such as modifier releases or a surrogate pair sequence):
+        // step 1 sends 2 items -> step 2 hits a desktop switch and returns 0 -> after resync 3
+        // items are sent -> step 3 sends the last 1 item.
         let res = run_input_slice_with_desktop_follow(
             &mut throttle,
             t0,
@@ -514,7 +541,8 @@ mod windows_hardening_tests {
         assert_eq!(seen_offsets, vec![0, 2, 2, 5]);
         assert_eq!(sync_calls, 2, "首帧主动同步 + 遇 0 立即重同步各 1 次");
 
-        // 若尾段重同步后仍持续返回 0，必须明确返回 PermissionDenied，绝不能误判成功吞掉尾段。
+        // If the tail keeps returning 0 after the resync, PermissionDenied must be returned
+        // explicitly, never misjudging success and swallowing the tail.
         let mut tail_throttle = DesktopSyncThrottle::default();
         let mut tail_step = 0usize;
         let denied = run_input_slice_with_desktop_follow(
@@ -535,7 +563,8 @@ mod windows_hardening_tests {
         );
         assert!(matches!(denied, Err(AppError::PermissionDenied(_))));
 
-        // 当 `OpenInputDesktop` 本身失败（如非 SYSTEM 面对 UAC 安全桌面）时，50ms 内高频鼠标事件不得重复触发 `sync_desktop`。
+        // When `OpenInputDesktop` itself fails (such as non-SYSTEM facing the UAC secure desktop),
+        // high frequency mouse events within 50ms must not trigger `sync_desktop` repeatedly.
         let mut fail_throttle = DesktopSyncThrottle::default();
         let mut fail_syncs = 0usize;
         let _ = run_input_slice_with_desktop_follow(
@@ -581,7 +610,9 @@ mod windows_hardening_tests {
         assert_eq!(fail_syncs, 2, "满 50ms 冷却后恢复探测桌面退出 UAC");
     }
 
-    /// 真机验证专用输入线程高频重复执行 `probe_worker_thread`（含输入桌面同步）时内核句柄数保持平稳，绝不泄漏 `HDESK`。
+    /// Real device verification that the kernel handle count stays flat while the dedicated input
+    /// thread repeatedly runs `probe_worker_thread` (including input desktop sync) at high
+    /// frequency, never leaking `HDESK`.
     #[test]
     fn repeated_worker_desktop_sync_does_not_leak_kernel_handles() {
         #[link(name = "kernel32")]
@@ -591,7 +622,8 @@ mod windows_hardening_tests {
         }
         let query_handles = || -> u32 {
             let mut count = 0u32;
-            // SAFETY: 查询当前进程内核句柄总数，纯只读诊断 API。
+            // SAFETY: queries the current process's total kernel handle count, a pure read-only
+            // diagnostic API.
             let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
             assert_ne!(ok, 0);
             count

@@ -173,14 +173,14 @@ impl TransferManager {
             .get(&transfer_id)
             .cloned()
             .or_else(|| self.file_service().get_task(transfer_id))
-            .ok_or_else(|| "未找到需要重试的文件传输任务".to_owned())?;
+            .ok_or_else(|| "No file transfer task to retry found".to_owned())?;
         if !matches!(task.state, TransferState::Failed | TransferState::Cancelled) {
-            return Err("仅失败或已取消的文件传输任务支持重试".to_owned());
+            return Err("Only failed or cancelled file transfer tasks can be retried".to_owned());
         }
         let guard = self.meta.lock().unwrap_or_else(|p| p.into_inner());
         let meta = guard
             .get(&transfer_id)
-            .ok_or_else(|| "该任务缺少原始路径与对端会话信息，请重新选择文件".to_owned())?;
+            .ok_or_else(|| "This task is missing its original path and peer session info. Please select the files again".to_owned())?;
         Ok(RetryTarget {
             direction: meta.direction,
             device_id: meta.device_id,

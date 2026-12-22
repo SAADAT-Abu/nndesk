@@ -1,8 +1,11 @@
-//! Linux PipeWire 0.3 运行时动态加载采集模块（零 GStreamer、零构建期 `libpipewire-0.3-dev`/`libclang` 依赖）。
+//! Linux PipeWire 0.3 runtime dynamically loaded capture module (zero GStreamer, zero build-time
+//! `libpipewire-0.3-dev`/`libclang` dependency).
 //!
-//! 通过 `libloading` 在运行期按需 `dlopen("libpipewire-0.3.so.0")`，直连 XDG Desktop Portal
-//! `OpenPipeWireRemote` 返回的 `OwnedFd`，内置纯 Rust SPA POD 构造与解析器，以 Latest-Frame-Wins
-//! 策略向 `AtomicLatestFrameSlot<CapturedFrame>` 交付紧凑 `BGRA8` 帧。
+//! Loads `libpipewire-0.3.so.0` on demand at runtime through `libloading` with `dlopen`, connects
+//! directly to the `OwnedFd` returned by XDG Desktop Portal
+//! `OpenPipeWireRemote`, and with a built-in pure Rust SPA POD builder and parser delivers compact
+//! `BGRA8` frames
+//! to `AtomicLatestFrameSlot<CapturedFrame>` with the Latest-Frame-Wins policy.
 //!
 //! @author kongweiguang
 
@@ -26,7 +29,7 @@ use tracing::{debug, info, warn};
 
 use crate::frame_pool::{AtomicLatestFrameSlot, FrameBufferPool};
 
-// === PipeWire / SPA 稳定 ABI 常量 ===
+// === PipeWire / SPA stable ABI constants ===
 
 const PW_ID_ANY: u32 = u32::MAX;
 const PW_DIRECTION_INPUT: u32 = 0;
@@ -76,7 +79,7 @@ const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
 const SPA_CHUNK_FLAG_CORRUPTED: i32 = 1;
 
-// === 不透明 C 句柄与稳定 ABI 结构体 ===
+// === Opaque C handles and stable ABI structs ===
 
 #[repr(C)]
 struct PwThreadLoop {
@@ -135,7 +138,7 @@ struct SpaHook {
 }
 
 impl SpaHook {
-    /// 构造零初始化的 SPA 回调钩子结构体。
+    /// Builds a zero-initialized SPA callback hook struct.
     const fn zeroed() -> Self {
         Self {
             link: SpaList {
@@ -209,7 +212,8 @@ struct PwBuffer {
     time: u64,
 }
 
-/// 动态解析的 `libpipewire-0.3.so.0` 函数表，进程级缓存以避免重复 `dlopen` 与 `pw_init`。
+/// Dynamically resolved function table of `libpipewire-0.3.so.0`, cached process-wide to avoid
+/// repeated `dlopen` and `pw_init`.
 struct PipeWireApi {
     _lib: Library,
     pw_thread_loop_new: unsafe extern "C" fn(*const c_char, *const c_void) -> *mut PwThreadLoop,
@@ -239,23 +243,26 @@ struct PipeWireApi {
     pw_stream_queue_buffer: unsafe extern "C" fn(*mut PwStream, *mut PwBuffer) -> c_int,
 }
 
-// SAFETY: `PipeWireApi` 仅保存只读动态库句柄及函数指针，在全进程多线程间只读共享。
+// SAFETY: `PipeWireApi` only stores a read-only dynamic library handle and function pointers,
+// shared read-only across threads process-wide.
 unsafe impl Send for PipeWireApi {}
-// SAFETY: 同上，PipeWire C API 本身依赖调用侧持 `pw_thread_loop_lock` 同步，函数表本身无可变状态。
+// SAFETY: as above; the PipeWire C API itself relies on callers holding `pw_thread_loop_lock` for
+// synchronization, and the function table has no mutable state.
 unsafe impl Sync for PipeWireApi {}
 
 static PIPEWIRE_API: OnceLock<Result<PipeWireApi, String>> = OnceLock::new();
 
-/// 运行期动态加载 `libpipewire-0.3.so.0` 并执行一次进程级 `pw_init`。
+/// Loads `libpipewire-0.3.so.0` dynamically at runtime and runs a single process-wide `pw_init`.
 fn load_pipewire_api() -> Result<&'static PipeWireApi, AppError> {
     let result = PIPEWIRE_API.get_or_init(|| {
-        // SAFETY: 仅按标准 SONAME 加载系统 PipeWire 运行库并解析公开 C ABI 符号。
+        // SAFETY: only loads the system PipeWire runtime library by its standard SONAME and
+        // resolves public C ABI symbols.
         unsafe {
             let lib = Library::new("libpipewire-0.3.so.0")
                 .or_else(|_| Library::new("libpipewire-0.3.so"))
                 .map_err(|err| {
                     format!(
-                        "无法动态加载 libpipewire-0.3.so.0（请确认系统已安装 PipeWire 运行时）：{err}"
+                        "Cannot dynamically load libpipewire-0.3.so.0 (make sure the PipeWire runtime is installed): {err}"
                     )
                 })?;
 
@@ -263,7 +270,7 @@ fn load_pipewire_api() -> Result<&'static PipeWireApi, AppError> {
                 ($name:literal, $ty:ty) => {{
                     let sym: libloading::Symbol<'_, $ty> = lib
                         .get($name)
-                        .map_err(|err| format!("PipeWire 缺少符号 {:?}：{err}", $name))?;
+                        .map_err(|err| format!("PipeWire is missing symbol {:?}: {err}", $name))?;
                     *sym
                 }};
             }
@@ -391,12 +398,12 @@ fn load_pipewire_api() -> Result<&'static PipeWireApi, AppError> {
     result.as_ref().map_err(|msg| AppError::Media(msg.clone()))
 }
 
-/// 探测本机是否可动态加载 `libpipewire-0.3.so.0`。
+/// Probes whether this machine can load `libpipewire-0.3.so.0` dynamically.
 pub fn is_pipewire_runtime_available() -> bool {
     load_pipewire_api().is_ok()
 }
 
-/// PipeWire 回调线程与采集消费者之间的共享状态。
+/// State shared between the PipeWire callback thread and the capture consumer.
 struct PipeWireStreamCallbackState {
     api: &'static PipeWireApi,
     stream: *mut PwStream,
@@ -410,7 +417,8 @@ struct PipeWireStreamCallbackState {
     stream_dead: AtomicBool,
 }
 
-/// 运行期动态加载的 PipeWire 视频采集会话：以 Latest-Frame-Wins 交付 `BGRA8` 帧。
+/// PipeWire video capture session loaded dynamically at runtime: delivers `BGRA8` frames
+/// Latest-Frame-Wins.
 pub struct PipeWireDlStream {
     api: &'static PipeWireApi,
     thread_loop: *mut PwThreadLoop,
@@ -423,12 +431,14 @@ pub struct PipeWireDlStream {
     latest_slot: Arc<AtomicLatestFrameSlot<CapturedFrame>>,
 }
 
-// SAFETY: `PipeWireDlStream` 独占底层 PipeWire C 句柄所有权，并在 `Drop` 时严格加锁有序释放，
-// 所有帧交付经由线程安全的 `AtomicLatestFrameSlot` 完成。
+// SAFETY: `PipeWireDlStream` exclusively owns the underlying PipeWire C handles and releases them
+// in strict order under the lock on `Drop`,
+// with all frame delivery going through the thread-safe `AtomicLatestFrameSlot`.
 unsafe impl Send for PipeWireDlStream {}
 
 impl PipeWireDlStream {
-    /// 基于 Portal `OpenPipeWireRemote` 返回的 `OwnedFd` 与目标 `node_id` 建立 PipeWire 采集流。
+    /// Sets up the PipeWire capture stream from the `OwnedFd` returned by Portal
+    /// `OpenPipeWireRemote` and the target `node_id`.
     pub fn connect(
         pipewire_fd: OwnedFd,
         node_id: u32,
@@ -438,26 +448,35 @@ impl PipeWireDlStream {
         pool: FrameBufferPool,
     ) -> Result<Self, AppError> {
         let api = load_pipewire_api()?;
-        let loop_name = CString::new("nndesk-pipewire")
-            .map_err(|err| AppError::Media(format!("构造 PipeWire 线程名失败：{err}")))?;
-        let stream_name = CString::new("NNDesk Screen Capture")
-            .map_err(|err| AppError::Media(format!("构造 PipeWire 流名失败：{err}")))?;
+        let loop_name = CString::new("nndesk-pipewire").map_err(|err| {
+            AppError::Media(format!("Failed to build the PipeWire thread name: {err}"))
+        })?;
+        let stream_name = CString::new("NNDesk Screen Capture").map_err(|err| {
+            AppError::Media(format!("Failed to build the PipeWire stream name: {err}"))
+        })?;
         let props_str = CString::new("media.type=Video media.category=Capture media.role=Screen")
-            .map_err(|err| AppError::Media(format!("构造 PipeWire 属性失败：{err}")))?;
+            .map_err(|err| {
+            AppError::Media(format!("Failed to build the PipeWire properties: {err}"))
+        })?;
 
         let raw_fd = pipewire_fd.into_raw_fd();
 
-        // SAFETY: 遵循 PipeWire 线程循环生命周期规范，出错路径逐级回收句柄与 fd。
+        // SAFETY: follows the PipeWire thread loop lifecycle rules, reclaiming handles and the fd
+        // level by level on error paths.
         unsafe {
             let thread_loop = (api.pw_thread_loop_new)(loop_name.as_ptr(), ptr::null());
             if thread_loop.is_null() {
                 libc::close(raw_fd);
-                return Err(AppError::Media("pw_thread_loop_new 返回空指针".to_owned()));
+                return Err(AppError::Media(
+                    "pw_thread_loop_new returned a null pointer".to_owned(),
+                ));
             }
             if (api.pw_thread_loop_start)(thread_loop) < 0 {
                 (api.pw_thread_loop_destroy)(thread_loop);
                 libc::close(raw_fd);
-                return Err(AppError::Media("pw_thread_loop_start 启动失败".to_owned()));
+                return Err(AppError::Media(
+                    "pw_thread_loop_start failed to start".to_owned(),
+                ));
             }
 
             (api.pw_thread_loop_lock)(thread_loop);
@@ -468,19 +487,23 @@ impl PipeWireDlStream {
                 (api.pw_thread_loop_stop)(thread_loop);
                 (api.pw_thread_loop_destroy)(thread_loop);
                 libc::close(raw_fd);
-                return Err(AppError::Media("pw_context_new 返回空指针".to_owned()));
+                return Err(AppError::Media(
+                    "pw_context_new returned a null pointer".to_owned(),
+                ));
             }
 
             let core = (api.pw_context_connect_fd)(context, raw_fd, ptr::null_mut(), 0);
             if core.is_null() {
-                // PipeWire 文档明确：connect_fd 失败时不会接管 fd，调用方必须关闭以防泄漏。
+                // The PipeWire docs state that connect_fd does not take over the fd on failure, so
+                // the caller must close it to avoid a leak.
                 libc::close(raw_fd);
                 (api.pw_context_destroy)(context);
                 (api.pw_thread_loop_unlock)(thread_loop);
                 (api.pw_thread_loop_stop)(thread_loop);
                 (api.pw_thread_loop_destroy)(thread_loop);
                 return Err(AppError::Media(
-                    "pw_context_connect_fd 连接 Portal PipeWire 套接字失败".to_owned(),
+                    "pw_context_connect_fd failed to connect to the Portal PipeWire socket"
+                        .to_owned(),
                 ));
             }
 
@@ -492,7 +515,9 @@ impl PipeWireDlStream {
                 (api.pw_thread_loop_unlock)(thread_loop);
                 (api.pw_thread_loop_stop)(thread_loop);
                 (api.pw_thread_loop_destroy)(thread_loop);
-                return Err(AppError::Media("pw_stream_new 创建采集流失败".to_owned()));
+                return Err(AppError::Media(
+                    "pw_stream_new failed to create the capture stream".to_owned(),
+                ));
             }
 
             let latest_slot = Arc::new(AtomicLatestFrameSlot::new());
@@ -556,7 +581,7 @@ impl PipeWireDlStream {
                 (api.pw_thread_loop_destroy)(thread_loop);
                 drop(Box::from_raw(callback_state));
                 return Err(AppError::Media(format!(
-                    "pw_stream_connect(node={node_id}) 失败，错误码：{ret}"
+                    "pw_stream_connect(node={node_id}) failed, error code: {ret}"
                 )));
             }
 
@@ -579,9 +604,11 @@ impl PipeWireDlStream {
         }
     }
 
-    /// 等待并返回最新一帧；若流已断开返回 `AccessLost`，超时无新画面返回 `Unchanged`。
+    /// Waits for and returns the latest frame; returns `AccessLost` if the stream disconnected, and
+    /// `Unchanged` if no new picture arrives before the timeout.
     pub fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
-        // SAFETY: `callback_state` 在 `Self` 存活期内始终有效且只读访问原子标志。
+        // SAFETY: `callback_state` stays valid for the lifetime of `Self` and only the atomic flag
+        // is read.
         let dead = unsafe { (*self.callback_state).stream_dead.load(Ordering::Acquire) };
         if dead {
             return Ok(CaptureOutcome::AccessLost);
@@ -601,9 +628,9 @@ impl PipeWireDlStream {
         }
     }
 
-    /// 返回当前已协商的视频宽高 `(width, height)`。
+    /// Returns the currently negotiated video width and height `(width, height)`.
     pub fn negotiated_size(&self) -> (u32, u32) {
-        // SAFETY: `callback_state` 在 `Self` 存活期内有效。
+        // SAFETY: `callback_state` is valid for the lifetime of `Self`.
         unsafe {
             let state = &*self.callback_state;
             (
@@ -617,7 +644,8 @@ impl PipeWireDlStream {
 impl Drop for PipeWireDlStream {
     fn drop(&mut self) {
         self.latest_slot.close();
-        // SAFETY: 按 PipeWire 官方逆序锁内销毁 stream/core/context，停线程后再释放 callback_state。
+        // SAFETY: destroys stream/core/context under the lock in PipeWire's official reverse order,
+        // releasing callback_state only after stopping the thread.
         unsafe {
             (self.api.pw_thread_loop_lock)(self.thread_loop);
             if !self.stream.is_null() {
@@ -646,9 +674,10 @@ impl Drop for PipeWireDlStream {
     }
 }
 
-// === PipeWire C 回调 ===
+// === PipeWire C callbacks ===
 
-/// PipeWire 流状态变更回调：在进入错误/断开/停止流状态时置位 `stream_dead` 唤醒消费者重建。
+/// PipeWire stream state change callback: sets `stream_dead` on entering an
+/// error/disconnected/stopped stream state, waking the consumer to rebuild.
 unsafe extern "C" fn on_stream_state_changed(
     user_data: *mut c_void,
     old: c_int,
@@ -658,12 +687,13 @@ unsafe extern "C" fn on_stream_state_changed(
     if user_data.is_null() {
         return;
     }
-    // SAFETY: `user_data` 由 `PipeWireDlStream::connect` 绑定且在线程停止前始终有效。
+    // SAFETY: `user_data` is bound by `PipeWireDlStream::connect` and stays valid until the thread
+    // stops.
     let st = unsafe { &*user_data.cast::<PipeWireStreamCallbackState>() };
     let err_text = if error.is_null() {
         ""
     } else {
-        // SAFETY: PipeWire 保证非空错误消息为 NUL 结尾 C 字符串。
+        // SAFETY: PipeWire guarantees a non-null error message is a NUL-terminated C string.
         unsafe { CStr::from_ptr(error) }.to_str().unwrap_or("")
     };
     debug!(old, state, err_text, "PipeWire 流状态变化");
@@ -687,7 +717,8 @@ unsafe extern "C" fn on_stream_state_changed(
     }
 }
 
-/// PipeWire 格式参数协商回调：解析协商后的像素格式与宽高，并确认 `MemPtr | MemFd` 缓冲类型。
+/// PipeWire format parameter negotiation callback: parses the negotiated pixel format and
+/// dimensions, and confirms the `MemPtr | MemFd` buffer types.
 unsafe extern "C" fn on_stream_param_changed(
     user_data: *mut c_void,
     id: u32,
@@ -696,7 +727,8 @@ unsafe extern "C" fn on_stream_param_changed(
     if user_data.is_null() || id != SPA_PARAM_FORMAT || param.is_null() {
         return;
     }
-    // SAFETY: `user_data` 指向有效回调状态，`param` 为 PipeWire 线程循环内的有效 SPA POD。
+    // SAFETY: `user_data` points to valid callback state, and `param` is a valid SPA POD inside the
+    // PipeWire thread loop.
     let st = unsafe { &*user_data.cast::<PipeWireStreamCallbackState>() };
     let Some(parsed) = (unsafe { parse_video_format_pod(param) }) else {
         return;
@@ -714,22 +746,24 @@ unsafe extern "C" fn on_stream_param_changed(
 
     let buffer_pod = build_param_buffers_pod((1 << SPA_DATA_MEM_PTR) | (1 << SPA_DATA_MEM_FD));
     let params = [buffer_pod.as_ptr().cast::<SpaPod>()];
-    // SAFETY: 在 PipeWire 回调线程内更新本流缓冲参数。
+    // SAFETY: updates this stream's buffer parameters inside the PipeWire callback thread.
     let _ = unsafe { (st.api.pw_stream_update_params)(st.stream, params.as_ptr(), 1) };
 }
 
-/// PipeWire 帧到达回调：排空队列仅保留最新一帧（Latest-Frame-Wins），转码/拷贝为 `BGRA8` 投递槽位。
+/// PipeWire frame arrival callback: drains the queue keeping only the latest frame
+/// (Latest-Frame-Wins), converting/copying it to `BGRA8` and posting it to the slot.
 unsafe extern "C" fn on_stream_process(user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
-    // SAFETY: `user_data` 在流销毁与线程停止前始终有效。
+    // SAFETY: `user_data` stays valid until the stream is destroyed and the thread stops.
     let st = unsafe { &*user_data.cast::<PipeWireStreamCallbackState>() };
 
-    // 1. 排空队列，只保留最新一帧，立即归还过期缓冲避免 PipeWire 缓冲池耗尽。
+    // 1. Drain the queue, keeping only the latest frame, and return expired buffers immediately so
+    //    the PipeWire buffer pool is not exhausted.
     let mut latest_buf: *mut PwBuffer = ptr::null_mut();
     loop {
-        // SAFETY: 在 PipeWire process 回调内调用 dequeue/queue。
+        // SAFETY: dequeue/queue are called inside the PipeWire process callback.
         let next = unsafe { (st.api.pw_stream_dequeue_buffer)(st.stream) };
         if next.is_null() {
             break;
@@ -746,9 +780,9 @@ unsafe extern "C" fn on_stream_process(user_data: *mut c_void) {
         return;
     }
 
-    // 2. 从最新缓冲提取像素数据并归还缓冲给 PipeWire。
+    // 2. Extract the pixel data from the latest buffer and return the buffer to PipeWire.
     let frame_opt = unsafe { extract_bgra_frame_from_pw_buffer(st, latest_buf) };
-    // SAFETY: 完成拷贝后立刻归还缓冲。
+    // SAFETY: the buffer is returned immediately after the copy completes.
     unsafe {
         let _ = (st.api.pw_stream_queue_buffer)(st.stream, latest_buf);
     }
@@ -760,12 +794,13 @@ unsafe extern "C" fn on_stream_process(user_data: *mut c_void) {
     }
 }
 
-/// 将 `PwBuffer` 中的内存帧安全拷贝为紧凑 `BGRA8` `CapturedFrame`（兼容 `BGRA`/`BGRx`/`RGBA`/`RGBx`）。
+/// Safely copies the memory frame in a `PwBuffer` into a compact `BGRA8` `CapturedFrame`
+/// (compatible with `BGRA`/`BGRx`/`RGBA`/`RGBx`).
 unsafe fn extract_bgra_frame_from_pw_buffer(
     st: &PipeWireStreamCallbackState,
     pw_buf: *mut PwBuffer,
 ) -> Option<CapturedFrame> {
-    // SAFETY: 由调用方保证 `pw_buf` 非空且在 queue_buffer 之前有效。
+    // SAFETY: the caller guarantees `pw_buf` is non-null and valid until queue_buffer.
     let spa_buf = unsafe { (*pw_buf).buffer };
     if spa_buf.is_null() {
         return None;
@@ -804,7 +839,7 @@ unsafe fn extract_bgra_frame_from_pw_buffer(
         return None;
     }
 
-    // SAFETY: 已校验 `offset + src_stride * height <= d0.maxsize`。
+    // SAFETY: `offset + src_stride * height <= d0.maxsize` has been checked.
     let src_slice = unsafe {
         std::slice::from_raw_parts(d0.data.cast::<u8>().add(offset), needed_end - offset)
     };
@@ -860,46 +895,47 @@ unsafe fn extract_bgra_frame_from_pw_buffer(
     })
 }
 
-// === 纯 Rust SPA POD 构造与解析（免 libclang / spa C 头文件依赖） ===
+// === Pure Rust SPA POD building and parsing (no libclang / spa C header dependency) ===
 
-/// 解析后的 SPA Raw Video 格式摘要。
+/// Summary of a parsed SPA Raw Video format.
 struct ParsedSpaVideoFormat {
     format: u32,
     width: u32,
     height: u32,
 }
 
-/// 8 字节对齐的 SPA POD 二进制写入器。
+/// 8-byte aligned SPA POD binary writer.
 struct SpaPodBuilder {
     buf: Vec<u8>,
 }
 
 impl SpaPodBuilder {
-    /// 创建预分配容量的 SPA POD 写入器。
+    /// Creates an SPA POD writer with preallocated capacity.
     fn new(capacity: usize) -> Self {
         Self {
             buf: Vec::with_capacity(capacity),
         }
     }
 
-    /// 写入 `u32`（主机端序，与 PipeWire 本地 IPC ABI 一致）。
+    /// Writes a `u32` (host endianness, consistent with the PipeWire local IPC ABI).
     fn push_u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_ne_bytes());
     }
 
-    /// 写入 `i32`。
+    /// Writes an `i32`.
     fn push_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_ne_bytes());
     }
 
-    /// 补零填充至 8 字节边界（SPA POD 协议强制要求）。
+    /// Pads with zeros to an 8-byte boundary (mandatory in the SPA POD protocol).
     fn pad8(&mut self) {
         while !self.buf.len().is_multiple_of(8) {
             self.buf.push(0);
         }
     }
 
-    /// 开启一个 SPA Object 帧并返回头部偏移供 `end_object` 回填尺寸。
+    /// Opens an SPA Object frame and returns the header offset for `end_object` to backfill the
+    /// size.
     fn begin_object(&mut self, object_type: u32, object_id: u32) -> usize {
         let pos = self.buf.len();
         self.push_u32(0); // size placeholder
@@ -909,14 +945,14 @@ impl SpaPodBuilder {
         pos
     }
 
-    /// 回填 SPA Object 有效载荷字节数并执行 8 字节对齐。
+    /// Backfills the SPA Object payload byte count and applies 8-byte alignment.
     fn end_object(&mut self, start_pos: usize) {
         let body_size = (self.buf.len() - start_pos - 8) as u32;
         self.buf[start_pos..start_pos + 4].copy_from_slice(&body_size.to_ne_bytes());
         self.pad8();
     }
 
-    /// 追加单个 `Id` 属性。
+    /// Appends a single `Id` property.
     fn add_prop_id(&mut self, key: u32, id: u32) {
         self.push_u32(key);
         self.push_u32(0); // flags
@@ -926,7 +962,7 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    /// 追加单个 `Int` 属性。
+    /// Appends a single `Int` property.
     fn add_prop_int(&mut self, key: u32, value: i32) {
         self.push_u32(key);
         self.push_u32(0);
@@ -936,7 +972,7 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    /// 追加 `Id` 枚举选择属性（首个元素作为首选默认值）。
+    /// Appends an `Id` enum choice property (the first element is the preferred default).
     fn add_prop_choice_enum_ids(&mut self, key: u32, ids: &[u32]) {
         if ids.is_empty() {
             return;
@@ -959,7 +995,7 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    /// 追加 `Rectangle` 范围选择属性 `[default, min, max]`。
+    /// Appends a `Rectangle` range choice property `[default, min, max]`.
     fn add_prop_choice_range_rect(
         &mut self,
         key: u32,
@@ -983,7 +1019,7 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    /// 追加单个 `Fraction` 属性。
+    /// Appends a single `Fraction` property.
     fn add_prop_fraction(&mut self, key: u32, num: u32, denom: u32) {
         self.push_u32(key);
         self.push_u32(0);
@@ -994,7 +1030,7 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    /// 追加 `Fraction` 范围选择属性 `[default, min, max]`。
+    /// Appends a `Fraction` range choice property `[default, min, max]`.
     fn add_prop_choice_range_fraction(
         &mut self,
         key: u32,
@@ -1017,7 +1053,8 @@ impl SpaPodBuilder {
         self.pad8();
     }
 
-    /// 返回严格 8 字节对齐的 POD 字数组，避免 `*const u8 -> *const SpaPod` 对齐告警。
+    /// Returns a strictly 8-byte aligned POD word array, avoiding `*const u8 -> *const SpaPod`
+    /// alignment warnings.
     fn finish(mut self) -> Vec<u64> {
         self.pad8();
         let mut words = Vec::with_capacity(self.buf.len() / 8);
@@ -1028,7 +1065,8 @@ impl SpaPodBuilder {
     }
 }
 
-/// 构造 `SPA_PARAM_EnumFormat` 视频协商 POD，优先请求 `BGRA`/`BGRx` 并兼容 `RGBA`/`RGBx`。
+/// Builds the `SPA_PARAM_EnumFormat` video negotiation POD, preferring `BGRA`/`BGRx` while
+/// accepting `RGBA`/`RGBx`.
 fn build_enum_video_format_pod(preferred_w: u32, preferred_h: u32, target_fps: u32) -> Vec<u64> {
     let mut b = SpaPodBuilder::new(512);
     let obj = b.begin_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_ENUM_FORMAT);
@@ -1060,7 +1098,8 @@ fn build_enum_video_format_pod(preferred_w: u32, preferred_h: u32, target_fps: u
     b.finish()
 }
 
-/// 构造 `SPA_PARAM_Buffers` 确认 POD，向 PipeWire 声明接受 `MemPtr | MemFd` 共享内存帧。
+/// Builds the `SPA_PARAM_Buffers` confirmation POD, declaring to PipeWire that `MemPtr | MemFd`
+/// shared memory frames are accepted.
 fn build_param_buffers_pod(data_type_mask: u32) -> Vec<u64> {
     let mut b = SpaPodBuilder::new(128);
     let obj = b.begin_object(SPA_TYPE_OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS);
@@ -1069,9 +1108,10 @@ fn build_param_buffers_pod(data_type_mask: u32) -> Vec<u64> {
     b.finish()
 }
 
-/// 解析 PipeWire 下发的 `SPA_PARAM_Format` POD，提取 Raw Video 像素格式与分辨率。
+/// Parses the `SPA_PARAM_Format` POD PipeWire sends, extracting the Raw Video pixel format and
+/// resolution.
 unsafe fn parse_video_format_pod(pod: *const SpaPod) -> Option<ParsedSpaVideoFormat> {
-    // SAFETY: 由调用方保证 `pod` 为 PipeWire 传入的有效 SPA POD 指针。
+    // SAFETY: the caller guarantees `pod` is a valid SPA POD pointer passed in by PipeWire.
     let header = unsafe { &*pod };
     if header.pod_type != SPA_TYPE_OBJECT || header.size < 8 {
         return None;
@@ -1112,7 +1152,8 @@ unsafe fn parse_video_format_pod(pod: *const SpaPod) -> Option<ParsedSpaVideoFor
             }
             _ => {}
         }
-        // 属性总长度为 16 + val_size，并按 SPA POD 规则向上对齐至 8 字节边界。
+        // The total property length is 16 + val_size, rounded up to an 8-byte boundary per SPA POD
+        // rules.
         let step = (16 + val_size + 7) & !7;
         offset = offset.checked_add(step)?;
     }
@@ -1132,13 +1173,13 @@ unsafe fn parse_video_format_pod(pod: *const SpaPod) -> Option<ParsedSpaVideoFor
     })
 }
 
-/// 从字节切片按主机端序安全读取 `u32`。
+/// Safely reads a host-endian `u32` from a byte slice.
 fn read_ne_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset + 4)?;
     Some(u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// 返回当前 UNIX 微秒时间戳。
+/// Returns the current UNIX timestamp in microseconds.
 fn now_unix_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

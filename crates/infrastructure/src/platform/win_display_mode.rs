@@ -96,11 +96,16 @@ impl ResolutionDpiMemory {
         let raw = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::new()),
-            Err(err) => return Err(InfraError::storage_io("读取分辨率 DPI 记忆表", err)),
+            Err(err) => {
+                return Err(InfraError::storage_io(
+                    "Reading the resolution DPI memory table",
+                    err,
+                ));
+            }
         };
         serde_json::from_str(&raw).map_err(|err| InfraError::CorruptConfiguration {
             path: path.display().to_string(),
-            reason: format!("解析分辨率 DPI 记忆表失败：{err}"),
+            reason: format!("Failed to parse the resolution DPI memory table: {err}"),
         })
     }
 
@@ -111,7 +116,7 @@ impl ResolutionDpiMemory {
         let bytes =
             serde_json::to_vec_pretty(&normalized).map_err(|err| InfraError::SystemControl {
                 action: "save_dpi_memory",
-                reason: format!("序列化分辨率 DPI 记忆表失败：{err}"),
+                reason: format!("Failed to serialize the resolution DPI memory table: {err}"),
             })?;
         atomic_write_file(path, &bytes)
     }
@@ -126,13 +131,13 @@ impl ResolutionDpiMemory {
         if width == 0 || height == 0 {
             return Err(InfraError::invalid_input(
                 "resolution",
-                "分辨率宽高不能为 0",
+                "Resolution width and height cannot be 0",
             ));
         }
         if !WINDOWS_DPI_SCALE_TABLE.contains(&scale_percent) {
             return Err(InfraError::invalid_input(
                 "scale_percent",
-                format!("不支持的系统 DPI 缩放比例 {scale_percent}%"),
+                format!("Unsupported system DPI scaling {scale_percent}%"),
             ));
         }
         self.per_resolution_scale
@@ -269,14 +274,16 @@ pub fn compute_relative_dpi_scale(
     else {
         return Err(InfraError::invalid_input(
             "scale_percent",
-            format!("不支持的系统缩放比例 {scale_percent}%（可选 100/125/150/175/200/225/250 等）"),
+            format!(
+                "Unsupported system scaling {scale_percent}% (options include 100/125/150/175/200/225/250)"
+            ),
         ));
     };
     if min_scale_rel > 0 || max_scale_rel < min_scale_rel {
         return Err(InfraError::SystemControl {
             action: "set_display_scale",
             reason: format!(
-                "Windows CCD 返回异常 DPI 缩放区间（min={min_scale_rel}, max={max_scale_rel}）"
+                "Windows CCD returned an abnormal DPI scaling range (min={min_scale_rel}, max={max_scale_rel})"
             ),
         });
     }
@@ -291,7 +298,7 @@ pub fn compute_relative_dpi_scale(
         return Err(InfraError::invalid_input(
             "scale_percent",
             format!(
-                "目标显示器不支持 {scale_percent}% 缩放（当前屏幕允许范围为 100%..={max_pct}%）"
+                "The target display does not support {scale_percent}% scaling (this screen allows 100%..={max_pct}%)"
             ),
         ));
     }
@@ -327,7 +334,7 @@ pub fn list_windows_display_modes(
         let _ = display_id;
         Err(unsupported_win_display(
             "display_mode_switch",
-            "当前非 Windows 平台，不支持查询 Windows 显示器分辨率档位",
+            "This is not Windows, so querying Windows display resolution options is not supported",
         ))
     }
 }
@@ -349,7 +356,7 @@ pub fn set_windows_display_mode(
         let _ = (display_id, width, height, refresh_hz);
         Err(unsupported_win_display(
             "display_mode_switch",
-            "当前非 Windows 平台，不支持切换 Windows 显示器分辨率",
+            "This is not Windows, so switching Windows display resolution is not supported",
         ))
     }
 }
@@ -365,7 +372,7 @@ pub fn get_windows_display_scale(display_id: u16) -> Result<u16, InfraError> {
         let _ = display_id;
         Err(unsupported_win_display(
             "display_scale_switch",
-            "当前非 Windows 平台，不支持读取 Windows 系统 DPI 缩放比例",
+            "This is not Windows, so reading the Windows system DPI scaling is not supported",
         ))
     }
 }
@@ -381,7 +388,7 @@ pub fn set_windows_display_scale(display_id: u16, scale_percent: u16) -> Result<
         let _ = (display_id, scale_percent);
         Err(unsupported_win_display(
             "display_scale_switch",
-            "当前非 Windows 平台，不支持修改 Windows 系统 DPI 缩放比例",
+            "This is not Windows, so changing the Windows system DPI scaling is not supported",
         ))
     }
 }

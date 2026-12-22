@@ -41,25 +41,25 @@ impl DesktopTray {
         let icon = match build_brand_tray_icon() {
             Ok(icon) => icon,
             Err(err) => {
-                warn!("构造系统托盘图标失败，已降级为无托盘模式：{err}");
+                warn!("Failed to build the system tray icon; degraded to no-tray mode: {err}");
                 return None;
             }
         };
 
         let menu = Menu::new();
-        let show_item = MenuItem::with_id(TRAY_MENU_SHOW_ID, "显示主控制台", true, None);
+        let show_item = MenuItem::with_id(TRAY_MENU_SHOW_ID, "Show main console", true, None);
         let separator = PredefinedMenuItem::separator();
-        let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "退出 nnDesk", true, None);
+        let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "Quit nnDesk", true, None);
         let show_id = show_item.id().clone();
         let quit_id = quit_item.id().clone();
 
         if let Err(err) = menu.append_items(&[&show_item, &separator, &quit_item]) {
-            warn!("装配系统托盘菜单失败，已降级为无托盘模式：{err}");
+            warn!("Failed to assemble the system tray menu; degraded to no-tray mode: {err}");
             return None;
         }
 
         match TrayIconBuilder::new()
-            .with_tooltip("nnDesk 远程桌面（后台运行中）")
+            .with_tooltip("nnDesk remote desktop (running in background)")
             .with_menu(Box::new(menu))
             .with_icon(icon)
             .build()
@@ -71,7 +71,7 @@ impl DesktopTray {
             }),
             Err(err) => {
                 warn!(
-                    "初始化系统托盘失败（可能处于无桌面或无 StatusNotifier 环境），已降级继续运行：{err}"
+                    "Failed to initialize the system tray (possibly no desktop or no StatusNotifier environment); continuing in degraded mode: {err}"
                 );
                 None
             }
@@ -108,10 +108,10 @@ impl DesktopTray {
 /// 解码品牌 PNG 图标并以 `Lanczos3` 高质量滤波缩放到目标边长 RGBA8 字节缓冲。
 pub fn decode_tray_icon_rgba(png_bytes: &[u8], target_size: u32) -> Result<Vec<u8>, String> {
     if target_size == 0 {
-        return Err("托盘图标目标尺寸必须大于 0".to_owned());
+        return Err("The tray icon target size must be greater than 0".to_owned());
     }
     let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .map_err(|err| format!("解码品牌 PNG 托盘图标失败：{err}"))?;
+        .map_err(|err| format!("Failed to decode the brand PNG tray icon: {err}"))?;
     let resized = decoded.resize_exact(target_size, target_size, FilterType::Lanczos3);
     Ok(resized.into_rgba8().into_raw())
 }
@@ -123,7 +123,9 @@ pub fn build_brand_tray_icon() -> Result<Icon, String> {
     }) {
         Ok(icon) => Ok(icon),
         Err(err) => {
-            warn!("加载品牌 2B 高清 PNG 托盘图标失败，已回退程序化图标：{err}");
+            warn!(
+                "Failed to load the brand 2B high resolution PNG tray icon; fell back to the programmatic icon: {err}"
+            );
             build_procedural_tray_icon()
         }
     }

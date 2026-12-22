@@ -87,9 +87,9 @@ pub fn resolve_recent_target_info(target: &str, devices: &[Device]) -> RecentTar
 /// 返回收藏变化提示，明确“设备簿收藏”不等于信任授权，避免用户误以为已获得免密能力。
 pub fn recent_favorite_change_notice(favorite: bool) -> &'static str {
     if favorite {
-        "已加入设备簿收藏，方便下次快速回填（外部连接仍需验证）"
+        "Added to device list favorites for quick filling next time (external connections still need verification)"
     } else {
-        "已取消设备簿收藏，外部连接仍需验证"
+        "Removed from device list favorites; external connections still need verification"
     }
 }
 
@@ -122,11 +122,11 @@ pub(super) fn render_recent_chips_bar(
         let rm_id = SharedString::from(format!("assist-recent-rm-{target}"));
         let favorite_id = SharedString::from(format!("assist-recent-favorite-{target}"));
         let favorite_tooltip = if favorite_active {
-            "取消设备簿收藏（仍保留设备记录，不改变连接授权）"
+            "Remove from device list favorites (keeps the device record and does not change connection authorization)"
         } else if info.matched_device_id.is_some() {
-            "收藏设备以便快速回填（不代表已信任或免密授权）"
+            "Favorite the device for quick filling (does not mean trusted or passwordless authorization)"
         } else {
-            "加入设备簿收藏（不代表已信任或免密授权）"
+            "Add to device list favorites (does not mean trusted or passwordless authorization)"
         };
 
         tags_row = tags_row.child(
@@ -196,7 +196,7 @@ pub(super) fn render_recent_chips_bar(
                                 }
                                 Ok(None) => view.show_notice(
                                     NoticeKind::Error,
-                                    "当前环境不支持设备簿收藏",
+                                    "Device list favorites are not supported in this environment",
                                     cx,
                                 ),
                                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
@@ -246,13 +246,13 @@ pub(super) fn render_recent_chips_bar(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("最近连接"),
+                        .child("Recent connections"),
                 )
                 .child(
                     Button::new("assist-clear-recent")
                         .ghost()
                         .xsmall()
-                        .label("清空")
+                        .label("Clear")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.recent_assist_targets.clear();
                             view.persist_recent_assist_targets();

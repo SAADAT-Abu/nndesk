@@ -33,7 +33,7 @@ impl MainConsoleView {
             .find(|item| item.id == device_id)
             .cloned()
         else {
-            self.show_notice(NoticeKind::Error, "未找到目标设备", cx);
+            self.show_notice(NoticeKind::Error, "Target device not found", cx);
             return;
         };
         self.session_launching_for = Some(device_id);
@@ -50,12 +50,12 @@ impl MainConsoleView {
                 let count = self.bridge.active_session_count(&device_id);
                 self.active_session_counts.insert(device_id, count);
                 let mode_text = match access_mode {
-                    AccessMode::FullControl => "远控会话",
-                    AccessMode::ViewOnly => "观看模式会话",
+                    AccessMode::FullControl => "Remote control session",
+                    AccessMode::ViewOnly => "View-only session",
                 };
                 self.show_notice(
                     NoticeKind::Success,
-                    format!("正在打开 {} 的{}", device.name, mode_text),
+                    format!("Opening {}'s {}", device.name, mode_text),
                     cx,
                 );
                 cx.spawn(async move |this, cx| {
@@ -91,10 +91,10 @@ impl MainConsoleView {
             .iter()
             .find(|d| d.id == device_id)
             .map(|d| d.name.clone())
-            .unwrap_or_else(|| "远端设备".to_owned());
+            .unwrap_or_else(|| "Remote device".to_owned());
         self.show_notice(
             NoticeKind::Info,
-            format!("正在连接 {target_name} 的远程持久化终端…"),
+            format!("Connecting to the persistent remote terminal of {target_name}…"),
             cx,
         );
 
@@ -109,7 +109,7 @@ impl MainConsoleView {
                 match result {
                     Ok(()) => view.show_notice(
                         NoticeKind::Success,
-                        format!("已打开 {target_name} 的远程终端窗口"),
+                        format!("Opened the remote terminal window of {target_name}"),
                         cx,
                     ),
                     Err(err) => view.show_notice(NoticeKind::Error, err, cx),
@@ -138,7 +138,10 @@ impl MainConsoleView {
                 view.file_transfer_opening_for = None;
                 match result {
                     Ok(()) => cx.notify(),
-                    Err(err) if err.contains("尚未接入独立文件传输窗口") => {
+                    Err(err)
+                        if err.contains("尚未接入独立文件传输窗口")
+                            || is_separate_file_transfer_window_missing(&err) =>
+                    {
                         view.open_file_drawer(device_id, cx);
                     }
                     Err(err) => view.show_notice(NoticeKind::Error, err, cx),
@@ -202,4 +205,14 @@ impl MainConsoleView {
         self.pending_root_focus = true;
         cx.notify();
     }
+}
+
+/// Returns whether an English error means the separate file transfer window is not connected, so the
+/// caller falls back to the embedded file drawer.
+///
+/// Both "separate file transfer window" and "not connected" must appear, so an error about failing to
+/// send the open-window command is not mistaken for a missing window.
+fn is_separate_file_transfer_window_missing(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("separate file transfer window") && lower.contains("not connected")
 }

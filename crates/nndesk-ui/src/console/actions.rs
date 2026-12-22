@@ -171,7 +171,7 @@ impl MainConsoleView {
             ui_changed = true;
         }
         if self.update_panel.take_up_to_date_notice() {
-            self.show_notice(NoticeKind::Success, "当前已是最新版本", cx);
+            self.show_notice(NoticeKind::Success, "You are on the latest version", cx);
             ui_changed = true;
         }
         let next_host_service = self.bridge.host_service_status();
@@ -475,7 +475,7 @@ impl MainConsoleView {
                 true
             }
             Err(err) => {
-                self.show_notice(NoticeKind::Error, format!("复制失败：{err}"), cx);
+                self.show_notice(NoticeKind::Error, format!("Copy failed: {err}"), cx);
                 false
             }
         }

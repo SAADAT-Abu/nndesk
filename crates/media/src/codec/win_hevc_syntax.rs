@@ -1,6 +1,8 @@
-//! 纯标准库（跨平台无 `cfg(windows)`）HEVC / H.265 比特流语法解析器：
-//! 复用 `annex_b` 起始码扫描，实现 RBSP 防竞争字节脱壳、VPS / SPS / PPS（含 Range Extension 4:4:4）
-//! 与量化矩阵 `HevcScalingList` 解析，并重导出参数集仓库、短期参考帧集与 Slice Header 解析入口。
+//! Pure standard library (cross-platform, no `cfg(windows)`) HEVC / H.265 bitstream syntax parser:
+//! reuses the `annex_b` start code scan, implementing RBSP emulation prevention byte removal, VPS /
+//! SPS / PPS (including Range Extension 4:4:4)
+//! and quantization matrix `HevcScalingList` parsing, and re-exports the parameter set store,
+//! short-term reference picture set and Slice Header parsing entries.
 //!
 //! @author kongweiguang
 
@@ -23,17 +25,18 @@ pub const NAL_SPS: u8 = 33;
 pub const NAL_PPS: u8 = 34;
 pub const NAL_EOS: u8 = 36;
 
-/// 构造带上下文描述的 HEVC 语法解析 `AppError::Media` 错误。
+/// Builds an HEVC syntax parsing `AppError::Media` error with a context description.
 pub(crate) fn syntax_err(msg: impl Into<String>) -> AppError {
     AppError::Media(msg.into())
 }
 
-/// 按 `(值, 位偏移)` 列表将多个布尔或小整数字段打包为 DXVA 32 位位域。
+/// Packs several boolean or small integer fields into a 32-bit DXVA bitfield from a list of
+/// `(value, bit offset)`.
 pub(crate) fn pack_bits(pairs: &[(u32, u8)]) -> u32 {
     pairs.iter().fold(0, |acc, &(v, shift)| acc | (v << shift))
 }
 
-/// 提取 2 字节 HEVC NAL 头中的 `nal_unit_type`（校验 `forbidden_zero_bit == 0`）。
+/// Extracts `nal_unit_type` from the 2-byte HEVC NAL header (checking `forbidden_zero_bit == 0`).
 pub const fn hevc_nal_type(nal: &[u8]) -> Option<u8> {
     if nal.len() < 2 || (nal[0] & 0x80) != 0 {
         None
@@ -42,22 +45,23 @@ pub const fn hevc_nal_type(nal: &[u8]) -> Option<u8> {
     }
 }
 
-/// 判断 HEVC NAL 类型是否为 IRAP 关键接入帧（`16..=23`）。
+/// Returns whether an HEVC NAL type is an IRAP key access frame (`16..=23`).
 pub const fn is_hevc_irap(t: u8) -> bool {
     t >= 16 && t <= 23
 }
 
-/// 判断 HEVC NAL 类型是否为 IDR 关键帧（`19 | 20`）。
+/// Returns whether an HEVC NAL type is an IDR keyframe (`19 | 20`).
 pub const fn is_hevc_idr(t: u8) -> bool {
     t == NAL_IDR_W_RADL || t == NAL_IDR_N_LP
 }
 
-/// 判断 HEVC NAL 类型是否为已定义 VCL Slice（`0..=9` 或 `16..=21`）。
+/// Returns whether an HEVC NAL type is a defined VCL slice (`0..=9` or `16..=21`).
 pub const fn is_hevc_vcl_slice(t: u8) -> bool {
     t <= 9 || (t >= 16 && t <= 21)
 }
 
-/// 复用 `annex_b::iter_annex_b_nals` 扫描起始码并剥离每个 NAL 尾部的 `trailing_zero_8bits`。
+/// Reuses `annex_b::iter_annex_b_nals` to scan start codes, stripping each NAL's trailing
+/// `trailing_zero_8bits`.
 pub fn split_hevc_annex_b_nals(annex_b: &[u8]) -> Vec<&[u8]> {
     iter_annex_b_nals(annex_b)
         .into_iter()
@@ -68,7 +72,7 @@ pub fn split_hevc_annex_b_nals(annex_b: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// 剥离 HEVC RBSP 防竞争字节 `0x03`（`00 00 03 -> 00 00`），上限 `max_bytes`。
+/// Strips HEVC RBSP emulation prevention bytes `0x03` (`00 00 03 -> 00 00`), up to `max_bytes`.
 pub fn unescape_rbsp(payload: &[u8], max_bytes: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len().min(max_bytes));
     let mut zeros = 0u32;
@@ -86,29 +90,30 @@ pub fn unescape_rbsp(payload: &[u8], max_bytes: usize) -> Vec<u8> {
     out
 }
 
-/// 大端位序 RBSP 位流读取器（支持定长无符号整数及 `ue(v)` / `se(v)` 指数哥伦布解码）。
+/// Big-endian bit order RBSP bitstream reader (supporting fixed-length unsigned integers and
+/// `ue(v)` / `se(v)` Exp-Golomb decoding).
 pub struct BitReader<'a> {
     buf: &'a [u8],
     pub pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    /// 创建指向已脱壳 RBSP 缓冲区的位读取器。
+    /// Creates a bit reader pointing at an unescaped RBSP buffer.
     pub const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    /// 读取 1 bit 布尔标志。
+    /// Reads a 1-bit boolean flag.
     pub fn flag(&mut self) -> Result<bool, AppError> {
         Ok(self.bits(1)? != 0)
     }
 
-    /// 读取 `n`（`0..=32`）位无符号整数。
+    /// Reads an `n`-bit (`0..=32`) unsigned integer.
     pub fn bits(&mut self, n: u32) -> Result<u32, AppError> {
         let mut v = 0u32;
         for _ in 0..n {
             let Some(&b) = self.buf.get(self.pos >> 3) else {
-                return Err(syntax_err("RBSP 截断"));
+                return Err(syntax_err("RBSP truncated"));
             };
             v = (v << 1) | u32::from((b >> (7 - (self.pos & 7))) & 1);
             self.pos += 1;
@@ -116,24 +121,25 @@ impl<'a> BitReader<'a> {
         Ok(v)
     }
 
-    /// 跳过 `n` 个比特并校验缓冲区边界。
+    /// Skips `n` bits, checking the buffer bounds.
     pub fn skip(&mut self, n: usize) -> Result<(), AppError> {
         let next = self
             .pos
             .checked_add(n)
-            .ok_or_else(|| syntax_err("位溢出"))?;
+            .ok_or_else(|| syntax_err("Bit overflow"))?;
         (next <= self.buf.len().saturating_mul(8))
             .then(|| self.pos = next)
-            .ok_or_else(|| syntax_err("RBSP 越界"))
+            .ok_or_else(|| syntax_err("RBSP out of range"))
     }
 
-    /// 解码不超过 `max` 的无符号指数哥伦布码 `ue(v)`（不限上界传 `u32::MAX`）。
+    /// Decodes an unsigned Exp-Golomb code `ue(v)` no larger than `max` (pass `u32::MAX` for no
+    /// upper bound).
     pub fn ue_max(&mut self, max: u32) -> Result<u32, AppError> {
         let mut zeros = 0u32;
         while !self.flag()? {
             zeros += 1;
             if zeros > 31 {
-                return Err(syntax_err("ue 前导零超限"));
+                return Err(syntax_err("ue leading zeros exceed the limit"));
             }
         }
         let v = if zeros == 0 {
@@ -141,19 +147,22 @@ impl<'a> BitReader<'a> {
         } else {
             ((1u64 << zeros) - 1 + u64::from(self.bits(zeros)?)).min(u64::from(u32::MAX)) as u32
         };
-        (v <= max).then_some(v).ok_or_else(|| syntax_err("ue 超限"))
+        (v <= max)
+            .then_some(v)
+            .ok_or_else(|| syntax_err("ue exceeds the limit"))
     }
 
-    /// 解码位于 `[min, max]` 闭区间内的有符号指数哥伦布码 `se(v)`。
+    /// Decodes a signed Exp-Golomb code `se(v)` within the closed range `[min, max]`.
     pub fn se_range(&mut self, min: i32, max: i32) -> Result<i32, AppError> {
         let k = i64::from(self.ue_max(u32::MAX)?);
         let v = (if (k & 1) == 1 { (k + 1) / 2 } else { -(k / 2) }) as i32;
         (v >= min && v <= max)
             .then_some(v)
-            .ok_or_else(|| syntax_err("se 超限"))
+            .ok_or_else(|| syntax_err("se exceeds the limit"))
     }
 
-    /// 读取 1 位开关标志，若置位则跳过指定定长位数与若干 `ue(v)` 语法元素。
+    /// Reads a 1-bit switch flag, and if set skips the given fixed number of bits and some `ue(v)`
+    /// syntax elements.
     fn skip_if_flag(&mut self, bits: usize, ues: usize) -> Result<bool, AppError> {
         let on = self.flag()?;
         if on {
@@ -166,7 +175,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// HEVC 视频参数集 `VPS` 摘要。
+/// Summary of the HEVC video parameter set `VPS`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HevcVps {
     pub id: u8,
@@ -175,15 +184,18 @@ pub struct HevcVps {
 }
 
 impl HevcVps {
-    /// 解析完整 VPS NAL（含 2 字节 NAL 头）。
+    /// Parses a complete VPS NAL (including the 2-byte NAL header).
     pub fn parse(nal: &[u8]) -> Result<Self, AppError> {
-        let rb = unescape_rbsp(nal.get(2..).ok_or_else(|| syntax_err("VPS 过短"))?, 512);
+        let rb = unescape_rbsp(
+            nal.get(2..).ok_or_else(|| syntax_err("VPS too short"))?,
+            512,
+        );
         let mut r = BitReader::new(&rb);
         let id = r.bits(4)? as u8;
         r.skip(8)?;
         let max_sub = r.bits(3)? as u8;
         if max_sub > 6 {
-            return Err(syntax_err("VPS max_sub 非法"));
+            return Err(syntax_err("Invalid VPS max_sub"));
         }
         r.skip(17)?;
         Ok(Self {
@@ -194,14 +206,15 @@ impl HevcVps {
     }
 }
 
-/// SPS Range Extension（RExt 4:4:4 扩展，7.3.2.2.2）9 个语法标志位（bit 0..=8 按语法顺序存放）。
+/// The 9 syntax flag bits of the SPS Range Extension (RExt 4:4:4 extension, 7.3.2.2.2), stored as
+/// bits 0..=8 in syntax order.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HevcSpsRangeExt {
     pub sps_flags: u16,
 }
 
 impl HevcSpsRangeExt {
-    /// 按语法顺序读取 9 个 `sps_range_extension()` 标志位。
+    /// Reads the 9 `sps_range_extension()` flag bits in syntax order.
     pub fn parse(r: &mut BitReader<'_>) -> Result<Self, AppError> {
         let mut sps_flags = 0u16;
         for bit in 0..9 {
@@ -210,19 +223,22 @@ impl HevcSpsRangeExt {
         Ok(Self { sps_flags })
     }
 
-    /// 判断指定语法位（`0..=8`）是否置位（6=`high_precision_offsets`, 7=`persistent_rice_adaptation`）。
+    /// Returns whether the given syntax bit (`0..=8`) is set (6=`high_precision_offsets`,
+    /// 7=`persistent_rice_adaptation`).
     pub const fn bit(self, idx: u8) -> bool {
         ((self.sps_flags >> idx) & 1) != 0
     }
 
-    /// 转换为 `dxva.h` `DXVA_PicParams_HEVC_Rext::dwRangeExtensionFlags` 低 9 位（精确对调 bit 6 与 bit 7）。
+    /// Converts to the low 9 bits of `dxva.h` `DXVA_PicParams_HEVC_Rext::dwRangeExtensionFlags`
+    /// (swapping bit 6 and bit 7 exactly).
     pub const fn to_dxva_low9_flags(self) -> u16 {
         let keep = self.sps_flags & 0b1_0011_1111;
         keep | (((self.sps_flags >> 7) & 1) << 6) | (((self.sps_flags >> 6) & 1) << 7)
     }
 }
 
-/// HEVC 序列参数集 `SPS`（含一致性裁剪窗口、预打包 `sps_tool_flags` 与 RExt 4:4:4 扩展）。
+/// HEVC sequence parameter set `SPS` (including the conformance crop window, prepacked
+/// `sps_tool_flags` and the RExt 4:4:4 extension).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HevcSps {
     pub id: u8,
@@ -239,7 +255,7 @@ pub struct HevcSps {
     pub log2_max_poc_lsb: u8,
     pub max_dec_pic_buffering: u8,
     pub max_num_reorder: u8,
-    /// `[log2_min_cb, log2_diff_max_min_cb, log2_min_tb, log2_diff_max_min_tb, max_th_inter, max_th_intra]`。
+    /// `[log2_min_cb, log2_diff_max_min_cb, log2_min_tb, log2_diff_max_min_tb, max_th_inter, max_th_intra]`.
     pub cb_tb_hierarchy: [u8; 6],
     pub scaling_list: Option<HevcScalingList>,
     pub st_rps: Vec<HevcShortTermRps>,
@@ -249,10 +265,10 @@ pub struct HevcSps {
 }
 
 impl HevcSps {
-    /// 解析完整 SPS NAL（含 2 字节 NAL 头）。
+    /// Parses a complete SPS NAL (including the 2-byte NAL header).
     pub fn parse(nal: &[u8]) -> Result<Self, AppError> {
         let rb = unescape_rbsp(
-            nal.get(2..).ok_or_else(|| syntax_err("SPS 过短"))?,
+            nal.get(2..).ok_or_else(|| syntax_err("SPS too short"))?,
             usize::MAX,
         );
         let (mut r, mut s) = (
@@ -265,7 +281,7 @@ impl HevcSps {
         s.vps_id = r.bits(4)? as u8;
         let max_sub = r.bits(3)? as usize;
         if max_sub > 6 {
-            return Err(syntax_err("SPS max_sub 非法"));
+            return Err(syntax_err("Invalid SPS max_sub"));
         }
         r.skip(1)?;
         (s.profile_idc, s.id, s.chroma_format_idc) = (
@@ -358,22 +374,22 @@ impl HevcSps {
             || s.coded_height == 0
             || ((s.coded_width | s.coded_height) & align_mask) != 0
         {
-            return Err(syntax_err("非法 HEVC SPS 图像尺寸"));
+            return Err(syntax_err("Invalid HEVC SPS picture size"));
         }
         Ok(s)
     }
 
-    /// 是否启用 `scaling_list_enabled_flag`。
+    /// Whether `scaling_list_enabled_flag` is enabled.
     pub const fn scaling_list_enabled(&self) -> bool {
         (self.sps_tool_flags & 1) != 0
     }
 
-    /// 是否存在长期参考帧 `long_term_ref_pics_present_flag`。
+    /// Whether long-term reference frames are present (`long_term_ref_pics_present_flag`).
     pub const fn long_term_refs_present(&self) -> bool {
         ((self.sps_tool_flags >> 17) & 1) != 0
     }
 
-    /// 返回按 CTB 向上取整的图像宽高 `(width_in_ctbs, height_in_ctbs)`。
+    /// Returns the picture size rounded up to CTBs `(width_in_ctbs, height_in_ctbs)`.
     pub const fn size_in_ctbs(&self) -> (u32, u32) {
         let shift = (self.cb_tb_hierarchy[0] + self.cb_tb_hierarchy[1]) as u32;
         let m = (1u32 << shift) - 1;
@@ -384,7 +400,7 @@ impl HevcSps {
     }
 }
 
-/// 解析 HEVC `profile_tier_level`（7.3.3）并返回 `general_profile_idc`。
+/// Parses HEVC `profile_tier_level` (7.3.3) and returns `general_profile_idc`.
 pub(crate) fn parse_ptl(r: &mut BitReader<'_>, max_sub: usize) -> Result<u8, AppError> {
     r.skip(3)?;
     let profile = r.bits(5)? as u8;
@@ -402,7 +418,8 @@ pub(crate) fn parse_ptl(r: &mut BitReader<'_>, max_sub: usize) -> Result<u8, App
     Ok(profile)
 }
 
-/// 按 ITU-T H.265 E.2.1 完整跳过 `vui_parameters` 以便准确定位后续 `sps_extension_flag`。
+/// Skips `vui_parameters` completely per ITU-T H.265 E.2.1, so the later `sps_extension_flag` can
+/// be located accurately.
 fn skip_vui(r: &mut BitReader<'_>, max_sub: usize) -> Result<(), AppError> {
     if r.flag()? && r.bits(8)? == 255 {
         r.skip(32)?;

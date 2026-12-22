@@ -766,7 +766,7 @@ impl VirtualDisplayDriverBackend for QuotaMockBackend {
                 || (controller_binding && self.binding_physical.load(Ordering::SeqCst))
             {
                 return Err(InfraError::VirtualDisplay {
-                    reason: format!("拒绝分离物理显示器 {device}"),
+                    reason: format!("Refused to detach physical display {device}"),
                 });
             }
         }
@@ -1129,7 +1129,7 @@ fn privacy_rejects_physical_reuse_before_mount() -> TestResult {
         backend.old_physical.store(true, Ordering::SeqCst);
         let error = port.acquire_privacy_takeover(1920, 1080, 60).unwrap_err();
         assert!(
-            matches!(&error, AppError::Conflict(reason) if reason.contains("物理屏")),
+            matches!(&error, AppError::Conflict(reason) if reason.contains("physical display")),
             "{error:?}"
         );
         assert_eq!(port.privacy_takeover_ref_count()?, 0);
@@ -1174,7 +1174,8 @@ fn dedicated_privacy_keeps_pending_screen_when_target_is_physical() -> TestResul
     let message = error.to_string();
     assert!(matches!(error, AppError::InvalidState(_)), "{message}");
     assert!(
-        message.contains("防窥虚拟屏") && message.contains("已保留待恢复"),
+        message.contains("privacy virtual display")
+            && message.contains("pending virtual display was kept"),
         "{message}"
     );
     assert_eq!(port.privacy_takeover_ref_count()?, 0);
@@ -1197,7 +1198,9 @@ fn dedicated_privacy_keeps_pending_screen_when_target_is_physical() -> TestResul
         .ok_or("待恢复屏应保留")?;
     let rejected = backend.destroy_virtual_display(&pending).unwrap_err();
     assert!(
-        rejected.to_string().contains("拒绝分离物理显示器"),
+        rejected
+            .to_string()
+            .contains("Refused to detach physical display"),
         "{rejected}"
     );
 
@@ -1231,7 +1234,8 @@ fn dedicated_privacy_keeps_pending_screen_when_snapshot_fails() -> TestResult {
     let message = error.to_string();
     assert!(matches!(error, AppError::InvalidState(_)), "{message}");
     assert!(
-        message.contains("模拟实时拓扑捕获失败") && message.contains("已保留待恢复"),
+        message.contains("模拟实时拓扑捕获失败")
+            && message.contains("pending virtual display was kept"),
         "{message}"
     );
     assert_eq!(port.privacy_takeover_ref_count()?, 0);
@@ -1279,7 +1283,7 @@ fn post_mount_physical_reuse_rolls_back_without_baseline_replay() -> TestResult 
     backend.old_parsec.store(true, Ordering::SeqCst);
     let error = port.acquire_privacy_takeover(1920, 1080, 60).unwrap_err();
     assert!(
-        matches!(&error, AppError::Conflict(reason) if reason.contains("物理屏")),
+        matches!(&error, AppError::Conflict(reason) if reason.contains("physical display")),
         "{error:?}"
     );
     assert_eq!(port.privacy_takeover_ref_count()?, 0);
@@ -1320,7 +1324,8 @@ fn privacy_target_must_be_listed_and_online() -> TestResult {
         let message = error.to_string();
         assert!(matches!(error, AppError::InvalidState(_)), "{message}");
         assert!(
-            message.contains("防窥虚拟屏") && message.contains("已保留待恢复"),
+            message.contains("privacy virtual display")
+                && message.contains("pending virtual display was kept"),
             "{message}"
         );
         assert_eq!(port.privacy_takeover_ref_count()?, 0);
@@ -1363,7 +1368,7 @@ fn recovered_privacy_parsec_requires_full_restore() -> TestResult {
     std::fs::write(&path, &seeded)?;
     let error = port.restore_physical_topology(&private).unwrap_err();
     assert!(
-        matches!(&error, AppError::InvalidState(reason) if reason.contains("恢复物理显示器")),
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("Restore physical displays")),
         "{error:?}"
     );
     assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
@@ -1372,7 +1377,7 @@ fn recovered_privacy_parsec_requires_full_restore() -> TestResult {
 
     let error = port.release_privacy_takeover().unwrap_err();
     assert!(
-        matches!(&error, AppError::InvalidState(reason) if reason.contains("恢复物理显示器")),
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("Restore physical displays")),
         "{error:?}"
     );
     assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
@@ -1523,7 +1528,10 @@ fn privacy_release_restores_after_recovery_merge_without_dropping_borrow() -> Te
         std::fs::remove_file(&f.path)?;
         f.backend.capture_fail_at.store(2, Ordering::SeqCst);
         let error = f.port.release_privacy_takeover().unwrap_err();
-        assert!(error.to_string().contains("实时显示拓扑"), "{error}");
+        assert!(
+            error.to_string().contains("live display topology"),
+            "{error}"
+        );
         assert_eq!(f.port.privacy_takeover_ref_count()?, 1);
         assert!(f.backend.relit_with.lock().unwrap().is_empty());
         assert!(!f.path.exists());
@@ -1776,7 +1784,7 @@ fn slot_device_mismatch_blocks_detach_and_privacy_release() -> TestResult {
     std::fs::write(&path, &seeded)?;
     let error = port.restore_physical_topology(&handle).unwrap_err();
     assert!(
-        matches!(&error, AppError::InvalidState(reason) if reason.contains("设备记录冲突")),
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("conflicts")),
         "{error:?}"
     );
     assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
@@ -1803,7 +1811,7 @@ fn slot_device_mismatch_blocks_detach_and_privacy_release() -> TestResult {
     std::fs::write(&path, &seeded)?;
     let error = port.release_privacy_takeover().unwrap_err();
     assert!(
-        matches!(&error, AppError::InvalidState(reason) if reason.contains("设备记录冲突")),
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("conflicts")),
         "{error:?}"
     );
     assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
@@ -1833,7 +1841,7 @@ fn recovered_parsec_requires_full_restore_but_in_process_detach_works() -> TestR
     std::fs::write(&path, &seeded)?;
     let error = port.restore_physical_topology(&handle).unwrap_err();
     assert!(
-        matches!(&error, AppError::InvalidState(reason) if reason.contains("恢复物理显示器")),
+        matches!(&error, AppError::InvalidState(reason) if reason.contains("Restore physical displays")),
         "{error:?}"
     );
     assert_eq!(backend.detach_calls.load(Ordering::SeqCst), 0);
@@ -1935,7 +1943,7 @@ fn restore_all_ignores_stale_recovered_records_after_external_rewrite() -> TestR
 #[test]
 fn bulk_cleanup_must_not_bypass_failed_detach() -> TestResult {
     for (cold_start, reason) in [
-        (false, "拒绝分离唯一活跃显示器"),
+        (false, "Refused to detach the only active display"),
         (true, "QueryDisplayConfig failed"),
     ] {
         let dir = tempfile::tempdir()?;
@@ -2322,7 +2330,7 @@ fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult
     assert_eq!(
         ready_report.virtual_audio,
         VirtualAudioDriverHealth::Ready {
-            family_name: "VB-Cable 虚拟声卡".to_owned(),
+            family_name: "VB-Cable virtual sound card".to_owned(),
             render_device_name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
             capture_device_name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
         }
@@ -2905,7 +2913,11 @@ fn ccd_query_failure_blocks_driver_updates_until_detach_succeeds() -> TestResult
     let tracked = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
     let partial = execute_windows_virtual_display_destroy(&tracked, None, &ctrl, |_| Ok(()))
         .expect_err("分离成功但驱动拒绝必须明确提示");
-    assert!(partial.to_string().contains("已分离显示路径"));
+    assert!(
+        partial
+            .to_string()
+            .contains("The display path was detached")
+    );
     assert!(partial.to_string().contains("parsec remove denied"));
 
     // MttVDD 池事务自管 CCD 分离：外部回调不得被调用，直接完成驱动释放。
@@ -2947,7 +2959,7 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
 
     let ccd_reject = |dev: &str| {
         Err(InfraError::VirtualDisplay {
-            reason: format!("拒绝分离唯一活跃显示器 {dev}"),
+            reason: format!("Refused to detach the only active display {dev}"),
         })
     };
 
@@ -2960,7 +2972,11 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
         ccd_reject,
     )
     .expect_err("CCD 拒绝分离唯一活跃孤儿屏必须返回错误");
-    assert!(err_untracked.to_string().contains("拒绝分离唯一活跃显示器"));
+    assert!(
+        err_untracked
+            .to_string()
+            .contains("Refused to detach the only active display")
+    );
     assert!(
         transport.events().is_empty(),
         "拒绝分离唯一活跃孤儿屏时驱动写入次数必须为 0"
@@ -2974,7 +2990,11 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
     let err_tracked =
         execute_windows_virtual_display_destroy(&tracked_handle, None, &ctrl, ccd_reject)
             .expect_err("CCD 拒绝分离唯一活跃受管屏必须返回错误");
-    assert!(err_tracked.to_string().contains("拒绝分离唯一活跃显示器"));
+    assert!(
+        err_tracked
+            .to_string()
+            .contains("Refused to detach the only active display")
+    );
     assert_eq!(
         transport.events().len(),
         events_after_plug,

@@ -95,7 +95,7 @@ impl BulkStream for WebRtcSubstreamBulkAdapter {
             Ok(())
         } else {
             Err(AppError::Transport(
-                "WebRTC nndesk-bulk 通道未就绪或已回退".to_owned(),
+                "The WebRTC nndesk-bulk channel is not ready or has fallen back".to_owned(),
             ))
         }
     }
@@ -306,7 +306,9 @@ impl WebRtcSessionSlot {
         {
             Ok(res) => res,
             Err(err) => {
-                warn!("桌面被控端接受 WebRTC SDP Offer 失败，自动回退 iroh-relay：{err}");
+                warn!(
+                    "The desktop host failed to accept the WebRTC SDP Offer; falling back to iroh-relay automatically: {err}"
+                );
                 let _ = deps
                     .peer
                     .send_control(&ControlMessage::WebRtcSignal {
@@ -451,7 +453,7 @@ impl WebRtcSessionSlot {
                         });
                     }
                     WebRtcInboundEvent::FallbackToRelay { reason } => {
-                        debug!("WebRTC P2P 热回退至 iroh-relay QUIC 四平面：{reason}");
+                        debug!("WebRTC P2P hot fallback to iroh-relay QUIC four planes: {reason}");
                         if let Some(runner) = primary_fallback
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())

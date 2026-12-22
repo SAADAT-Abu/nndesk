@@ -45,7 +45,7 @@ pub(super) fn render_downloading_body(
             pct
         )
     } else {
-        format!("已下载 {}", format_bytes(received_bytes))
+        format!("Downloaded {}", format_bytes(received_bytes))
     };
 
     div()
@@ -63,7 +63,7 @@ pub(super) fn render_downloading_body(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(format!("正在下载更新 {version_tag}")),
+                        .child(format!("Downloading update {version_tag}")),
                 )
                 .child(
                     div()
@@ -100,9 +100,9 @@ pub(super) fn render_downloading_body(
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
                         .child(if total_bytes > 0 && received_bytes >= total_bytes {
-                            "下载完成，正在校验 SHA-256 完整性与安装包安全边界…"
+                            "Download finished, verifying SHA-256 integrity and installer safety limits…"
                         } else {
-                            "下载完成后将自动校验 SHA-256 完整性与安装包格式安全边界"
+                            "SHA-256 integrity and installer format safety limits are verified automatically after download"
                         }),
                 )
                 .child(
@@ -110,7 +110,7 @@ pub(super) fn render_downloading_body(
                         .ghost()
                         .small()
                         .icon(IconName::X)
-                        .label("取消下载")
+                        .label("Cancel download")
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.cancel_update_download();
                             run_update_action(view, res, cx);
@@ -166,7 +166,7 @@ pub(super) fn render_ready_to_install_body(
                                 .text_size(theme.text_sm)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(format!("{version_tag} 已通过 Ed25519 验签与 SHA-256 校验")),
+                                .child(format!("{version_tag} passed Ed25519 signature and SHA-256 verification")),
                         ),
                 )
                 .when(show_tag, |row| {
@@ -206,7 +206,7 @@ pub(super) fn render_ready_to_install_body(
                         .primary()
                         .small()
                         .icon(IconName::RotateCw)
-                        .label("重启并安装")
+                        .label("Restart and install")
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.install_update_and_restart();
                             run_update_action(view, res, cx);
@@ -216,7 +216,7 @@ pub(super) fn render_ready_to_install_body(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("安装过程中将优雅退出当前实例并自动重启新版"),
+                        .child("The current instance exits gracefully during installation and the new version restarts automatically"),
                 ),
         )
         .into_any_element()
@@ -234,7 +234,9 @@ pub(super) fn render_installing_body(version: &str, theme: ThemeTokens) -> AnyEl
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child(format!("正在应用 {version_tag} 更新载荷并准备重启应用…")),
+                .child(format!(
+                    "Applying the {version_tag} update payload and preparing to restart the app…"
+                )),
         )
         .child(
             Button::new("settings-update-installing")
@@ -242,7 +244,7 @@ pub(super) fn render_installing_body(version: &str, theme: ThemeTokens) -> AnyEl
                 .small()
                 .disabled(true)
                 .icon(IconName::RotateCw)
-                .label("正在安装并重启…"),
+                .label("Installing and restarting…"),
         )
         .into_any_element()
 }
@@ -254,7 +256,7 @@ pub(super) fn render_error_body(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let error_text = if message.trim().is_empty() {
-        "检查或下载更新失败，请稍后重试或前往发布页手动下载".to_owned()
+        "Failed to check or download updates. Please retry later or download manually from the releases page".to_owned()
     } else {
         message.trim().to_owned()
     };
@@ -297,7 +299,7 @@ pub(super) fn render_error_body(
                     Button::new("settings-update-retry")
                         .small()
                         .icon(IconName::RefreshCw)
-                        .label("重试检查")
+                        .label("Check again")
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.check_for_updates();
                             run_update_action(view, res, cx);

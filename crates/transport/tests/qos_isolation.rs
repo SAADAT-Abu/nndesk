@@ -1,4 +1,5 @@
-//! 四平面 QUIC QoS 隔离真实压测：Plane 3 满载 32 MiB 大流量并发 Plane 0 控制、Plane 1 Datagram 与 Plane 2 60fps 视频。
+//! Real four-plane QUIC QoS isolation stress test: Plane 3 fully loaded with 32 MiB of heavy
+//! traffic concurrently with Plane 0 control, Plane 1 datagrams and Plane 2 60fps video.
 //!
 //! @author kongweiguang
 
@@ -25,7 +26,8 @@ const BULK_CHUNK_BYTES: usize = 256 * 1024;
 const VIDEO_DELTA_BYTES: usize = 24 * 1024;
 const VIDEO_KEYFRAME_BYTES: usize = 48 * 1024;
 
-/// 计算升序切片的百分位值（毫秒），用于输出控制面 P50/P95 实测延迟。
+/// Computes a percentile value (milliseconds) of an ascending slice, used to report measured
+/// P50/P95 control plane latency.
 fn percentile_ms(sorted: &[f64], pct: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -34,12 +36,15 @@ fn percentile_ms(sorted: &[f64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-/// 真实双 Iroh Endpoint 满载四平面 QoS 隔离压测：
-/// - Plane 3 持续满速灌入 32 MiB 文件流并校验接收端 BLAKE3 完整性；
-/// - Plane 0 每 10ms 往返 Ping/Pong 与可靠按键，统计实测 P50/P95/Max 延迟；
-/// - Plane 1 每 5ms 高频发送鼠标移动 Datagram；
-/// - Plane 2 以 60fps 节拍持续推送视频帧（含周期性 IDR 关键帧）；
-/// 验证 Plane 3 满载大流量绝不饿死 Plane 0/1/2，且所有流与连接按有界截止时间干净回收。
+/// Fully loaded four-plane QoS isolation stress test with real dual Iroh Endpoints:
+/// - Plane 3 keeps pushing a 32 MiB file stream at full speed and checks BLAKE3 integrity on the
+///   receiver;
+/// - Plane 0 does a Ping/Pong round trip and a reliable key press every 10ms, measuring P50/P95/Max
+///   latency;
+/// - Plane 1 sends mouse move datagrams at high frequency every 5ms;
+/// - Plane 2 keeps pushing video frames at a 60fps beat (including periodic IDR keyframes);
+/// verifies that heavy Plane 3 traffic never starves Planes 0/1/2, and that all streams and
+/// connections are reclaimed cleanly within bounded deadlines.
 #[tokio::test]
 async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -60,7 +65,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
     let stop_flag = Arc::new(AtomicBool::new(false));
     let bulk_done = Arc::new(AtomicBool::new(false));
 
-    // 生成 32 MiB 确定性大文件并预计算期望 BLAKE3 摘要。
+    // Generates a 32 MiB deterministic large file and precomputes the expected BLAKE3 digest.
     let mut bulk_data = vec![0u8; BULK_TOTAL_BYTES];
     for (idx, byte) in bulk_data.iter_mut().enumerate() {
         *byte = ((idx.wrapping_mul(31) ^ (idx >> 8)) & 0xFF) as u8;
@@ -68,7 +73,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
     let expected_hash = compute_blake3(&bulk_data);
     let transfer_id = TransferId(Uuid::new_v4());
 
-    // 先打开 Plane 3 批量文件子流并完成两端配对。
+    // First open the Plane 3 bulk file substream and pair both ends.
     let (bulk_client_res, bulk_host_res) = tokio::join!(
         viewer.open_bulk_stream(BulkChannelKind::FileTransfer),
         host.accept_bulk_stream()
@@ -77,7 +82,8 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
     let (accepted_kind, bulk_host) = bulk_host_res?.ok_or("未接受到 Plane 3 文件批量子流")?;
     assert_eq!(accepted_kind, BulkChannelKind::FileTransfer);
 
-    // 1) Host 端 Plane 0 控制回显协程：收到 Ping 立即回 Pong，并计数可靠按键事件。
+    // 1) Host Plane 0 control echo task: replies Pong immediately on Ping, and counts reliable key
+    //    press events.
     let host_ctrl = Arc::clone(&host);
     let key_events_rx = Arc::new(AtomicU64::new(0));
     let key_events_rx_task = Arc::clone(&key_events_rx);
@@ -105,7 +111,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
         }
     });
 
-    // 2) Host 端 Plane 1 Datagram 接收统计协程。
+    // 2) Host Plane 1 datagram receive statistics task.
     let host_dgram = Arc::clone(&host);
     let dgram_rx_count = Arc::new(AtomicU64::new(0));
     let dgram_rx_task_counter = Arc::clone(&dgram_rx_count);
@@ -117,7 +123,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
         }
     });
 
-    // 3) Viewer 端 Plane 2 视频帧接收统计协程。
+    // 3) Viewer Plane 2 video frame receive statistics task.
     let viewer_video = Arc::clone(&viewer);
     let video_rx_frames = Arc::new(AtomicU64::new(0));
     let video_rx_bytes = Arc::new(AtomicU64::new(0));
@@ -130,7 +136,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
         }
     });
 
-    // 4) Host 端 Plane 2 连续 60fps 视频推送协程。
+    // 4) Host Plane 2 continuous 60fps video push task.
     let host_video = Arc::clone(&host);
     let stop_video = Arc::clone(&stop_flag);
     let video_tx_frames = Arc::new(AtomicU64::new(0));
@@ -172,7 +178,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
         }
     });
 
-    // 5) Viewer 端 Plane 1 高频鼠标移动 Datagram 协程。
+    // 5) Viewer Plane 1 high-frequency mouse move datagram task.
     let viewer_dgram = Arc::clone(&viewer);
     let stop_dgram = Arc::clone(&stop_flag);
     let viewer_dgram_task = tokio::spawn(async move {
@@ -194,7 +200,8 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
         }
     });
 
-    // 6) Viewer 端 Plane 0 控制面延迟采样协程（至少持续到 32 MiB 传完且采样 >= 25 次）。
+    // 6) Viewer Plane 0 control plane latency sampling task (lasting at least until the 32 MiB
+    //    transfer completes and >= 25 samples are taken).
     let viewer_ctrl = Arc::clone(&viewer);
     let bulk_done_for_ctrl = Arc::clone(&bulk_done);
     let viewer_ctrl_task = tokio::spawn(async move {
@@ -243,7 +250,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
         Ok::<Vec<f64>, nndesk_application::AppError>(rtts_ms)
     });
 
-    // 7) Plane 3 满速 32 MiB 文件收发并发任务。
+    // 7) Plane 3 full-speed 32 MiB file send/receive concurrent task.
     let bulk_start = Instant::now();
     let bulk_recv_task = tokio::spawn(async move {
         let mut hasher = blake3::Hasher::new();
@@ -370,7 +377,7 @@ async fn plane3_heavy_file_transfer_preserves_control_datagram_and_video_qos()
         "Plane 2 60fps 视频帧在满载期间不应被饿死：video_rx={v_rx}"
     );
 
-    // 有界关闭连接与后台任务，验证零僵尸协程残留。
+    // Closes connections and background tasks within a bound, verifying no zombie tasks remain.
     let close_deadline = Instant::now() + Duration::from_secs(5);
     viewer.close("qos test complete", close_deadline).await?;
     host.close("qos test complete", close_deadline).await?;

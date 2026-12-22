@@ -1,4 +1,5 @@
-//! macOS ScreenCaptureKit 零拷贝 `MetalAreaDownscaler` FFI 封装与 CPU 兼容路径像素池化读回子模块（`mac_sck` 私有子模块）。
+//! macOS ScreenCaptureKit zero-copy `MetalAreaDownscaler` FFI wrapper and CPU compatibility path
+//! pooled pixel readback submodule (a private submodule of `mac_sck`).
 //!
 //! @author kongweiguang
 
@@ -34,23 +35,27 @@ unsafe extern "C" {
     fn nndesk_metal_scaler_destroy(handle: *mut c_void);
 }
 
-/// Metal GPU 双平面面积平均（Area-Average）缩小器 RAII 封装。
+/// RAII wrapper of the Metal GPU two-plane area-average downscaler.
 pub(super) struct MetalAreaDownscaler {
     raw: *mut c_void,
 }
 
-// SAFETY: `NNDeskMetalAreaDownscaler` 内部使用 `NSLock` 串行化命令编码与缓冲池分配，可跨线程安全持有。
+// SAFETY: `NNDeskMetalAreaDownscaler` serializes command encoding and buffer pool allocation
+// internally with `NSLock`, so it can be held safely across threads.
 unsafe impl Send for MetalAreaDownscaler {}
 
 impl MetalAreaDownscaler {
-    /// 尝试初始化 Metal 缩小器（无可用 Metal 设备时返回 `None` 优雅退回原生尺寸或 SCK 缩放）。
+    /// Tries to initialize the Metal downscaler (returns `None` without a usable Metal device,
+    /// falling back gracefully to native size or SCK scaling).
     pub(super) fn try_new() -> Option<Self> {
-        // SAFETY: C ABI 创建函数失败返回空指针，成功返回 `+1` 桥接对象。
+        // SAFETY: the C ABI create function returns a null pointer on failure and a `+1` bridge
+        // object on success.
         let raw = unsafe { nndesk_metal_scaler_create() };
         (!raw.is_null()).then_some(Self { raw })
     }
 
-    /// 在 GPU 上将源 `420v`/`420f` `IOSurface` 按面积平均缩小至 `(dst_w, dst_h)`，返回独立 `+1` `SendCvPixelBuffer`。
+    /// Downscales the source `420v`/`420f` `IOSurface` by area average to `(dst_w, dst_h)` on the
+    /// GPU, returning a separate `+1` `SendCvPixelBuffer`.
     pub(super) fn scale_420v(
         &self,
         src: &SendCvPixelBuffer,
@@ -58,7 +63,8 @@ impl MetalAreaDownscaler {
         dst_h: u32,
         grid_taps: i32,
     ) -> Option<SendCvPixelBuffer> {
-        // SAFETY: `self.raw` 与 `src.as_raw()` 均有效，成功返回已 `+1` 持有的 `CVPixelBufferRef`。
+        // SAFETY: `self.raw` and `src.as_raw()` are both valid, and success returns a
+        // `CVPixelBufferRef` already retained `+1`.
         let out_ptr = unsafe {
             nndesk_metal_scaler_scale_420v(self.raw, src.as_raw(), dst_w, dst_h, grid_taps)
         };
@@ -69,31 +75,33 @@ impl MetalAreaDownscaler {
 impl Drop for MetalAreaDownscaler {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            // SAFETY: 与 `nndesk_metal_scaler_create` 配对释放。
+            // SAFETY: released in a pair with `nndesk_metal_scaler_create`.
             unsafe { nndesk_metal_scaler_destroy(self.raw) };
             self.raw = ptr::null_mut();
         }
     }
 }
 
-/// 锁定 `MacZeroCopyFrame` 的 `CVPixelBuffer` 并读回至 `FrameBufferPool` 构造通用 `CapturedFrame`（仅用于非零拷贝 `ScreenCapturer` 兼容端口）。
+/// Locks the `CVPixelBuffer` of a `MacZeroCopyFrame` and reads it back into `FrameBufferPool` to
+/// build a generic `CapturedFrame` (only for the non-zero-copy `ScreenCapturer` compatibility
+/// port).
 pub(super) fn readback_pixel_buffer_to_captured_frame(
     pool: &FrameBufferPool,
     zc: super::MacZeroCopyFrame,
 ) -> Result<CapturedFrame, AppError> {
     let raw = zc.pixel_buffer.as_raw();
-    // SAFETY: 只读锁定并在任意退出路径配对解锁。
+    // SAFETY: locked read-only and unlocked in a pair on every exit path.
     let lock_rc =
         unsafe { cv_pixel_buffer_lock_base_address(raw, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
     if lock_rc != 0 {
         return Err(AppError::Media(format!(
-            "锁定 SCK CVPixelBuffer 失败：status={lock_rc}"
+            "Failed to lock the SCK CVPixelBuffer: status={lock_rc}"
         )));
     }
 
     let copy_res = copy_locked_planes(pool, raw, zc.width, zc.height, zc.pixel_format_fourcc);
 
-    // SAFETY: 与上方成功 `cv_pixel_buffer_lock_base_address` 配对解锁。
+    // SAFETY: unlocks in a pair with the successful `cv_pixel_buffer_lock_base_address` above.
     unsafe { cv_pixel_buffer_unlock_base_address(raw, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
 
     let (pixel_format, stride, data) = copy_res?;
@@ -110,7 +118,8 @@ pub(super) fn readback_pixel_buffer_to_captured_frame(
     })
 }
 
-/// 按像素格式将已锁定的 `CVPixelBuffer`（`BGRA` / `420v` / `444v` / `P010`）拷贝至 `FrameBufferPool`。
+/// Copies a locked `CVPixelBuffer` (`BGRA` / `420v` / `444v` / `P010`) into `FrameBufferPool` by
+/// pixel format.
 fn copy_locked_planes(
     pool: &FrameBufferPool,
     image_buffer: *mut c_void,
@@ -120,24 +129,24 @@ fn copy_locked_planes(
 ) -> Result<(PixelFormat, u32, Vec<u8>), AppError> {
     match fourcc {
         K_CV_PIXEL_FORMAT_TYPE_32BGRA => {
-            // SAFETY: `image_buffer` 已由调用方只读锁定。
+            // SAFETY: `image_buffer` has been locked read-only by the caller.
             let base = unsafe { cv_pixel_buffer_get_base_address(image_buffer) };
-            // SAFETY: 同上。
+            // SAFETY: as above.
             let src_stride = unsafe { cv_pixel_buffer_get_bytes_per_row(image_buffer) };
             let dst_stride = width
                 .checked_mul(4)
-                .ok_or_else(|| AppError::Media("SCK BGRA 行宽溢出".to_owned()))?;
+                .ok_or_else(|| AppError::Media("SCK BGRA row width overflowed".to_owned()))?;
             let row_bytes = dst_stride as usize;
             let total_bytes = row_bytes
                 .checked_mul(height as usize)
-                .ok_or_else(|| AppError::Media("SCK BGRA 帧尺寸溢出".to_owned()))?;
+                .ok_or_else(|| AppError::Media("SCK BGRA frame size overflowed".to_owned()))?;
             if base.is_null() || src_stride < row_bytes {
                 return Err(AppError::Media(
-                    "SCK BGRA CVPixelBuffer 指针或步长异常".to_owned(),
+                    "Abnormal SCK BGRA CVPixelBuffer pointer or stride".to_owned(),
                 ));
             }
             let mut pooled = pool.acquire_sized(total_bytes);
-            // SAFETY: 源缓冲区至少含 `src_stride * height` 可读字节。
+            // SAFETY: the source buffer contains at least `src_stride * height` readable bytes.
             let src = unsafe {
                 std::slice::from_raw_parts(
                     base.cast::<u8>(),
@@ -164,12 +173,12 @@ fn copy_locked_planes(
             Ok((PixelFormat::Yuv444, width, data))
         }
         other => Err(AppError::Media(format!(
-            "SCK 返回未支持的像素格式 FourCC=0x{other:08X}"
+            "SCK returned an unsupported pixel format FourCC=0x{other:08X}"
         ))),
     }
 }
 
-/// 紧凑拷贝双平面 `420v`（1B/样）或 `P010`（2B/样）数据至 `FrameBufferPool`。
+/// Compactly copies two-plane `420v` (1B/sample) or `P010` (2B/sample) data into `FrameBufferPool`.
 fn copy_biplanar_420_or_p010(
     pool: &FrameBufferPool,
     image_buffer: *mut c_void,
@@ -183,7 +192,7 @@ fn copy_biplanar_420_or_p010(
     let y_len = row_bytes.saturating_mul(y_rows);
     let uv_len = row_bytes.saturating_mul(uv_rows);
 
-    // SAFETY: `image_buffer` 已由调用方锁定。
+    // SAFETY: `image_buffer` has been locked by the caller.
     unsafe {
         let y_ptr = cv_pixel_buffer_get_base_address_of_plane(image_buffer, 0);
         let y_stride = cv_pixel_buffer_get_bytes_per_row_of_plane(image_buffer, 0);
@@ -199,7 +208,7 @@ fn copy_biplanar_420_or_p010(
             || uv_plane_h < uv_rows
         {
             return Err(AppError::Media(
-                "SCK 双平面 CVPixelBuffer 几何或步长异常".to_owned(),
+                "Abnormal SCK bi-planar CVPixelBuffer geometry or stride".to_owned(),
             ));
         }
         let mut pooled = pool.acquire_sized(y_len + uv_len);
@@ -219,7 +228,8 @@ fn copy_biplanar_420_or_p010(
     }
 }
 
-/// 将双平面 `444v`（Plane 0=`Y`，Plane 1=交错 `CbCr`）解交织拷贝为连续三平面 `Y + U + V`。
+/// Deinterleaves two-plane `444v` (Plane 0=`Y`, Plane 1=interleaved `CbCr`) into contiguous three
+/// planes `Y + U + V`.
 fn copy_biplanar_444_to_planar(
     pool: &FrameBufferPool,
     image_buffer: *mut c_void,
@@ -229,7 +239,7 @@ fn copy_biplanar_444_to_planar(
     let w = width as usize;
     let h = height as usize;
     let plane_len = w.saturating_mul(h);
-    // SAFETY: `image_buffer` 已由调用方锁定。
+    // SAFETY: `image_buffer` has been locked by the caller.
     unsafe {
         let y_ptr = cv_pixel_buffer_get_base_address_of_plane(image_buffer, 0);
         let y_stride = cv_pixel_buffer_get_bytes_per_row_of_plane(image_buffer, 0);
@@ -245,7 +255,7 @@ fn copy_biplanar_444_to_planar(
             || uv_plane_h < h
         {
             return Err(AppError::Media(
-                "SCK 444v CVPixelBuffer 几何或步长异常".to_owned(),
+                "Abnormal SCK 444v CVPixelBuffer geometry or stride".to_owned(),
             ));
         }
         let mut pooled = pool.acquire_sized(plane_len.saturating_mul(3));

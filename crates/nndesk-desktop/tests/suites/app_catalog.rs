@@ -17,7 +17,7 @@ async fn standalone_catalog_legacy_does_not_send() {
                 std::future::ready(Err(AppError::InvalidState("不应发送".into())))
             })
             .await;
-        assert!(result.unwrap_err().contains("升级"));
+        assert!(result.unwrap_err().contains("upgrade"));
     }
 }
 
@@ -189,8 +189,8 @@ async fn advertised_v2_accepts_empty_response() {
 async fn fallback_is_bounded_and_capability_gated() {
     for failure in [
         None,
-        Some(AppError::Timeout("超时".into())),
-        Some(AppError::InvalidState("不支持".into())),
+        Some(AppError::Timeout("Timeout".into())),
+        Some(AppError::InvalidState("Not supported".into())),
     ] {
         let advertised = failure.is_some();
         let cache = AppCatalog::new(Some(if advertised { FEAT_APPS_CATALOG_V2 } else { 0 }));

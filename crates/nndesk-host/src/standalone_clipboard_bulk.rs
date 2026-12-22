@@ -74,7 +74,7 @@ pub(crate) fn spawn_clipboard_bulk(
                 .filter(|_| kind == BulkChannelKind::FileTransfer)
             else {
                 if let Err(error) = stream.close().await {
-                    tracing::debug!(%error, "关闭未授权剪贴板流失败");
+                    tracing::debug!(%error, "Failed to close the unauthorized clipboard stream");
                 }
                 continue;
             };
@@ -84,7 +84,7 @@ pub(crate) fn spawn_clipboard_bulk(
             tokio::spawn(async move {
                 handle_clipboard_stream(&*stream, &transfer, &shelf, epoch, session).await;
                 if let Err(error) = stream.close().await {
-                    tracing::debug!(%error, "关闭剪贴板文件流失败");
+                    tracing::debug!(%error, "Failed to close the clipboard file stream");
                 }
             });
         }
@@ -119,7 +119,7 @@ pub(crate) async fn handle_clipboard_stream(
             result = transfer.serve_shelf_stream_range_request(shelf, stream, transfer_id, remote_path, (offset, max_bytes), None) => Some(result),
         };
         if let Some(Err(error)) = result {
-            tracing::debug!(%error, "剪贴板文件读取被拒绝或终止");
+            tracing::debug!(%error, "Reading the clipboard file was rejected or terminated");
         }
     }
 }

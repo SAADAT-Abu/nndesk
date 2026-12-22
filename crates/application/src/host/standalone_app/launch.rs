@@ -1,4 +1,5 @@
-//! 启动许可按应用去重，等待与取消按请求隔离。
+//! Launch permits are deduplicated per app, while waiting and cancellation are isolated per
+//! request.
 //! @author kongweiguang
 
 use super::{Kind, Message, Window, descriptor};
@@ -20,14 +21,16 @@ struct CandidateSelection {
 pub struct LaunchPermit(AtomicU8);
 
 impl LaunchPermit {
-    /// 请求工作线程开始前必须抢占许可，防止取消成功后仍执行延迟启动。
+    /// The permit must be taken before the request's worker thread starts, so a delayed launch
+    /// cannot still run after cancellation succeeds.
     pub fn claim(&self) -> bool {
         self.0
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// 仅在启动线程尚未抢占时确认取消，已执行的程序不被强制终止。
+    /// Cancellation is only confirmed while the launch thread has not taken the permit yet; a
+    /// program already started is not forcibly terminated.
     pub fn cancel(&self) -> bool {
         self.0
             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
@@ -35,14 +38,18 @@ impl LaunchPermit {
     }
 }
 
-/// 重连时宿主可证明的窗口连续性；无连续性证明时仍须用户显式选窗，不能仅凭候选数量静默授权。
+/// Window continuity the host can prove on reconnect; without proof of continuity the user must
+/// still pick a window explicitly, never silently authorized just by candidate count.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReattachContinuity {
-    /// 上次已附着的原生窗口实例令牌；同一令牌仍在候选集中即可无缝恢复原窗口。
+    /// Native window instance token attached last time; if the same token is still among the
+    /// candidates, the original window resumes seamlessly.
     pub previous_token: Option<WindowInstanceToken>,
-    /// 同一应用全部已验证附着的窗口令牌（最近活动优先），用于恢复幸存的多顶层窗口。
+    /// Every verified attached window token of the same app (most recently active first), used to
+    /// resume surviving multiple top-level windows.
     pub previous_tokens: Vec<WindowInstanceToken>,
-    /// 宿主已确认当前仅存在唯一进程实例且无竞争实例时，才允许单候选自动恢复。
+    /// Single-candidate auto-resume is only allowed once the host confirms exactly one process
+    /// instance exists with no competing instance.
     pub single_instance: bool,
 }
 
@@ -59,7 +66,8 @@ pub struct LaunchBook {
 }
 
 impl LaunchBook {
-    /// 重传不重置超时；显式选窗只能引用已发现的实例，绝不触发启动。
+    /// Retransmission does not reset the timeout; an explicit window choice may only reference
+    /// discovered instances and never triggers a launch.
     pub fn begin(
         &mut self,
         id: u64,
@@ -99,12 +107,14 @@ impl LaunchBook {
         target.is_none() && !running && self.started.insert(app.to_owned())
     }
 
-    /// 新连接没有可靠的旧实例标识，候选必须由用户重新确认且绝不启动程序。
+    /// A new connection has no reliable old instance identifier, so the candidate must be
+    /// reconfirmed by the user and the program is never launched.
     pub fn begin_reattach(&mut self, id: u64, app: &str, now: u64) {
         self.begin_reattach_with_continuity(id, app, now, ReattachContinuity::default());
     }
 
-    /// 携带宿主已验证的窗口连续性发起重连；仅连续性命中时跳过选窗，歧义候选仍走显式选择。
+    /// Reconnects with host-verified window continuity; window selection is skipped only on a
+    /// continuity hit, and ambiguous candidates still go through explicit selection.
     pub fn begin_reattach_with_continuity(
         &mut self,
         id: u64,
@@ -119,12 +129,12 @@ impl LaunchBook {
         }
     }
 
-    /// 终态只保留轻量墓碑，不缓存标题和失效的绑定。
+    /// Terminal states only keep a lightweight tombstone, not titles or stale bindings.
     pub fn known(&self, id: u64) -> bool {
         self.waiting.contains_key(&id) || self.completed.contains_key(&id)
     }
 
-    /// 不持有进程句柄，取消只能撤销等待者。
+    /// No process handle is held, so cancellation can only withdraw waiters.
     pub fn cancel(&mut self, id: u64) -> Option<Message> {
         if self.waiting.remove(&id).is_none() && self.candidates.remove(&id).is_none() {
             return None;
@@ -132,42 +142,49 @@ impl LaunchBook {
         Some(self.finish(id, Status::Cancelled, Vec::new()))
     }
 
-    /// 只有确认启动调用失败时释放许可；超时可能仍在后台启动，不能盲目重试。
+    /// The permit is released only when the launch call is confirmed to have failed; a timeout may
+    /// still be launching in the background, so it cannot be retried blindly.
     pub fn launch_failed(&mut self, id: u64) -> Option<Message> {
         let (app, _, _, _) = self.waiting.remove(&id)?;
         self.started.remove(&app);
         Some(self.finish(id, Status::Failed, Vec::new()))
     }
 
-    /// 即使调用者已取消等待，已开始的启动确认失败后仍可释放该应用许可。
+    /// Even if the caller has cancelled waiting, the app's permit can still be released after a
+    /// started launch is confirmed failed.
     pub fn forget_failed_app(&mut self, app: &str) {
         self.started.remove(app);
     }
 
-    /// 已确认尚未启动的取消可以释放本次启动许可，下一次用户请求可重试。
+    /// A cancellation confirmed before launch can release this launch permit, so the user's next
+    /// request can retry.
     pub fn cancel_unstarted(&mut self, id: u64) -> Option<Message> {
         let (app, _, _, _) = self.waiting.get(&id)?;
         self.started.remove(app);
         self.cancel(id)
     }
 
-    /// 等待中的其他请求仍需连接，不能因最后一个可见窗口摘除而中止。
+    /// Other waiting requests still need the connection and must not be aborted because the last
+    /// visible window was removed.
     pub fn has_waiters(&self) -> bool {
         !self.waiting.is_empty() || !self.candidates.is_empty()
     }
 
-    /// 拒绝和平台失败也必须有明确终态，避免客户端无限等待。
+    /// Refusals and platform failures must also reach an explicit terminal state, so the client
+    /// never waits forever.
     pub fn fail(&mut self, id: u64, status: Status) -> Message {
         self.waiting.remove(&id);
         self.finish(id, status, Vec::new())
     }
 
-    /// 重连选择只附着所选窗口树，消费标记避免后续请求误用旧授权。
+    /// A reconnect choice only attaches the selected window tree, and the consumed marker stops
+    /// later requests from reusing the old authorization.
     pub fn take_reattach_attachment(&mut self, id: u64) -> bool {
         self.attached_reattach.remove(&id)
     }
 
-    /// 候选选择独立计时，避免启动耗时挤占用户选窗时间。
+    /// Candidate selection has its own timer, so launch time does not eat into the user's window
+    /// selection time.
     pub fn poll(&mut self, app: &str, windows: &[Window], now: u64) -> Vec<Message> {
         self.candidates
             .retain(|_, candidate| now < candidate.deadline);
@@ -218,15 +235,18 @@ impl LaunchBook {
                             .position(|window| previous.matches(&window.token))
                     });
                     if let Some(index) = exact {
-                        // 同一原生实例令牌证明即原先附着窗口，只恢复该窗口树，不再让用户重复挑选。
+                        // The same native instance token proves it is the window attached before,
+                        // so only that window tree is resumed without making the user pick again.
                         choices = vec![descriptor(eligible[index])];
                         resumed = true;
                     } else if remembered.is_empty()
                         && eligible.len() == 1
                         && continuity.is_some_and(|continuity| continuity.single_instance)
                     {
-                        // 关键修正：一旦记住了上次附着的实例却已对不上（例如 A 已关闭、只剩无关的 B），
-                        // 单候选数量不能当作“同一应用仍在运行”的证据，必须让用户显式选窗。
+                        // Key fix: once the last attached instance is remembered but no longer
+                        // matches (e.g. A was closed and only an unrelated B remains),
+                        // a single candidate cannot be taken as evidence that "the same app is
+                        // still running", and the user must pick the window explicitly.
                         resumed = true;
                     }
                 }
@@ -259,7 +279,8 @@ impl LaunchBook {
             .collect()
     }
 
-    /// 限制历史内存；即使请求墓碑淘汰，启动许可也不随之释放。
+    /// Bounds history memory; even when request tombstones are evicted, launch permits are not
+    /// released with them.
     fn finish(
         &mut self,
         request_id: u64,

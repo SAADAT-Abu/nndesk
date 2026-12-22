@@ -35,16 +35,19 @@ impl LinkDiagPanelModel {
         }
         let diagnosis = diagnose_link(report);
         let (level, detail) = match last_error.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(err) => (DiagHealthLevel::Warning, format!("诊断未完成：{err}")),
+            Some(err) => (
+                DiagHealthLevel::Warning,
+                format!("Diagnostics did not finish: {err}"),
+            ),
             None => (diagnosis.level, diagnosis.detail),
         };
         let (tone, collapsed_badge) = if running {
-            (DiagVisualTone::Probing, "检测中…")
+            (DiagVisualTone::Probing, "Detecting…")
         } else {
             let badge = match level {
-                DiagHealthLevel::Good => "直连就绪",
-                DiagHealthLevel::Warning => "建议优化",
-                DiagHealthLevel::Critical => "需排查",
+                DiagHealthLevel::Good => "Direct ready",
+                DiagHealthLevel::Warning => "Can be improved",
+                DiagHealthLevel::Critical => "Needs checking",
             };
             (DiagVisualTone::from_health(level), badge)
         };
@@ -58,13 +61,13 @@ impl LinkDiagPanelModel {
             remote_env_line: Some(format_peer_net_env_line(&report.remote_env)),
             metrics_line: format_session_metrics_line(report, running),
             probe_button_label: if running {
-                "诊断中…"
+                "Diagnosing…"
             } else {
-                "无感诊断"
+                "Seamless diagnostics"
             },
             probe_button_disabled: running,
-            rules_button_label: "复制代理规则",
-            ai_button_label: "复制 AI 排障提示词",
+            rules_button_label: "Copy proxy rules",
+            ai_button_label: "Copy AI troubleshooting prompt",
         }
     }
 
@@ -87,26 +90,34 @@ impl LinkDiagPanelModel {
         }
         let trimmed_err = last_error.map(str::trim).filter(|s| !s.is_empty());
         let (level, tone, collapsed_badge) = if running {
-            (DiagHealthLevel::Good, DiagVisualTone::Probing, "检测中…")
+            (DiagHealthLevel::Good, DiagVisualTone::Probing, "Detecting…")
         } else if trimmed_err.is_some() {
-            (DiagHealthLevel::Warning, DiagVisualTone::Warning, "待确认")
+            (
+                DiagHealthLevel::Warning,
+                DiagVisualTone::Warning,
+                "To be confirmed",
+            )
         } else if report.path_mode == LinkPathMode::Relay {
             (
                 DiagHealthLevel::Warning,
                 DiagVisualTone::Neutral,
-                "经中继 · 待诊断",
+                "Via relay · not diagnosed",
             )
         } else {
-            (DiagHealthLevel::Good, DiagVisualTone::Neutral, "待检测")
+            (
+                DiagHealthLevel::Good,
+                DiagVisualTone::Neutral,
+                "Not checked",
+            )
         };
         let headline = if report.path_mode == LinkPathMode::Relay {
-            "当前经加密中继传输（尚未实测未直连根因）".to_owned()
+            "Currently transferring through an encrypted relay (the reason for no direct connection has not been measured yet)".to_owned()
         } else {
-            "链路建立中（尚未执行双端实测）".to_owned()
+            "Establishing the link (two-side measurement not run yet)".to_owned()
         };
         let detail = match trimmed_err {
-            Some(err) => format!("诊断未完成：{err}"),
-            None => "尚未探测对端 NAT 与公网 IPv6，点击下方「无感诊断」在 1.5 秒内实测双端网络并定位直连优化方案。".to_owned(),
+            Some(err) => format!("Diagnostics did not finish: {err}"),
+            None => "The peer NAT and public IPv6 have not been probed yet. Click “Seamless diagnostics” below to measure both networks within 1.5 seconds and find direct connection improvements.".to_owned(),
         };
         let local_probed = report.local_env.nat_kind != nndesk_domain::NatTopologyKind::Unknown;
         Self {
@@ -119,13 +130,13 @@ impl LinkDiagPanelModel {
             remote_env_line: None,
             metrics_line: format_session_metrics_line(report, running),
             probe_button_label: if running {
-                "诊断中…"
+                "Diagnosing…"
             } else {
-                "无感诊断"
+                "Seamless diagnostics"
             },
             probe_button_disabled: running,
-            rules_button_label: "复制代理规则",
-            ai_button_label: "复制 AI 排障提示词",
+            rules_button_label: "Copy proxy rules",
+            ai_button_label: "Copy AI troubleshooting prompt",
         }
     }
 
@@ -143,13 +154,13 @@ impl LinkDiagPanelModel {
             local_diag.level
         };
         let detail = match trimmed_err {
-            Some(err) => format!("诊断未完成：{err}"),
+            Some(err) => format!("Diagnostics did not finish: {err}"),
             None => local_diag.detail.clone(),
         };
         let (tone, collapsed_badge) = if running {
-            (DiagVisualTone::Probing, "检测中…")
+            (DiagVisualTone::Probing, "Detecting…")
         } else if trimmed_err.is_some() {
-            (DiagVisualTone::Warning, "待确认")
+            (DiagVisualTone::Warning, "To be confirmed")
         } else if local_diag.is_unprobed() {
             (DiagVisualTone::Neutral, local_diag.badge)
         } else {
@@ -159,18 +170,18 @@ impl LinkDiagPanelModel {
             )
         };
         let metrics_line = if running {
-            "正在并发探测异源 STUN 节点与本机网卡拓扑…".to_owned()
+            "Probing STUN nodes from different sources and the local network adapter topology in parallel…".to_owned()
         } else if probe.probed {
             format_local_probe_metrics(probe)
         } else {
-            "尚未执行公网探测 · 点击「无感诊断」实测本机 NAT 与直连环境".to_owned()
+            "Public probing not run yet · click “Seamless diagnostics” to measure this computer's NAT and direct connection environment".to_owned()
         };
         Self {
             level,
             tone,
             collapsed_badge,
             headline: if running && local_diag.is_unprobed() {
-                "正在检测本机 NAT 与公网环境…".to_owned()
+                "Checking this computer's NAT and public network environment…".to_owned()
             } else {
                 local_diag.headline
             },
@@ -179,21 +190,21 @@ impl LinkDiagPanelModel {
             remote_env_line: None,
             metrics_line,
             probe_button_label: if running {
-                "诊断中…"
+                "Diagnosing…"
             } else {
-                "无感诊断"
+                "Seamless diagnostics"
             },
             probe_button_disabled: running,
-            rules_button_label: "复制代理规则",
-            ai_button_label: "复制 AI 排障提示词",
+            rules_button_label: "Copy proxy rules",
+            ai_button_label: "Copy AI troubleshooting prompt",
         }
     }
 
     /// 叠加复制按钮 1.5 秒 `"已复制 ✓"` 瞬时反馈文案。
     pub fn with_copy_feedback(mut self, copied: Option<DiagCopyTarget>) -> Self {
         match copied {
-            Some(DiagCopyTarget::ProxyRules) => self.rules_button_label = "已复制 ✓",
-            Some(DiagCopyTarget::AiPrompt) => self.ai_button_label = "已复制 ✓",
+            Some(DiagCopyTarget::ProxyRules) => self.rules_button_label = "Copied ✓",
+            Some(DiagCopyTarget::AiPrompt) => self.ai_button_label = "Copied ✓",
             None => {}
         }
         self
@@ -202,10 +213,10 @@ impl LinkDiagPanelModel {
 
 fn format_session_metrics_line(report: &LinkDiagReport, running: bool) -> String {
     if running && report.rtt_avg_ms == 0 {
-        "正在实测双端 RTT、抖动与双向突发吞吐…".to_owned()
+        "Measuring two-side RTT, jitter and two-way burst throughput…".to_owned()
     } else if report.rtt_avg_ms > 0 || report.uplink_mbps > 0.0 || report.downlink_mbps > 0.0 {
         format!(
-            "RTT {} ms · 抖动 {} ms · 上/下行 {:.1}/{:.1} Mbps · 丢包 {:.1}%",
+            "RTT {} ms · jitter {} ms · up/down {:.1}/{:.1} Mbps · loss {:.1}%",
             report.rtt_avg_ms,
             report.jitter_ms,
             report.uplink_mbps.max(0.0),
@@ -213,14 +224,15 @@ fn format_session_metrics_line(report: &LinkDiagReport, running: bool) -> String
             report.loss_percent.max(0.0),
         )
     } else {
-        "RTT -- · 抖动 -- · 点击「无感诊断」实测双端吞吐与 NAT".to_owned()
+        "RTT -- · jitter -- · click “Seamless diagnostics” to measure two-side throughput and NAT"
+            .to_owned()
     }
 }
 
 fn format_local_probe_metrics(probe: &LocalNetProbeSnapshot) -> String {
     let elapsed = match probe.probe_elapsed_ms {
-        Some(ms) => format!("STUN 探测 {ms} ms"),
-        None => "本机探测已完成".to_owned(),
+        Some(ms) => format!("STUN probe {ms} ms"),
+        None => "Local probe finished".to_owned(),
     };
     let mapped = match probe
         .reflexive_addr
@@ -228,8 +240,8 @@ fn format_local_probe_metrics(probe: &LocalNetProbeSnapshot) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(addr) => format!("公网映射 {addr}"),
-        None => "公网映射 未检出".to_owned(),
+        Some(addr) => format!("Public mapping {addr}"),
+        None => "Public mapping not detected".to_owned(),
     };
     match probe
         .checked_at_label
@@ -237,7 +249,7 @@ fn format_local_probe_metrics(probe: &LocalNetProbeSnapshot) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(ts) => format!("{elapsed} · {mapped} · 检测于 {ts}"),
+        Some(ts) => format!("{elapsed} · {mapped} · checked at {ts}"),
         None => format!("{elapsed} · {mapped}"),
     }
 }

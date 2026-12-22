@@ -146,7 +146,7 @@ fn received_event(
             None
         }
         Err(error) => {
-            tracing::warn!(%error, "应用窗口视频接收失败");
+            tracing::warn!(%error, "Failed to receive the app window video");
             cancel.cancel();
             None
         }
@@ -224,7 +224,7 @@ impl Video {
                         result = super::send_control(&control_transport, &message) => result,
                     };
                     if let Err(error) = result {
-                        tracing::warn!(%error, "应用窗口关键帧请求失败");
+                        tracing::warn!(%error, "Failed to request an app window key frame");
                         control_cancel.cancel();
                         break;
                     }
@@ -254,7 +254,7 @@ impl Video {
         height: u32,
     ) -> Result<Slot, AppError> {
         if window_id == 0 || stream_slot == 0 || generation == 0 || width == 0 || height == 0 {
-            return Err(AppError::InvalidState("无效的应用视频绑定".into()));
+            return Err(AppError::InvalidState("Invalid app video binding".into()));
         }
         let binding = Binding {
             window_id,
@@ -272,7 +272,7 @@ impl Video {
             }
             if state.used_slots.contains(&stream_slot) {
                 return Err(AppError::InvalidState(
-                    "应用视频槽位在同一连接内重复使用".into(),
+                    "The app video slot was reused within the same connection".into(),
                 ));
             }
         }
@@ -285,14 +285,14 @@ impl Video {
                 Err(err) => {
                     tracing::warn!(
                         ?codec,
-                        "应用窗口初始解码器创建失败，切换为按首包懒启动：{err}"
+                        "Failed to create the initial decoder for the app window; switching to lazy start on the first packet: {err}"
                     );
                     ViewerMediaRunner::spawn_lazy(prefer_hardware, 8, Some(pool))
                 }
             }
         })
         .await
-        .map_err(|error| AppError::Media(format!("初始化应用解码器失败：{error}")))??;
+        .map_err(|error| AppError::Media(format!("Failed to initialize the app decoder: {error}")))??;
         let sender = Arc::clone(&self.idr);
         runner.set_on_idr_needed(Arc::new(move || {
             request_idr(&sender, binding);
@@ -312,7 +312,9 @@ impl Video {
                         gate,
                     },
                 );
-                return Err(AppError::Cancelled("应用视频绑定已经失效".into()));
+                return Err(AppError::Cancelled(
+                    "The app video binding has expired".into(),
+                ));
             }
             let old = state.decoders.iter().find_map(|(&slot, decoder)| {
                 (decoder.binding.window_id == window_id).then_some(slot)
@@ -363,27 +365,35 @@ impl Video {
         if let Some(mut worker) = self.worker.take() {
             match tokio::time::timeout_at(deadline, &mut worker).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::error!(%error, "应用视频接收线程异常退出"),
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "The app video receive thread exited abnormally")
+                }
                 Err(_) => {
                     worker.abort();
-                    tracing::error!("应用视频接收线程未在截止时间内结束");
+                    tracing::error!(
+                        "The app video receive thread did not finish before the deadline"
+                    );
                 }
             }
         }
         match tokio::time::timeout_at(deadline, &mut self.control).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::error!(%error, "应用视频控制线程异常退出"),
+            Ok(Err(error)) => {
+                tracing::error!(%error, "The app video control thread exited abnormally")
+            }
             Err(_) => {
                 self.control.abort();
-                tracing::error!("应用视频控制线程未在截止时间内结束");
+                tracing::error!("The app video control thread did not finish before the deadline");
             }
         }
         while !self.retired.is_empty() {
             match tokio::time::timeout_at(deadline, self.retired.join_next()).await {
-                Ok(Some(Err(error))) => tracing::error!(%error, "应用解码线程回收失败"),
+                Ok(Some(Err(error))) => {
+                    tracing::error!(%error, "Failed to reclaim the app decode thread")
+                }
                 Ok(_) => {}
                 Err(_) => {
-                    tracing::error!("应用解码线程未在截止时间内回收");
+                    tracing::error!("The app decode thread was not reclaimed before the deadline");
                     self.retired.abort_all();
                     break;
                 }
@@ -408,7 +418,7 @@ impl Drop for Video {
             retire(&mut self.retired, decoder);
         }
         if !self.retired.is_empty() {
-            tracing::warn!("应用视频未等待已撤销解码器结束");
+            tracing::warn!("The app video did not wait for the revoked decoder to finish");
         }
     }
 }
@@ -417,7 +427,7 @@ impl Drop for Video {
 fn retire(retired: &mut JoinSet<()>, decoder: Decoder) {
     while let Some(result) = retired.try_join_next() {
         if let Err(error) = result {
-            tracing::error!(%error, "应用解码线程回收失败");
+            tracing::error!(%error, "Failed to reclaim the app decode thread");
         }
     }
     let slot = decoder.runner.latest_frame_slot();

@@ -32,7 +32,7 @@ pub(super) fn ensure_windows_hook_thread() {
             .name("nndesk-win-key-hook".to_string())
             .spawn(run_hook_message_loop)
         {
-            warn!("启动 Windows 低级键盘钩子线程失败：{err}");
+            warn!("Failed to start the Windows low-level keyboard hook thread: {err}");
         }
     });
 }
@@ -44,7 +44,9 @@ fn run_hook_message_loop() {
         let hmodule = GetModuleHandleW(std::ptr::null());
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmodule, 0);
         if hook.is_null() {
-            warn!("SetWindowsHookExW(WH_KEYBOARD_LL) 安装失败，键盘输入将显式降级为 GPUI 本地事件");
+            warn!(
+                "SetWindowsHookExW(WH_KEYBOARD_LL) failed to install; keyboard input explicitly degrades to local GPUI events"
+            );
             return;
         }
         let mut msg: MSG = std::mem::zeroed();

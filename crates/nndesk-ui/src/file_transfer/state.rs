@@ -256,21 +256,21 @@ pub fn format_modified_time(unix_secs: i64) -> String {
 /// 返回文件浏览器「类型」列的中文语义描述（盘符 / 文件夹 / 按扩展名展示文件类型）。
 pub fn format_entry_kind(entry: &RemoteFsEntry) -> String {
     match entry.kind {
-        RemoteFsEntryKind::Drive => "本地磁盘".to_owned(),
-        RemoteFsEntryKind::Directory => "文件夹".to_owned(),
+        RemoteFsEntryKind::Drive => "Local disk".to_owned(),
+        RemoteFsEntryKind::Directory => "Folder".to_owned(),
         RemoteFsEntryKind::File => entry
             .name
             .rsplit_once('.')
             .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 8)
-            .map(|(_, ext)| format!("{} 文件", ext.to_ascii_uppercase()))
-            .unwrap_or_else(|| "文件".to_owned()),
+            .map(|(_, ext)| format!("{} file", ext.to_ascii_uppercase()))
+            .unwrap_or_else(|| "File".to_owned()),
     }
 }
 
 /// 生成路径栏可读标题：根视图显示「此电脑」，目录视图展示当前完整路径。
 pub fn display_path_label(current_path: &str) -> String {
     if current_path.is_empty() {
-        "此电脑".to_owned()
+        "This PC".to_owned()
     } else {
         current_path.to_owned()
     }
@@ -285,12 +285,12 @@ pub fn format_transfer_eta(remaining_bytes: u64, throughput_bytes_per_sec: u64) 
     if secs >= 3600 {
         let h = secs / 3600;
         let m = (secs % 3600) / 60;
-        Some(format!("剩余 {h}h {m:02}m"))
+        Some(format!("{h}h {m:02}m left"))
     } else if secs >= 60 {
         let m = secs / 60;
         let s = secs % 60;
-        Some(format!("剩余 {m}m {s:02}s"))
+        Some(format!("{m}m {s:02}s left"))
     } else {
-        Some(format!("剩余 {secs}s"))
+        Some(format!("{secs}s left"))
     }
 }

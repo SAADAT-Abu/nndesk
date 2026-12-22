@@ -1,9 +1,13 @@
-//! Plane 0 最高优可靠控制流消息定义与长度前缀 `postcard` 编解码（v3 契约）。
+//! Plane 0 highest-priority reliable control stream messages and length-prefixed `postcard`
+//! encoding (v3 contract).
 //!
-//! 辅助值类型迁至 `control_types`、扩展能力类型位于 `control_ext`，此处统一重导出保持既有路径兼容。
+//! Helper value types moved to `control_types` and extended capability types live in `control_ext`;
+//! they are re-exported here so existing paths keep working.
 //!
-//! **postcard 铁律**：枚举变体顺序即线缆标签，既有变体与结构体字段严禁增删改；
-//! 新能力只能在 `ControlMessage` 末尾追加变体，旧版对端遇未知变体由传输层跳过单帧。
+//! **postcard iron rule**: enum variant order is the wire tag, so existing variants and struct
+//! fields must never be added, removed or changed;
+//! new capabilities may only append variants at the end of `ControlMessage`; an older peer that
+//! sees an unknown variant skips that frame in the transport layer.
 //!
 //! @author kongweiguang
 
@@ -38,14 +42,17 @@ pub use crate::cursor::{
 };
 use crate::{error::ProtocolError, input::ReliableInputEvent};
 
-/// Plane 0 单条控制帧长度上限（4 MiB），足以覆盖大图剪贴板与光标图像同时防止 OOM。
+/// Size cap for a single Plane 0 control frame (4 MiB): enough for large clipboard images and
+/// cursor images while preventing OOM.
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// 当前 `ControlMessage` 最后一个已知变体的 0-based `postcard` 判别子序号。
-/// 以后每次在末尾追加新变体时同步递增，供 `try_decode_control_frame_tolerant` 精确区分「新版未知变体」与「已知变体内部载荷损坏」。
+/// 0-based `postcard` discriminant of the last known `ControlMessage` variant.
+/// Bump it every time a new variant is appended, so `try_decode_control_frame_tolerant` can tell
+/// "unknown newer variant" apart from "corrupt payload inside a known variant".
 pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 75;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
-/// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
+/// Plane 0 reliable control message enum, encoded as a 4-byte big-endian length prefix +
+/// `postcard`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello(HandshakeHello),
@@ -75,7 +82,8 @@ pub enum ControlMessage {
         refresh_hz: u16,
         make_primary: bool,
     },
-    /// 按槽位挂载或更新虚拟显示器（扩展虚拟屏上限 3 块、物理+虚拟总屏上限 5 块，或独占超级屏模式）。
+    /// Attaches or updates a virtual display by slot (up to 3 extended virtual displays and 5
+    /// physical + virtual total, or exclusive super display mode).
     AttachVirtualDisplay {
         slot: u8,
         width: u32,
@@ -83,17 +91,20 @@ pub enum ControlMessage {
         refresh_hz: u32,
         mode: VirtualDisplayMode,
     },
-    /// 单独拔除并销毁指定 `display_id` 的虚拟显示器，不影响其他已挂载虚拟屏或主屏。
+    /// Detaches and destroys the virtual display with the given `display_id`, without affecting
+    /// other attached virtual displays or the primary.
     DetachVirtualDisplay {
         display_id: u16,
     },
     RestoreDisplays,
-    /// 单连接多屏独立分窗：在同一会话内订阅额外显示器的独立视频流。
+    /// Multi-display windows over one connection: subscribe to a separate video stream for an extra
+    /// display within the same session.
     SubscribeDisplay {
         display_id: u16,
         profile: StreamProfile,
     },
-    /// 关闭拆出的独立副屏窗口时退订该显示器视频流，不断开主会话也不触发自动锁屏。
+    /// Unsubscribes a display's video stream when its split-out window closes, without
+    /// disconnecting the main session or triggering auto-lock.
     UnsubscribeDisplay {
         display_id: u16,
     },
@@ -138,7 +149,8 @@ pub enum ControlMessage {
     SetRestoreHostAudio {
         restore_on_disconnect: bool,
     },
-    /// 切换主控端本地麦克风向被控端成对虚拟声卡的直通注入（无虚拟声卡时拒绝，不降级公放）。
+    /// Toggles passthrough injection of the viewer's local microphone into the host's paired
+    /// virtual sound card (refused without one, never downgraded to speakers).
     SetMicPassthrough {
         enabled: bool,
     },
@@ -162,24 +174,27 @@ pub enum ControlMessage {
         display_id: u16,
         scale_percent: u16,
     },
-    /// 调节指定远端显示器的系统 DPI 缩放比例（100% / 125% / 150% / 175% / 200%）。
+    /// Adjusts the system DPI scale of a remote display (100% / 125% / 150% / 175% / 200%).
     SetDisplayDpiScale {
         display_id: u16,
         scale_percent: u16,
     },
-    /// 仅针对本次远控会话强制切换加密安全中转连接（Relay）以改善弱网跨网丢包卡顿。
+    /// Forces an encrypted secure relay connection (Relay) for this remote session only, to ease
+    /// packet loss and stutter on weak cross-network links.
     SetForceRelay {
         enabled: bool,
     },
-    /// 热切换被控端系统音频环回采集的目标输出设备（`None` 表示跟随系统默认播放设备）。
+    /// Hot-switches the output device the host loops back for system audio capture (`None` follows
+    /// the system default playback device).
     SelectAudioOutputDevice {
         device_id: Option<String>,
     },
-    /// 热切换被控端接收主控麦克风注入的目标输入/虚拟声卡设备（`None` 表示自动优选默认虚拟麦）。
+    /// Hot-switches the input/virtual sound card device on the host that receives the injected
+    /// viewer microphone (`None` auto-selects the default virtual mic).
     SelectAudioInputDevice {
         device_id: Option<String>,
     },
-    /// 被控端音频输出/输入设备热插拔列表更新通知。
+    /// Notification that the host's audio output/input device hot-plug list changed.
     AudioDevicesUpdated {
         output_devices: Vec<AudioDeviceBrief>,
         input_devices: Vec<AudioDeviceBrief>,
@@ -193,40 +208,49 @@ pub enum ControlMessage {
         executable_path: String,
         args: Vec<String>,
     },
-    /// 切换主控端通过被控端扬声器实时发声的显式语音对讲通道（与 `SetMicPassthrough` 互斥）。
+    /// Toggles the explicit voice intercom channel in which the viewer speaks live through the
+    /// host's speakers (mutually exclusive with `SetMicPassthrough`).
     SetVoiceIntercom {
         enabled: bool,
     },
-    /// 请求被控端安装或启用高权限系统服务以解除 UIPI / 安全桌面键鼠输入拦截
-    /// （回执使用结构化 `SystemControlKind::EnableHostService` 或 `SystemControlKind::HostServiceTakeover`）。
+    /// Asks the host to install or enable the elevated system service to lift UIPI / secure desktop
+    /// keyboard and mouse input blocking
+    /// (the receipt uses the structured `SystemControlKind::EnableHostService` or
+    /// `SystemControlKind::HostServiceTakeover`).
     RequestInputElevation,
-    // ===== v3 扩展变体（只许在此之后继续末尾追加；发送方须先确认对端 `feature_bits` 声明支持） =====
-    /// 扩展能力握手：双端在 `NegotiateStream` 之后各发送一次，声明特性位、真实硬编状态与采集后端。
+    // ===== v3 extension variants (append only after this point; the sender must first confirm the
+    // peer's `feature_bits` declare support) =====
+    /// Extended capability handshake: each side sends once after `NegotiateStream`, declaring
+    /// feature bits, real hardware encoding state and capture backend.
     PeerCapabilitiesExt {
         feature_bits: u64,
         hw_encode: bool,
         capture_backend: String,
     },
-    /// 无感链路诊断探针请求：主控端携带发送时间戳、期望回显字节数与上行测速填充。
+    /// Transparent link diagnostic probe request: the viewer sends a send timestamp, the expected
+    /// echo size and uplink speed-test padding.
     DiagProbeRequest {
         probe_id: u64,
         client_send_us: u64,
         echo_bytes: u32,
         uplink_payload: Vec<u8>,
     },
-    /// 无感链路诊断探针响应：回显时间戳、被控端网络/采集环境快照与下行测速填充。
+    /// Transparent link diagnostic probe response: echoes the timestamp with a snapshot of the
+    /// host's network/capture environment and downlink speed-test padding.
     DiagProbeResponse {
         probe_id: u64,
         client_send_us: u64,
         host_env: PeerNetEnvSnapshot,
         downlink_payload: Vec<u8>,
     },
-    /// 被控端复制了文件：主控端可据此挂载虚拟文件实现本地直粘/拖出（内容经 Plane 3 按需拉取）。
+    /// The host copied files: the viewer can mount virtual files for local paste/drag-out (content
+    /// pulled on demand over Plane 3).
     RemoteFilesOffered {
         offer_id: u64,
         files: Vec<OfferedRemoteFile>,
     },
-    /// 移动端请求被控端前台窗口就地适配手机画布（或 `force_restore_all` 一键还原全部窗口）。
+    /// Mobile asks the host to fit its foreground window to the phone canvas in place (or
+    /// `force_restore_all` restores every window at once).
     MobileViewportFitRequest {
         enabled: bool,
         canvas_width_pt: u32,
@@ -236,26 +260,30 @@ pub enum ControlMessage {
         font_zoom_delta: i8,
         force_restore_all: bool,
     },
-    /// 被控端窗口适配回执（`user_overridden` 表示宿主机前有人手动拖拽，已让出几何控制权）。
+    /// Host window fit receipt (`user_overridden` means someone at the host dragged it manually and
+    /// geometry control was handed back).
     MobileViewportFitAck {
         active: bool,
         user_overridden: bool,
         detail: Option<String>,
     },
-    /// 请求被控端增强应用目录（含英文名、运行态与窗口标题，供拼音/首字母搜索）。
+    /// Requests the host's enhanced app catalog (with English names, running state and window
+    /// titles, for pinyin/initials search).
     ListAppsCatalogV2,
-    /// 被控端增强应用目录响应。
+    /// The host's enhanced app catalog response.
     AppsCatalogV2 {
         apps: Vec<AppCatalogEntryV2>,
     },
-    /// WebRTC P2P 升级信令（SDP / ICE 候选 / 升级就绪 / 回退中继），浏览器恒为 offerer。
+    /// WebRTC P2P upgrade signalling (SDP / ICE candidates / upgrade ready / fall back to relay);
+    /// the browser is always the offerer.
     WebRtcSignal {
         kind: WebRtcSignalKind,
         payload: String,
         mid: Option<String>,
         mline_index: Option<u16>,
     },
-    /// 双向虚拟文件与文件夹目录树剪贴板供给（C↔H 对称，`withdrawn = true` 或空列表表示撤回远端虚拟文件挂载）。
+    /// Bidirectional virtual file and folder tree clipboard offer (symmetric C<->H; `withdrawn =
+    /// true` or an empty list withdraws the remote virtual file mount).
     ClipboardVirtualFilesOffer {
         offer_id: u64,
         withdrawn: bool,
@@ -264,7 +292,8 @@ pub enum ControlMessage {
         total_file_count: Option<u32>,
         total_bytes: Option<u64>,
     },
-    /// 带外 P2P 升级信令仅可发往声明了对应能力位的对端。
+    /// Out-of-band P2P upgrade signalling may only be sent to peers that declared the matching
+    /// capability bit.
     P2pUpgradeSignal(P2pUpgradeMessage),
     SessionReconnectClaim {
         logical_session_id: uuid::Uuid,
@@ -332,17 +361,20 @@ pub enum ControlMessage {
         apps: Vec<AppCatalogEntryV2>,
         error: Option<String>,
     },
-    /// 带操作序号的隐私屏模式请求（仅向声明 `FEAT_SYSTEM_CONTROL_TRACKED_ACK` 的新端发送）。
+    /// Privacy screen mode request with an operation sequence number (only sent to newer peers that
+    /// declare `FEAT_SYSTEM_CONTROL_TRACKED_ACK`).
     TrackedSetPrivacyMode {
         mode: PrivacyScreenMode,
         request_seq: u64,
     },
-    /// 带操作序号的物理键鼠锁定请求（仅向声明 `FEAT_SYSTEM_CONTROL_TRACKED_ACK` 的新端发送）。
+    /// Physical keyboard/mouse lock request with an operation sequence number (only sent to newer
+    /// peers that declare `FEAT_SYSTEM_CONTROL_TRACKED_ACK`).
     TrackedLockRemoteInput {
         locked: bool,
         request_seq: u64,
     },
-    /// 系统控制带序号回执：回传实际生效模式、物理输入锁真实状态与恢复责任，供主控端对账。
+    /// Sequenced system control receipt: returns the mode actually applied, the real state of the
+    /// physical input lock and the recovery responsibility, for the viewer to reconcile.
     SystemControlAckTracked {
         action: SystemControlKind,
         request_seq: u64,
@@ -352,7 +384,8 @@ pub enum ControlMessage {
         recovery_pending: bool,
         detail: Option<String>,
     },
-    /// 带输入连续 epoch 的单应用输入；仅在两端协商 `FEAT_STANDALONE_INPUT_EPOCH` 后使用。
+    /// Standalone app input with a continuous input epoch; only used after both sides negotiate
+    /// `FEAT_STANDALONE_INPUT_EPOCH`.
     AppWindowInputEpoch {
         window_id: u64,
         stream_slot: u16,
@@ -360,15 +393,17 @@ pub enum ControlMessage {
         input_epoch: u64,
         event: AppWindowInputEvent,
     },
-    /// 光标采集/呈现迁移通知（判别子 74），仅向声明新能力的对端发送。
+    /// Cursor capture/presentation migration notice (discriminant 74), only sent to peers declaring
+    /// the new capability.
     CursorPresentationChanged(CursorPresentationUpdate),
-    /// 按流隔离的光标位置、可见性与形状状态（判别子 75）。
+    /// Per-stream cursor position, visibility and shape state (discriminant 75).
     CursorState(CursorStateUpdate),
 }
 
 impl ControlMessage {
-    /// 返回该消息依赖的扩展特性位（基础消息返回 `0`），供发送方按对端 `feature_bits` 门控，
-    /// 避免向未声明支持的旧版对端发送其无法解码的扩展变体。
+    /// Returns the extension feature bit this message depends on (`0` for base messages), so the
+    /// sender can gate on the peer's `feature_bits`
+    /// and avoid sending older peers extension variants they cannot decode.
     pub fn required_feature_bit(&self) -> u64 {
         match self {
             Self::DiagProbeRequest { .. } | Self::DiagProbeResponse { .. } => FEAT_DIAG_PROBE,
@@ -409,7 +444,8 @@ impl ControlMessage {
         }
     }
 
-    /// 编解码共用载荷预算，限制单图和批量大小，避免目录请求放大。
+    /// Payload budget shared by encoding and decoding, bounding single images and batch sizes to
+    /// prevent catalog request amplification.
     fn validate_extension_limits(&self) -> Result<(), ProtocolError> {
         let check = |actual: usize, max: usize| {
             if actual > max {
@@ -484,7 +520,10 @@ impl ControlMessage {
                     validate_wire_virtual_relative_path(&top.name)?;
                     if top.name.contains('/') {
                         return Err(ProtocolError::InvalidPayload {
-                            reason: format!("顶层虚拟剪贴板条目名称不得含斜杠：{}", top.name),
+                            reason: format!(
+                                "Top-level virtual clipboard entry names must not contain slashes: {}",
+                                top.name
+                            ),
                         });
                     }
                 }
@@ -509,7 +548,7 @@ impl ControlMessage {
                 for candidate in direct_candidates {
                     if candidate.is_empty() {
                         return Err(ProtocolError::InvalidPayload {
-                            reason: "直连候选地址为空".to_owned(),
+                            reason: "The direct connection candidate address is empty".to_owned(),
                         });
                     }
                     check(candidate.len(), crate::control_ext::MAX_CANDIDATE_BYTES)?;
@@ -533,7 +572,7 @@ impl ControlMessage {
             ) => {
                 if profile.observed_public_addrs.len() > nndesk_domain::MAX_OBSERVED_PUBLIC_ADDRS {
                     return Err(ProtocolError::InvalidPayload {
-                        reason: "NAT 观测地址数量超出上限".to_owned(),
+                        reason: "Too many NAT observed addresses".to_owned(),
                     });
                 }
                 for addr in &profile.observed_public_addrs {
@@ -543,7 +582,7 @@ impl ControlMessage {
                         || addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
                     {
                         return Err(ProtocolError::InvalidPayload {
-                            reason: "NAT 观测地址无效".to_owned(),
+                            reason: "Invalid NAT observed address".to_owned(),
                         });
                     }
                 }
@@ -551,7 +590,7 @@ impl ControlMessage {
                 for candidate in direct_candidates {
                     if candidate.is_empty() {
                         return Err(ProtocolError::InvalidPayload {
-                            reason: "直连候选地址为空".to_owned(),
+                            reason: "The direct connection candidate address is empty".to_owned(),
                         });
                     }
                     check(candidate.len(), crate::control_ext::MAX_CANDIDATE_BYTES)?;
@@ -568,7 +607,8 @@ impl ControlMessage {
     }
 }
 
-/// 将 `ControlMessage` 编码为带 4 字节大端长度前缀的线缆帧，并强制检查上限。
+/// Encodes a `ControlMessage` as a wire frame with a 4-byte big-endian length prefix, enforcing the
+/// size cap.
 pub fn encode_control_frame(message: &ControlMessage) -> Result<Vec<u8>, ProtocolError> {
     message.validate_extension_limits()?;
     let payload =
@@ -585,13 +625,14 @@ pub fn encode_control_frame(message: &ControlMessage) -> Result<Vec<u8>, Protoco
     Ok(framed)
 }
 
-/// 从完整单帧字节切片解码 `ControlMessage`，拒绝截断与尾随多余字节。
+/// Decodes a `ControlMessage` from a complete single-frame byte slice, rejecting truncation and
+/// trailing bytes.
 pub fn decode_control_frame(bytes: &[u8]) -> Result<ControlMessage, ProtocolError> {
     match try_decode_control_frame(bytes)? {
         Some((message, consumed)) if consumed == bytes.len() => Ok(message),
         Some((_, consumed)) => Err(ProtocolError::InvalidPayload {
             reason: format!(
-                "控制帧存在多余尾随字节：已消费 {consumed}，总长 {}",
+                "The control frame has extra trailing bytes: consumed {consumed}, total length {}",
                 bytes.len()
             ),
         }),
@@ -602,7 +643,8 @@ pub fn decode_control_frame(bytes: &[u8]) -> Result<ControlMessage, ProtocolErro
     }
 }
 
-/// 面向流式缓冲区的非破坏性尝试解码：半包返回 `Ok(None)`，完整包返回 `Ok(Some((msg, consumed)))`。
+/// Non-destructive decode attempt for streaming buffers: a partial frame returns `Ok(None)`, a
+/// complete one returns `Ok(Some((msg, consumed)))`.
 pub fn try_decode_control_frame(
     bytes: &[u8],
 ) -> Result<Option<(ControlMessage, usize)>, ProtocolError> {
@@ -626,11 +668,15 @@ pub fn try_decode_control_frame(
     Ok(Some((message, total)))
 }
 
-/// 面向新旧版本混跑的容错流式解码：与 `try_decode_control_frame` 相同，但当完整帧内出现
-/// 本端不认识的枚举标签（对端新版末尾追加的变体，`postcard` 报 `DeserializeBadEnum`）时，
-/// 返回 `Ok(Some((None, consumed)))`，调用方据 `consumed` 精确跳过该帧并记录告警，绝不断开整条会话。
+/// Tolerant streaming decode for mixed old and new versions: same as `try_decode_control_frame`,
+/// but when a complete frame holds
+/// an enum tag this side does not know (a variant the newer peer appended at the end; `postcard`
+/// reports `DeserializeBadEnum`),
+/// it returns `Ok(Some((None, consumed)))` so the caller skips exactly `consumed` bytes and logs a
+/// warning, never dropping the whole session.
 ///
-/// 约束：长度前缀超限、截断以外的其他编解码错误仍按原样返回 `Err`，防止把真正的损坏数据当作未知变体吞掉。
+/// Constraint: an oversized length prefix and codec errors other than truncation are still returned
+/// as `Err`, so genuinely corrupt data is never swallowed as an unknown variant.
 pub fn try_decode_control_frame_tolerant(
     bytes: &[u8],
 ) -> Result<Option<(Option<ControlMessage>, usize)>, ProtocolError> {
@@ -654,9 +700,12 @@ pub fn try_decode_control_frame_tolerant(
             message.validate_extension_limits()?;
             Ok(Some((Some(message), total)))
         }
-        // 注意：`serde_derive` 为 enum 生成的 `Visitor::visit_u64` 遇到超界判别子时调用
-        // `de::Error::invalid_value`，在 `postcard` 1.x 中映射为 `SerdeDeCustom` 而非 `DeserializeBadEnum`；
-        // 因此必须联合首部 LEB128 判别子 `> MAX_CONTROL_MESSAGE_DISCRIMINANT` 精确放行未知新变体，同时拒绝已知变体的损坏载荷。
+        // Note: the `Visitor::visit_u64` that `serde_derive` generates for enums calls
+        // `de::Error::invalid_value` on an out-of-range discriminant, which `postcard` 1.x maps to
+        // `SerdeDeCustom` rather than `DeserializeBadEnum`;
+        // so a leading LEB128 discriminant `> MAX_CONTROL_MESSAGE_DISCRIMINANT` must also be
+        // checked to let unknown newer variants through while rejecting corrupt payloads of known
+        // ones.
         Err(postcard::Error::DeserializeBadEnum | postcard::Error::SerdeDeCustom)
             if peek_postcard_varint_u32(payload)
                 .is_some_and(|tag| tag > MAX_CONTROL_MESSAGE_DISCRIMINANT) =>
@@ -667,7 +716,8 @@ pub fn try_decode_control_frame_tolerant(
     }
 }
 
-/// 无分配读取 `postcard` 载荷首部的 LEB128 `u32` 枚举判别子（最多 5 字节）。
+/// Reads the LEB128 `u32` enum discriminant at the start of a `postcard` payload without allocating
+/// (at most 5 bytes).
 fn peek_postcard_varint_u32(payload: &[u8]) -> Option<u32> {
     let mut out = 0_u32;
     for (i, &byte) in payload.iter().take(5).enumerate() {
@@ -683,7 +733,8 @@ fn peek_postcard_varint_u32(payload: &[u8]) -> Option<u32> {
     None
 }
 
-/// 计算长度前缀指示的完整帧长度，供报错信息给出准确期望值。
+/// Computes the full frame length indicated by the length prefix, so error messages report the
+/// exact expected value.
 fn expected_frame_len(bytes: &[u8]) -> usize {
     if bytes.len() < LENGTH_PREFIX_BYTES {
         LENGTH_PREFIX_BYTES

@@ -1,6 +1,9 @@
-//! macOS CoreMedia `CMSampleBuffer` / `CMBlockBuffer` / `CMVideoFormatDescription` 双向编解码样本打包与解包辅助模块：
-//! 封装解码输入（4 字节长度前缀 AVCC/HVCC -> `CMSampleBuffer`、`CMVideoFormatDescription` 构造）
-//! 与编码输出（`CMSampleBuffer` -> Annex-B 参数集内联提取，兼容非连续 `CMBlockBuffer`），供编解码器共享。
+//! macOS helper module packing and unpacking bidirectional codec samples for CoreMedia
+//! `CMSampleBuffer` / `CMBlockBuffer` / `CMVideoFormatDescription`:
+//! encapsulates decode input (4-byte length-prefixed AVCC/HVCC -> `CMSampleBuffer`,
+//! `CMVideoFormatDescription` construction)
+//! and encode output (`CMSampleBuffer` -> Annex-B with inline parameter set extraction, handling
+//! non-contiguous `CMBlockBuffer`), shared by encoders and decoders.
 //!
 //! @author kongweiguang
 
@@ -27,7 +30,8 @@ use crate::codec::{
     },
 };
 
-/// 从缓存的 H.264（SPS/PPS）或 HEVC（VPS/SPS/PPS）裸 NAL 载荷构建 `CMVideoFormatDescription`。
+/// Builds a `CMVideoFormatDescription` from cached H.264 (SPS/PPS) or HEVC (VPS/SPS/PPS) raw NAL
+/// payloads.
 pub(crate) fn build_video_format_description(
     codec: VideoCodecKind,
     param_cache: &ParameterSetCache,
@@ -36,11 +40,13 @@ pub(crate) fn build_video_format_description(
     let status = match codec {
         VideoCodecKind::H264 => {
             let (Some(sps), Some(pps)) = (param_cache.raw_sps(), param_cache.raw_pps()) else {
-                return Err(AppError::Media("缺少 H.264 SPS/PPS 参数集".to_owned()));
+                return Err(AppError::Media(
+                    "Missing H.264 SPS/PPS parameter sets".to_owned(),
+                ));
             };
             let ptrs = [sps.as_ptr(), pps.as_ptr()];
             let sizes = [sps.len(), pps.len()];
-            // SAFETY: `ptrs` 与 `sizes` 长度一致且切片有效。
+            // SAFETY: `ptrs` and `sizes` have the same length and the slices are valid.
             unsafe {
                 cm_video_format_description_create_from_h264_parameter_sets(
                     K_CF_ALLOCATOR_DEFAULT,
@@ -58,11 +64,13 @@ pub(crate) fn build_video_format_description(
                 param_cache.raw_sps(),
                 param_cache.raw_pps(),
             ) else {
-                return Err(AppError::Media("缺少 HEVC VPS/SPS/PPS 参数集".to_owned()));
+                return Err(AppError::Media(
+                    "Missing HEVC VPS/SPS/PPS parameter sets".to_owned(),
+                ));
             };
             let ptrs = [vps.as_ptr(), sps.as_ptr(), pps.as_ptr()];
             let sizes = [vps.len(), sps.len(), pps.len()];
-            // SAFETY: `ptrs` 与 `sizes` 长度一致且切片有效。
+            // SAFETY: `ptrs` and `sizes` have the same length and the slices are valid.
             unsafe {
                 cm_video_format_description_create_from_hevc_parameter_sets(
                     K_CF_ALLOCATOR_DEFAULT,
@@ -76,27 +84,31 @@ pub(crate) fn build_video_format_description(
             }
         }
         VideoCodecKind::Av1 => {
-            return Err(AppError::Media("VideoToolbox 不支持 AV1 解码".to_owned()));
+            return Err(AppError::Media(
+                "VideoToolbox does not support AV1 decoding".to_owned(),
+            ));
         }
     };
 
     if status != 0 || fmt_out.is_null() {
         return Err(AppError::Media(format!(
-            "创建 CMVideoFormatDescription 失败：OSStatus={status}"
+            "Failed to create CMVideoFormatDescription: OSStatus={status}"
         )));
     }
-    CfRef::from_owned(fmt_out)
-        .ok_or_else(|| AppError::Media("CMVideoFormatDescription 返回空句柄".to_owned()))
+    CfRef::from_owned(fmt_out).ok_or_else(|| {
+        AppError::Media("CMVideoFormatDescription returned a null handle".to_owned())
+    })
 }
 
-/// 将 4 字节长度前缀 AVCC/HVCC 字节切片包装为就绪 `CMSampleBuffer`（内含托管 `CMBlockBuffer`）。
+/// Wraps a 4-byte length-prefixed AVCC/HVCC byte slice into a ready `CMSampleBuffer` (containing a
+/// managed `CMBlockBuffer`).
 pub(crate) fn build_avcc_sample_buffer(
     avcc: &[u8],
     format_desc: CmFormatDescriptionRef,
 ) -> Result<CfRef, AppError> {
     let total_size = avcc.len();
     let mut block_raw: CmBlockBufferRef = ptr::null_mut();
-    // SAFETY: 分配 CoreMedia 托管内存块并拷贝 AVCC 数据。
+    // SAFETY: allocates a CoreMedia managed memory block and copies the AVCC data.
     let s1 = unsafe {
         cm_block_buffer_create_with_memory_block(
             K_CF_ALLOCATOR_DEFAULT,
@@ -112,13 +124,13 @@ pub(crate) fn build_avcc_sample_buffer(
     };
     if s1 != 0 || block_raw.is_null() {
         return Err(AppError::Media(format!(
-            "CMBlockBufferCreateWithMemoryBlock 失败：OSStatus={s1}"
+            "CMBlockBufferCreateWithMemoryBlock failed: OSStatus={s1}"
         )));
     }
     let block = CfRef::from_owned(block_raw as CfTypeRef)
-        .ok_or_else(|| AppError::Media("CMBlockBuffer 为空".to_owned()))?;
+        .ok_or_else(|| AppError::Media("The CMBlockBuffer is empty".to_owned()))?;
 
-    // SAFETY: 源与目标长度均为 `total_size`。
+    // SAFETY: both source and target lengths are `total_size`.
     let s2 = unsafe {
         cm_block_buffer_replace_data_bytes(
             avcc.as_ptr().cast::<c_void>(),
@@ -129,12 +141,12 @@ pub(crate) fn build_avcc_sample_buffer(
     };
     if s2 != 0 {
         return Err(AppError::Media(format!(
-            "CMBlockBufferReplaceDataBytes 失败：OSStatus={s2}"
+            "CMBlockBufferReplaceDataBytes failed: OSStatus={s2}"
         )));
     }
 
     let mut sample_raw: CmSampleBufferRef = ptr::null_mut();
-    // SAFETY: 参数均有效，`sample_raw` 由 `CfRef` 接管释放。
+    // SAFETY: every parameter is valid, and `sample_raw` is taken over and released by `CfRef`.
     let s3 = unsafe {
         cm_sample_buffer_create_ready(
             K_CF_ALLOCATOR_DEFAULT,
@@ -150,16 +162,17 @@ pub(crate) fn build_avcc_sample_buffer(
     };
     if s3 != 0 || sample_raw.is_null() {
         return Err(AppError::Media(format!(
-            "CMSampleBufferCreateReady 失败：OSStatus={s3}"
+            "CMSampleBufferCreateReady failed: OSStatus={s3}"
         )));
     }
     CfRef::from_owned(sample_raw as CfTypeRef)
-        .ok_or_else(|| AppError::Media("CMSampleBuffer 为空".to_owned()))
+        .ok_or_else(|| AppError::Media("The CMSampleBuffer is empty".to_owned()))
 }
 
-/// 检查 `CMSampleBuffer` 附件中的 `kCMSampleAttachmentKey_NotSync` 判断该帧是否为同步关键帧。
+/// Checks `kCMSampleAttachmentKey_NotSync` in the `CMSampleBuffer` attachments to decide whether
+/// the frame is a sync keyframe.
 pub(crate) fn is_sample_buffer_sync(sample_buffer: CmSampleBufferRef) -> bool {
-    // SAFETY: `sample_buffer` 为回调中有效的 `CMSampleBufferRef`。
+    // SAFETY: `sample_buffer` is a valid `CMSampleBufferRef` within the callback.
     unsafe {
         let attachments = cm_sample_buffer_get_sample_attachments_array(sample_buffer, 0);
         if attachments.is_null() || cf_array_get_count(attachments) <= 0 {
@@ -174,7 +187,8 @@ pub(crate) fn is_sample_buffer_sync(sample_buffer: CmSampleBufferRef) -> bool {
     }
 }
 
-/// 校验编码回调状态与丢帧标志，将样本提取为 Annex-B 并返回 `(is_sync, format_ptr_addr)`。
+/// Checks the encode callback status and dropped frame flag, extracts the sample as Annex-B and
+/// returns `(is_sync, format_ptr_addr)`.
 pub(crate) fn decode_vt_encoded_sample_to_annex_b(
     status: OsStatus,
     info_flags: u32,
@@ -183,34 +197,36 @@ pub(crate) fn decode_vt_encoded_sample_to_annex_b(
 ) -> Result<(bool, usize), AppError> {
     if status != 0 {
         return Err(AppError::Media(format!(
-            "VideoToolbox 异步编码回调失败：OSStatus={status}"
+            "The VideoToolbox async encoding callback failed: OSStatus={status}"
         )));
     }
     if (info_flags & K_VT_ENCODE_INFO_FRAME_DROPPED) != 0 || sample_buffer.is_null() {
         return Err(AppError::Media(
-            "VideoToolbox 编码器丢弃了当前帧（kVTEncodeInfo_FrameDropped）".to_owned(),
+            "The VideoToolbox encoder dropped the current frame (kVTEncodeInfo_FrameDropped)"
+                .to_owned(),
         ));
     }
     let is_sync = is_sample_buffer_sync(sample_buffer);
-    // SAFETY: `sample_buffer` 已校验非空。
+    // SAFETY: `sample_buffer` has been checked to be non-null.
     let format = unsafe { cm_sample_buffer_get_format_description(sample_buffer) };
     if format.is_null() {
         return Err(AppError::Media(
-            "VideoToolbox 输出 CMSampleBuffer 缺少 CMFormatDescription".to_owned(),
+            "The VideoToolbox output CMSampleBuffer is missing the CMFormatDescription".to_owned(),
         ));
     }
     extract_sample_to_annex_b(sample_buffer, format, is_sync, out)?;
     Ok((is_sync, format as usize))
 }
 
-/// 从 `CMSampleBuffer` 提取 H.264/HEVC 参数集与（兼容非连续块的）AVCC/HVCC 字节流并写入标准 Annex-B 帧。
+/// Extracts H.264/HEVC parameter sets and the AVCC/HVCC byte stream (handling non-contiguous
+/// blocks) from a `CMSampleBuffer` and writes a standard Annex-B frame.
 pub(crate) fn extract_sample_to_annex_b(
     sample_buffer: CmSampleBufferRef,
     format: CmFormatDescriptionRef,
     is_idr: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), AppError> {
-    // SAFETY: 调用方已校验 `sample_buffer` 与 `format` 非空。
+    // SAFETY: the caller has checked that `sample_buffer` and `format` are non-null.
     unsafe {
         let is_hevc =
             cm_format_description_get_media_sub_type(format) == K_CM_VIDEO_CODEC_TYPE_HEVC;
@@ -240,7 +256,7 @@ pub(crate) fn extract_sample_to_annex_b(
         };
         if count_st != 0 {
             return Err(AppError::Media(format!(
-                "读取 VideoToolbox 参数集数量失败：OSStatus={count_st}"
+                "Failed to read the VideoToolbox parameter set count: OSStatus={count_st}"
             )));
         }
 
@@ -271,7 +287,7 @@ pub(crate) fn extract_sample_to_annex_b(
                 };
                 if ps_st != 0 || ps_ptr.is_null() || ps_size == 0 {
                     return Err(AppError::Media(format!(
-                        "读取 VideoToolbox 第 {idx} 项参数集失败：OSStatus={ps_st}"
+                        "Failed to read VideoToolbox parameter set {idx}: OSStatus={ps_st}"
                     )));
                 }
                 param_slices.push(std::slice::from_raw_parts(ps_ptr, ps_size));
@@ -281,7 +297,7 @@ pub(crate) fn extract_sample_to_annex_b(
         let block = cm_sample_buffer_get_data_buffer(sample_buffer);
         if block.is_null() {
             return Err(AppError::Media(
-                "VideoToolbox 输出 CMSampleBuffer 缺少 CMBlockBuffer".to_owned(),
+                "The VideoToolbox output CMSampleBuffer is missing the CMBlockBuffer".to_owned(),
             ));
         }
 
@@ -311,11 +327,12 @@ pub(crate) fn extract_sample_to_annex_b(
             );
             if cont_st != 0 || contiguous_raw.is_null() {
                 return Err(AppError::Media(format!(
-                    "CMBlockBufferCreateContiguous 失败：OSStatus={cont_st}"
+                    "CMBlockBufferCreateContiguous failed: OSStatus={cont_st}"
                 )));
             }
-            let guard = CfRef::from_owned(contiguous_raw as CfTypeRef)
-                .ok_or_else(|| AppError::Media("连续 CMBlockBuffer 为空".to_owned()))?;
+            let guard = CfRef::from_owned(contiguous_raw as CfTypeRef).ok_or_else(|| {
+                AppError::Media("The contiguous CMBlockBuffer is empty".to_owned())
+            })?;
             st = cm_block_buffer_get_data_pointer(
                 guard.as_mut_ptr(),
                 0,
@@ -325,15 +342,16 @@ pub(crate) fn extract_sample_to_annex_b(
             );
             if st != 0 || contiguous_len < total_len || data_ptr.is_null() {
                 return Err(AppError::Media(format!(
-                    "读取连续 CMBlockBuffer 数据指针失败：OSStatus={st}"
+                    "Failed to read the contiguous CMBlockBuffer data pointer: OSStatus={st}"
                 )));
             }
             contiguous_guard = Some(guard);
         }
 
         let avcc_slice = std::slice::from_raw_parts(data_ptr, total_len);
-        let nal_len_usize = usize::try_from(nal_len_size)
-            .map_err(|_| AppError::Media(format!("非法 NAL 长度字段宽度：{nal_len_size}")))?;
+        let nal_len_usize = usize::try_from(nal_len_size).map_err(|_| {
+            AppError::Media(format!("Invalid NAL length field width: {nal_len_size}"))
+        })?;
         append_vt_sample_to_annex_b(&param_slices, avcc_slice, nal_len_usize, is_idr, out)?;
         drop(contiguous_guard);
         Ok(())

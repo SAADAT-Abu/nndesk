@@ -1,11 +1,19 @@
-//! 被控端跨会话虚拟显示器槽位归属表、物理拓扑快照自愈与同对端断线重连顶替回收。
+//! Host cross-session virtual display slot ownership table, physical topology snapshot self-healing
+//! and reclamation when the same peer reconnects.
 //!
-//! 根因设计说明：
-//! 1. 仅在同端点、同用途、同逻辑会话的新代次完成协商后原子换主；失败时原有虚拟屏与传输保持不变。
-//! 2. **全局槽位归属保护（`VirtualDisplaySlotRegistry`）**：记录每个扩展槽位 `0..3` 与 `SuperScreenExclusive`
-//!    当前归属的权威 `SessionId`，任何滞后到达的旧会话清理或跨会话并发请求均无法误拆其他活跃会话已接管的虚拟屏；
-//! 3. **严格单向锁序**：凡同时涉及硬件拓扑操作与内存状态更新时，统一遵循 `virtual_display_op_lock -> state` 单向锁序，
-//!    且绝不跨 `.await` 持有同步互斥锁。
+//! Root-cause design notes:
+//! 1. Ownership switches atomically only after a newer generation of the same endpoint, purpose and
+//!    logical session completes negotiation; on failure the existing virtual displays and transport
+//!    stay unchanged.
+//! 2. **Global slot ownership protection (`VirtualDisplaySlotRegistry`)**: records the
+//!    authoritative `SessionId` currently owning each extended slot `0..3` and
+//!    `SuperScreenExclusive`,
+//!    so no late cleanup from an old session or concurrent cross-session request can tear down
+//!    virtual displays already taken over by another active session;
+//! 3. **Strict one-way lock order**: whenever hardware topology operations and in-memory state
+//!    updates are combined, the one-way order `virtual_display_op_lock -> state` is always
+//!    followed,
+//!    and synchronous mutexes are never held across `.await`.
 //!
 //! @author kongweiguang
 
@@ -32,7 +40,8 @@ use crate::{
     ports::media::VirtualDisplayHandle,
 };
 
-/// 顶替旧会话时关闭可能已黑洞化的旧 QUIC 连接的最大等待预算，防止拖慢新连接握手。
+/// Maximum wait budget for closing an old QUIC connection that may be black-holed when replacing
+/// the old session, so the new connection's handshake is not slowed.
 const SUPERSEDED_TRANSPORT_CLOSE_BUDGET: Duration = Duration::from_millis(200);
 
 enum RestorePolicy {
@@ -41,7 +50,8 @@ enum RestorePolicy {
     Reconnect(SessionId),
 }
 
-/// 跨会话虚拟显示器硬件槽位与独占超级屏归属登记表。
+/// Cross-session ownership registry for virtual display hardware slots and the exclusive super
+/// display.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualDisplaySlotRegistry {
     extend_slot_owners: BTreeMap<u8, SessionId>,
@@ -50,12 +60,13 @@ pub(crate) struct VirtualDisplaySlotRegistry {
 }
 
 impl VirtualDisplaySlotRegistry {
-    /// 创建空的跨会话虚拟屏槽位归属表。
+    /// Creates an empty cross-session virtual display slot ownership table.
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// 返回当前由其他活跃会话（`!= session_id`）占用的全部扩展虚拟屏槽位集合。
+    /// Returns the set of extended virtual display slots currently held by other active sessions
+    /// (`!= session_id`).
     pub(crate) fn occupied_slots_excluding(&self, session_id: SessionId) -> BTreeSet<u8> {
         self.extend_slot_owners
             .iter()
@@ -63,13 +74,14 @@ impl VirtualDisplaySlotRegistry {
             .collect()
     }
 
-    /// 判断是否存在其他活跃会话正持有独占超级屏。
+    /// Returns whether another active session currently holds the exclusive super display.
     pub(crate) fn has_other_session_super_screen(&self, session_id: SessionId) -> bool {
         self.super_screen_owner
             .is_some_and(|owner| owner != session_id)
     }
 
-    /// 判断是否存在其他活跃会话正持有超级屏或任意扩展虚拟屏。
+    /// Returns whether another active session currently holds the super display or any extended
+    /// virtual display.
     pub(crate) fn has_other_session_virtual_displays(&self, session_id: SessionId) -> bool {
         self.super_screen_owner
             .is_some_and(|owner| owner != session_id)
@@ -79,7 +91,8 @@ impl VirtualDisplaySlotRegistry {
                 .any(|&owner| owner != session_id)
     }
 
-    /// 为指定会话解析并校验目标虚拟屏槽位，拦截跨会话槽位冲突与独占超级屏抢占。
+    /// Resolves and validates the target virtual display slot for a session, blocking cross-session
+    /// slot conflicts and exclusive super display takeover.
     pub(crate) fn resolve_slot_for_session(
         &self,
         session_slots: &SessionVirtualDisplaySlots,
@@ -91,7 +104,7 @@ impl VirtualDisplaySlotRegistry {
             VirtualDisplayMode::SuperScreenExclusive => {
                 if self.has_other_session_virtual_displays(session_id) {
                     return Err(AppError::Conflict(
-                        "当前其他活跃远控会话正占用虚拟显示器，禁止抢占独占超级屏".to_owned(),
+                        "Other active remote control sessions are using virtual displays, so the dedicated super display cannot be taken over".to_owned(),
                     ));
                 }
                 Ok(0)
@@ -102,7 +115,7 @@ impl VirtualDisplaySlotRegistry {
                     .is_some_and(|owner| owner != session_id)
                 {
                     return Err(AppError::Conflict(
-                        "当前已有其他远控会话处于独占超级屏模式，无法并发挂载扩展虚拟屏".to_owned(),
+                        "Another remote control session is in dedicated super display mode, so extended virtual displays cannot be mounted at the same time".to_owned(),
                     ));
                 }
                 let occupied_by_others = self.occupied_slots_excluding(session_id);
@@ -115,18 +128,18 @@ impl VirtualDisplaySlotRegistry {
                         }
                     }
                     return Err(AppError::InvalidState(format!(
-                        "扩展虚拟显示器数量已达上限（最多 {MAX_EXTEND_VIRTUAL_DISPLAYS} 块）"
+                        "The extended virtual display limit was reached (at most {MAX_EXTEND_VIRTUAL_DISPLAYS})"
                     )));
                 }
                 if usize::from(requested_slot) >= MAX_EXTEND_VIRTUAL_DISPLAYS {
                     return Err(AppError::InvalidState(format!(
-                        "扩展虚拟显示器槽位 #{requested_slot} 越界（仅允许 0..{}）",
+                        "Extended virtual display slot #{requested_slot} is out of range (only 0..{} allowed)",
                         MAX_EXTEND_VIRTUAL_DISPLAYS - 1
                     )));
                 }
                 if occupied_by_others.contains(&requested_slot) {
                     return Err(AppError::Conflict(format!(
-                        "虚拟显示器槽位 #{requested_slot} 正被另一活跃会话占用"
+                        "Virtual display slot #{requested_slot} is used by another active session"
                     )));
                 }
                 Ok(requested_slot)
@@ -134,7 +147,8 @@ impl VirtualDisplaySlotRegistry {
         }
     }
 
-    /// 在驱动挂载成功后登记槽位或独占超级屏的最新权威归属。
+    /// Registers the latest authoritative ownership of the slot or exclusive super display after
+    /// the driver attach succeeds.
     pub(crate) fn record_attached(&mut self, session_id: SessionId, handle: &VirtualDisplayHandle) {
         match handle.mode {
             VirtualDisplayMode::SuperScreenExclusive => {
@@ -151,7 +165,8 @@ impl VirtualDisplaySlotRegistry {
         }
     }
 
-    /// 判断指定句柄当前是否仍归该会话所有，供定向回收避免误拆已被接管的槽位或屏幕。
+    /// Returns whether the given handle still belongs to the session, so targeted reclamation never
+    /// tears down a slot or display that was taken over.
     pub(crate) fn owns(&self, session_id: SessionId, handle: &VirtualDisplayHandle) -> bool {
         match handle.mode {
             VirtualDisplayMode::SuperScreenExclusive => self.super_screen_owner == Some(session_id),
@@ -161,7 +176,8 @@ impl VirtualDisplaySlotRegistry {
         }
     }
 
-    /// 释放单个已卸载句柄的归属记录，返回该句柄释放前是否确属本会话所有。
+    /// Releases the ownership record of a single detached handle, returning whether it really
+    /// belonged to this session before release.
     pub(crate) fn release_detached_handle(
         &mut self,
         session_id: SessionId,
@@ -187,8 +203,10 @@ impl VirtualDisplaySlotRegistry {
         }
     }
 
-    /// 在会话退出或 `RestoreDisplays` 时原子认领仍归属 `session_id` 的虚拟屏句柄并解除登记；
-    /// 若某槽位已被新会话接管，则自动跳过该句柄防止滞后清理误还原新会话屏幕。
+    /// On session exit or `RestoreDisplays`, atomically claims the virtual display handles still
+    /// owned by `session_id` and unregisters them;
+    /// if a slot was taken over by a new session, the handle is skipped automatically so late
+    /// cleanup cannot restore the new session's display.
     pub(crate) fn claim_owned_handles_for_teardown(
         &mut self,
         session_id: SessionId,
@@ -211,7 +229,8 @@ impl VirtualDisplaySlotRegistry {
         owned
     }
 
-    /// 整机退出由端口统一清理，不能把此前的强制撤销重试带到下一轮运行。
+    /// Whole-machine exit is cleaned up by the port as a whole, and earlier forced revocation
+    /// retries must not carry over to the next run.
     pub(crate) fn clear_all(&mut self) {
         self.extend_slot_owners.clear();
         self.super_screen_owner = None;
@@ -219,7 +238,8 @@ impl VirtualDisplaySlotRegistry {
     }
 }
 
-/// 从显示器列表中提取全部非虚拟物理显示器，并确保非空时至少有一块标记为主屏供恢复兜底。
+/// Extracts every non-virtual physical display from the display list, ensuring at least one is
+/// marked primary when non-empty as a restore fallback.
 pub(crate) fn extract_physical_displays(displays: &[DisplayDescriptor]) -> Vec<DisplayDescriptor> {
     let mut physical: Vec<DisplayDescriptor> =
         displays.iter().filter(|d| !d.is_virtual).cloned().collect();
@@ -229,7 +249,9 @@ pub(crate) fn extract_physical_displays(displays: &[DisplayDescriptor]) -> Vec<D
     physical
 }
 
-/// 从缓存拓扑中剔除刚卸载的虚拟显示器 `display_id`；若独占超级屏退出导致列表为空则回填最近已知物理屏快照。
+/// Removes the just-detached virtual display `display_id` from the cached topology; if exiting the
+/// exclusive super display empties the list, refills it with the last known physical display
+/// snapshot.
 pub(crate) fn purge_detached_virtual_displays(
     current_displays: &mut Vec<DisplayDescriptor>,
     last_physical: &[DisplayDescriptor],
@@ -250,7 +272,9 @@ pub(crate) fn purge_detached_virtual_displays(
     }
 }
 
-/// 按稳定设备名在最新拓扑中解析实际被卸载虚拟屏的真实 `display_id`，避免重编号后按旧数字 ID 误清复用该编号的其他虚拟屏。
+/// Resolves the real `display_id` of the virtual display actually detached by stable device name in
+/// the latest topology, so after a renumber another virtual display reusing the old numeric ID is
+/// never cleared.
 pub(super) fn resolve_detached_display_ids_in_topology(
     current_displays: &[DisplayDescriptor],
     detached_handles: &[VirtualDisplayHandle],
@@ -272,13 +296,15 @@ pub(super) fn resolve_detached_display_ids_in_topology(
     ids
 }
 
-/// 单屏关闭与断开清理共用判定，避免将 Windows 设备路径、macOS 显示标识或复合令牌当作不透明令牌。
+/// Single-display close and disconnect cleanup share the decision, so Windows device paths, macOS
+/// display identifiers or compound tokens are never treated as opaque tokens.
 pub(super) fn is_opaque_display_token(token: &str) -> bool {
     let token = token.trim();
     !token.is_empty() && !token.contains(['=', '\\', '/', ':'])
 }
 
-/// 按稳定身份去重，同一槽位先后出现的不同设备都必须保留，避免丢失卸载句柄。
+/// Dedupes by stable identity; different devices that appeared in the same slot over time must all
+/// be kept, so no detach handle is lost.
 fn retain_unique(pending: &mut Vec<VirtualDisplayHandle>, handles: Vec<VirtualDisplayHandle>) {
     for handle in handles {
         let same_identity = pending.iter().any(|existing| {
@@ -295,7 +321,8 @@ fn retain_unique(pending: &mut Vec<VirtualDisplayHandle>, handles: Vec<VirtualDi
     }
 }
 
-/// 旧式不透明令牌仅在刚认领的独占主屏与完整快照吻合时允许按编号回填物理屏。
+/// A legacy opaque token may refill the physical display by ID only when the just-claimed exclusive
+/// primary matches the full snapshot.
 fn exclusive_snapshot(
     handles: &[VirtualDisplayHandle],
     displays: &[DisplayDescriptor],
@@ -315,7 +342,9 @@ fn exclusive_snapshot(
 }
 
 impl HostSessionOrchestrator {
-    /// 先锁硬件再摘除会话，避免重连在旧屏尚未暂存时抢先纳管。清理失败也返回旧连接供调用方关闭。
+    /// Lock the hardware first, then remove the session, so a reconnect cannot adopt the old
+    /// display before it is stashed. The old connection is still returned for the caller to close
+    /// if cleanup fails.
     pub(crate) fn remove_session_and_restore(
         &self,
         session_id: SessionId,
@@ -347,7 +376,9 @@ impl HostSessionOrchestrator {
         Some((session, result))
     }
 
-    /// 失败句柄已按策略隔离入队，记录重试原因但不拒绝无关的新连接。常驻开关只影响普通暂存屏。
+    /// Failed handles are already quarantined and queued per policy, recording the retry reason
+    /// without refusing unrelated new connections. The resident switch only affects ordinary
+    /// stashed displays.
     pub(crate) fn cleanup_retained_virtual_displays_if_disabled(&self) {
         let vdd_guard = self
             .virtual_display_op_lock
@@ -372,15 +403,23 @@ impl HostSessionOrchestrator {
             None,
         );
         if let Err(err) = revoke_result {
-            eprintln!("强制撤销的虚拟屏仍待清理，已隔离等待重试：{err}");
+            eprintln!(
+                "A forcibly revoked virtual display still needs cleanup; isolated and waiting to retry: {err}"
+            );
         }
         if let Err(err) = retained_result {
-            eprintln!("暂存虚拟屏清理失败，已保留句柄等待重试：{err}");
+            eprintln!(
+                "Cleaning up the staged virtual display failed; keeping the handle for a retry: {err}"
+            );
         }
     }
 
-    /// 不带状态锁调用驱动，按最新设备名对账。重连回滚时只清理已卸载设备的订阅，包括尚未进入拓扑的临时屏。
-    /// 旧端口仅有不透明令牌时，只有刚认领的唯一独占主屏明确卸载成功且完整快照未变，才能回填物理屏。
+    /// Calls the driver without the state lock and reconciles by the latest device name. Reconnect
+    /// rollback only cleans up subscriptions of detached devices, including temporary displays not
+    /// yet in the topology.
+    /// When an old port only has opaque tokens, the physical display can be refilled only if the
+    /// just-claimed unique exclusive primary was clearly detached and the full snapshot is
+    /// unchanged.
     fn restore_claimed_displays(
         &self,
         _vdd_guard: &std::sync::MutexGuard<'_, ()>,
@@ -398,10 +437,10 @@ impl HostSessionOrchestrator {
         for handle in handles {
             let result = match self.virtual_display_port.as_deref() {
                 None => Err(AppError::InvalidState(
-                    "当前主机未启用虚拟显示器能力".to_owned(),
+                    "This host has not enabled the virtual display capability".to_owned(),
                 )),
                 Some(_) if handle.token.trim().is_empty() => Err(AppError::InvalidState(
-                    "无法确认待卸载虚拟显示器身份".to_owned(),
+                    "Cannot confirm the identity of the virtual display to unmount".to_owned(),
                 )),
                 Some(port) => port.restore_physical_topology(&handle),
             };
@@ -476,8 +515,12 @@ impl HostSessionOrchestrator {
         }
     }
 
-    /// 同一已验证对端可同时持有桌面远控与单应用连接（任一先后顺序），其他对端仍按既有桌面并存/交互独占规则拦截。
-    /// 同用途重连只能凭同一逻辑编号的更高代次原子顶替，不能借跨用途共存绕过撤权或代次校验。
+    /// The same verified peer may hold a desktop remote session and a standalone app connection at
+    /// the same time (in either order); other peers are still blocked by the existing desktop
+    /// coexistence/interactive exclusivity rules.
+    /// A same-purpose reconnect may only replace atomically with a higher generation of the same
+    /// logical ID, and cannot use cross-purpose coexistence to bypass revocation or generation
+    /// checks.
     pub(crate) fn check_slot_owner(
         &self,
         peer_id: &EndpointIdentity,
@@ -495,7 +538,7 @@ impl HostSessionOrchestrator {
                 .any(|(peer, revoked)| peer == peer_id && *revoked == id)
         {
             return Err(AppError::PermissionDenied(
-                "单应用会话已由被控端撤权".into(),
+                "The single app session was revoked by the host".into(),
             ));
         }
         let mut replaced = None;
@@ -507,7 +550,8 @@ impl HostSessionOrchestrator {
         {
             if owner.peer_endpoint == *peer_id {
                 if owner.connection_purpose != purpose {
-                    // 桌面远控与单应用属于可并存用途；身份由传输层已验证的对端标识确定。
+                    // Desktop remote control and standalone apps are coexisting purposes; identity
+                    // is determined by the peer identifier verified by the transport layer.
                     continue;
                 }
                 if claim.is_some_and(|(id, generation)| {
@@ -536,7 +580,9 @@ impl HostSessionOrchestrator {
         Ok(replaced)
     }
 
-    /// 桌面协商成功后才交接常驻屏或还原旧屏。驱动失败保留旧连接，单应用与轻量工具不参与屏幕交接。
+    /// Resident displays are handed over or old displays restored only after desktop negotiation
+    /// succeeds. On driver failure the old connection is kept; standalone apps and lightweight
+    /// tools take no part in display handover.
     pub(crate) fn commit_admission(
         &self,
         replaced: Option<SessionId>,
@@ -575,7 +621,8 @@ impl HostSessionOrchestrator {
         Ok((record, stale))
     }
 
-    /// 仅关闭已经原子摘出的精确旧连接，黑洞网络不得无限拖住新连接。
+    /// Only closes the exact old connection that was atomically removed; a black-holed network must
+    /// not hold up the new connection indefinitely.
     pub(crate) async fn retire_superseded(stale: ActiveHostSession, deadline: ShutdownDeadline) {
         let close_until = deadline
             .as_instant()
@@ -591,7 +638,9 @@ impl HostSessionOrchestrator {
 }
 
 impl HostInternalState {
-    /// 协商写完前不能拆旧屏，只从拓扑副本中排除即将卸载的设备，保留其他桌面会话的在线屏幕。
+    /// Old displays cannot be torn down before negotiation is written; the device about to be
+    /// detached is only excluded from a copy of the topology, keeping other desktop sessions'
+    /// online displays.
     pub(crate) fn displays_for_admission(
         &self,
         replaced: Option<SessionId>,
@@ -610,7 +659,9 @@ impl HostInternalState {
         displays
     }
 
-    /// 在副本上合并旧连接和暂存池，按实时设备名核验并完成全部订阅后再发布归属，避免失败时丢失旧槽位。
+    /// Merges the old connection and the stash pool on a copy, verifies by live device name and
+    /// completes all subscriptions before publishing ownership, so old slots are not lost on
+    /// failure.
     fn handover_retained_displays(
         &mut self,
         replaced: Option<SessionId>,

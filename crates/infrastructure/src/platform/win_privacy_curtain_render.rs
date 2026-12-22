@@ -30,14 +30,14 @@ use super::{
 
 const FONT_FACE: &str = "Microsoft YaHei UI";
 const BRAND_TEXT: &str = "nnDesk";
-const TITLE_TEXT: &str = "隐私防窥模式已开启";
-const SUBTITLE_TEXT: &str = "此屏幕正在受到远程安全保护";
-const HINT_PREFIX_TEXT: &str = "本机按";
+const TITLE_TEXT: &str = "Privacy mode is on";
+const SUBTITLE_TEXT: &str = "This screen is under remote security protection";
+const HINT_PREFIX_TEXT: &str = "Press";
 const KEYCAP_CTRL_TEXT: &str = "Ctrl";
 const KEYCAP_ALT_TEXT: &str = "Alt";
 const KEYCAP_P_TEXT: &str = "P";
 const PLUS_TEXT: &str = "+";
-const HINT_ACTION_TEXT: &str = "紧急退出并锁屏";
+const HINT_ACTION_TEXT: &str = "to exit and lock the screen";
 
 /// 磨砂玻璃提示胶囊与键帽的半透明配色（与 macOS 端保持同一视觉语言）。
 const HINT_PILL_FILL_RGBA: [u8; 4] = [12, 24, 46, 188];
@@ -665,12 +665,12 @@ fn with_offscreen_dib<R>(
     draw: impl FnOnce(HDC, &mut [u8]) -> Result<R, String>,
 ) -> Result<R, String> {
     if width == 0 || height == 0 {
-        return Err("离屏防窥幕布尺寸为 0".to_owned());
+        return Err("The off-screen privacy curtain size is 0".to_owned());
     }
     // SAFETY: 创建兼容内存 DC；失败返回无效句柄。
     let mem_dc = unsafe { CreateCompatibleDC(None) };
     if mem_dc.is_invalid() {
-        return Err("CreateCompatibleDC 创建离屏 DC 失败".to_owned());
+        return Err("CreateCompatibleDC failed to create the off-screen DC".to_owned());
     }
     let owned_dc = OwnedHdc(mem_dc);
     let bmi = top_down_bmi(width, height);
@@ -678,16 +678,18 @@ fn with_offscreen_dib<R>(
     // SAFETY: `bmi` 与输出指针有效，失败返回错误不泄漏句柄。
     let dib =
         unsafe { CreateDIBSection(Some(owned_dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
-            .map_err(|err| format!("CreateDIBSection 创建离屏位图失败：{err}"))?;
+            .map_err(|err| {
+                format!("CreateDIBSection failed to create the off-screen bitmap: {err}")
+            })?;
     if dib.is_invalid() || bits.is_null() {
         if !dib.is_invalid() {
             let _ = unsafe { DeleteObject(dib.into()) };
         }
-        return Err("CreateDIBSection 返回空位图".to_owned());
+        return Err("CreateDIBSection returned a null bitmap".to_owned());
     }
     let owned_bitmap = OwnedBitmap(dib);
     let Some(_selected) = SelectGuard::new(owned_dc.0, owned_bitmap.0.into()) else {
-        return Err("SelectObject 选入离屏位图失败".to_owned());
+        return Err("SelectObject failed to select the off-screen bitmap".to_owned());
     };
     // SAFETY: DIB Section 至少 `width * height * 4` 字节且在本函数作用域内有效。
     let pixels = unsafe {
@@ -726,10 +728,10 @@ pub fn curtain_layout_for_test(
     // SAFETY: 创建临时内存 DC；失败返回无效句柄。
     let hdc = unsafe { CreateCompatibleDC(None) };
     if hdc.is_invalid() {
-        return Err("CreateCompatibleDC 创建测试 DC 失败".to_owned());
+        return Err("CreateCompatibleDC failed to create the test DC".to_owned());
     }
     let owned = OwnedHdc(hdc);
     resolve_curtain_layout(owned.0, width as i32, height as i32, dpi.max(96))
         .map(|(layout, _, _)| layout)
-        .ok_or_else(|| "创建字体或解析原生文本布局失败".to_owned())
+        .ok_or_else(|| "Failed to create the font or parse the native text layout".to_owned())
 }

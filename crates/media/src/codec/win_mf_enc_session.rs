@@ -1,6 +1,8 @@
-//! Media Foundation 硬件编码 MFT 会话优雅排空与彻底销毁生命周期辅助模块：
-//! 严格按 `NOTIFY_END_OF_STREAM -> COMMAND_DRAIN -> 有界等待排空 -> NOTIFY_END_STREAMING -> IMFShutdown::Shutdown -> ShutdownObject`
-//! 顺序释放 RTWorkQ 后台工作线程对 `IMFDXGIDeviceManager` 及输入/输出 D3D11 表面的占用。
+//! Media Foundation hardware encode MFT session lifetime helper module for graceful draining and
+//! full destruction:
+//! releases the RTWorkQ background worker threads' hold on `IMFDXGIDeviceManager` and the
+//! input/output D3D11 surfaces strictly in the order
+//! `NOTIFY_END_OF_STREAM -> COMMAND_DRAIN -> bounded wait for drain -> NOTIFY_END_STREAMING -> IMFShutdown::Shutdown -> ShutdownObject`.
 //!
 //! @author kongweiguang
 
@@ -35,12 +37,14 @@ const ASYNC_ENCODE_EVENT_TIMEOUT_MS: u64 = 400;
 
 static MF_ENC_DRAIN_TEARDOWN_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// 返回进程启动以来 MF 硬件编码器执行「先排空销毁旧 MFT 会话、后建新会话」的累计完成次数。
+/// Returns the total number of times since process start the MF hardware encoder completed "drain
+/// and destroy the old MFT session first, then build the new one".
 pub fn mf_enc_teardown_before_rebuild_count() -> u64 {
     MF_ENC_DRAIN_TEARDOWN_COUNT.load(Ordering::Acquire)
 }
 
-/// 递增进程级「重建前已先排空销毁旧 MF 会话」计数器（供外置测试核验生命周期顺序）。
+/// Increments the process-wide "drained and destroyed the old MF session before rebuilding" counter
+/// (for external tests to check the lifetime order).
 pub(crate) fn record_mf_enc_rebuild_teardown() {
     MF_ENC_DRAIN_TEARDOWN_COUNT.fetch_add(1, Ordering::Release);
 }
@@ -52,10 +56,12 @@ pub(crate) struct ActiveMftEncoderSession {
 }
 
 impl ActiveMftEncoderSession {
-    /// 严格按异步/同步 MFT 规范排空在途输出并彻底关闭底层 RTWorkQ 与硬件编码会话。
+    /// Drains in-flight output strictly per the async/sync MFT spec and fully shuts down the
+    /// underlying RTWorkQ and hardware encode session.
     pub(crate) fn drain_and_shutdown(self, provides_output_samples: bool, output_sample_size: u32) {
         let is_async = self.events.is_async();
-        // SAFETY: 依次发送 EOS -> DRAIN -> 有界排空输出 -> END_STREAMING -> Shutdown -> ShutdownObject。
+        // SAFETY: sends EOS -> DRAIN -> bounded output drain -> END_STREAMING -> Shutdown ->
+        // ShutdownObject in turn.
         unsafe {
             let _ = self
                 .transform
@@ -111,7 +117,8 @@ impl ActiveMftEncoderSession {
         }
     }
 
-    /// 等待异步 NeedInput 令牌后推送单帧输入 `IMFSample`（遇到 `NOTACCEPTING` 先排空一帧输出再重试）。
+    /// Pushes a single input frame `IMFSample` after waiting for the async NeedInput token (on
+    /// `NOTACCEPTING` it drains one output frame first and retries).
     pub(crate) fn feed_input_sample(
         &mut self,
         sample: &IMFSample,
@@ -124,11 +131,11 @@ impl ActiveMftEncoderSession {
             while self.events.need_input == 0 && self.events.wait_for_event_until(deadline)? {}
             if self.events.need_input == 0 {
                 return Err(AppError::Timeout(
-                    "异步编码器等待 NeedInput 超时".to_owned(),
+                    "The async encoder timed out waiting for NeedInput".to_owned(),
                 ));
             }
         }
-        // SAFETY: `sample` 含完整帧数据，提交到输入流 0。
+        // SAFETY: `sample` contains complete frame data, submitted to input stream 0.
         let res = unsafe { self.transform.ProcessInput(0, sample, 0) };
         let accepted = match res {
             Ok(()) => Ok(()),
@@ -148,10 +155,10 @@ impl ActiveMftEncoderSession {
                     self.events.have_output = self.events.have_output.saturating_sub(1);
                 }
                 unsafe { self.transform.ProcessInput(0, sample, 0) }
-                    .map_err(|e| AppError::Media(format!("MF 编码器 ProcessInput 失败：{e}")))
+                    .map_err(|e| AppError::Media(format!("MF encoder ProcessInput failed: {e}")))
             }
             Err(err) => Err(AppError::Media(format!(
-                "MF 编码器 ProcessInput 失败：{err}"
+                "MF encoder ProcessInput failed: {err}"
             ))),
         };
         if accepted.is_ok() && self.events.is_async() {
@@ -160,7 +167,8 @@ impl ActiveMftEncoderSession {
         accepted
     }
 
-    /// 等待异步 HaveOutput 令牌后拉取一帧硬件编码输出比特流。
+    /// Pulls one frame of hardware encode output bitstream after waiting for the async HaveOutput
+    /// token.
     pub(crate) fn pull_encoded_output(
         &mut self,
         provides_output_samples: &mut bool,
@@ -186,7 +194,8 @@ impl ActiveMftEncoderSession {
     }
 }
 
-/// 在排空关闭旧 MFT 阶段取出并丢弃一帧残余输出样本，以释放 RTWorkQ 对 D3D11 表面的持有。
+/// During the drain-and-shutdown phase of the old MFT, takes and discards one leftover output
+/// sample, releasing RTWorkQ's hold on the D3D11 surface.
 unsafe fn discard_one_output(transform: &IMFTransform, provides: bool, sample_size: u32) -> bool {
     let pre = (!provides)
         .then(|| allocate_output_sample(sample_size.max(256 * 1024)).ok())
@@ -198,7 +207,8 @@ unsafe fn discard_one_output(transform: &IMFTransform, provides: bool, sample_si
         pEvents: ManuallyDrop::new(None),
     }];
     let mut status = 0u32;
-    // SAFETY: 取出并立即丢弃残余输出样本与事件，释放 RTWorkQ 持有的 D3D11 输出表面引用。
+    // SAFETY: takes and immediately discards the leftover output sample and event, releasing the
+    // D3D11 output surface reference RTWorkQ holds.
     unsafe {
         let res = transform.ProcessOutput(0, &mut bufs, &mut status);
         let _ = ManuallyDrop::take(&mut bufs[0].pSample);
@@ -207,7 +217,8 @@ unsafe fn discard_one_output(transform: &IMFTransform, provides: bool, sample_si
     }
 }
 
-/// 执行单次 `ProcessOutput`，自动处理 `MF_E_TRANSFORM_STREAM_CHANGE` 输出媒体类型刷新。
+/// Runs a single `ProcessOutput`, handling the `MF_E_TRANSFORM_STREAM_CHANGE` output media type
+/// refresh automatically.
 pub(crate) fn poll_session_output_once(
     transform: &IMFTransform,
     provides_output_samples: &mut bool,
@@ -225,7 +236,8 @@ pub(crate) fn poll_session_output_once(
             pEvents: ManuallyDrop::new(None),
         }];
         let mut status = 0u32;
-        // SAFETY: 调用 `ProcessOutput` 后立即移出 `ManuallyDrop` 字段释放 COM 引用。
+        // SAFETY: moves out of the `ManuallyDrop` fields right after calling `ProcessOutput` to
+        // release the COM references.
         let res = unsafe { transform.ProcessOutput(0, &mut buffers, &mut status) };
         let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
         let _events = unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) };
@@ -244,7 +256,7 @@ pub(crate) fn poll_session_output_once(
             }
             Err(err) => {
                 return Err(AppError::Media(format!(
-                    "MF 硬件编码器 ProcessOutput 失败：{err}"
+                    "MF hardware encoder ProcessOutput failed: {err}"
                 )));
             }
         }

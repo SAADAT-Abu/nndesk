@@ -1,6 +1,8 @@
-//! Wave 3 性能压测与回归验证：300 帧连续 VRAM 零拷贝 vs SIMD 色彩转换耗时、
-//! NVENC H.264/HEVC 真显存零拷贝单帧编解码 P50/P95 延迟、缓冲池稳态复用率、
-//! 跨 GPU 设备自动回退及 4:4:4 / 10-bit 协商降级验证。
+//! Wave 3 performance stress tests and regression verification: 300 consecutive frames of VRAM
+//! zero-copy vs SIMD color conversion time,
+//! P50/P95 per-frame encode/decode latency of NVENC H.264/HEVC real VRAM zero-copy, steady state
+//! buffer pool reuse rate,
+//! automatic fallback across GPU devices, and 4:4:4 / 10-bit negotiation degradation verification.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -9,7 +11,7 @@ use std::time::Instant;
 
 use nndesk_media::{ColorSpace, FrameBufferPool, Nv12Layout, bgra_to_nv12_into};
 
-/// 计算有序耗时样本（微秒）的第 `pct` 百分位（如 50 / 95）。
+/// Computes the `pct` percentile (such as 50 / 95) of sorted time samples (microseconds).
 fn percentile_us(samples: &mut [u64], pct: usize) -> u64 {
     if samples.is_empty() {
         return 0;
@@ -19,8 +21,10 @@ fn percentile_us(samples: &mut [u64], pct: usize) -> u64 {
     samples[idx]
 }
 
-/// 生成左半纯蓝（B=220,G=40,R=20）、右半纯红（B=20,G=40,R=220）且底边含轻微动态滚动条的 BGRA 测试帧，
-/// 既保证编码器存在真实帧间运动变化，又保持画面中段色块稳定便于校验色彩保真。
+/// Generates BGRA test frames with a pure blue left half (B=220,G=40,R=20), a pure red right half
+/// (B=20,G=40,R=220) and a slightly moving scroll bar on the bottom edge,
+/// ensuring the encoder sees real inter-frame motion while the middle color blocks stay stable for
+/// checking color fidelity.
 fn make_motion_pattern_bgra(width: u32, height: u32, frame_idx: u32) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
@@ -51,7 +55,8 @@ fn make_motion_pattern_bgra(width: u32, height: u32, frame_idx: u32) -> Vec<u8> 
     bgra
 }
 
-/// 跨平台 300 帧缓冲池零稳态分配与 SIMD BGRA->NV12 基准测试。
+/// Cross-platform 300-frame benchmark of buffer pool zero steady state allocation and SIMD
+/// BGRA->NV12.
 #[test]
 fn benchmark_300_frames_simd_and_pool_reuse() {
     let width = 1920u32;
@@ -133,7 +138,8 @@ mod win_vram_perf {
         core::Interface,
     };
 
-    /// 校验解码输出帧的左蓝右红主色准确，杜绝绿屏、黑屏或步长错位。
+    /// Checks the dominant colors of decoded output frames are blue left and red right, ruling out
+    /// green screens, black screens or stride misalignment.
     fn assert_decoded_left_blue_right_red(decoded: &DecodedFrame) {
         let bgra = match decoded.pixel_format {
             PixelFormat::Bgra8 => decoded.data.clone(),
@@ -176,12 +182,16 @@ mod win_vram_perf {
         );
     }
 
-    /// 枚举物理 DXGI 硬件适配器并尝试创建支持视频加速的独立 D3D11 设备。
-    /// 无物理 GPU（例如仅含 Microsoft Basic Render Driver 的 CI 虚拟机）时返回 `None`，
-    /// 避免在软件渲染器上误报硬件视频管线失败，同时保证真机仍走严格硬件断言。
+    /// Enumerates physical DXGI hardware adapters and tries to create a separate D3D11 device
+    /// supporting video acceleration.
+    /// Returns `None` without a physical GPU (such as CI VMs with only the Microsoft Basic Render
+    /// Driver),
+    /// avoiding false hardware video pipeline failures on software renderers while real devices
+    /// still go through strict hardware assertions.
     fn try_create_hardware_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        // SAFETY: 通过 DXGI 只读枚举物理硬件适配器并创建支持 BGRA 与视频处理的 D3D11 设备。
+        // SAFETY: read-only enumeration of physical hardware adapters through DXGI, creating a
+        // D3D11 device supporting BGRA and video processing.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
             let mut idx = 0u32;
@@ -221,7 +231,8 @@ mod win_vram_perf {
         None
     }
 
-    /// 探测本机是否存在指定编码标准的 Windows Media Foundation 硬件 MFT 编码器（排除仅原生 NVENC 路径）。
+    /// Probes whether a Windows Media Foundation hardware MFT encoder exists locally for the given
+    /// codec standard (excluding the native-NVENC-only path).
     fn has_mf_hardware_encoder(codec: VideoCodecKind) -> bool {
         probe_local_codecs().encoders.iter().any(|entry| {
             entry.codec == codec
@@ -230,14 +241,15 @@ mod win_vram_perf {
         })
     }
 
-    /// 探测本机是否存在指定编码标准的硬件解码器，供 VRAM 硬解环回压测前做无 GPU 环境识别。
+    /// Probes whether a hardware decoder exists locally for the given codec standard, to recognize
+    /// GPU-less environments before VRAM hardware decode loopback stress tests.
     fn has_hardware_decoder(codec: VideoCodecKind) -> bool {
         probe_local_codecs()
             .best_decoder(codec)
             .is_some_and(|entry| entry.is_hardware)
     }
 
-    /// 在指定 D3D11 设备上创建并初始化 BGRA8 显存纹理。
+    /// Creates and initializes a BGRA8 VRAM texture on the given D3D11 device.
     fn create_bgra_gpu_texture(
         device: &ID3D11Device,
         width: u32,
@@ -265,7 +277,7 @@ mod win_vram_perf {
             SysMemSlicePitch: 0,
         };
         let mut tex = None;
-        // SAFETY: `bgra` 长度满足 `width * height * 4` 字节。
+        // SAFETY: the length of `bgra` satisfies `width * height * 4` bytes.
         unsafe {
             device
                 .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
@@ -274,7 +286,7 @@ mod win_vram_perf {
         tex.expect("CreateTexture2D 返回有效纹理")
     }
 
-    /// 将 GPU NV12 纹理回读至 CPU 字节以验证 GPU 色彩转换精度。
+    /// Reads a GPU NV12 texture back into CPU bytes to verify GPU color conversion precision.
     fn readback_nv12_texture(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -283,7 +295,8 @@ mod win_vram_perf {
         height: u32,
     ) -> Vec<u8> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: 只读查询纹理描述并创建对应 staging 纹理。
+        // SAFETY: read-only query of the texture description, creating the matching staging
+        // texture.
         unsafe {
             nv12_tex.GetDesc(&mut desc);
             assert_eq!(desc.Format, DXGI_FORMAT_NV12);
@@ -330,7 +343,8 @@ mod win_vram_perf {
         }
     }
 
-    /// 300 帧 1080p 纯 VRAM `D3D11VideoProcessor` BGRA->NV12 vs CPU SIMD 转换性能与色彩精度对比。
+    /// 300-frame 1080p pure VRAM `D3D11VideoProcessor` BGRA->NV12 vs CPU SIMD conversion
+    /// performance and color precision comparison.
     #[test]
     fn benchmark_300_frames_vram_gpu_vs_simd_conversion() {
         let width = 1920u32;
@@ -403,7 +417,8 @@ mod win_vram_perf {
         assert_decoded_left_blue_right_red(&decoded);
     }
 
-    /// 在本机真实 GPU 上执行指定编码标准（H.264 / HEVC）的 300 帧 VRAM 零拷贝编码 → D3D11VA 硬解环回压测。
+    /// Runs a 300-frame VRAM zero-copy encode -> D3D11VA hardware decode loopback stress test for
+    /// the given codec standard (H.264 / HEVC) on the local real GPU.
     fn run_300_frame_vram_loopback(codec: VideoCodecKind) {
         if try_create_hardware_d3d11_device().is_none()
             || !has_mf_hardware_encoder(codec)
@@ -443,7 +458,8 @@ mod win_vram_perf {
             "{codec:?} 应启用硬件解码器，实际 {dec_backend:?}"
         );
 
-        // 预先创建 4 帧带动态底条的同设备 GPU BGRA 纹理循环投喂，彻底免除测试本身 CPU 上传干扰耗时。
+        // Precreates 4 same-device GPU BGRA textures with a moving bottom bar to feed cyclically,
+        // fully removing CPU upload time of the test itself.
         let gpu_frames: Vec<ID3D11Texture2D> = (0..4u32)
             .map(|i| {
                 let bgra = make_motion_pattern_bgra(width, height, i);
@@ -516,14 +532,17 @@ mod win_vram_perf {
         );
     }
 
-    /// 300 帧 1080p 真显存零拷贝 NVENC H.264 & HEVC → D3D11VA 硬解闭环延迟与零泄漏压测。
+    /// 300-frame 1080p real VRAM zero-copy NVENC H.264 & HEVC -> D3D11VA hardware decode closed
+    /// loop latency and zero-leak stress test.
     #[test]
     fn benchmark_300_frames_vram_zero_copy_nvenc_h264_and_hevc() {
         run_300_frame_vram_loopback(VideoCodecKind::H264);
         run_300_frame_vram_loopback(VideoCodecKind::Hevc);
     }
 
-    /// 验证跨设备/异适配器 `ID3D11Texture2D` 传入 `encode_d3d11_texture` 时无缝回退至 SIMD 路径，不黑屏不崩溃。
+    /// Verifies that passing a cross-device/different-adapter `ID3D11Texture2D` into
+    /// `encode_d3d11_texture` falls back seamlessly to the SIMD path without black screens or
+    /// crashes.
     #[test]
     fn vram_cross_device_texture_falls_back_cleanly_to_simd() {
         if !has_mf_hardware_encoder(VideoCodecKind::H264) {
@@ -594,7 +613,9 @@ mod win_vram_perf {
         );
         assert_decoded_left_blue_right_red(decoded_ok.as_ref().expect("回退码流必须可正确解码"));
 
-        // 回归验证 1：显式请求关键帧后再走跨设备回退路径，必须依然产出 IDR 而不丢失强制关键帧标志。
+        // Regression check 1: after explicitly requesting a keyframe and then taking the
+        // cross-device fallback path, an IDR must still be produced without losing the forced
+        // keyframe flag.
         encoder.request_keyframe();
         let idr_meta = encoder
             .encode_d3d11_texture(&foreign_tex, 999_999, &mut out)
@@ -604,7 +625,8 @@ mod win_vram_perf {
             "回退路径不得丢失挂起的 force_next_keyframe 标记"
         );
 
-        // 回归验证 2：纯改码率热重配必须复用原 `ID3D11Device`（零采集器重建抖动）。
+        // Regression check 2: a pure bitrate hot reconfiguration must reuse the original
+        // `ID3D11Device` (zero capturer rebuild jitter).
         let dev_before = encoder
             .d3d11_device()
             .expect("编码器持有 D3D11 设备")
@@ -631,7 +653,8 @@ mod win_vram_perf {
         );
     }
 
-    /// 验证 4:4:4 锐利办公模式与 10-bit HEVC 在真实硬件上的探测、协商及安全降级（元数据如实上报）。
+    /// Verifies probing, negotiation and safe degradation of the 4:4:4 sharp office mode and 10-bit
+    /// HEVC on real hardware (with metadata reported faithfully).
     #[test]
     fn high_fidelity_444_and_10bit_negotiate_or_downgrade_safely() {
         let has_gpu = try_create_hardware_d3d11_device().is_some();
@@ -665,7 +688,8 @@ mod win_vram_perf {
             cursor: None,
         };
 
-        // 1. 请求 4:4:4 高码率锐利办公模式（支持则启用 AYUV，不支持则安全降级至 NV12 高锐度调优）。
+        // 1. Requests the 4:4:4 high bitrate sharp office mode (AYUV is enabled if supported,
+        //    otherwise it degrades safely to NV12 high sharpness tuning).
         if has_h264_mf {
             let cfg_444 = EncoderConfig {
                 width,
@@ -693,7 +717,8 @@ mod win_vram_perf {
             eprintln!("skip: 当前环境无 H.264 MF 硬件编码器，跳过 H.264 4:4:4 协商降级验证");
         }
 
-        // 2. 请求 HEVC 10-bit HDR 模式（支持则启用 P010，不支持则安全降级至 8-bit NV12）。
+        // 2. Requests the HEVC 10-bit HDR mode (P010 is enabled if supported, otherwise it degrades
+        //    safely to 8-bit NV12).
         if has_hevc_mf {
             let cfg_10bit = EncoderConfig {
                 width,
@@ -725,7 +750,8 @@ mod win_vram_perf {
         }
     }
 
-    /// 验证 `DxgiScreenCapturer::new_with_device` 与 `capture_gpu_frame` 在真实桌面的同设备绑定与零崩溃采集。
+    /// Verifies same-device binding and crash-free capture of `DxgiScreenCapturer::new_with_device`
+    /// and `capture_gpu_frame` on a real desktop.
     #[test]
     fn dxgi_shared_device_gpu_capture_smoke() {
         if try_create_hardware_d3d11_device().is_none()

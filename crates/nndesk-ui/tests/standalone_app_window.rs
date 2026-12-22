@@ -93,7 +93,7 @@ fn stale_candidate_callback_cannot_select_new_bridge() {
         app_name: "应用".into(),
         candidates: vec![nndesk_ui::app_window::AppWindowCandidate {
             window_id: 7,
-            title: "窗口".into(),
+            title: "Window".into(),
         }],
     };
     view.apply_snapshot(snapshot(status.clone()));

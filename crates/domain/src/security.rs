@@ -1,4 +1,5 @@
-//! 安全策略领域模型：临时协助 PIN 轮换、受信任对端、准入决策与指数退避防爆破保护。
+//! Security policy domain model: temporary assistance PIN rotation, trusted peers, admission
+//! decisions and exponential-backoff brute-force protection.
 //!
 //! @author kongweiguang
 
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{device::EndpointIdentity, error::DomainError, session::AccessMode};
 
-/// 临时协助 PIN 的轮换策略。
+/// Rotation policy for the temporary assistance PIN.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PinRotationPolicy {
     Disabled,
@@ -17,7 +18,8 @@ pub enum PinRotationPolicy {
     PerSession,
 }
 
-/// 6 位数字临时协助 PIN，支持过期时间与一次性使用控制；通过外部熵源生成以保持领域纯度。
+/// 6-digit temporary assistance PIN with expiry and single-use control; generated from external
+/// entropy to keep the domain pure.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TemporaryPin {
     code: String,
@@ -28,7 +30,8 @@ pub struct TemporaryPin {
 }
 
 impl TemporaryPin {
-    /// 基于调用方注入的 8 字节密码学随机熵生成 6 位数字 PIN，避免领域层直接依赖操作系统随机数库。
+    /// Generates a 6-digit PIN from 8 bytes of cryptographic entropy injected by the caller, so the
+    /// domain layer never depends on the OS random number library.
     pub fn generate_from_entropy(
         entropy: [u8; 8],
         now: DateTime<Utc>,
@@ -38,7 +41,7 @@ impl TemporaryPin {
         if ttl_secs == 0 || ttl_secs > 86_400 {
             return Err(DomainError::invalid_argument(
                 "ttl_secs",
-                "临时 PIN 有效期必须在 1 秒到 24 小时之间",
+                "The temporary PIN validity must be between 1 second and 24 hours",
             ));
         }
         let value = u64::from_le_bytes(entropy) % 1_000_000;
@@ -53,27 +56,29 @@ impl TemporaryPin {
         })
     }
 
-    /// 返回 6 位临时 PIN 明文，供本机远程协助界面展示与复制。
+    /// Returns the plaintext 6-digit temporary PIN, for display and copying in the local remote
+    /// assistance UI.
     pub fn code(&self) -> &str {
         &self.code
     }
 
-    /// 返回 PIN 签发时间。
+    /// Returns when the PIN was issued.
     pub fn issued_at(&self) -> DateTime<Utc> {
         self.issued_at
     }
 
-    /// 返回 PIN 过期时间。
+    /// Returns when the PIN expires.
     pub fn expires_at(&self) -> DateTime<Utc> {
         self.expires_at
     }
 
-    /// 判断 PIN 在给定时刻是否仍未过期且未被消耗。
+    /// Returns whether the PIN is still unexpired and unused at the given time.
     pub fn is_active(&self, now: DateTime<Utc>) -> bool {
         !self.consumed && now < self.expires_at
     }
 
-    /// 使用恒定时间字节比较校验输入 PIN，避免早期返回泄露逐位匹配信息；单次模式通过后自动失效。
+    /// Verifies the input PIN with a constant-time byte comparison so early returns leak no
+    /// per-digit match information; single-use PINs are invalidated after success.
     pub fn verify_and_consume(
         &mut self,
         candidate: &str,
@@ -93,7 +98,8 @@ impl TemporaryPin {
     }
 }
 
-/// 恒定时间字节切片比较，用于 PIN 和认证凭据比对，防止时序侧信道泄露。
+/// Constant-time byte slice comparison for PINs and credentials, preventing timing side-channel
+/// leaks.
 fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     if lhs.len() != rhs.len() {
         return false;
@@ -105,7 +111,8 @@ fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     diff == 0
 }
 
-/// 受信任远端节点的长期授权记录，支持自动免确认接入、权限上限与撤销。
+/// Long-term authorization record for a trusted remote node, supporting automatic no-confirm
+/// access, a permission cap and revocation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TrustRecord {
     pub peer_endpoint: EndpointIdentity,
@@ -117,7 +124,7 @@ pub struct TrustRecord {
 }
 
 impl TrustRecord {
-    /// 判断信任记录在当前时刻是否有效（未撤销且未过期）。
+    /// Returns whether the trust record is valid at the current time (not revoked and not expired).
     pub fn is_valid(&self, now: DateTime<Utc>) -> bool {
         if self.revoked {
             return false;
@@ -126,7 +133,7 @@ impl TrustRecord {
     }
 }
 
-/// 单个对端的防爆破计数与锁定状态。
+/// Brute-force counter and lockout state for a single peer.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BruteForceRecord {
     pub consecutive_failures: u32,
@@ -134,19 +141,36 @@ pub struct BruteForceRecord {
     pub last_failure_at: Option<DateTime<Utc>>,
 }
 
-/// 按对端 `EndpointIdentity` 维度隔离的防爆破指数退避守卫。
+/// Host-wide failures tolerated (across all peer identities) before the global exponential lockout starts.
+pub const GLOBAL_AUTH_FAILURES_BEFORE_LOCKOUT: u32 = 10;
+/// First host-wide lockout duration; doubles with each further failure.
+pub const GLOBAL_BASE_LOCKOUT_SECS: u64 = 30;
+/// Cap on the host-wide lockout, which bounds a sustained attacker to about 24 guesses per day.
+pub const GLOBAL_MAX_LOCKOUT_SECS: u64 = 3_600;
+/// Quiet period after which the host-wide failure counter is forgotten.
+pub const GLOBAL_FAILURE_DECAY_SECS: i64 = 3_600;
+/// Hard cap on per-peer records, so a flood of fresh identities cannot grow memory without bound.
+pub const MAX_TRACKED_PEER_RECORDS: usize = 1_024;
+
+/// Brute-force guard with exponential backoff, both per peer `EndpointIdentity` and host-wide.
+///
+/// Root cause it closes: a peer identity is just a freshly generated key, so a per-peer limit alone
+/// gives an attacker unlimited guesses at the 6-digit PIN (3 per identity, then a new key). The
+/// host-wide record counts failures from every identity and is what actually bounds the guess rate.
 #[derive(Clone, Debug, Default)]
 pub struct BruteForceGuard {
     records: BTreeMap<EndpointIdentity, BruteForceRecord>,
+    global: BruteForceRecord,
 }
 
 impl BruteForceGuard {
-    /// 创建空的防爆破守卫。
+    /// Creates an empty brute-force guard.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 在验证凭据前检查对端是否处于退避锁定期；若仍在锁定期则拒绝并给出剩余秒数。
+    /// Before verifying credentials, checks whether the peer is in a backoff lockout; if so,
+    /// refuses and reports the remaining seconds.
     pub fn check_allowed(
         &self,
         peer: &EndpointIdentity,
@@ -164,13 +188,16 @@ impl BruteForceGuard {
         Ok(())
     }
 
-    /// 记录一次认证失败；超过阈值后按 3 倍指数退避锁定，上限由 `AccessPolicy` 封顶。
+    /// Records one authentication failure; past the threshold it locks out with 3x exponential
+    /// backoff, capped by `AccessPolicy`.
     pub fn record_failure(
         &mut self,
         peer: &EndpointIdentity,
         policy: &AccessPolicy,
         now: DateTime<Utc>,
     ) -> BruteForceRecord {
+        self.record_global_failure(now);
+        self.prune_peer_records(peer, policy, now);
         let entry = self.records.entry(peer.clone()).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_failure_at = Some(now);
@@ -189,18 +216,111 @@ impl BruteForceGuard {
         entry.clone()
     }
 
-    /// 认证成功后立即清空该对端的失败计数与锁定状态。
+    /// Checks the host-wide lockout that applies to every credential-based method (PIN, unattended password).
+    ///
+    /// Design: callers skip this for `TrustedPeerKey` peers, so an attacker flooding guesses cannot lock
+    /// the owner's trusted devices out; only PIN and password logins are paused.
+    pub fn check_global_allowed(&self, now: DateTime<Utc>) -> Result<(), DomainError> {
+        if let Some(until) = self.global.locked_until
+            && now < until
+        {
+            let retry_after_secs = (until - now).num_seconds().max(1) as u64;
+            return Err(DomainError::AuthLockedOut { retry_after_secs });
+        }
+        Ok(())
+    }
+
+    /// Clears the host-wide counter after a successful credential login (PIN or unattended password).
+    pub fn record_global_success(&mut self) {
+        self.global = BruteForceRecord::default();
+    }
+
+    /// Returns the host-wide failure record, for security logs and test assertions.
+    pub fn global_record(&self) -> &BruteForceRecord {
+        &self.global
+    }
+
+    /// Returns how many per-peer records are tracked, for asserting the memory bound.
+    pub fn tracked_peer_count(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Counts one host-wide failure and applies a doubling lockout once the threshold is reached.
+    ///
+    /// Trade-off: the counter decays after `GLOBAL_FAILURE_DECAY_SECS` of quiet, so a user's occasional
+    /// typos never accumulate into a lockout, while a sustained attacker stays pinned at the 1-hour cap.
+    fn record_global_failure(&mut self, now: DateTime<Utc>) {
+        let decayed = self
+            .global
+            .last_failure_at
+            .is_some_and(|last| now - last >= Duration::seconds(GLOBAL_FAILURE_DECAY_SECS));
+        if decayed {
+            self.global = BruteForceRecord::default();
+        }
+        let global = &mut self.global;
+        global.consecutive_failures = global.consecutive_failures.saturating_add(1);
+        global.last_failure_at = Some(now);
+        if global.consecutive_failures >= GLOBAL_AUTH_FAILURES_BEFORE_LOCKOUT {
+            let exponent = global
+                .consecutive_failures
+                .saturating_sub(GLOBAL_AUTH_FAILURES_BEFORE_LOCKOUT)
+                .min(16);
+            let lockout_secs = GLOBAL_BASE_LOCKOUT_SECS
+                .saturating_mul(2u64.saturating_pow(exponent))
+                .min(GLOBAL_MAX_LOCKOUT_SECS);
+            global.locked_until = Some(now + Duration::seconds(lockout_secs as i64));
+        }
+    }
+
+    /// Drops stale per-peer records and enforces `MAX_TRACKED_PEER_RECORDS` before inserting a new peer.
+    ///
+    /// Constraint: a record is stale only once its lockout has expired and its last failure is older than
+    /// `max_lockout_secs`, so pruning never shortens an active lockout. If the map is still full, the
+    /// record with the oldest failure is evicted; the host-wide counter keeps guarding in that case.
+    fn prune_peer_records(
+        &mut self,
+        incoming: &EndpointIdentity,
+        policy: &AccessPolicy,
+        now: DateTime<Utc>,
+    ) {
+        if self.records.contains_key(incoming) {
+            return;
+        }
+        let stale_after = Duration::seconds(policy.max_lockout_secs.min(i64::MAX as u64) as i64);
+        self.records.retain(|_, record| {
+            let locked = record.locked_until.is_some_and(|until| now < until);
+            let recent = record
+                .last_failure_at
+                .is_some_and(|last| now - last < stale_after);
+            locked || recent
+        });
+        while self.records.len() >= MAX_TRACKED_PEER_RECORDS {
+            let Some(oldest) = self
+                .records
+                .iter()
+                .min_by_key(|(_, record)| record.last_failure_at)
+                .map(|(peer, _)| peer.clone())
+            else {
+                break;
+            };
+            self.records.remove(&oldest);
+        }
+    }
+
+    /// After successful authentication, immediately clears that peer's failure count and lockout
+    /// state.
     pub fn record_success(&mut self, peer: &EndpointIdentity) {
         self.records.remove(peer);
     }
 
-    /// 查询对端当前的防爆破状态，供安全日志与单测断言。
+    /// Queries a peer's current brute-force state, for security logs and unit test assertions.
     pub fn record_for(&self, peer: &EndpointIdentity) -> Option<&BruteForceRecord> {
         self.records.get(peer)
     }
 }
 
-/// 准入策略评估结果，明确区分放行模式与拒绝原因。
+/// Result of evaluating the admission policy, clearly separating the allowed mode from the denial
+/// reason.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AccessDecision {
     TrustedDirect {
@@ -215,7 +335,7 @@ pub enum AccessDecision {
     },
 }
 
-/// 被控端入站访问安全策略聚合。
+/// Aggregate of the host's inbound access security policy.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccessPolicy {
     pub allow_incoming: bool,
@@ -230,18 +350,19 @@ pub struct AccessPolicy {
 }
 
 impl AccessPolicy {
-    /// 校验安全策略参数合理性，避免误配置导致防爆破彻底失效或无限锁定。
+    /// Validates security policy parameters, so a misconfiguration cannot disable brute-force
+    /// protection or lock out forever.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.max_auth_failures_before_lockout == 0 {
             return Err(DomainError::invalid_argument(
                 "max_auth_failures_before_lockout",
-                "触发锁定的失败次数阈值至少为 1",
+                "The failure count threshold that triggers a lockout must be at least 1",
             ));
         }
         if self.base_lockout_secs == 0 || self.max_lockout_secs < self.base_lockout_secs {
             return Err(DomainError::invalid_argument(
                 "lockout_secs",
-                "退避锁定时间必须大于 0 且上限不低于基础值",
+                "The backoff lockout time must be greater than 0 and its cap no lower than the base value",
             ));
         }
         if let PinRotationPolicy::EveryMinutes(minutes) = self.pin_rotation
@@ -249,14 +370,16 @@ impl AccessPolicy {
         {
             return Err(DomainError::invalid_argument(
                 "pin_rotation",
-                "定时轮换周期必须在 1 到 1440 分钟之间",
+                "The scheduled rotation period must be between 1 and 1440 minutes",
             ));
         }
         Ok(())
     }
 
-    /// 评估某对端节点的准入方式：已授权且未过期的信任设备（如同账号受信任设备）优先直接放行，
-    /// 外部非信任节点再受 `allow_incoming`（允许他人远程协助）开关与鉴权策略门控。
+    /// Evaluates how a peer is admitted: authorized, unexpired trusted devices (e.g. trusted
+    /// devices on the same account) are allowed directly first;
+    /// other untrusted nodes are then gated by the `allow_incoming` (allow others to assist
+    /// remotely) switch and the authentication policy.
     pub fn evaluate_peer(&self, peer: &EndpointIdentity, now: DateTime<Utc>) -> AccessDecision {
         if let Some(trust) = self
             .trusted_peers
@@ -269,7 +392,7 @@ impl AccessPolicy {
         }
         if !self.allow_incoming {
             return AccessDecision::Denied {
-                reason: "被控端已关闭他人远程协助".to_owned(),
+                reason: "The host has turned off remote assistance from others".to_owned(),
             };
         }
         AccessDecision::RequireAuthentication {
@@ -278,7 +401,8 @@ impl AccessPolicy {
         }
     }
 
-    /// 按请求模式与策略上限求交集：任何一方为 `ViewOnly` 时结果强制降级为 `ViewOnly`。
+    /// Intersects the requested mode with the policy cap: if either side is `ViewOnly`, the result
+    /// is forced down to `ViewOnly`.
     pub fn resolve_granted_mode(
         &self,
         requested: AccessMode,
@@ -287,7 +411,8 @@ impl AccessPolicy {
         clamp_access_mode(requested, max_allowed)
     }
 
-    /// 新增或更新受信任对端记录，确保同一 `EndpointIdentity` 不重复堆积。
+    /// Adds or updates a trusted peer record, so the same `EndpointIdentity` never piles up
+    /// duplicates.
     pub fn upsert_trust(&mut self, record: TrustRecord) {
         if let Some(existing) = self
             .trusted_peers
@@ -300,7 +425,7 @@ impl AccessPolicy {
         }
     }
 
-    /// 撤销指定对端的长期信任状态，保留审计记录以便追溯。
+    /// Revokes a peer's long-term trust, keeping the audit record for traceability.
     pub fn revoke_trust(&mut self, peer: &EndpointIdentity) -> bool {
         if let Some(existing) = self
             .trusted_peers
@@ -331,7 +456,8 @@ impl Default for AccessPolicy {
     }
 }
 
-/// 将两种访问权限取较严格者，确保 `ViewOnly` 限制不会被误提升为 `FullControl`。
+/// Takes the stricter of two access permissions, so a `ViewOnly` restriction is never accidentally
+/// raised to `FullControl`.
 fn clamp_access_mode(a: AccessMode, b: AccessMode) -> AccessMode {
     match (a, b) {
         (AccessMode::FullControl, AccessMode::FullControl) => AccessMode::FullControl,

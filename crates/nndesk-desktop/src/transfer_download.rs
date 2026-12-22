@@ -31,9 +31,11 @@ pub async fn download_file_streaming_controlled<F>(
 where
     F: FnMut(TransferTask),
 {
-    tokio::fs::create_dir_all(local_dir)
-        .await
-        .map_err(|err| AppError::Storage(format!("创建本地下载目录失败：{err}")))?;
+    tokio::fs::create_dir_all(local_dir).await.map_err(|err| {
+        AppError::Storage(format!(
+            "Failed to create the local download directory: {err}"
+        ))
+    })?;
 
     let transfer_id = preset_id.unwrap_or_default();
     let probe_part_path = local_dir.join(format!(".{}.nndesk.part", transfer_id.0));
@@ -66,12 +68,12 @@ where
             })) => (id, file_name, total_bytes, chunk_size, blake3_hash),
             Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => {
                 return Err(AppError::PermissionDenied(format!(
-                    "对端拒绝下载文件：{reason}"
+                    "The peer refused the file download: {reason}"
                 )));
             }
             other => {
                 return Err(AppError::Transport(format!(
-                    "下载握手期望 Offer，收到 {other:?}"
+                    "The download handshake expected an Offer, got {other:?}"
                 )));
             }
         };
@@ -166,7 +168,7 @@ where
         tokio::pin!(cancelled_fut);
         cancelled_fut.as_mut().enable();
         if ctrl.cancel_flag.load(Ordering::Acquire) {
-            let reason = "用户取消了文件下载".to_owned();
+            let reason = "The user cancelled the file download".to_owned();
             let _ = stream
                 .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
                     transfer_id,
@@ -180,7 +182,7 @@ where
 
         let maybe_frame = tokio::select! {
             _ = cancelled_fut => {
-                let reason = "用户取消了文件下载".to_owned();
+                let reason = "The user cancelled the file download".to_owned();
                 let _ = stream
                     .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
                         transfer_id,
@@ -195,7 +197,10 @@ where
         };
         let Some(frame) = maybe_frame else {
             let _ = writer.flush().await;
-            return Err(AppError::Transport("文件下载流在完成前意外中断".to_owned()));
+            return Err(AppError::Transport(
+                "The file download stream was interrupted unexpectedly before completing"
+                    .to_owned(),
+            ));
         };
 
         match frame {
@@ -206,7 +211,9 @@ where
             }) if id == transfer_id => {
                 let end_offset = offset.checked_add(data.len() as u64);
                 if offset != received || end_offset.is_none_or(|end| end > total_bytes) {
-                    let reason = "收到乱序或超出声明长度的下载分块".to_owned();
+                    let reason =
+                        "Received an out-of-order download chunk or one beyond the declared length"
+                            .to_owned();
                     let _ = stream
                         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
                             transfer_id,
@@ -217,10 +224,11 @@ where
                     let _ = tokio::fs::remove_file(part_path).await;
                     return Err(AppError::Transport(reason));
                 }
-                writer
-                    .write_all(&data)
-                    .await
-                    .map_err(|err| AppError::Storage(format!("写入下载临时文件失败：{err}")))?;
+                writer.write_all(&data).await.map_err(|err| {
+                    AppError::Storage(format!(
+                        "Failed to write the temporary download file: {err}"
+                    ))
+                })?;
                 hasher.update(&data);
                 received = end_offset.expect("checked end offset");
                 task.record_progress(received, Utc::now())?;
@@ -230,10 +238,9 @@ where
                 transfer_id: id,
                 blake3_hash: complete_hash,
             }) if id == transfer_id => {
-                writer
-                    .flush()
-                    .await
-                    .map_err(|err| AppError::Storage(format!("冲刷下载缓冲失败：{err}")))?;
+                writer.flush().await.map_err(|err| {
+                    AppError::Storage(format!("Failed to flush the download buffer: {err}"))
+                })?;
                 let _ = writer.get_ref().sync_data().await;
                 drop(writer);
 
@@ -244,7 +251,8 @@ where
                 let actual_hash = *hasher.finalize().as_bytes();
                 let offer_mismatch = offer_hash != [0u8; 32] && offer_hash != complete_hash;
                 if offer_mismatch || actual_hash != complete_hash {
-                    let reason = "下载文件 BLAKE3 完整性校验失败".to_owned();
+                    let reason =
+                        "The BLAKE3 integrity check of the downloaded file failed".to_owned();
                     let _ = stream
                         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
                             transfer_id,
@@ -260,7 +268,11 @@ where
                 }
                 tokio::fs::rename(part_path, final_path)
                     .await
-                    .map_err(|err| AppError::Storage(format!("原子重命名下载文件失败：{err}")))?;
+                    .map_err(|err| {
+                        AppError::Storage(format!(
+                            "Failed to atomically rename the downloaded file: {err}"
+                        ))
+                    })?;
 
                 task.finish_verification(actual_hash, Utc::now())?;
                 stream
@@ -280,13 +292,15 @@ where
             BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. }) => {
                 drop(writer);
                 let _ = tokio::fs::remove_file(part_path).await;
-                return Err(AppError::Transport(format!("对端中止文件下载：{reason}")));
+                return Err(AppError::Transport(format!(
+                    "The peer aborted the file download: {reason}"
+                )));
             }
             other => {
                 drop(writer);
                 let _ = tokio::fs::remove_file(part_path).await;
                 return Err(AppError::Transport(format!(
-                    "下载过程收到非预期传输帧：{other:?}"
+                    "Received an unexpected transfer frame during download: {other:?}"
                 )));
             }
         }
@@ -307,16 +321,15 @@ async fn prepare_download_part(
         .unwrap_or(0);
 
     if existing_len > 0 && existing_len <= total_bytes {
-        let mut reader = tokio::fs::File::open(part_path)
-            .await
-            .map_err(|err| AppError::Storage(format!("读取续传临时文件失败：{err}")))?;
+        let mut reader = tokio::fs::File::open(part_path).await.map_err(|err| {
+            AppError::Storage(format!("Failed to read the resume temporary file: {err}"))
+        })?;
         let mut buf = vec![0u8; STREAMING_UPLOAD_CHUNK_BYTES];
         let mut hashed = 0u64;
         while hashed < existing_len {
-            let n = reader
-                .read(&mut buf)
-                .await
-                .map_err(|err| AppError::Storage(format!("校验续传前缀失败：{err}")))?;
+            let n = reader.read(&mut buf).await.map_err(|err| {
+                AppError::Storage(format!("Failed to verify the resume prefix: {err}"))
+            })?;
             if n == 0 {
                 break;
             }
@@ -328,10 +341,14 @@ async fn prepare_download_part(
             .write(true)
             .open(part_path)
             .await
-            .map_err(|err| AppError::Storage(format!("以续传模式打开临时文件失败：{err}")))?;
-        file.seek(SeekFrom::Start(hashed))
-            .await
-            .map_err(|err| AppError::Storage(format!("定位续传写偏移失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Storage(format!(
+                    "Failed to open the temporary file in resume mode: {err}"
+                ))
+            })?;
+        file.seek(SeekFrom::Start(hashed)).await.map_err(|err| {
+            AppError::Storage(format!("Failed to seek to the resume write offset: {err}"))
+        })?;
         return Ok((file, hashed, hasher));
     }
 
@@ -341,6 +358,10 @@ async fn prepare_download_part(
         .write(true)
         .open(part_path)
         .await
-        .map_err(|err| AppError::Storage(format!("创建下载临时文件失败：{err}")))?;
+        .map_err(|err| {
+            AppError::Storage(format!(
+                "Failed to create the temporary download file: {err}"
+            ))
+        })?;
     Ok((file, 0, hasher))
 }

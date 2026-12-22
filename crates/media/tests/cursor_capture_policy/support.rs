@@ -1,4 +1,5 @@
-//! `cursor_capture_policy` 的可编程采集器与标记编码器，支持真实帧门禁和命令竞态回归。
+//! Programmable capturer and marker encoder for `cursor_capture_policy`, supporting real frame
+//! gating and command race regressions.
 //!
 //! @author kongweiguang
 
@@ -20,7 +21,8 @@ use nndesk_media::{CursorCaptureBoundary, HostMediaConfig, HostMediaRunner};
 use nndesk_protocol::CursorShapeUpdate;
 use tokio::sync::watch;
 
-/// 采集器共享脚本；条件变量只保护测试状态，不在持锁时执行编码或通道发送。
+/// Shared capturer script; the condition variable only protects test state, and no encoding or
+/// channel sends happen while holding the lock.
 pub(super) struct SharedCapturer {
     state: Mutex<CaptureState>,
     changed: Condvar,
@@ -93,7 +95,8 @@ impl ScreenCapturer for ScriptedCapturer {
         ])
     }
 
-    /// 记录实际选中 ID，供确认切屏回复验证；不伪造真实帧确认。
+    /// Records the actually selected ID, for verifying the confirmed display switch reply; it never
+    /// fakes a real frame confirmation.
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
         let mut state = self.shared.lock();
         state.display_selections.push(display_id);
@@ -104,7 +107,8 @@ impl ScreenCapturer for ScriptedCapturer {
         Ok(())
     }
 
-    /// 只在测试显式放行时返回真实帧；未放行时返回 `Unchanged`，从而验证管线不得用旧静帧补位。
+    /// Returns a real frame only when the test explicitly releases one; otherwise it returns
+    /// `Unchanged`, verifying the pipeline must not fill in with old still frames.
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(1))));
         let mut state = self.shared.lock();
@@ -177,7 +181,8 @@ impl ScreenCapturer for ScriptedCapturer {
         self.shared.lock().mode
     }
 
-    /// 可阻塞首个运行期命令、注入结构化失败，或把 `Separate` 诚实回落为 `Excluded`。
+    /// Can block the first runtime command, inject a structured failure, or honestly fall back
+    /// `Separate` to `Excluded`.
     fn set_cursor_capture_mode(
         &mut self,
         mode: CursorCaptureMode,
@@ -254,7 +259,8 @@ impl VideoEncoder for ScriptedEncoder {
         self.keyframe_requested = true;
     }
 
-    /// Payload 首字节直接携带采集帧标记，测试因此能区分新鲜 IDR 与旧静帧重编。
+    /// The first payload byte directly carries the capture frame marker, so tests can tell a fresh
+    /// IDR from an old still frame re-encode.
     fn encode(
         &mut self,
         frame: &CapturedFrame,
@@ -280,7 +286,8 @@ impl VideoEncoder for ScriptedEncoder {
     }
 }
 
-/// 启动带真实首帧的运行器；后续模式命令默认都需要测试显式放行新帧。
+/// Starts the runner with a real first frame; later mode commands by default all need the test to
+/// explicitly release new frames.
 pub(super) fn spawn_runner(
     initial_mode: CursorCaptureMode,
     emit_cursor: bool,
@@ -365,7 +372,8 @@ pub(super) fn set_display_fallback(shared: &SharedCapturer, display_id: Option<u
     shared.lock().display_fallback = display_id;
 }
 
-/// 模拟新挂载显示器已可采集、但拓扑枚举尚未刷新的瞬态。
+/// Simulates the transient where a newly mounted display can already be captured but the topology
+/// enumeration has not refreshed yet.
 pub(super) fn set_display_enumeration_lag(shared: &SharedCapturer, lag: bool) {
     shared.lock().display_enumeration_lag = lag;
 }
@@ -376,7 +384,7 @@ pub(super) fn wait_for_display_selection(shared: &SharedCapturer, display_id: u1
     })
 }
 
-/// 放行一个真实帧并返回它的 payload 标记。
+/// Releases one real frame and returns its payload marker.
 pub(super) fn release_frame(shared: &SharedCapturer) -> u8 {
     let mut state = shared.lock();
     state.frame_release = true;
@@ -386,7 +394,8 @@ pub(super) fn release_frame(shared: &SharedCapturer) -> u8 {
     marker
 }
 
-/// 放行一个延迟真实帧，并允许测试确认采集线程已经进入延迟窗口。
+/// Releases one delayed real frame, letting the test confirm the capture thread has entered the
+/// delay window.
 pub(super) fn release_frame_with_delay(shared: &SharedCapturer, delay: Duration) {
     let mut state = shared.lock();
     state.frame_release = true;
@@ -396,12 +405,14 @@ pub(super) fn release_frame_with_delay(shared: &SharedCapturer, delay: Duration)
     shared.changed.notify_all();
 }
 
-/// 等待延迟帧确实进入采集线程的阻塞窗口，避免回滚抢先发生而让测试失效。
+/// Waits until the delayed frame has really entered the capture thread's blocking window, so a
+/// rollback cannot happen first and invalidate the test.
 pub(super) fn wait_for_delayed_frame_started(shared: &SharedCapturer) -> bool {
     wait_state(shared, |state| state.delayed_frame_started)
 }
 
-/// 返回按调用顺序记录的请求显示器 ID，用于验证超时后确实执行了恢复选择。
+/// Returns the requested display IDs recorded in call order, for verifying the restore selection
+/// really ran after a timeout.
 pub(super) fn display_selections(shared: &SharedCapturer) -> Vec<u16> {
     shared.lock().display_selections.clone()
 }
@@ -471,7 +482,8 @@ fn wait_boundary(
     }
 }
 
-/// 等待指定 revision 的边界，再取它指向的真实编码帧，逐一核对序号而非预估水位。
+/// Waits for the boundary of the given revision, then takes the real encoded frame it points to,
+/// checking sequences one by one rather than an estimated watermark.
 pub(super) fn wait_boundary_packet(
     host: &HostMediaRunner,
     receiver: &mut watch::Receiver<CursorCaptureBoundary>,
@@ -495,7 +507,8 @@ pub(super) fn wait_boundary_packet(
     }
 }
 
-/// 在新帧放行前，任何达到迁移基线序号的包都会直接失败测试。
+/// Before a new frame is released, any packet reaching the migration baseline sequence fails the
+/// test directly.
 pub(super) fn assert_no_packet_at_or_after(
     host: &HostMediaRunner,
     baseline_seq: u64,
@@ -524,7 +537,8 @@ pub(super) fn assert_no_packet_at_or_after(
     }
 }
 
-/// 测试 panic 时也尽量停止运行器，避免脚本线程滞留影响后续用例。
+/// Tries to stop the runner even when the test panics, so lingering script threads do not affect
+/// later cases.
 pub(super) fn shutdown(mut host: HostMediaRunner) {
     host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .expect("clean scripted runner shutdown");

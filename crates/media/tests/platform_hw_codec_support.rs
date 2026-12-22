@@ -1,4 +1,5 @@
-//! 平台硬件编解码能力、状态优先级与无副作用短路回归测试。
+//! Regression tests for platform hardware codec capability, state priority and side-effect-free
+//! short circuits.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -20,7 +21,8 @@ use nndesk_media::{
 
 static GLOBAL_PROBE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// 在测试 panic 时也恢复进程级护盾，避免同二进制内用例互相污染。
+/// Restores the process-wide shield even when a test panics, so cases in the same binary do not
+/// pollute each other.
 struct GuardResetOnDrop;
 
 impl Drop for GuardResetOnDrop {
@@ -33,7 +35,7 @@ impl Drop for GuardResetOnDrop {
     }
 }
 
-/// 构造无需真实 GPU 的驱动故障状态，专用于优先级断言。
+/// Builds a driver fault state without a real GPU, used only for priority assertions.
 fn driver_fault() -> HardwareCodecGuardState {
     HardwareCodecGuardState::TrippedByDriverFault(HardwareCodecFaultRecord {
         stage: "test_probe".to_owned(),
@@ -42,7 +44,7 @@ fn driver_fault() -> HardwareCodecGuardState {
     })
 }
 
-/// 构造无需真实子进程的临时探测失败状态。
+/// Builds a transient probe failure state without a real child process.
 fn probe_unavailable() -> HardwareCodecGuardState {
     HardwareCodecGuardState::ProbeUnavailable {
         stage: "test_probe".to_owned(),
@@ -50,7 +52,8 @@ fn probe_unavailable() -> HardwareCodecGuardState {
     }
 }
 
-/// 验证编译期平台判断，并明确关闭 Linux 硬件编解码能力。
+/// Verifies the compile-time platform decision, explicitly turning off Linux hardware codec
+/// capability.
 #[test]
 fn platform_capability_helpers_are_const_and_explicit_about_linux() {
     const {
@@ -67,7 +70,7 @@ fn platform_capability_helpers_are_const_and_explicit_about_linux() {
     );
 }
 
-/// 验证九种护盾状态及显式禁用优先级。
+/// Verifies the nine shield states and the explicit disable priority.
 #[test]
 fn effective_guard_state_preserves_all_nine_states_and_explicit_precedence() {
     let states = vec![
@@ -153,7 +156,7 @@ fn effective_guard_state_preserves_all_nine_states_and_explicit_precedence() {
     );
 }
 
-/// 验证纯短路结果的策略顺序与软件报告。
+/// Verifies the policy order and software report of the pure short circuit result.
 #[test]
 fn pure_probe_short_circuit_honors_disable_precedence_and_software_report() {
     let unsupported = try_short_circuit_isolated_probe_for_platform(false, false, true, false)
@@ -190,7 +193,8 @@ fn pure_probe_short_circuit_honors_disable_precedence_and_software_report() {
     );
 }
 
-/// 临时目录在测试结束时删除，脚本标记用于检测是否真的启动了探针子进程。
+/// The temporary directory is deleted when the test ends, and the script marker is used to detect
+/// whether the probe child process was really started.
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -218,7 +222,8 @@ impl Drop for TestDir {
     }
 }
 
-/// 验证注入的不支持平台在强制重测时也不启动子进程或触碰熔断文件。
+/// Verifies an injected unsupported platform neither starts a child process nor touches the circuit
+/// breaker file even on a forced reprobe.
 #[test]
 fn injected_unsupported_platform_never_spawns_probe_even_when_forced() {
     let _lock = GLOBAL_PROBE_TEST_LOCK
@@ -285,10 +290,11 @@ fn injected_unsupported_platform_never_spawns_probe_even_when_forced() {
     assert!(
         hardware_codec_block_reason()
             .expect("platform unsupported must block hardware codec creation")
-            .contains("平台暂不支持")
+            .contains("platform does not support")
     );
 
-    // 显式 CLI/用户关闭仍优先于平台状态，且同样不会执行标记脚本。
+    // An explicit CLI/user disable still takes priority over the platform state, and likewise does
+    // not run the marker script.
     set_hardware_codec_disabled_by_cli(true);
     #[cfg(windows)]
     let cli_outcome = probe_local_codecs_isolated_with_executable_for_platform(
@@ -315,7 +321,8 @@ fn injected_unsupported_platform_never_spawns_probe_even_when_forced() {
     assert!(!marker.exists());
 }
 
-/// 真实 Linux 目标必须让两个公开探测入口都在子进程、指纹和熔断文件工作前返回软件态。
+/// A real Linux target must make both public probe entries return the software state before any
+/// child process, fingerprint or circuit breaker file work.
 #[cfg(not(windows))]
 #[test]
 fn real_unsupported_platform_public_probe_entries_never_spawn_or_touch_guard_file() {

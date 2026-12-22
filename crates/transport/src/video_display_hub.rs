@@ -1,7 +1,10 @@
-//! Plane 2 按 `display_id` 独立分槽的视频发送枢纽（集成多订阅者 `VideoDisplayBackpressureHub`）。
+//! Plane 2 video send hub with separate slots per `display_id` (integrating the multi-subscriber
+//! `VideoDisplayBackpressureHub`).
 //!
-//! 每个 `display_id` 拥有独立待发队列、独立发送协程（独立 GoP Uni-Stream、`draining_gop` 与 IDR 需求状态机）、
-//! 独立背压槽位句柄及按屏 `DisplayIdrNeededCallback`；退订屏幕时回收其整个槽位。
+//! Each `display_id` has its own pending queue, its own send task (its own GoP Uni-Stream,
+//! `draining_gop` and IDR demand state machine),
+//! its own backpressure slot handle and per-display `DisplayIdrNeededCallback`; unsubscribing a
+//! display reclaims its whole slot.
 //!
 //! @author kongweiguang
 
@@ -35,12 +38,15 @@ use crate::{
     },
 };
 
-/// 按屏幕精确索要 IDR 的回调签名（参数为断链屏幕的 `display_id`）。
+/// Signature of the callback requesting IDR precisely per display (the argument is the `display_id`
+/// of the broken display).
 pub type DisplayIdrNeededCallback = Arc<dyn Fn(u16) + Send + Sync>;
 
-/// 单连接最多同时维持的发送槽位数；超过时回收最久未入队的槽位，防止异常 `display_id` 泄漏协程。
+/// Maximum send slots a single connection keeps at once; beyond it the slot least recently enqueued
+/// is reclaimed, so abnormal `display_id`s cannot leak tasks.
 pub const MAX_SEND_DISPLAY_SLOTS: usize = 16;
-/// 屏幕槽位持续无新帧入队超过该时长即自动退役（覆盖切屏后旧 `display_id` 遗留的催促风暴）。
+/// A display slot retires automatically when no new frame is enqueued for longer than this
+/// (covering nag storms left by an old `display_id` after a display switch).
 pub const DISPLAY_SLOT_IDLE_RETIRE: Duration = Duration::from_secs(5);
 
 struct DisplaySendSlot {
@@ -48,9 +54,11 @@ struct DisplaySendSlot {
     video_notify: Arc<Notify>,
     preempt_notify: Arc<Notify>,
     skip_flag: Arc<AtomicBool>,
-    /// 是否被统一显示预算暂停；枢纽入队与空闲退役都读取该标志，发送协程无新帧可处理。
+    /// Whether it is paused by the unified display budget; both hub enqueue and idle retirement
+    /// read this flag, and the send task has no new frames to process.
     budget_paused: AtomicBool,
-    /// 向发送协程发布单调暂停状态，generation 使 watch 合并后的快速暂停恢复仍可被检测。
+    /// Publishes a monotonic pause state to the send task; the generation lets a fast pause/resume
+    /// still be detected after watch coalescing.
     budget_pause_tx: watch::Sender<BudgetPauseState>,
     bp_handle: Arc<DisplaySlotBackpressureHandle>,
     cancel: CancellationToken,
@@ -58,7 +66,9 @@ struct DisplaySendSlot {
     last_enqueue_at: Instant,
 }
 
-/// 共享的 IDR 回调注册槽：显式按屏回调优先，未注册时回退旧版无参回调（保持旧组合根行为兼容）。
+/// Shared IDR callback registration slot: an explicit per-display callback takes priority, falling
+/// back to the legacy parameterless callback when not registered (keeping old composition root
+/// behaviour compatible).
 #[derive(Clone, Default)]
 pub(crate) struct IdrCallbackSlots {
     pub(crate) legacy: Arc<StdRwLock<Option<IdrNeededCallback>>>,
@@ -66,7 +76,8 @@ pub(crate) struct IdrCallbackSlots {
 }
 
 impl IdrCallbackSlots {
-    /// 为指定屏幕派发一次 IDR 需求：优先调用按屏回调，否则回退旧版广播式回调。
+    /// Dispatches one IDR demand for a display: calls the per-display callback first, otherwise
+    /// falls back to the legacy broadcast callback.
     pub(crate) fn fire(&self, display_id: u16) {
         let per_display = self
             .per_display
@@ -88,7 +99,8 @@ impl IdrCallbackSlots {
     }
 }
 
-/// 按屏幕分槽的 Plane 2 发送枢纽：惰性为新 `display_id` 创建独立队列、背压槽位与发送协程。
+/// Plane 2 send hub slotted per display: lazily creates a separate queue, backpressure slot and
+/// send task for each new `display_id`.
 pub(crate) struct VideoSendHub {
     conn: MediaRoute,
     config: VideoQueueConfig,
@@ -98,9 +110,11 @@ pub(crate) struct VideoSendHub {
     backpressure_hub: StdRwLock<Arc<VideoDisplayBackpressureHub>>,
     active_slot_count: Arc<AtomicUsize>,
     target_bitrate_kbps: Arc<AtomicU32>,
-    /// 权威快照中的真实主屏；尚未接入快照时才回退为已注册槽位中的最小 ID。
+    /// The real primary display from the authoritative snapshot; falls back to the smallest ID
+    /// among registered slots only before a snapshot arrives.
     primary_display_id: StdMutex<Option<u16>>,
-    /// 编码端本轮重配产生的权威拓扑；存在时禁止发送端另行推算主屏和暂停集合。
+    /// Authoritative topology produced by the encoder's reconfiguration this round; while present,
+    /// the sender must not infer the primary display or pause set on its own.
     authoritative_budget: StdMutex<Option<nndesk_domain::stream::DisplayBudgetAssignment>>,
     slots: StdMutex<HashMap<u16, DisplaySendSlot>>,
     retired_metrics: StdMutex<VideoQueueMetrics>,
@@ -108,8 +122,11 @@ pub(crate) struct VideoSendHub {
 }
 
 impl VideoSendHub {
-    /// 创建空发送枢纽；必须在 Tokio 运行时上下文内调用以捕获 `Handle`。
-    /// 权威快照初始为 `None`，仅为尚未接入宿主的旧调用保留兜底；首次重配后统一切换到权威拓扑。
+    /// Creates an empty send hub; must be called inside a Tokio runtime context to capture the
+    /// `Handle`.
+    /// The authoritative snapshot starts as `None`, a fallback kept only for old calls not yet
+    /// wired to the host; after the first reconfiguration everything switches to the authoritative
+    /// topology.
     pub(crate) fn new(
         conn: MediaRoute,
         config: VideoQueueConfig,
@@ -133,14 +150,15 @@ impl VideoSendHub {
         }
     }
 
-    /// 获取屏幕槽位表互斥锁（容忍中毒恢复以保障退出清理不崩溃）。
+    /// Acquires the display slot table mutex (tolerating poison recovery so exit cleanup does not
+    /// crash).
     fn lock_slots(&self) -> std::sync::MutexGuard<'_, HashMap<u16, DisplaySendSlot>> {
         self.slots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 返回当前绑定的多订阅者背压聚合中心句柄。
+    /// Returns the currently bound multi-subscriber backpressure aggregation hub handle.
     pub(crate) fn backpressure_hub(&self) -> Arc<VideoDisplayBackpressureHub> {
         self.backpressure_hub
             .read()
@@ -148,7 +166,8 @@ impl VideoSendHub {
             .clone()
     }
 
-    /// 绑定跨会话共享的 `VideoDisplayBackpressureHub`，并将当前所有活跃屏幕发送槽位无缝迁移过去。
+    /// Binds the cross-session shared `VideoDisplayBackpressureHub`, seamlessly moving every
+    /// current active display send slot over to it.
     pub(crate) fn set_backpressure_hub(&self, hub: Arc<VideoDisplayBackpressureHub>) {
         *self
             .backpressure_hub
@@ -159,14 +178,17 @@ impl VideoSendHub {
         }
     }
 
-    /// 获取指定 `display_id` 的跨层编码背压令牌。
+    /// Gets the cross-layer encode backpressure token of a given `display_id`.
     pub(crate) fn backpressure_token(&self, display_id: u16) -> VideoSendBackpressureToken {
         self.backpressure_hub().token_for_display(display_id)
     }
 
-    /// 同步更新本连接视频目标码率（kbps），并作为后续新建屏幕槽位的预算依据。
-    /// 权威快照存在时槽位仍按该快照执行，避免旧兜底逻辑反向覆盖编码端拓扑。
-    /// 在槽位锁内发布连接总量，避免并发增删覆盖最新分配。
+    /// Synchronously updates this connection's target video bitrate (kbps), also used as the budget
+    /// basis for display slots created later.
+    /// While the authoritative snapshot exists, slots still follow it, so the old fallback logic
+    /// cannot override the encoder's topology in reverse.
+    /// The connection total is published inside the slot lock, so concurrent adds/removes cannot
+    /// overwrite the latest allocation.
     pub(crate) fn set_target_bitrate_kbps(&self, bitrate_kbps: u32) {
         let slots = self.lock_slots();
         self.target_bitrate_kbps
@@ -174,10 +196,13 @@ impl VideoSendHub {
         self.redistribute(&slots);
     }
 
-    /// 接入编码端本轮权威分配，并在槽位锁内同步连接总量、真实主屏及全部既有槽位。
+    /// Accepts the encoder's authoritative allocation for this round, syncing the connection total,
+    /// the real primary display and every existing slot inside the slot lock.
     ///
-    /// 锁顺序固定为 `slots → authoritative_budget / primary_display_id`；发布守卫在进入
-    /// `redistribute` 前释放，避免同一线程重复锁死，同时槽位锁阻止新槽位穿过本次快照。
+    /// The lock order is fixed as `slots -> authoritative_budget / primary_display_id`; the publish
+    /// guard is released before
+    /// `redistribute`, avoiding the same thread deadlocking itself, while the slot lock stops new
+    /// slots from slipping past this snapshot.
     pub(crate) fn apply_display_budget(&self, assignment: &DisplayBudgetAssignment) {
         let slots = self.lock_slots();
         *self
@@ -193,10 +218,13 @@ impl VideoSendHub {
         self.redistribute(&slots);
     }
 
-    /// 按权威快照计算单个槽位的暂停状态与码率，只有 `active_display_ids` 成员允许发送。
+    /// Computes a single slot's pause state and bitrate from the authoritative snapshot; only
+    /// members of `active_display_ids` may send.
     ///
-    /// 设计约束：`paused_display_ids` 只是编码端的原因列表，不能作为发送放行白名单；
-    /// 快照外未登记槽位必须保持暂停，直到后续权威快照显式接纳，避免绕过活动屏预算上限。
+    /// Design constraint: `paused_display_ids` is only the encoder's list of reasons and cannot be
+    /// used as a send allowlist;
+    /// unregistered slots outside the snapshot must stay paused until a later authoritative
+    /// snapshot admits them explicitly, so the active display budget cap cannot be bypassed.
     fn authoritative_slot_budget(
         assignment: &DisplayBudgetAssignment,
         display_id: u16,
@@ -212,13 +240,17 @@ impl VideoSendHub {
         (paused, bitrate_kbps)
     }
 
-    /// 统一落地单槽预算，复用单调 watch 发布、paused 积压清理及背压归零，防止两条分配路径漂移。
+    /// Applies the per-slot budget uniformly, reusing monotonic watch publishing, paused backlog
+    /// cleanup and backpressure reset, so the two allocation paths cannot drift.
     ///
-    /// 锁序约束：暂停先清队列并锁定水印；恢复先在 backlog 锁内武装参考链，再释放 atomic 并发布
-    /// watch。发送协程被唤醒后仍需该锁，因此不可能读到尚未武装的恢复队列。
+    /// Lock order constraint: pausing clears the queue and locks the watermark first; resuming arms
+    /// the reference chain inside the backlog lock first, then releases the atomic and publishes
+    /// the watch. The woken send task still needs that lock, so it can never read a resume queue
+    /// not yet armed.
     fn apply_slot_budget(slot: &DisplaySendSlot, paused: bool, bitrate_kbps: u32) {
         let was_paused = slot.budget_paused.load(Ordering::Acquire);
-        // 槽位锁串行化所有发布方，先计算本次状态，确保队列归属与 watch 发布使用同一 generation。
+        // The slot lock serializes every publisher, computing this state first so queue ownership
+        // and the watch publication use the same generation.
         let current_state = *slot.budget_pause_tx.borrow();
         let next_state = current_state.transition(paused);
         let mut backlog = slot
@@ -248,11 +280,16 @@ impl VideoSendHub {
         }
     }
 
-    /// 增删槽位也会改变单屏预算，无需等待下一次 ABR 决策。
+    /// Adding or removing slots also changes the per-display budget, without waiting for the next
+    /// ABR decision.
     ///
-    /// 设计原因：权威快照存在时严格消费编码端的 `active_display_ids` 白名单，暂停原因列表不参与放行；
-    /// 只有独立测试等尚未接入宿主的旧调用才保留 `plan_display_budgets` 兜底。暂停槽位在切换瞬间
-    /// 清空旧积压并拒绝后续入队，恢复后先固定历史水印，再由宿主 IDR 重建参考链。
+    /// Design: while the authoritative snapshot exists, the encoder's `active_display_ids`
+    /// allowlist is consumed strictly, and the pause reason list takes no part in admission;
+    /// only old calls not yet wired to the host, such as standalone tests, keep the
+    /// `plan_display_budgets` fallback. A paused slot clears its old backlog at the moment of the
+    /// switch
+    /// and refuses later enqueues; after resuming it first pins the historical watermark, then the
+    /// host rebuilds the reference chain with an IDR.
     fn redistribute(&self, slots: &HashMap<u16, DisplaySendSlot>) {
         let authoritative = self
             .authoritative_budget
@@ -307,12 +344,14 @@ impl VideoSendHub {
         }
     }
 
-    /// 返回当前显式同步的目标码率（kbps，未显式设置时为 `0`，由发送协程按实时链路吞吐自动驱动）。
+    /// Returns the currently explicitly synced target bitrate (kbps; `0` when not set explicitly,
+    /// in which case the send task drives it automatically from live link throughput).
     pub(crate) fn target_bitrate_kbps(&self) -> u32 {
         self.target_bitrate_kbps.load(Ordering::Acquire)
     }
 
-    /// 查询指定活跃屏幕槽位针对给定待发帧计算出的实时传输预算（槽位尚未创建时返回 `None`）。
+    /// Queries the live transport budget a given active display slot computes for a given pending
+    /// frame (`None` when the slot does not exist yet).
     pub(crate) fn display_frame_budget(
         &self,
         display_id: u16,
@@ -326,10 +365,14 @@ impl VideoSendHub {
         })
     }
 
-    /// 为指定屏幕创建独立队列、背压句柄与发送协程（调用方已持有槽位锁）。
-    /// 新建槽位先继承已有权威快照，暂停首帧使用 generation=1，后续恢复保持代次，再由调用方统一重分配。
+    /// Creates a separate queue, backpressure handle and send task for a display (the caller
+    /// already holds the slot lock).
+    /// New slots inherit the existing authoritative snapshot first; a paused first frame uses
+    /// generation=1, later resumes keep the generation, and the caller then redistributes
+    /// uniformly.
     fn spawn_slot(&self, display_id: u16, now: Instant) -> DisplaySendSlot {
-        // 槽位锁已阻止权威快照并发替换，因此新建协程从第一帧起就继承同一份暂停状态。
+        // The slot lock prevents concurrent replacement of the authoritative snapshot, so a new
+        // task inherits the same pause state from its first frame.
         let initial_budget = self
             .authoritative_budget
             .lock()
@@ -386,8 +429,10 @@ impl VideoSendHub {
         }
     }
 
-    /// 退役一个槽位：取消其发送协程、同步递减活跃槽位计数并将指标并入退役累计。
-    /// 槽数已在摘除时更新，异步回收不能重复扣减。
+    /// Retires a slot: cancels its send task, decrements the active slot count synchronously and
+    /// folds its metrics into the retired totals.
+    /// The slot count was already updated on removal, so async reclamation must not decrement it
+    /// again.
     fn retire_slot(&self, display_id: u16, slot: DisplaySendSlot) {
         slot.cancel.cancel();
         slot.video_notify.notify_waiters();
@@ -410,8 +455,10 @@ impl VideoSendHub {
         debug!(display_id, "Plane 2 屏幕发送槽位已退役");
     }
 
-    /// 路由代次切换后立即隔离全部活跃显示队列：淘汰旧 epoch 待发帧（含旧 IDR），
-    /// 保留已经属于新 epoch 的帧，并解除旧首帧排空保护；在唤醒发送协程前调用，避免旧帧被送入新链路。
+    /// Immediately isolates every active display queue after a route generation switch: evicts
+    /// pending frames of the old epoch (including old IDRs),
+    /// keeps frames already belonging to the new epoch, and lifts the old first-frame drain
+    /// protection; called before waking send tasks so old frames are not sent onto the new link.
     pub(crate) fn reset_backlogs_for_epoch(&self, epoch: u64) {
         let slots = self.lock_slots();
         for slot in slots.values() {
@@ -422,10 +469,14 @@ impl VideoSendHub {
         }
     }
 
-    /// 将一帧推入其 `display_id` 专属队列、即时刷新背压水位并唤醒对应发送协程。
-    /// 预算 paused 槽位直接返回被丢弃帧序号，不入队也不唤醒发送协程；恢复后首帧由宿主强制为 IDR。
-    /// 入队时读取当前路由代次并标记帧所属 epoch；与 switch 的队列重置形成双向兜底，
-    /// 防止发布新路由与帧入队竞态把旧 epoch 帧留在新链路队列中。
+    /// Pushes a frame into its `display_id`'s dedicated queue, refreshes the backpressure watermark
+    /// immediately and wakes the matching send task.
+    /// A budget-paused slot returns the dropped frame number directly, without enqueueing or waking
+    /// the send task; after resuming the host forces the first frame to be an IDR.
+    /// The current route generation is read at enqueue time to tag the frame's epoch; together with
+    /// switch's queue reset this forms a two-way fallback,
+    /// so a race between publishing the new route and enqueueing frames cannot leave old epoch
+    /// frames in the new link's queue.
     pub(crate) fn enqueue(&self, frame: QueuedVideoFrame, is_keepalive: bool) -> Vec<u64> {
         let display_id = frame.header.display_id;
         let now = Instant::now();
@@ -502,8 +553,9 @@ impl VideoSendHub {
         evicted
     }
 
-    /// 退订屏幕时立即回收其发送槽位（幂等）；返回是否命中已存在槽位。
-    /// 先归还被退订屏幕的份额，再在锁外停止发送任务。
+    /// Reclaims a display's send slot immediately when it is unsubscribed (idempotent); returns
+    /// whether an existing slot was hit.
+    /// Returns the unsubscribed display's share first, then stops the send task outside the lock.
     pub(crate) fn release_display(&self, display_id: u16) -> bool {
         let mut slots = self.lock_slots();
         let removed = slots.remove(&display_id);
@@ -518,7 +570,7 @@ impl VideoSendHub {
         }
     }
 
-    /// 返回当前处于“跳过 P 帧等待 IDR”状态的屏幕列表。
+    /// Returns the displays currently in the "skip P-frames waiting for IDR" state.
     pub(crate) fn skipping_displays(&self) -> Vec<u16> {
         let slots = self.lock_slots();
         let mut ids: Vec<u16> = slots
@@ -530,21 +582,21 @@ impl VideoSendHub {
         ids
     }
 
-    /// 唤醒全部发送协程。
+    /// Wakes every send task.
     pub(crate) fn wake_all(&self) {
         for slot in self.lock_slots().values() {
             slot.video_notify.notify_one();
         }
     }
 
-    /// 返回当前活跃发送槽位的屏幕列表（升序）。
+    /// Returns the displays of the currently active send slots (ascending).
     pub(crate) fn active_displays(&self) -> Vec<u16> {
         let mut ids: Vec<u16> = self.lock_slots().keys().copied().collect();
         ids.sort_unstable();
         ids
     }
 
-    /// 返回指定屏幕槽位的指标快照（不存在时为 `None`）。
+    /// Returns a metrics snapshot of a display slot (`None` when it does not exist).
     pub(crate) fn display_metrics(&self, display_id: u16) -> Option<VideoQueueMetrics> {
         self.lock_slots().get(&display_id).map(|slot| {
             slot.backlog
@@ -554,7 +606,8 @@ impl VideoSendHub {
         })
     }
 
-    /// 聚合全部活跃槽位与已退役槽位的累计指标，得到连接级单调发送指标。
+    /// Aggregates the cumulative metrics of every active and retired slot into connection-level
+    /// monotonic send metrics.
     pub(crate) fn aggregate_metrics(&self) -> VideoQueueMetrics {
         let mut total = *self
             .retired_metrics
@@ -571,7 +624,7 @@ impl VideoSendHub {
         total
     }
 
-    /// 关闭时取出全部发送协程句柄并清零活跃计数。
+    /// On close, takes every send task handle and resets the active count.
     pub(crate) fn drain_tasks(&self) -> Vec<JoinHandle<()>> {
         let mut handles: Vec<JoinHandle<()>> = Vec::new();
         for (_, slot) in self.lock_slots().drain() {
@@ -590,7 +643,8 @@ impl VideoSendHub {
         handles
     }
 
-    /// `Drop` 兜底：直接中止全部发送协程，防止上层丢弃连接对象时泄漏任务。
+    /// `Drop` fallback: aborts every send task directly, so tasks do not leak when upper layers
+    /// drop the connection object.
     pub(crate) fn abort_all(&self) {
         for handle in self.drain_tasks() {
             handle.abort();

@@ -1,4 +1,5 @@
-//! 帧缓冲池零每帧堆分配复用、深度=1 最新帧槽覆写防积压与跨平台表面抽象测试。
+//! Tests for frame buffer pool reuse with zero per-frame heap allocation, depth=1 latest-frame slot
+//! overwriting against backlog, and the cross-platform surface abstraction.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -9,7 +10,8 @@ use nndesk_media::{
     AtomicLatestFrameSlot, FrameBufferPool, FrameSurface, GpuSurfaceBackend, PixelFormat,
 };
 
-/// 验证缓冲池在稳态循环获取与释放时复用同一块底层堆内存指针，不触发新增分配。
+/// Verifies the buffer pool reuses the same underlying heap memory pointer across steady state
+/// acquire/release loops, without new allocations.
 #[test]
 fn frame_pool_reuses_buffer_without_steady_state_allocations() {
     let pool = FrameBufferPool::with_prewarm(4, 2, 1920 * 1080 * 4);
@@ -27,21 +29,24 @@ fn frame_pool_reuses_buffer_without_steady_state_allocations() {
         buf.as_ptr() as usize
     };
 
-    // 两次连续获取后至少命中复用且总分配次数保持预热基数 2。
+    // After two consecutive acquires at least one reuse hits, and the total allocation count stays
+    // at the prewarm base of 2.
     let stats = pool.stats();
     assert_eq!(stats.allocations, 2);
     assert_eq!(stats.reuses, 2);
     assert_eq!(stats.recycles, 2);
     assert!(first_ptr != 0 && second_ptr != 0);
 
-    // 归还超过最大保留上限的大缓冲应被安全丢弃，避免内存峰值常驻不退。
+    // Returning a large buffer above the maximum retention cap should be dropped safely, so peak
+    // memory does not stay resident.
     let tiny_limit_pool = FrameBufferPool::new(2, 8192);
     let oversized = Vec::with_capacity(65536);
     tiny_limit_pool.recycle(oversized);
     assert_eq!(tiny_limit_pool.stats().available, 0);
 }
 
-/// 验证 `into_vec` 与显式 `recycle` 路径能与端口层 DTO 协同复用底层容量。
+/// Verifies the `into_vec` and explicit `recycle` paths can reuse the underlying capacity together
+/// with port layer DTOs.
 #[test]
 fn frame_pool_explicit_recycle_restores_capacity() {
     let pool = FrameBufferPool::new(2, 1024 * 1024);
@@ -55,7 +60,8 @@ fn frame_pool_explicit_recycle_restores_capacity() {
     assert_eq!(pool.stats().reuses, 1);
 }
 
-/// 验证深度=1 最新帧槽在高速写入下永远保留最新帧并准确统计覆盖淘汰数，绝不积压延迟。
+/// Verifies the depth=1 latest-frame slot always keeps the latest frame under fast writes and
+/// counts overwrite evictions accurately, never building latency backlog.
 #[test]
 fn latest_frame_slot_overwrites_stale_frames_and_wakes_waiter() {
     let slot = Arc::new(AtomicLatestFrameSlot::<u64>::new());
@@ -71,7 +77,8 @@ fn latest_frame_slot_overwrites_stale_frames_and_wakes_waiter() {
     assert_eq!(slot.take_latest(), Some(3));
     assert_eq!(slot.take_latest(), None);
 
-    // 验证阻塞等待方能够被生产者及时唤醒，且关闭后立即退出不挂死。
+    // Verifies a blocked waiter is woken promptly by the producer, and exits immediately after
+    // close without hanging.
     let producer_slot = Arc::clone(&slot);
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(15));
@@ -84,12 +91,13 @@ fn latest_frame_slot_overwrites_stale_frames_and_wakes_waiter() {
     slot.close();
     assert!(slot.is_closed());
     assert_eq!(slot.wait_latest(Duration::from_millis(100)), None);
-    // 已关闭的槽拒绝接受新帧，直接退回给调用方回收内存。
+    // A closed slot refuses new frames, returning them directly to the caller to reclaim memory.
     assert_eq!(slot.push(99), Some(99));
     assert_eq!(slot.take_latest(), None);
 }
 
-/// 并发回归测试：多轮竞争执行 `wait_latest(5s)` 与 `close()`，验证绝不发生 Condvar 丢失唤醒导致长阻塞。
+/// Concurrency regression test: runs `wait_latest(5s)` and `close()` racing over many rounds,
+/// verifying a lost Condvar wakeup never causes a long block.
 #[test]
 fn latest_frame_slot_close_wakes_waiter_immediately_without_lost_wakeup() {
     use std::time::Instant;
@@ -113,7 +121,8 @@ fn latest_frame_slot_close_wakes_waiter_immediately_without_lost_wakeup() {
     }
 }
 
-/// 验证跨平台帧表面抽象同时支持 CPU 池化缓冲与未来 M3 GPU 零拷贝句柄分支。
+/// Verifies the cross-platform frame surface abstraction supports both CPU pooled buffers and the
+/// future M3 GPU zero-copy handle branch.
 #[test]
 fn frame_surface_exposes_cpu_and_gpu_metadata() {
     let pool = FrameBufferPool::new(2, 1024 * 1024);
@@ -142,8 +151,10 @@ fn frame_surface_exposes_cpu_and_gpu_metadata() {
     assert_eq!(gpu_surface.pixel_format(), PixelFormat::Nv12);
 }
 
-/// 回归测试：`AtomicLatestFrameSlot` 注册事件驱动唤醒回调后，每次 `push()` 与 `close()` 必须立即触发回调，
-/// 保障 GPUI 渲染层在解码落槽瞬间零轮询响应。
+/// Regression test: after `AtomicLatestFrameSlot` registers an event-driven wakeup callback, every
+/// `push()` and `close()` must fire the callback immediately,
+/// guaranteeing the GPUI render layer responds with zero polling the instant a decoded frame lands
+/// in the slot.
 #[test]
 fn latest_frame_slot_triggers_wakeup_callback_on_push_and_close() {
     use std::sync::atomic::{AtomicUsize, Ordering};

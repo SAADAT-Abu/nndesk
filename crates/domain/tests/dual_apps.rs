@@ -1,4 +1,4 @@
-//! 两种启动模式的领域不变量。@author kongweiguang
+//! Domain invariants of the two launch modes. @author kongweiguang
 
 use chrono::Utc;
 use nndesk_domain::{
@@ -8,7 +8,8 @@ use nndesk_domain::{
 };
 use uuid::Uuid;
 
-/// 克隆到另一页时应保留软件标识而非行号；同页重复添加按路径或标识更新原位。
+/// Cloning to another page should keep the app identifier rather than the row number; adding a
+/// duplicate on the same page updates it in place by path or identifier.
 #[test]
 fn app_identity_and_row_identity_are_distinct() {
     let now = Utc::now();

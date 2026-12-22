@@ -277,7 +277,7 @@ mod win32_impl {
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "系统进程数量超过枚举上限",
+            "The number of system processes exceeds the enumeration limit",
         ))
     }
 

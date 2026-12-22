@@ -1,4 +1,5 @@
-//! 基于持久单线程 `arboard` 与系统文件列表（`CF_HDROP`）的操作系统剪贴板后端实现。
+//! OS clipboard backend implementation based on a persistent single-thread `arboard` and the system
+//! file list (`CF_HDROP`).
 //!
 //! @author kongweiguang
 
@@ -30,9 +31,12 @@ struct ArboardSingleThreadDriver {
     clipboard: arboard::Clipboard,
 }
 
-/// Windows 上其他应用（Office、浏览器、剪贴板管理器）短暂持有剪贴板时会返回
-/// `ClipboardOccupied`（`OpenClipboard` 的 `ERROR_ACCESS_DENIED`）；在专用剪贴板线程内
-/// 做有界退避重试，避免单次抢锁失败直接丢弃用户复制内容，同时不阻塞主控/控制线程。
+/// On Windows, when other apps (Office, browsers, clipboard managers) briefly hold the clipboard it
+/// returns
+/// `ClipboardOccupied` (`ERROR_ACCESS_DENIED` from `OpenClipboard`); bounded backoff retries run on
+/// the dedicated clipboard thread,
+/// so one failed lock grab does not drop the user's copied content, without blocking the
+/// controller/control threads.
 fn retry_clipboard_occupied<T>(
     mut operation: impl FnMut() -> Result<T, arboard::Error>,
 ) -> Result<T, arboard::Error> {
@@ -49,16 +53,17 @@ fn retry_clipboard_occupied<T>(
 }
 
 impl ArboardSingleThreadDriver {
-    /// 附着活动输入桌面后创建唯一 `arboard` 实例。
+    /// Creates the single `arboard` instance after attaching to the active input desktop.
     fn open() -> Result<Self, InfraError> {
         let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         let clipboard = arboard::Clipboard::new().map_err(|err| InfraError::Clipboard {
-            reason: format!("初始化系统剪贴板失败：{err}"),
+            reason: format!("Failed to initialize the system clipboard: {err}"),
         })?;
         Ok(Self { clipboard })
     }
 
-    /// Windows 桌面在 `Winlogon` ↔ `Default` 切换后将当前剪贴板线程重新附着至最新活动桌面并重建句柄。
+    /// After the Windows desktop switches between `Winlogon` and `Default`, reattaches the current
+    /// clipboard thread to the latest active desktop and rebuilds the handle.
     fn sync_desktop_and_reopen(&mut self) -> bool {
         if !crate::platform::win_session::sync_current_thread_to_active_input_desktop() {
             return false;
@@ -71,14 +76,14 @@ impl ArboardSingleThreadDriver {
         }
     }
 
-    /// 优先读取文本，其次读取图像并自适应压缩至单帧预算内。
+    /// Reads text first, then an image, adaptively compressed into the single frame budget.
     fn read_once(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
         match retry_clipboard_occupied(|| self.clipboard.get_text()) {
             Ok(text) => {
                 if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
                     return Err(InfraError::Clipboard {
                         reason: format!(
-                            "剪贴板文本超过上限（{} > {MAX_CLIPBOARD_PAYLOAD_BYTES} 字节）",
+                            "Clipboard text exceeds the limit ({} > {MAX_CLIPBOARD_PAYLOAD_BYTES} bytes)",
                             text.len()
                         ),
                     });
@@ -88,7 +93,7 @@ impl ArboardSingleThreadDriver {
             Err(arboard::Error::ContentNotAvailable) => {}
             Err(err) => {
                 return Err(InfraError::Clipboard {
-                    reason: format!("读取系统剪贴板文本失败：{err}"),
+                    reason: format!("Failed to read the system clipboard text: {err}"),
                 });
             }
         }
@@ -96,11 +101,11 @@ impl ArboardSingleThreadDriver {
         match retry_clipboard_occupied(|| self.clipboard.get_image()) {
             Ok(image_data) => {
                 let width = u32::try_from(image_data.width).map_err(|_| InfraError::Clipboard {
-                    reason: "剪贴板图像宽度超出 u32 范围".to_owned(),
+                    reason: "Clipboard image width exceeds the u32 range".to_owned(),
                 })?;
                 let height =
                     u32::try_from(image_data.height).map_err(|_| InfraError::Clipboard {
-                        reason: "剪贴板图像高度超出 u32 范围".to_owned(),
+                        reason: "Clipboard image height exceeds the u32 range".to_owned(),
                     })?;
                 let png = encode_rgba_to_png_fitting_budget(
                     width,
@@ -112,23 +117,23 @@ impl ArboardSingleThreadDriver {
             }
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
             Err(err) => Err(InfraError::Clipboard {
-                reason: format!("读取系统剪贴板图像失败：{err}"),
+                reason: format!("Failed to read the system clipboard image: {err}"),
             }),
         }
     }
 
-    /// 写入文本或解码后的 RGBA 图像。
+    /// Writes text or a decoded RGBA image.
     fn write_once(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
         match payload {
             ClipboardPayload::Text(text) => {
                 if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
                     return Err(InfraError::Clipboard {
-                        reason: "待写入剪贴板文本超过大小上限".to_owned(),
+                        reason: "The clipboard text to write exceeds the size limit".to_owned(),
                     });
                 }
                 retry_clipboard_occupied(|| self.clipboard.set_text(text.as_str())).map_err(|err| {
                     InfraError::Clipboard {
-                        reason: format!("写入系统剪贴板文本失败：{err}"),
+                        reason: format!("Failed to write the system clipboard text: {err}"),
                     }
                 })
             }
@@ -143,7 +148,7 @@ impl ArboardSingleThreadDriver {
                     self.clipboard.set_image(image_data)
                 })
                 .map_err(|err| InfraError::Clipboard {
-                    reason: format!("写入系统剪贴板图像失败：{err}"),
+                    reason: format!("Failed to write the system clipboard image: {err}"),
                 })
             }
         }
@@ -151,7 +156,7 @@ impl ArboardSingleThreadDriver {
 }
 
 impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
-    /// 在单线程驱动上同步当前输入桌面并读取一次文本或图像。
+    /// Syncs the current input desktop on the single-thread driver and reads text or an image once.
     fn read(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
         let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         match self.read_once() {
@@ -166,7 +171,8 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
         }
     }
 
-    /// 在单线程驱动上同步当前输入桌面并写入一次文本或图像。
+    /// Syncs the current input desktop on the single-thread driver and writes text or an image
+    /// once.
     fn write(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
         let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         match self.write_once(payload) {
@@ -181,27 +187,28 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
         }
     }
 
-    /// 在剪贴板专用线程（已附着活动输入桌面）上探测隐私标记，与实际读取看到同一剪贴板。
+    /// Probes privacy markers on the dedicated clipboard thread (already attached to the active
+    /// input desktop), seeing the same clipboard as the actual read.
     fn is_privacy_marked(&mut self) -> bool {
         let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         system_clipboard_privacy_marked()
     }
 }
 
-/// 基于 `arboard` 与系统文件剪贴板（`CF_HDROP`）的真实操作系统剪贴板后端。
+/// Real OS clipboard backend based on `arboard` and the system file clipboard (`CF_HDROP`).
 pub struct ArboardClipboardBackend {
     worker: PersistentClipboardWorkerBackend,
 }
 
 impl Default for ArboardClipboardBackend {
-    /// 构造默认操作系统剪贴板后端。
+    /// Builds the default OS clipboard backend.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl ArboardClipboardBackend {
-    /// 构造默认操作系统剪贴板后端。
+    /// Builds the default OS clipboard backend.
     pub fn new() -> Self {
         Self {
             worker: PersistentClipboardWorkerBackend::from_factory(ArboardSingleThreadDriver::open),
@@ -210,42 +217,47 @@ impl ArboardClipboardBackend {
 }
 
 impl ClipboardBackend for ArboardClipboardBackend {
-    /// 经持久单线程工作器读取系统剪贴板原始文本或图像载荷。
+    /// Reads the raw text or image payload of the system clipboard through the persistent
+    /// single-thread worker.
     fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
         self.worker.read_raw()
     }
 
-    /// 经持久单线程工作器向系统剪贴板写入文本或图像载荷。
+    /// Writes a text or image payload to the system clipboard through the persistent single-thread
+    /// worker.
     fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
         self.worker.write_raw(payload)
     }
 
-    /// 无阻塞查询当前操作系统剪贴板单调变更序列号。
+    /// Non-blocking query of the current OS clipboard monotonic change sequence number.
     fn change_sequence(&self) -> Option<u64> {
         system_clipboard_change_sequence()
     }
 
-    /// 读取宿主系统剪贴板中的本地文件列表（自动跳过远端虚拟文件挂载标记）。
+    /// Reads the local file list in the host system clipboard (automatically skipping remote
+    /// virtual file mount markers).
     fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
         read_system_clipboard_files()
     }
 
-    /// 将本地文件路径列表写入宿主系统剪贴板。
+    /// Writes a local file path list into the host system clipboard.
     fn write_files_raw(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
         write_system_clipboard_files(paths)
     }
 
-    /// 经专用剪贴板线程探测密码管理器隐私豁免标记。
+    /// Probes the password manager privacy exemption marker through the dedicated clipboard thread.
     fn is_privacy_marked(&self) -> bool {
         self.worker.probe_privacy_marked()
     }
 
-    /// 检测系统剪贴板当前是否持有非空的非文本/图像格式数据。
+    /// Detects whether the system clipboard currently holds non-empty data in non-text/image
+    /// formats.
     fn has_non_empty_non_payload_format(&self) -> bool {
         system_clipboard_has_any_format()
     }
 
-    /// 检测系统剪贴板当前是否持有本机挂载的远端虚拟文件来源标记 `NNDeskVirtualClipboardOrigin`。
+    /// Detects whether the system clipboard currently holds the `NNDeskVirtualClipboardOrigin`
+    /// source marker of a locally mounted remote virtual file.
     fn is_virtual_clipboard_origin(&self) -> bool {
         system_clipboard_has_virtual_origin_marker()
     }

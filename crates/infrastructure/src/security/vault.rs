@@ -119,7 +119,7 @@ impl EncryptedSecretVault {
         })
         .await
         .map_err(|err| InfraError::TaskJoin {
-            reason: format!("列出保险库键名：{err}"),
+            reason: format!("Listing vault key names: {err}"),
         })?
         .map_err(AppError::from)
     }
@@ -130,7 +130,7 @@ impl EncryptedSecretVault {
         if secret.len() > MAX_SECRET_BYTES {
             return Err(InfraError::invalid_input(
                 "secret",
-                format!("单条机密长度超过上限（{MAX_SECRET_BYTES} 字节）"),
+                format!("A single secret exceeds the length limit ({MAX_SECRET_BYTES} bytes)"),
             ));
         }
 
@@ -163,7 +163,9 @@ impl EncryptedSecretVault {
         };
         let master_key = self.master_key_provider.load_master_key()?.ok_or_else(|| {
             InfraError::VaultKeyMismatch {
-                reason: "存在已加密的保险库条目，但无法找到对应的主密钥".to_owned(),
+                reason:
+                    "Encrypted vault entries exist, but the matching master key cannot be found"
+                        .to_owned(),
             }
         })?;
         let plaintext = decrypt_entry(&master_key, entry)?;
@@ -194,13 +196,13 @@ impl EncryptedSecretVault {
         }
         if !doc.entries.is_empty() {
             return Err(InfraError::VaultKeyMismatch {
-                reason: "检测到已有加密保险库条目但主密钥缺失，已拒绝自动生成新密钥以防覆盖"
+                reason: "Existing encrypted vault entries were detected but the master key is missing; refused to generate a new key automatically to avoid overwriting"
                     .to_owned(),
             });
         }
         let mut fresh = Zeroizing::new([0u8; MASTER_KEY_BYTES]);
         getrandom::fill(fresh.as_mut_slice()).map_err(|err| InfraError::Crypto {
-            reason: format!("生成 32 字节随机主密钥失败：{err}"),
+            reason: format!("Failed to generate the 32-byte random master key: {err}"),
         })?;
         self.master_key_provider.store_master_key(&fresh)?;
         Ok(fresh)
@@ -213,7 +215,7 @@ impl EncryptedSecretVault {
             Ok(meta) if meta.len() > MAX_VAULT_FILE_BYTES => {
                 return Err(InfraError::VaultCorrupt {
                     reason: format!(
-                        "vault.toml 大小（{} 字节）超过安全上限（{MAX_VAULT_FILE_BYTES} 字节）",
+                        "The vault.toml size ({} bytes) exceeds the safety limit ({MAX_VAULT_FILE_BYTES} bytes)",
                         meta.len()
                     ),
                 });
@@ -225,7 +227,7 @@ impl EncryptedSecretVault {
                     entries: Vec::new(),
                 });
             }
-            Err(err) => return Err(InfraError::storage_io("检查 vault.toml 大小", err)),
+            Err(err) => return Err(InfraError::storage_io("Checking the vault.toml size", err)),
         }
         let raw = match fs::read_to_string(&self.vault_path) {
             Ok(text) => text,
@@ -235,7 +237,12 @@ impl EncryptedSecretVault {
                     entries: Vec::new(),
                 });
             }
-            Err(err) => return Err(InfraError::storage_io("读取本地加密保险库文件", err)),
+            Err(err) => {
+                return Err(InfraError::storage_io(
+                    "Reading the local encrypted vault file",
+                    err,
+                ));
+            }
         };
         parse_vault_document(&raw)
     }
@@ -243,7 +250,7 @@ impl EncryptedSecretVault {
     /// 获取进程内保险库写锁，串行化同一 Vault 文件的并发更新。
     fn lock_io(&self) -> Result<std::sync::MutexGuard<'_, ()>, InfraError> {
         self.io_lock.lock().map_err(|_| InfraError::VaultCorrupt {
-            reason: "保险库互斥锁已中毒".to_owned(),
+            reason: "The vault mutex is poisoned".to_owned(),
         })
     }
 }
@@ -258,7 +265,7 @@ impl SecretVault for EncryptedSecretVault {
         task::spawn_blocking(move || vault.store_secret_sync(&key, secret.as_slice()))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("写入加密保险库：{err}"),
+                reason: format!("Writing the encrypted vault: {err}"),
             })?
             .map_err(AppError::from)
     }
@@ -270,7 +277,7 @@ impl SecretVault for EncryptedSecretVault {
         let loaded = task::spawn_blocking(move || vault.load_secret_sync(&key))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("读取加密保险库：{err}"),
+                reason: format!("Reading the encrypted vault: {err}"),
             })?
             .map_err(AppError::from)?;
         Ok(loaded.map(|mut secret| std::mem::take(&mut *secret)))
@@ -283,7 +290,7 @@ impl SecretVault for EncryptedSecretVault {
         task::spawn_blocking(move || vault.delete_secret_sync(&key))
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("删除加密保险库条目：{err}"),
+                reason: format!("Deleting an encrypted vault entry: {err}"),
             })?
             .map_err(AppError::from)
     }
@@ -295,7 +302,7 @@ fn validate_secret_key(key: &str) -> Result<(), InfraError> {
     if trimmed.is_empty() || trimmed != key || key.len() > 128 {
         return Err(InfraError::invalid_input(
             "secret_key",
-            "机密键名必须为 1 到 128 字节且不含首尾空白",
+            "Secret key names must be 1 to 128 bytes with no leading or trailing whitespace",
         ));
     }
     if !key
@@ -304,7 +311,7 @@ fn validate_secret_key(key: &str) -> Result<(), InfraError> {
     {
         return Err(InfraError::invalid_input(
             "secret_key",
-            "机密键名仅允许 ASCII 字母、数字及 . - _ : /",
+            "Secret key names only allow ASCII letters, digits and . - _ : /",
         ));
     }
     Ok(())
@@ -325,11 +332,11 @@ fn encrypt_entry(
     plaintext: &[u8],
 ) -> Result<VaultEntryDto, InfraError> {
     let cipher = XChaCha20Poly1305::new_from_slice(master_key).map_err(|_| InfraError::Crypto {
-        reason: "初始化 XChaCha20-Poly1305 密码器失败".to_owned(),
+        reason: "Failed to initialize the XChaCha20-Poly1305 cipher".to_owned(),
     })?;
     let mut nonce = [0u8; XNONCE_BYTES];
     getrandom::fill(&mut nonce).map_err(|err| InfraError::Crypto {
-        reason: format!("生成加密 nonce 失败：{err}"),
+        reason: format!("Failed to generate the encryption nonce: {err}"),
     })?;
     let aad = entry_aad(key);
     let ciphertext = cipher
@@ -341,7 +348,7 @@ fn encrypt_entry(
             },
         )
         .map_err(|_| InfraError::Crypto {
-            reason: "加密机密条目失败".to_owned(),
+            reason: "Failed to encrypt the secret entry".to_owned(),
         })?;
     let now = Utc::now().to_rfc3339();
     Ok(VaultEntryDto {
@@ -361,28 +368,31 @@ fn decrypt_entry(
 ) -> Result<Zeroizing<Vec<u8>>, InfraError> {
     if entry.algorithm != VAULT_ALGORITHM {
         return Err(InfraError::VaultCorrupt {
-            reason: format!("条目使用了未知加密算法：{}", entry.algorithm),
+            reason: format!(
+                "The entry uses an unknown encryption algorithm: {}",
+                entry.algorithm
+            ),
         });
     }
     let nonce_bytes = BASE64
         .decode(&entry.nonce_b64)
         .map_err(|_| InfraError::VaultCorrupt {
-            reason: "条目 nonce Base64 损坏".to_owned(),
+            reason: "The entry nonce Base64 is corrupted".to_owned(),
         })?;
     let nonce: [u8; XNONCE_BYTES] =
         nonce_bytes
             .try_into()
             .map_err(|_| InfraError::VaultCorrupt {
-                reason: "条目 nonce 长度不等于 24 字节".to_owned(),
+                reason: "The entry nonce length is not 24 bytes".to_owned(),
             })?;
     let ciphertext =
         BASE64
             .decode(&entry.ciphertext_b64)
             .map_err(|_| InfraError::VaultCorrupt {
-                reason: "条目密文 Base64 损坏".to_owned(),
+                reason: "The entry ciphertext Base64 is corrupted".to_owned(),
             })?;
     let cipher = XChaCha20Poly1305::new_from_slice(master_key).map_err(|_| InfraError::Crypto {
-        reason: "初始化解密密码器失败".to_owned(),
+        reason: "Failed to initialize the decryption cipher".to_owned(),
     })?;
     let aad = entry_aad(&entry.key);
     let plaintext = cipher
@@ -394,7 +404,7 @@ fn decrypt_entry(
             },
         )
         .map_err(|_| InfraError::VaultKeyMismatch {
-            reason: "无法使用当前主密钥解密保险库条目（密钥不匹配或密文被篡改）".to_owned(),
+            reason: "Cannot decrypt the vault entry with the current master key (key mismatch or the ciphertext was tampered with)".to_owned(),
         })?;
     Ok(Zeroizing::new(plaintext))
 }
@@ -413,18 +423,18 @@ fn validate_master_key_against_entries(
 /// 解析并校验 `vault.toml` 文档结构：拒绝未来 schema、版本 0、重复键名与非法键名。
 fn parse_vault_document(raw: &str) -> Result<VaultDocumentDto, InfraError> {
     let doc: VaultDocumentDto = toml::from_str(raw).map_err(|err| InfraError::VaultCorrupt {
-        reason: format!("vault.toml 解析失败：{err}"),
+        reason: format!("Failed to parse vault.toml: {err}"),
     })?;
     if doc.schema_version > VAULT_SCHEMA_VERSION {
         return Err(InfraError::UnsupportedSchemaVersion {
-            target: "vault.toml 加密保险库",
+            target: "vault.toml encrypted vault",
             found: doc.schema_version,
             supported: VAULT_SCHEMA_VERSION,
         });
     }
     if doc.schema_version == 0 {
         return Err(InfraError::VaultCorrupt {
-            reason: "vault.toml 的 schema_version 不能为 0".to_owned(),
+            reason: "The schema_version of vault.toml cannot be 0".to_owned(),
         });
     }
     let mut seen = HashSet::with_capacity(doc.entries.len());
@@ -432,7 +442,7 @@ fn parse_vault_document(raw: &str) -> Result<VaultDocumentDto, InfraError> {
         validate_secret_key(&entry.key)?;
         if !seen.insert(entry.key.as_str()) {
             return Err(InfraError::VaultCorrupt {
-                reason: "vault.toml 包含重复的机密键名".to_owned(),
+                reason: "vault.toml contains duplicate secret key names".to_owned(),
             });
         }
     }
@@ -442,6 +452,6 @@ fn parse_vault_document(raw: &str) -> Result<VaultDocumentDto, InfraError> {
 /// 将内存 Vault 文档编码为格式化 TOML。
 fn encode_vault_document(doc: &VaultDocumentDto) -> Result<String, InfraError> {
     toml::to_string_pretty(doc).map_err(|err| InfraError::Crypto {
-        reason: format!("序列化 vault.toml 失败：{err}"),
+        reason: format!("Failed to serialize vault.toml: {err}"),
     })
 }

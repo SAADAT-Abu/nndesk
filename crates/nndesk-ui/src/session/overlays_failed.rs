@@ -37,47 +37,66 @@ pub struct FailedCardPresentation {
 /// 无活跃显示器、UIPI 高权限窗口与鉴权错误，返回聚焦“下一步怎么做”的简明排障建议（不复述主因）。
 pub fn classify_failed_card_guidance(reason: &str) -> Option<&'static str> {
     let lower = reason.to_ascii_lowercase();
-    if is_windows_access_denied_reason(reason) || reason.contains("锁屏") {
+    if is_windows_access_denied_reason(reason)
+        || reason.contains("锁屏")
+        || lower.contains("lock screen")
+    {
         return Some(
-            "排查建议：请在被控端「设置 → 常规」启用「后台系统服务」以支持锁屏与安全桌面直控，或先在远端解锁后重试。",
+            "Suggestion: enable the “Background system service” in “Settings → General” on the host to control the lock screen and secure desktop directly, or unlock the remote first and retry.",
         );
     }
     if is_graphics_capture_unsupported_reason(reason) {
         return Some(
-            "排查建议：请将两端更新至最新版本（已支持自动降级采集），或检查被控端显卡驱动并避免在受限嵌套远程桌面（RDP）中运行。",
+            "Suggestion: update both sides to the latest version (automatic capture downgrade is supported), or check the host graphics driver and avoid running inside a restricted nested remote desktop (RDP).",
         );
     }
     if reason.contains("未检测到任何活跃的桌面")
         || reason.contains("无可用活跃 DXGI 显示输出")
         || reason.contains("未检测到可用显示输出")
+        || lower.contains("no active desktop detected")
+        || lower.contains("no active dxgi display output")
+        || lower.contains("no usable display output")
     {
-        return Some("排查建议：请唤醒远端显示器，或在被控端启用虚拟显示器后重试连接。");
+        return Some(
+            "Suggestion: wake the remote display, or enable a virtual display on the host and retry the connection.",
+        );
     }
     if lower.contains("uipi")
         || lower.contains("sendinput")
         || reason.contains("高权限窗口")
         || reason.contains("管理员")
+        || lower.contains("elevated window")
+        || lower.contains("administrator")
     {
         return Some(
-            "排查建议：远端前台为管理员高权限进程（UIPI 隔离），请在被控端启用「后台系统服务」或将焦点切回普通窗口后重试。",
+            "Suggestion: the remote foreground is an elevated administrator process (UIPI isolation). Enable the “Background system service” on the host or switch focus back to a normal window and retry.",
         );
     }
-    if reason.contains("受信任设备免密接入") || reason.contains("TrustedPeerKey") {
+    if reason.contains("受信任设备免密接入")
+        || reason.contains("TrustedPeerKey")
+        || lower.contains("trusted device passwordless access")
+    {
         return Some(
-            "排查建议：对端尚未将本机列入受信任设备，或双方未登录同一账号。请退出返回主控台，输入临时验证码或无人值守密码后重连。",
+            "Suggestion: the peer has not added this computer as a trusted device, or both sides are not signed in to the same account. Exit to the console, enter the temporary PIN or unattended password, and reconnect.",
         );
     }
-    if reason.contains("未启用所选鉴权方式") {
+    if reason.contains("未启用所选鉴权方式")
+        || lower.contains("not enabled the selected authentication method")
+    {
         return Some(
-            "排查建议：请确认对端启用的是临时验证码还是无人值守密码，并选择匹配的验证方式后重连。",
+            "Suggestion: confirm whether the peer enabled the temporary PIN or the unattended password, choose the matching verification method, and reconnect.",
         );
     }
     if reason.contains("鉴权")
         || reason.contains("PIN")
         || reason.contains("密码")
         || reason.contains("验证码")
+        || lower.contains("authentication")
+        || lower.contains("password")
     {
-        return Some("提示：如需更换临时验证码或无人值守密码，请点击退出后在主控台重新发起连接。");
+        return Some(
+            "Tip: to use a different temporary PIN or unattended password, click Exit and start the connection again from the console.",
+        );
     }
     None
 }
@@ -102,9 +121,9 @@ fn contains_raw_technical_detail(clean: &str) -> bool {
 ///
 /// 保留原始诊断复制文本不变，仅净化直接呈现给用户的 `summary`，避免旧被控端也导致界面泄漏。
 fn localize_auth_method_enum_names(text: &str) -> String {
-    text.replace("TrustedPeerKey", "受信任设备免密接入")
-        .replace("TemporaryPin", "临时验证码")
-        .replace("UnattendedPassword", "无人值守密码")
+    text.replace("TrustedPeerKey", "Trusted device passwordless access")
+        .replace("TemporaryPin", "Temporary PIN")
+        .replace("UnattendedPassword", "Unattended password")
 }
 
 /// 将底层会话错误文本提炼为分层展示模型：主文一句点明原因，引导只讲下一步，底层英文/API 异常退居等宽诊断行。
@@ -118,7 +137,9 @@ pub fn build_failed_card_presentation(reason: &str) -> FailedCardPresentation {
     let guidance = classify_failed_card_guidance(trimmed);
 
     if is_graphics_capture_unsupported_reason(trimmed) {
-        let summary = "被控端图形环境不支持硬件桌面采集（0x887A0004）。".to_owned();
+        let summary =
+            "The host graphics environment does not support hardware desktop capture (0x887A0004)."
+                .to_owned();
         let technical_detail = contains_raw_technical_detail(clean).then(|| clean.to_owned());
         return FailedCardPresentation {
             summary,
@@ -129,7 +150,7 @@ pub fn build_failed_card_presentation(reason: &str) -> FailedCardPresentation {
 
     if is_windows_access_denied_reason(trimmed) {
         let summary =
-            "被控端屏幕采集被系统拒绝访问（0x80070005），远端可能处于锁屏或安全桌面。".to_owned();
+            "The host screen capture was denied by the system (0x80070005); the remote may be on the lock screen or secure desktop.".to_owned();
         let technical_detail = contains_raw_technical_detail(clean).then(|| clean.to_owned());
         return FailedCardPresentation {
             summary,
@@ -140,7 +161,8 @@ pub fn build_failed_card_presentation(reason: &str) -> FailedCardPresentation {
 
     let localized_clean = localize_auth_method_enum_names(clean);
     let summary = if localized_clean.is_empty() {
-        "远端拒绝接入或连接异常中断，请稍后重试。".to_owned()
+        "The remote refused access or the connection was interrupted. Please retry later."
+            .to_owned()
     } else {
         localized_clean
     };
@@ -159,7 +181,7 @@ pub fn build_failed_card_copy_text(title: &str, device_name: &str, raw_reason: &
     } else {
         clean
     };
-    format!("状态：{title}\n目标主机：{device_name}\n详情：{detail}")
+    format!("Status: {title}\nTarget host: {device_name}\nDetails: {detail}")
 }
 
 /// 渲染认证失败、远端拒绝接入或媒体管线启动失败后的克制 Apple HIG 恢复卡片。
@@ -178,7 +200,7 @@ pub(super) fn render_failed_card(
         .snapshot
         .last_error
         .clone()
-        .unwrap_or_else(|| "远端拒绝接入或认证失败，请检查 PIN/密码后重试".to_owned());
+        .unwrap_or_else(|| "The remote refused access or authentication failed. Please check the PIN/password and retry".to_owned());
     let model = build_failed_card_presentation(&raw_reason);
     let copy_payload = build_failed_card_copy_text(title, &view.device_name, &raw_reason);
     let retrying = view.reconnect_in_flight;
@@ -250,7 +272,7 @@ pub(super) fn render_failed_card(
                                         .text_size(theme.text_xs)
                                         .text_color(theme.muted)
                                         .truncate()
-                                        .child(format!("目标主机：{}", view.device_name)),
+                                        .child(format!("Target host: {}", view.device_name)),
                                 ),
                         ),
                 )
@@ -309,10 +331,13 @@ pub(super) fn render_failed_card(
                                 .ghost()
                                 .small()
                                 .icon(IconName::Copy)
-                                .label("复制详情")
+                                .label("Copy details")
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     match view.bridge.copy_to_clipboard(&copy_payload) {
-                                        Ok(()) => view.show_banner_note("已复制连接诊断详情", cx),
+                                        Ok(()) => view.show_banner_note(
+                                            "Copied connection diagnostic details",
+                                            cx,
+                                        ),
                                         Err(err) => view.show_error_banner(err, cx),
                                     }
                                 })),
@@ -325,9 +350,9 @@ pub(super) fn render_failed_card(
                                 .child(
                                     Button::new("session-failed-close")
                                         .small()
-                                        .label("退出")
+                                        .label("Exit")
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.disconnect_session("关闭失败会话", cx);
+                                            view.disconnect_session("Close failed session", cx);
                                         })),
                                 )
                                 .child(
@@ -336,9 +361,9 @@ pub(super) fn render_failed_card(
                                         .small()
                                         .disabled(retrying)
                                         .label(if retrying {
-                                            "正在重新连接…"
+                                            "Reconnecting…"
                                         } else {
-                                            "重试连接"
+                                            "Retry connection"
                                         })
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.trigger_reconnect_from_overlay(cx);

@@ -202,7 +202,7 @@ pub fn native_window_controls(
                 (id_prefix, 1u32),
                 WindowControlArea::Min,
                 IconName::WindowMinimize,
-                "最小化窗口",
+                "Minimize window",
                 height,
                 explicit_actions,
                 theme,
@@ -211,11 +211,11 @@ pub fn native_window_controls(
 
         if supported.maximize {
             let (icon, label) = if is_fullscreen {
-                (IconName::WindowRestore, "退出全屏")
+                (IconName::WindowRestore, "Exit full screen")
             } else if window.is_maximized() {
-                (IconName::WindowRestore, "还原窗口")
+                (IconName::WindowRestore, "Restore window")
             } else {
-                (IconName::WindowMaximize, "最大化窗口")
+                (IconName::WindowMaximize, "Maximize window")
             };
             controls = controls.child(window_control_button(
                 (id_prefix, 2u32),
@@ -233,7 +233,7 @@ pub fn native_window_controls(
                 (id_prefix, 3u32),
                 WindowControlArea::Close,
                 IconName::WindowClose,
-                "关闭窗口",
+                "Close window",
                 height,
                 explicit_actions,
                 theme,

@@ -1,9 +1,14 @@
-//! 基于 D3D11 HLSL 着色器的 `DXGI_FORMAT_AYUV`（HEVC 4:4:4 RExt 硬解输出）→ `BGRA8` 色彩转换与复用回读器。
+//! D3D11 HLSL shader-based `DXGI_FORMAT_AYUV` (HEVC 4:4:4 RExt hardware decode output) -> `BGRA8`
+//! color conversion and reusable readback.
 //!
-//! 设计原因：部分显卡驱动的 `ID3D11VideoProcessor` 不接受 `DXGI_FORMAT_AYUV` 作为输入或会暗中先降采样至
-//! 4:2:0 再升采样导致 1px 彩字边缘发糊，且 `D3D11_BIND_DECODER` 解码纹理数组无法直接附着 `SHADER_RESOURCE`。
-//! 本模块在 VRAM 内通过 `CopySubresourceRegion` 裁剪拷贝目标 Slice 至单张 `AYUV` SRV 纹理，再用 `Texture2D.Load`
-//! 精确 BT.709 逆矩阵着色器渲染至 `BGRA8` 并经复用 Staging 缓冲回读到调用方帧池 `Vec<u8>`。
+//! Design: some GPU drivers' `ID3D11VideoProcessor` does not accept `DXGI_FORMAT_AYUV` as input, or
+//! quietly downsamples to
+//! 4:2:0 first and upsamples again, blurring 1px colored text edges, and `D3D11_BIND_DECODER`
+//! decode texture arrays cannot attach `SHADER_RESOURCE` directly.
+//! This module copies the target slice into a single `AYUV` SRV texture in VRAM through a cropping
+//! `CopySubresourceRegion`, then renders with a `Texture2D.Load`
+//! exact BT.709 inverse matrix shader into `BGRA8`, reading back through a reused staging buffer
+//! into the caller's frame pool `Vec<u8>`.
 //!
 //! @author kongweiguang
 
@@ -42,7 +47,8 @@ float4 main_vs(uint id : SV_VertexID) : SV_Position {
 }
 "#;
 
-/// 1:1 像素级 BT.709 有限范围（Y: 16..235, Cb/Cr: 16..240）AYUV (`[V, U, Y, A]`) → BGRA8 逆矩阵着色器。
+/// 1:1 pixel-exact BT.709 limited range (Y: 16..235, Cb/Cr: 16..240) AYUV (`[V, U, Y, A]`) -> BGRA8
+/// inverse matrix shader.
 const HLSL_AYUV_TO_BGRA_BT709_PS: &str = r#"
 Texture2D<uint4> src_ayuv : register(t0);
 
@@ -58,7 +64,8 @@ float4 main_ps(float4 pos : SV_Position) : SV_Target {
 }
 "#;
 
-/// 进程级缓存全屏顶点着色器与 `AYUV -> BGRA8` 像素着色器 DXBC 字节码对。
+/// Process-wide cache of the fullscreen vertex shader and `AYUV -> BGRA8` pixel shader DXBC
+/// bytecode pair.
 static COMPILED_AYUV_TO_BGRA: OnceLock<Result<CompiledShaderPair, String>> = OnceLock::new();
 
 struct AyuvReadbackSurfaces {
@@ -71,7 +78,7 @@ struct AyuvReadbackSurfaces {
     bgra_staging_tex: ID3D11Texture2D,
 }
 
-/// D3D11 HLSL `AYUV -> BGRA8` GPU 转换与 Staging 回读复用缓冲池。
+/// D3D11 HLSL `AYUV -> BGRA8` GPU conversion and staging readback reusable buffer pool.
 pub struct D3d11AyuvToBgraConverter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -80,35 +87,42 @@ pub struct D3d11AyuvToBgraConverter {
     surfaces: Option<AyuvReadbackSurfaces>,
 }
 
-// SAFETY: 仅由所属解码线程串行调用，且关联 `ID3D11Device` 已开启 `ID3D11Multithread` 保护。
+// SAFETY: only called serially by the owning decode thread, and the associated `ID3D11Device` has
+// `ID3D11Multithread` protection on.
 unsafe impl Send for D3d11AyuvToBgraConverter {}
 
 impl D3d11AyuvToBgraConverter {
-    /// 在指定 D3D11 设备上编译/加载缓存的 `AYUV -> BGRA8` 着色器对象（中间纹理按实际帧尺寸惰性分配复用）。
+    /// Compiles/loads the cached `AYUV -> BGRA8` shader objects on the given D3D11 device
+    /// (intermediate textures are allocated lazily at the actual frame size and reused).
     pub fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self, AppError> {
         let (vs_bytes, ps_bytes) = compiled_shader_bytecode()?;
         let (mut vs, mut ps) = (None, None);
-        // SAFETY: `vs_bytes` 与 `ps_bytes` 均为 `D3DCompile` 产出的有效 DXBC 字节码。
+        // SAFETY: `vs_bytes` and `ps_bytes` are both valid DXBC bytecode produced by `D3DCompile`.
         unsafe {
             device
                 .CreateVertexShader(vs_bytes, None, Some(&mut vs))
                 .map_err(|e| {
-                    AppError::Media(format!("CreateVertexShader(AYUV->BGRA) 失败：{e}"))
+                    AppError::Media(format!("CreateVertexShader(AYUV->BGRA) failed: {e}"))
                 })?;
             device
                 .CreatePixelShader(ps_bytes, None, Some(&mut ps))
-                .map_err(|e| AppError::Media(format!("CreatePixelShader(AYUV->BGRA) 失败：{e}")))?;
+                .map_err(|e| {
+                    AppError::Media(format!("CreatePixelShader(AYUV->BGRA) failed: {e}"))
+                })?;
         }
         Ok(Self {
             device,
             context,
-            vertex_shader: vs.ok_or_else(|| AppError::Media("VS 返回空句柄".to_owned()))?,
-            pixel_shader: ps.ok_or_else(|| AppError::Media("PS 返回空句柄".to_owned()))?,
+            vertex_shader: vs
+                .ok_or_else(|| AppError::Media("VS returned a null handle".to_owned()))?,
+            pixel_shader: ps
+                .ok_or_else(|| AppError::Media("PS returned a null handle".to_owned()))?,
             surfaces: None,
         })
     }
 
-    /// 将 `DXGI_FORMAT_AYUV` 纹理（或解码纹理数组指定 `array_slice`）的左上 `width x height` 区域渲染为 BGRA8 GPU 纹理。
+    /// Renders the top-left `width x height` region of a `DXGI_FORMAT_AYUV` texture (or the given
+    /// `array_slice` of a decode texture array) into a BGRA8 GPU texture.
     pub fn render_ayuv_slice_to_bgra_texture(
         &mut self,
         src_ayuv: &ID3D11Texture2D,
@@ -117,25 +131,27 @@ impl D3d11AyuvToBgraConverter {
         height: u32,
     ) -> Result<ID3D11Texture2D, AppError> {
         if width == 0 || height == 0 {
-            return Err(AppError::Media("AYUV->BGRA 目标尺寸不能为 0".to_owned()));
+            return Err(AppError::Media(
+                "The AYUV->BGRA target size cannot be 0".to_owned(),
+            ));
         }
         if !texture_belongs_to_device(src_ayuv, &self.device) {
             return Err(AppError::Media(
-                "输入 AYUV 纹理不属于当前 D3D11 设备".to_owned(),
+                "The input AYUV texture does not belong to the current D3D11 device".to_owned(),
             ));
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `src_ayuv` 为有效 COM 纹理句柄。
+        // SAFETY: `src_ayuv` is a valid COM texture handle.
         unsafe { src_ayuv.GetDesc(&mut desc) };
         if desc.Format != DXGI_FORMAT_AYUV {
             return Err(AppError::Media(format!(
-                "输入纹理格式 {:?} 非 DXGI_FORMAT_AYUV",
+                "The input texture format {:?} is not DXGI_FORMAT_AYUV",
                 desc.Format
             )));
         }
         if array_slice >= desc.ArraySize || width > desc.Width || height > desc.Height {
             return Err(AppError::Media(format!(
-                "AYUV Slice 裁剪越界：slice={array_slice}/{} box={width}x{height}/{}x{}",
+                "AYUV slice crop out of bounds: slice={array_slice}/{} box={width}x{height}/{}x{}",
                 desc.ArraySize, desc.Width, desc.Height
             )));
         }
@@ -158,15 +174,19 @@ impl D3d11AyuvToBgraConverter {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        // SAFETY: 同设备 VRAM 裁剪拷贝解码数组切片后绘制全屏三角形，并立即解绑 SRV/RTV 避免资源冲突。
+        // SAFETY: same-device VRAM crop copy of the decode array slice, then a fullscreen triangle
+        // draw, unbinding SRV/RTV immediately to avoid resource conflicts.
         unsafe {
-            let src_res: ID3D11Resource = src_ayuv
-                .cast()
-                .map_err(|e| AppError::Media(format!("AYUV 源转 Resource 失败：{e}")))?;
-            let dst_srv_res: ID3D11Resource = s
-                .ayuv_srv_tex
-                .cast()
-                .map_err(|e| AppError::Media(format!("AYUV SRV 纹理转 Resource 失败：{e}")))?;
+            let src_res: ID3D11Resource = src_ayuv.cast().map_err(|e| {
+                AppError::Media(format!(
+                    "Converting the AYUV source to Resource failed: {e}"
+                ))
+            })?;
+            let dst_srv_res: ID3D11Resource = s.ayuv_srv_tex.cast().map_err(|e| {
+                AppError::Media(format!(
+                    "Converting the AYUV SRV texture to Resource failed: {e}"
+                ))
+            })?;
             self.context.CopySubresourceRegion(
                 &dst_srv_res,
                 0,
@@ -200,7 +220,8 @@ impl D3d11AyuvToBgraConverter {
         Ok(s.bgra_rtv_tex.clone())
     }
 
-    /// 将 `DXGI_FORMAT_AYUV` 解码表面转换并经复用 Staging 缓冲回读写入 `dst_bgra`（保留调用方池化容量）。
+    /// Converts a `DXGI_FORMAT_AYUV` decode surface and reads it back through the reused staging
+    /// buffer into `dst_bgra` (keeping the caller's pooled capacity).
     pub fn convert_ayuv_slice_to_bgra_into(
         &mut self,
         src_ayuv: &ID3D11Texture2D,
@@ -221,24 +242,27 @@ impl D3d11AyuvToBgraConverter {
         let total_bytes = row_bytes * (height as usize);
         dst_bgra.resize(total_bytes, 0);
 
-        // SAFETY: 同设备将渲染完成的 `BGRA8` 纹理复制到 Staging 缓冲并同步 `Map` 按行步幅拷入 `dst_bgra`。
+        // SAFETY: copies the rendered `BGRA8` texture into the staging buffer on the same device
+        // and synchronously `Map`s it, copying into `dst_bgra` row by row with the row pitch.
         unsafe {
-            let src_res: ID3D11Resource = bgra_gpu
-                .cast()
-                .map_err(|e| AppError::Media(format!("BGRA RTV 转 Resource 失败：{e}")))?;
-            let stg_res: ID3D11Resource = staging
-                .cast()
-                .map_err(|e| AppError::Media(format!("BGRA Staging 转 Resource 失败：{e}")))?;
+            let src_res: ID3D11Resource = bgra_gpu.cast().map_err(|e| {
+                AppError::Media(format!("Converting the BGRA RTV to Resource failed: {e}"))
+            })?;
+            let stg_res: ID3D11Resource = staging.cast().map_err(|e| {
+                AppError::Media(format!(
+                    "Converting the BGRA staging to Resource failed: {e}"
+                ))
+            })?;
             self.context.CopyResource(&stg_res, &src_res);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&stg_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| AppError::Media(format!("Map(AYUV->BGRA Staging) 失败：{e}")))?;
+                .map_err(|e| AppError::Media(format!("Map(AYUV->BGRA Staging) failed: {e}")))?;
             let base = mapped.pData.cast::<u8>();
             let pitch = mapped.RowPitch as usize;
             let copy_res = if base.is_null() || pitch < row_bytes {
                 Err(AppError::Media(format!(
-                    "非法 Staging 映射 pitch={pitch} < {row_bytes}"
+                    "Invalid staging mapping pitch={pitch} < {row_bytes}"
                 )))
             } else {
                 for y in 0..height as usize {
@@ -252,7 +276,8 @@ impl D3d11AyuvToBgraConverter {
         }
     }
 
-    /// 按目标帧分辨率懒分配或复用中间 AYUV SRV、BGRA RTV 与 CPU 可读 Staging 纹理。
+    /// Lazily allocates or reuses the intermediate AYUV SRV, BGRA RTV and CPU-readable staging
+    /// texture at the target frame resolution.
     fn ensure_surfaces(&mut self, width: u32, height: u32) -> Result<(), AppError> {
         if self
             .surfaces
@@ -291,15 +316,16 @@ impl D3d11AyuvToBgraConverter {
             },
         };
         let mut ayuv_srv = None;
-        // SAFETY: `DXGI_FORMAT_AYUV` 支持以 `DXGI_FORMAT_R8G8B8A8_UINT` 兼容视图读取原始 `[V, U, Y, A]` 字节。
+        // SAFETY: `DXGI_FORMAT_AYUV` supports reading the raw `[V, U, Y, A]` bytes through a
+        // compatible `DXGI_FORMAT_R8G8B8A8_UINT` view.
         unsafe {
-            let res: ID3D11Resource = ayuv_srv_tex
-                .cast()
-                .map_err(|e| AppError::Media(format!("AYUV SRV 转 Resource 失败：{e}")))?;
+            let res: ID3D11Resource = ayuv_srv_tex.cast().map_err(|e| {
+                AppError::Media(format!("Converting the AYUV SRV to Resource failed: {e}"))
+            })?;
             self.device
                 .CreateShaderResourceView(&res, Some(&srv_desc), Some(&mut ayuv_srv))
                 .map_err(|e| {
-                    AppError::Media(format!("CreateShaderResourceView(AYUV) 失败：{e}"))
+                    AppError::Media(format!("CreateShaderResourceView(AYUV) failed: {e}"))
                 })?;
         }
         let bgra_rtv_tex = create_tex2d(
@@ -318,14 +344,16 @@ impl D3d11AyuvToBgraConverter {
             },
         )?;
         let mut bgra_rtv = None;
-        // SAFETY: 为 `DXGI_FORMAT_B8G8R8A8_UNORM` 纹理创建默认 2D RTV。
+        // SAFETY: creates a default 2D RTV for a `DXGI_FORMAT_B8G8R8A8_UNORM` texture.
         unsafe {
-            let res: ID3D11Resource = bgra_rtv_tex
-                .cast()
-                .map_err(|e| AppError::Media(format!("BGRA RTV 转 Resource 失败：{e}")))?;
+            let res: ID3D11Resource = bgra_rtv_tex.cast().map_err(|e| {
+                AppError::Media(format!("Converting the BGRA RTV to Resource failed: {e}"))
+            })?;
             self.device
                 .CreateRenderTargetView(&res, None, Some(&mut bgra_rtv))
-                .map_err(|e| AppError::Media(format!("CreateRenderTargetView(BGRA) 失败：{e}")))?;
+                .map_err(|e| {
+                    AppError::Media(format!("CreateRenderTargetView(BGRA) failed: {e}"))
+                })?;
         }
         let bgra_staging_tex = create_tex2d(
             &self.device,
@@ -346,33 +374,37 @@ impl D3d11AyuvToBgraConverter {
             width,
             height,
             ayuv_srv_tex,
-            ayuv_srv: ayuv_srv.ok_or_else(|| AppError::Media("AYUV SRV 为空".to_owned()))?,
+            ayuv_srv: ayuv_srv
+                .ok_or_else(|| AppError::Media("The AYUV SRV is empty".to_owned()))?,
             bgra_rtv_tex,
-            bgra_rtv: bgra_rtv.ok_or_else(|| AppError::Media("BGRA RTV 为空".to_owned()))?,
+            bgra_rtv: bgra_rtv
+                .ok_or_else(|| AppError::Media("The BGRA RTV is empty".to_owned()))?,
             bgra_staging_tex,
         });
         Ok(())
     }
 }
 
-/// 使用给定描述符在 D3D11 设备上创建单张 2D 纹理并返回统一错误封装。
+/// Creates a single 2D texture on the D3D11 device from the given descriptor and returns a
+/// uniformly wrapped error.
 fn create_tex2d(
     device: &ID3D11Device,
     desc: D3D11_TEXTURE2D_DESC,
 ) -> Result<ID3D11Texture2D, AppError> {
     let mut out = None;
-    // SAFETY: 传入有效 `D3D11_TEXTURE2D_DESC` 创建 2D 纹理。
+    // SAFETY: creates a 2D texture from a valid `D3D11_TEXTURE2D_DESC`.
     unsafe {
         device
             .CreateTexture2D(&desc, None, Some(&mut out))
             .map_err(|e| {
-                AppError::Media(format!("CreateTexture2D({:?}) 失败：{e}", desc.Format))
+                AppError::Media(format!("CreateTexture2D({:?}) failed: {e}", desc.Format))
             })?;
     }
-    out.ok_or_else(|| AppError::Media("CreateTexture2D 返回空句柄".to_owned()))
+    out.ok_or_else(|| AppError::Media("CreateTexture2D returned a null handle".to_owned()))
 }
 
-/// 进程内经统一安全 `win_d3dcompiler` 单次编译并缓存全屏 VS 与 BT.709 `AYUV -> BGRA8` PS 字节码。
+/// Compiles once in process through the unified safe `win_d3dcompiler` and caches the fullscreen VS
+/// and BT.709 `AYUV -> BGRA8` PS bytecode.
 fn compiled_shader_bytecode() -> Result<(&'static [u8], &'static [u8]), AppError> {
     let cached = COMPILED_AYUV_TO_BGRA.get_or_init(|| {
         Ok((

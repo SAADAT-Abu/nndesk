@@ -50,8 +50,7 @@ pub const MAX_OFFERED_CLIPBOARD_FILES: usize = 512;
 /// 活体控制台身份探针；测试可注入确定性身份变化，生产默认查询已验证的活动控制台用户。
 pub type ConsoleIdentityProbe = Arc<dyn Fn() -> Option<(u32, String)> + Send + Sync>;
 
-const CONSOLE_IDENTITY_MISMATCH_REASON: &str =
-    "当前控制台会话用户已切换或注销，请重新连接会话后再访问文件";
+const CONSOLE_IDENTITY_MISMATCH_REASON: &str = "The current console session user switched or signed out. Reconnect the session before accessing files";
 
 /// 被控端文件操作类型。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -343,7 +342,7 @@ impl HostFileAccessGuard {
         if self.session_trust == FileSessionTrust::AssistPin && !self.is_assist_transfer_allowed() {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "当前临时协助会话未开启文件传输权限，仅允许下载剪贴板显式分享的文件"
+                reason: "This temporary assistance session has no file transfer permission; only files explicitly shared through the clipboard can be downloaded"
                     .to_owned(),
             });
         }
@@ -354,7 +353,7 @@ impl HostFileAccessGuard {
         {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "系统服务态未解析到活动控制台用户目录，暂不允许浏览文件系统".to_owned(),
+                reason: "The system service could not resolve the active console user's directories; browsing the file system is not allowed yet".to_owned(),
             });
         }
         Ok(())
@@ -444,7 +443,10 @@ impl HostFileAccessGuard {
         operation: FileAccessOperation,
     ) -> Result<PathBuf, InfraError> {
         if raw_path.as_os_str().is_empty() {
-            return Err(InfraError::invalid_input("path", "文件路径不能为空"));
+            return Err(InfraError::invalid_input(
+                "path",
+                "The file path cannot be empty",
+            ));
         }
         validate_raw_path_syntax(raw_path)?;
         self.verify_console_identity()?;
@@ -461,7 +463,7 @@ impl HostFileAccessGuard {
             if !may_match_offer {
                 return Err(InfraError::PermissionDenied {
                     action: "file_access",
-                    reason: "当前临时协助会话未开启文件传输权限，仅允许下载剪贴板显式分享的文件"
+                    reason: "This temporary assistance session has no file transfer permission; only files explicitly shared through the clipboard can be downloaded"
                         .to_owned(),
                 });
             }
@@ -478,7 +480,7 @@ impl HostFileAccessGuard {
         {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "目标路径位于 NNDesk 配置密钥区或系统敏感目录，已禁止访问".to_owned(),
+                reason: "The target path is in the NNDesk config key area or a sensitive system directory; access is blocked".to_owned(),
             });
         }
 
@@ -497,7 +499,7 @@ impl HostFileAccessGuard {
         if self.session_trust == FileSessionTrust::AssistPin && !self.is_assist_transfer_allowed() {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "当前临时协助会话未开启文件传输权限，仅允许下载剪贴板显式分享的文件"
+                reason: "This temporary assistance session has no file transfer permission; only files explicitly shared through the clipboard can be downloaded"
                     .to_owned(),
             });
         }
@@ -508,7 +510,7 @@ impl HostFileAccessGuard {
         {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "系统服务态仅允许访问当前活动控制台用户目录或剪贴板显式分享的文件"
+                reason: "The system service only allows access to the active console user's directories or files explicitly shared through the clipboard"
                     .to_owned(),
             });
         }

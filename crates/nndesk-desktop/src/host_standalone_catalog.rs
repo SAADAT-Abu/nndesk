@@ -36,7 +36,7 @@ pub(crate) fn spawn_list_standalone_apps_op(
             }
             _ => (
                 Vec::new(),
-                Some("远端单应用目录获取失败，请重试".to_owned()),
+                Some("Failed to get the remote single app directory. Please retry".to_owned()),
             ),
         };
         let response = ControlMessage::StandaloneApps {
@@ -45,7 +45,7 @@ pub(crate) fn spawn_list_standalone_apps_op(
             error,
         };
         if let Err(error) = webrtc_slot.send_control_prefer_p2p(&peer, &response).await {
-            warn!(%error, request_id, "发送单应用目录响应失败");
+            warn!(%error, request_id, "Failed to send the single app directory response");
         }
     });
 }

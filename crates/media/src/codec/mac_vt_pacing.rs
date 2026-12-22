@@ -1,42 +1,59 @@
-//! macOS 高刷分数帧率单调相位抽帧器（防 144Hz -> 72fps 折半）、VideoToolbox JIT 2ms 第二帧延迟投递估算器
-//! 以及 Metal 面积平均缩小与光标坐标对齐纯算法模块（无平台 `cfg` 门控，三端全量可测）。
+//! macOS high refresh fractional frame rate monotonic phase frame decimator (preventing 144Hz ->
+//! 72fps halving), VideoToolbox JIT 2ms second-frame delayed submit estimator,
+//! and pure algorithm module for Metal area-average downscaling and cursor coordinate alignment (no
+//! platform `cfg` gates, fully testable on all three platforms).
 //!
 //! @author kongweiguang
 
 use nndesk_application::ports::media::CursorInfo;
 
-/// 144Hz 等高刷屏 vblank 整数倍边界抖动容差（500 微秒），避免 `0.5~1.7us` 名义余量下误丢整拍 vblank。
+/// Jitter tolerance (500 microseconds) at integer vblank multiple boundaries on high refresh
+/// displays like 144Hz, avoiding dropping a whole vblank beat under a nominal `0.5~1.7us` margin.
 pub const FRACTIONAL_PACER_JITTER_TOLERANCE_US: u64 = 500;
 
-/// VideoToolbox 异步流水第二帧提前投递量（2,000 微秒 = 2ms）：
-/// 在首帧即将完成前 2ms 才从最新单槽取出待编帧送入媒体引擎，将排队陈旧度降至接近 0ms 同时保持硬件满载。
+/// VideoToolbox async pipeline second-frame early submit lead (2,000 microseconds = 2ms):
+/// the pending frame is taken from the latest single slot into the media engine only 2ms before the
+/// first frame is about to finish, bringing queue staleness close to 0ms while keeping the hardware
+/// fully loaded.
 pub const VT_JIT_SECOND_FRAME_LEAD_US: u64 = 2_000;
 
-/// JIT 第二帧延迟投递单次可取消等待上限（50,000 微秒 = 50ms），防止异常长帧卡死调度循环。
+/// Cap of a single cancellable wait for the JIT second-frame delayed submit (50,000 microseconds =
+/// 50ms), so an abnormally long frame cannot stall the scheduling loop.
 pub const VT_JIT_MAX_HOLD_US: u64 = 50_000;
 
-/// 纳入媒体引擎单帧服务耗时 EWMA 的最大有效样本阈值（50,000 微秒 = 50ms），过滤休眠或系统卡顿离群值。
+/// Maximum valid sample threshold for the media engine single-frame service time EWMA (50,000
+/// microseconds = 50ms), filtering out sleep or system stall outliers.
 pub const VT_SVC_SAMPLE_MAX_US: u64 = 50_000;
 
-/// Metal 面积平均缩小 Compute Shader 单维最大双线性采样网格阶数（`4x4` 双线性 tap 覆盖 `8x8` 源纹素）。
+/// Maximum per-dimension bilinear sampling grid order of the Metal area-average downscale compute
+/// shader (`4x4` bilinear taps covering `8x8` source texels).
 pub const METAL_AREA_SCALE_MAX_GRID_TAPS: i32 = 4;
 
-/// 判断目标采集帧率在给定物理刷新率下是否落入 ScreenCaptureKit 分数帧率折半盲区：
+/// Decides whether the target capture frame rate at the given physical refresh rate falls into the
+/// ScreenCaptureKit fractional frame rate halving blind spot:
 ///
-/// 设计原因：当 `display_hz / 2 < target_fps < display_hz`（例如 144Hz 显示器请求 90/100/120fps）时，
-/// SCK `minimumFrameInterval = 1 / target_fps` 介于 1 个与 2 个物理 vblank 之间，会导致每次回调错过首拍
-/// vblank 滑落至第 2 个 vblank，帧率直接折半锁死在 `72fps`；此时应将 SCK 设为 `kCMTimeZero` 原生刷新率采集，
-/// 交由 `FractionalFramePacer` 按精确有理数单调相位累加抽帧。
+/// Design: when `display_hz / 2 < target_fps < display_hz` (e.g. a 144Hz display requesting
+/// 90/100/120fps),
+/// SCK's `minimumFrameInterval = 1 / target_fps` lies between 1 and 2 physical vblanks, so every
+/// callback misses the first
+/// vblank and slips to the 2nd, halving the frame rate and locking it at `72fps`; in that case SCK
+/// should be set to `kCMTimeZero` for native refresh rate capture,
+/// leaving `FractionalFramePacer` to decimate frames by exact rational monotonic phase
+/// accumulation.
 pub const fn needs_fractional_capture_pacing(target_fps: u16, display_hz: u16) -> bool {
     display_hz > 0 && target_fps > (display_hz / 2) && target_fps < display_hz
 }
 
-/// 零浮点误差的分数帧率单调相位累加抽帧器（Bresenham 有理数余数累加）。
+/// Fractional frame rate monotonic phase accumulating decimator with zero floating point error
+/// (Bresenham rational remainder accumulation).
 ///
-/// 设计约束与取舍：
-/// - 采用 `1_000_000 / fps` 整数步长 + `1_000_000 % fps` 精确余数进位，连续运行数小时累计相位漂移严格为 `0us`；
-/// - 引入 `500us` 抖动容差兼容 144Hz 扫描周期与 GCD 队列微秒级唤醒抖动；
-/// - 屏幕静止超过一拍帧间隔后自动重锚定相位基准，杜绝静置恢复瞬间突发连放积压帧。
+/// Design constraints and trade-offs:
+/// - uses an integer step of `1_000_000 / fps` plus exact remainder carry of `1_000_000 % fps`, so
+///   the accumulated phase drift over hours of running is strictly `0us`;
+/// - a `500us` jitter tolerance accommodates the 144Hz scan period and microsecond-level GCD queue
+///   wakeup jitter;
+/// - after the screen stays still longer than one frame interval the phase reference is re-anchored
+///   automatically, preventing a burst of backlogged frames the moment it resumes.
 #[derive(Clone, Debug)]
 pub struct FractionalFramePacer {
     target_fps: u16,
@@ -48,7 +65,8 @@ pub struct FractionalFramePacer {
 }
 
 impl FractionalFramePacer {
-    /// 按目标帧率与显示器物理刷新率创建抽帧器（仅在落入分数折半区间时自动激活相位过滤）。
+    /// Creates a decimator from the target frame rate and display physical refresh rate (phase
+    /// filtering activates automatically only inside the fractional halving range).
     pub const fn new(target_fps: u16, display_hz: u16) -> Self {
         Self {
             target_fps: if target_fps == 0 { 60 } else { target_fps },
@@ -60,19 +78,22 @@ impl FractionalFramePacer {
         }
     }
 
-    /// 创建强制启用相位限速的抽帧器（供 `SCStream.updateConfiguration` 失败时做软件节拍回退）。
+    /// Creates a decimator with phase pacing forced on (as the software pacing fallback when
+    /// `SCStream.updateConfiguration` fails).
     pub const fn new_forced(target_fps: u16) -> Self {
         let mut pacer = Self::new(target_fps, 0);
         pacer.force_active = true;
         pacer
     }
 
-    /// 返回当前是否启用上层相位累加抽帧（为 `true` 时底层 `SCStream` 应设 `minimumFrameInterval = kCMTimeZero`）。
+    /// Returns whether upper-layer phase accumulating decimation is currently enabled (when `true`
+    /// the underlying `SCStream` should set `minimumFrameInterval = kCMTimeZero`).
     pub const fn is_fractional_active(&self) -> bool {
         self.force_active || needs_fractional_capture_pacing(self.target_fps, self.display_hz)
     }
 
-    /// 动态更新目标帧率与显示器刷新率；当参数实质变化时重置相位锚点。
+    /// Updates the target frame rate and display refresh rate dynamically; resets the phase anchor
+    /// when the parameters materially change.
     pub fn reconfigure(&mut self, target_fps: u16, display_hz: u16) {
         let clamped_fps = target_fps.max(1);
         if self.target_fps != clamped_fps || self.display_hz != display_hz {
@@ -82,7 +103,8 @@ impl FractionalFramePacer {
         }
     }
 
-    /// 显式开关强制软件抽帧模式（用于动态重配底层 SCK 帧间隔失败时的兜底节拍控制）。
+    /// Explicitly toggles the forced software decimation mode (as fallback pacing control when
+    /// dynamically reconfiguring the underlying SCK frame interval fails).
     pub fn set_force_active(&mut self, force: bool) {
         if self.force_active != force {
             self.force_active = force;
@@ -90,14 +112,16 @@ impl FractionalFramePacer {
         }
     }
 
-    /// 清空相位累加状态，使下一帧到达时立即放行并重新建立节拍起点。
+    /// Clears the phase accumulation state, so the next frame is let through immediately and a new
+    /// pacing origin is established.
     pub fn reset_phase(&mut self) {
         self.next_due_us = 0;
         self.phase_rem = 0;
         self.initialized = false;
     }
 
-    /// 判定在单调时间戳 `arrival_us` 到达的采集帧是否应放行送入编码管线。
+    /// Decides whether a capture frame arriving at monotonic timestamp `arrival_us` should be let
+    /// through into the encode pipeline.
     pub fn should_accept(&mut self, arrival_us: u64) -> bool {
         if !self.is_fractional_active() {
             return true;
@@ -130,30 +154,40 @@ impl FractionalFramePacer {
     }
 }
 
-/// VideoToolbox 异步编码线程对单槽待编帧的投递时机裁决结果。
+/// Verdict on when the VideoToolbox async encode thread submits the single-slot pending frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JitSubmitDecision {
-    /// 媒体引擎空闲或已进入前帧完成前 `lead_us`（默认 2ms）窗口，立即取出最新帧送编。
+    /// The media engine is idle or already inside the `lead_us` (default 2ms) window before the
+    /// previous frame finishes, so the latest frame is taken and encoded immediately.
     SubmitNow,
-    /// 前帧仍在硬件编码中且距预计完成超过 `lead_us`，在独立编码线程执行可取消等待 `wait_us` 微秒。
+    /// The previous frame is still being hardware encoded and more than `lead_us` from its expected
+    /// completion, so a cancellable wait of `wait_us` microseconds runs on the dedicated encode
+    /// thread.
     Hold { wait_us: u64 },
-    /// VideoToolbox 已有 2 帧在途（`in_flight >= 2`），继续将新帧保留在外部最新单槽原地覆写。
+    /// VideoToolbox already has 2 frames in flight (`in_flight >= 2`), so new frames keep
+    /// overwriting the external latest single slot in place.
     EngineFull,
 }
 
-/// macOS 零拷贝编码线程综合背压与紧急 IDR 后的最终投递动作。
+/// Final submit action of the macOS zero-copy encode thread after combining backpressure and urgent
+/// IDRs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacZeroCopySubmitAction {
-    /// 立即从单槽邮箱取出最新帧提交硬件编码。
+    /// Takes the latest frame from the single-slot mailbox immediately and submits it for hardware
+    /// encoding.
     SubmitNow,
-    /// 暂缓提交并在条件变量上等待指定微秒（可被新帧/完成回调/强制 IDR 即时唤醒）。
+    /// Holds off submitting and waits on the condition variable for the given microseconds (woken
+    /// instantly by a new frame/completion callback/forced IDR).
     WaitUs(u64),
 }
 
-/// 裁决 macOS 零拷贝编码线程在存在待编帧时的提交时机：
-/// - 紧急 IDR（显式 `RequestIdr`、会话重置或编码器仍有未满足关键帧请求）**绝不受下游背压阻塞**，
-///   只要硬件引擎未满（`in_flight < 2`）立即提交，防止丢包断链求 IDR 时与背压互锁；
-/// - 仅普通 P 帧在 `is_backpressured == true` 时等待 `2_000us`，让单槽邮箱持续原地覆写最新帧并立即 `CFRelease` 旧帧。
+/// Decides when the macOS zero-copy encode thread submits while a pending frame exists:
+/// - urgent IDRs (an explicit `RequestIdr`, a session reset, or the encoder still having an unmet
+///   keyframe request) are **never blocked by downstream backpressure**,
+///   and are submitted immediately whenever the hardware engine is not full (`in_flight < 2`),
+///   preventing deadlock with backpressure when packet loss breaks the chain and asks for an IDR;
+/// - only ordinary P frames wait `2_000us` when `is_backpressured == true`, letting the single-slot
+///   mailbox keep overwriting the latest frame in place and `CFRelease` old frames immediately.
 pub const fn decide_mac_zero_copy_submit(
     is_backpressured: bool,
     urgent_idr: bool,
@@ -177,12 +211,17 @@ pub const fn decide_mac_zero_copy_submit(
     }
 }
 
-/// VideoToolbox 硬件媒体引擎服务耗时 EWMA 估算与 JIT 2ms 第二帧延迟投递调度器。
+/// VideoToolbox hardware media engine service time EWMA estimator and JIT 2ms second-frame delayed
+/// submit scheduler.
 ///
-/// 设计原因：Apple Silicon 媒体引擎每次串行编码一帧；若在首帧刚提交时立刻将第二帧塞入 VT 内部队列，
-/// 第二帧会在 VT 内部白等约一个完整编码周期（4K HEVC ~10ms），期间采集到的更新画面无法替换它。
-/// 将第二帧留在我们的可覆写单槽中直到首帧预计完成前 `2_000us` 再投递，既保证硬件引擎零断流衔接，
-/// 又让等待窗口内新到达的采集帧随时替换旧帧（并立即 `CFRelease` 旧 `IOSurface`），端到端陈旧度直降 ~9ms。
+/// Design: the Apple Silicon media engine encodes one frame at a time serially; if the second frame
+/// is pushed into the VT internal queue right as the first frame is submitted,
+/// the second frame waits idle inside VT for about one full encode cycle (~10ms for 4K HEVC), and
+/// newer captured pictures cannot replace it meanwhile.
+/// Keeping the second frame in our overwritable single slot until `2_000us` before the first
+/// frame's expected completion keeps the hardware engine fed without gaps,
+/// while letting new capture frames arriving in the wait window replace the old one at any time
+/// (with the old `IOSurface` `CFRelease`d immediately), cutting end-to-end staleness by ~9ms.
 #[derive(Clone, Debug)]
 pub struct JitEncodeScheduler {
     in_flight: u8,
@@ -199,12 +238,13 @@ impl Default for JitEncodeScheduler {
 }
 
 impl JitEncodeScheduler {
-    /// 使用默认 `2_000us`（2ms）提前量创建 JIT 编码调度器。
+    /// Creates the JIT encode scheduler with the default `2_000us` (2ms) lead.
     pub const fn new() -> Self {
         Self::with_lead_us(VT_JIT_SECOND_FRAME_LEAD_US)
     }
 
-    /// 使用自定义提前量（微秒，`0` 表示关闭延迟立即投递第二帧）创建调度器。
+    /// Creates the scheduler with a custom lead (microseconds, `0` disables the delay and submits
+    /// the second frame immediately).
     pub const fn with_lead_us(lead_us: u64) -> Self {
         Self {
             in_flight: 0,
@@ -215,17 +255,20 @@ impl JitEncodeScheduler {
         }
     }
 
-    /// 返回当前 VideoToolbox 内部在途帧数（稳态范围 `0..=2`）。
+    /// Returns the number of frames currently in flight inside VideoToolbox (steady state range
+    /// `0..=2`).
     pub const fn in_flight(&self) -> u8 {
         self.in_flight
     }
 
-    /// 返回当前常规 P 帧的媒体引擎服务耗时 EWMA 估算值（微秒）。
+    /// Returns the current media engine service time EWMA estimate for ordinary P frames
+    /// (microseconds).
     pub const fn svc_est_us(&self) -> u64 {
         self.svc_est_us
     }
 
-    /// 在单调微秒时间戳 `now_us` 评估外部最新单槽中的待编帧是否应立即投递给 VideoToolbox。
+    /// Evaluates at monotonic microsecond timestamp `now_us` whether the pending frame in the
+    /// external latest single slot should be submitted to VideoToolbox immediately.
     pub const fn poll_submission(&self, now_us: u64) -> JitSubmitDecision {
         if self.in_flight >= 2 {
             return JitSubmitDecision::EngineFull;
@@ -252,20 +295,25 @@ impl JitEncodeScheduler {
         JitSubmitDecision::SubmitNow
     }
 
-    /// 记录一帧已在 `submit_us` 成功调用 `VTCompressionSessionEncodeFrame` 送入硬件队列。
+    /// Records that a frame was successfully pushed into the hardware queue through
+    /// `VTCompressionSessionEncodeFrame` at `submit_us`.
     pub fn on_submitted(&mut self, submit_us: u64) {
         self.in_flight = self.in_flight.saturating_add(1);
         self.last_submit_us = submit_us;
     }
 
-    /// 当 `VTCompressionSessionEncodeFrame` 同步返回错误未入队时回滚在途计数。
+    /// Rolls back the in-flight count when `VTCompressionSessionEncodeFrame` returns an error
+    /// synchronously without queuing.
     pub fn on_submit_failed(&mut self) {
         self.in_flight = self.in_flight.saturating_sub(1);
     }
 
-    /// 在 VideoToolbox 输出回调触发时更新在途帧数与引擎服务耗时 EWMA（4/5 历史权重 + 1/5 新样本）。
+    /// Updates the in-flight count and engine service time EWMA (4/5 history weight + 1/5 new
+    /// sample) when the VideoToolbox output callback fires.
     ///
-    /// 约束：显式请求的 IDR 关键帧体积与耗时显著高于稳态 P 帧，不纳入 `svc_est_us` 以免高估常规帧服务时间。
+    /// Constraint: explicitly requested IDR keyframes are much larger and slower than steady state
+    /// P frames, so they are not folded into `svc_est_us` to avoid overestimating ordinary frame
+    /// service time.
     pub fn on_completed(
         &mut self,
         submit_us: u64,
@@ -286,7 +334,7 @@ impl JitEncodeScheduler {
         self.last_done_us = done_us;
     }
 
-    /// 会话重建或停止时清零在途计数与历史时间戳。
+    /// Clears the in-flight count and historical timestamps when the session is rebuilt or stopped.
     pub fn reset(&mut self) {
         self.in_flight = 0;
         self.last_submit_us = 0;
@@ -295,9 +343,14 @@ impl JitEncodeScheduler {
     }
 }
 
-/// 根据源屏幕物理像素尺寸 `(src_width, src_height)` 与请求输出上限 `(limit_width, limit_height)` 解析等比缩小目标尺寸：
-/// - 当上限为 `0`、源尺寸 `< 2`，或正偶数对齐后的上限已覆盖源尺寸时返回 `None`，走原生 1:1 采集以允许屏幕后续动态上调物理分辨率；
-/// - 当任一维度需要缩小时，严格按源屏物理宽高比等比内接并对齐正偶数，根治 `3456x2234 -> 3456x2160` 非等比挤压变形。
+/// Resolves the proportional downscale target size from the source screen's physical pixel size
+/// `(src_width, src_height)` and the requested output cap `(limit_width, limit_height)`:
+/// - returns `None` when the cap is `0`, the source size is `< 2`, or the cap aligned to a positive
+///   even number already covers the source size, taking native 1:1 capture so the screen can later
+///   raise its physical resolution dynamically;
+/// - when any dimension needs shrinking, it is inscribed strictly by the source screen's physical
+///   aspect ratio and aligned to positive even numbers, fixing the non-proportional
+///   `3456x2234 -> 3456x2160` squashing at the root.
 pub const fn resolve_downscale_dimensions(
     src_width: u32,
     src_height: u32,
@@ -334,13 +387,15 @@ pub const fn resolve_downscale_dimensions(
     }
 }
 
-/// 在 `const fn` 中将尺寸钳制到 `[2, max_even]` 并向下对齐正偶数。
+/// Clamps a size to `[2, max_even]` in a `const fn` and aligns it down to a positive even number.
 const fn clamp_even_dim(raw: u32, max_even: u32) -> u32 {
     let capped = (if raw > max_even { max_even } else { raw }) & !1;
     if capped < 2 { 2 } else { capped }
 }
 
-/// 计算当前帧经可选 Metal 面积平均缩小后的真实有效输出尺寸，保证 144Hz 抽帧跳过拍 `pending_cursor` 与出帧 `aligned_cursor` 同坐标系。
+/// Computes the real effective output size of the current frame after optional Metal area-average
+/// downscaling, keeping the 144Hz decimation skipped-beat `pending_cursor` and the output frame
+/// `aligned_cursor` in the same coordinate system.
 pub const fn resolve_effective_frame_dimensions(
     frame_width: u32,
     frame_height: u32,
@@ -370,8 +425,10 @@ pub const fn resolve_effective_frame_dimensions(
     }
 }
 
-/// 判断是否应启用 Metal GPU 双平面面积平均（Area-Average）缩小器：
-/// 仅当目标尺寸为合法正偶数且任意维度严格小于源物理采集尺寸时启用，避免 SCK 自带双线性缩放在 Retina 文字上发虚锯齿。
+/// Decides whether to enable the Metal GPU two-plane area-average downscaler:
+/// enabled only when the target size is a legal positive even size and some dimension is strictly
+/// smaller than the source physical capture size, avoiding SCK's built-in bilinear scaling blurring
+/// and aliasing Retina text.
 pub const fn should_use_metal_area_downscaler(
     src_width: u32,
     src_height: u32,
@@ -389,8 +446,10 @@ pub const fn should_use_metal_area_downscaler(
         && (dst_width < src_width || dst_height < src_height)
 }
 
-/// 计算 Metal 面积平均 Compute Shader 单维双线性采样网格阶数 `n = clamp(ceil(ratio / 2), 1, 4)`：
-/// 每个硬件双线性采样点天然混合 `2x2` 相邻源纹素，因此 `n x n` 网格即可完整覆盖 `(2n) x (2n)` 源区域。
+/// Computes the per-dimension bilinear sampling grid order of the Metal area-average compute shader
+/// `n = clamp(ceil(ratio / 2), 1, 4)`:
+/// each hardware bilinear sample naturally mixes `2x2` adjacent source texels, so an `n x n` grid
+/// fully covers a `(2n) x (2n)` source area.
 pub const fn compute_metal_area_grid_taps(src_width: u32, dst_width: u32) -> i32 {
     if src_width == 0 || dst_width == 0 {
         return 1;
@@ -406,10 +465,13 @@ pub const fn compute_metal_area_grid_taps(src_width: u32, dst_width: u32) -> i32
     }
 }
 
-/// 按源采集帧尺寸 `(src_width, src_height)` 到缩放输出帧尺寸 `(dst_width, dst_height)` 的比例同步换算光标坐标：
+/// Converts cursor coordinates synchronously by the ratio from the source capture frame size
+/// `(src_width, src_height)` to the scaled output frame size `(dst_width, dst_height)`:
 ///
-/// 约束：当源坐标落在 `[0, src_dim - 1]` 屏内合法区间时，四舍五入结果严格钳制在 `[0, dst_dim - 1]`，
-/// 防止最右/最下边缘像素因半入取整越界到 `dst_dim` 导致主控端本地叠加光标错位或闪烁。
+/// Constraint: when the source coordinate falls within the on-screen legal range
+/// `[0, src_dim - 1]`, the rounded result is clamped strictly to `[0, dst_dim - 1]`,
+/// preventing the rightmost/bottom edge pixels from rounding half up past `dst_dim` and making the
+/// controller's local overlay cursor misplaced or flicker.
 pub const fn scale_cursor_position(
     x: i32,
     y: i32,
@@ -432,7 +494,8 @@ pub const fn scale_cursor_position(
     )
 }
 
-/// 单轴整数四舍五入比例换算并保护屏内右/下边界不越界。
+/// Single-axis integer rounding ratio conversion that keeps the on-screen right/bottom bounds from
+/// overflowing.
 const fn scale_single_axis(coord: i32, src_extent: u32, dst_extent: u32) -> i32 {
     let src = src_extent as i64;
     let dst = dst_extent as i64;
@@ -459,7 +522,8 @@ const fn scale_single_axis(coord: i32, src_extent: u32, dst_extent: u32) -> i32 
     }
 }
 
-/// 在启用 Metal 面积平均缩小时按输出分辨率等比对齐 `CursorInfo` 坐标，保留可见性与光标形状载荷不变。
+/// When Metal area-average downscaling is enabled, aligns `CursorInfo` coordinates proportionally
+/// to the output resolution, keeping the visibility and cursor shape payload unchanged.
 pub fn scale_cursor_info_for_frame(
     mut cursor: CursorInfo,
     src_width: u32,

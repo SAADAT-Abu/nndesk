@@ -73,14 +73,14 @@ pub async fn run_host_control_pipe_server(
         use tracing::{debug, info};
 
         let mut next_server = create_host_control_pipe_server(pipe_name, true)?;
-        info!(%pipe_name, "系统服务控制面命名管道已就绪");
+        info!(%pipe_name, "The system service control plane named pipe is ready");
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = restart_trigger.cancelled() => break,
                 res = next_server.connect() => {
                     if let Err(err) = res {
-                        warn!("控制面命名管道等待客户端连接异常：{err}");
+                        warn!("The control plane named pipe failed while waiting for a client connection: {err}");
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         next_server = create_host_control_pipe_server(pipe_name, false)?;
                         continue;
@@ -93,7 +93,7 @@ pub async fn run_host_control_pipe_server(
                         if let Err(err) =
                             verify_host_control_pipe_client(&connected, enforce_console_session)
                         {
-                            warn!("已拒绝未授权的控制面命名管道连接：{err}");
+                            warn!("Rejected an unauthorized control plane named pipe connection: {err}");
                             let _ = write_host_ipc_frame(
                                 &mut connected,
                                 &HostServiceResponse::Error {
@@ -108,7 +108,7 @@ pub async fn run_host_control_pipe_server(
                             Ok(Some(r)) => r,
                             Ok(None) => return,
                             Err(err) => {
-                                debug!("读取控制面请求帧失败：{err}");
+                                debug!("Failed to read the control plane request frame: {err}");
                                 return;
                             }
                         };
@@ -117,7 +117,7 @@ pub async fn run_host_control_pipe_server(
                         let _ = write_host_ipc_frame(&mut connected, &resp).await;
                         drop(connected);
                         if should_restart {
-                            info!("控制面身份移交完成，触发 Worker 优雅退出以由 Session 0 监管器无缝冷重启");
+                            info!("Control plane identity handover finished; triggering a graceful Worker exit so the Session 0 supervisor cold restarts it seamlessly");
                             restart_conn.cancel();
                         }
                     });
@@ -227,7 +227,9 @@ pub async fn execute_control_request(
             {
                 return (
                     HostServiceResponse::Error {
-                        message: format!("清除服务 Vault 云端会话失败：{err}"),
+                        message: format!(
+                            "Failed to clear the cloud session from the service Vault: {err}"
+                        ),
                     },
                     false,
                 );
@@ -336,7 +338,7 @@ async fn handle_adopt_and_sync(
         Err(err) => {
             return (
                 HostServiceResponse::Error {
-                    message: format!("解码节点身份种子失败：{err}"),
+                    message: format!("Failed to decode the node identity seed: {err}"),
                 },
                 false,
             );
@@ -345,7 +347,7 @@ async fn handle_adopt_and_sync(
     let Ok(target_seed): Result<[u8; 32], _> = raw_seed.try_into() else {
         return (
             HostServiceResponse::Error {
-                message: "节点身份种子长度必须严格为 32 字节".to_owned(),
+                message: "The node identity seed must be exactly 32 bytes".to_owned(),
             },
             false,
         );
@@ -375,7 +377,7 @@ async fn handle_adopt_and_sync(
         if let Err(err) = std::fs::write(&marker_path, fp.as_bytes()) {
             return (
                 HostServiceResponse::Error {
-                    message: format!("写入身份移交状态标记失败：{err}"),
+                    message: format!("Failed to write the identity handover state marker: {err}"),
                 },
                 false,
             );
@@ -396,13 +398,17 @@ async fn handle_adopt_and_sync(
     {
         return (
             HostServiceResponse::Error {
-                message: format!("写入服务 Vault 节点身份种子失败：{err}"),
+                message: format!(
+                    "Failed to write the node identity seed to the service Vault: {err}"
+                ),
             },
             false,
         );
     }
     if let Err(err) = std::fs::write(&marker_path, fp.as_bytes()) {
-        warn!("写入身份移交状态标记失败（仍继续重启加载新种子）：{err}");
+        warn!(
+            "Failed to write the identity handover state marker (still restarting to load the new seed): {err}"
+        );
     }
     (HostServiceResponse::AdoptedRestarting, true)
 }
@@ -452,7 +458,7 @@ fn decode_account_session_patch(
         }
         nndesk_infrastructure::PatchValue::Set(json) => {
             let parsed: StoredHostAccountSession = serde_json::from_str(json)
-                .map_err(|err| format!("解析同步云端会话 JSON 失败：{err}"))?;
+                .map_err(|err| format!("Failed to parse the synced cloud session JSON: {err}"))?;
             Ok(DecodedSessionPatch::Set {
                 raw_json: json.clone(),
                 parsed: Box::new(parsed),
@@ -511,7 +517,7 @@ async fn restore_vault_secret(vault: &EncryptedSecretVault, key: &str, prev: Opt
         None => vault.delete_secret(key).await,
     };
     if let Err(err) = res {
-        warn!(key, "回滚服务 Vault 密钥失败：{err}");
+        warn!(key, "Failed to roll back the service Vault key: {err}");
     }
 }
 
@@ -527,11 +533,11 @@ async fn apply_config_patch_inner(
     if let Some(ref access_policy) = patch.access_policy {
         access_policy
             .validate()
-            .map_err(|err| format!("服务访问策略无效：{err}"))?;
+            .map_err(|err| format!("Invalid service access policy: {err}"))?;
     }
     if let Some(ref relay_policy) = patch.relay_policy {
         nndesk_transport::validate_relay_policy(relay_policy)
-            .map_err(|err| format!("服务中继策略无效：{err}"))?;
+            .map_err(|err| format!("Invalid service relay policy: {err}"))?;
     }
     let decoded_secret = decode_unattended_secret_patch(&patch.unattended_secret_b64)?;
     let decoded_session = decode_account_session_patch(&patch.account_session_json)?;
@@ -541,7 +547,7 @@ async fn apply_config_patch_inner(
         .settings_store
         .load()
         .await
-        .map_err(|err| format!("加载服务配置失败：{err}"))?;
+        .map_err(|err| format!("Failed to load the service config: {err}"))?;
     let expected_rev = prev_settings.revision;
     let prev_relay_policy = prev_settings.relay_policy.clone();
     let mut candidate_settings = prev_settings.clone();
@@ -593,7 +599,7 @@ async fn apply_config_patch_inner(
     candidate_settings
         .access_policy
         .validate()
-        .map_err(|err| format!("服务访问策略无效：{err}"))?;
+        .map_err(|err| format!("Invalid service access policy: {err}"))?;
     let prev_prefs = {
         host.runtime_prefs
             .lock()
@@ -702,7 +708,7 @@ async fn apply_config_patch_inner(
         host.vault
             .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
             .await
-            .map_err(|err| format!("读取当前服务无人值守密钥失败：{err}"))?
+            .map_err(|err| format!("Failed to read the current service unattended key: {err}"))?
     };
     let prev_session_vault = if matches!(decoded_session, DecodedSessionPatch::Unchanged) {
         None
@@ -710,7 +716,7 @@ async fn apply_config_patch_inner(
         host.vault
             .load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
             .await
-            .map_err(|err| format!("读取当前服务云端会话失败：{err}"))?
+            .map_err(|err| format!("Failed to read the current service cloud session: {err}"))?
     };
     let had_session = matches!(decoded_session, DecodedSessionPatch::Clear)
         && (host
@@ -727,14 +733,16 @@ async fn apply_config_patch_inner(
             host.vault
                 .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
                 .await
-                .map_err(|err| format!("清除服务 Vault 无人值守密钥失败：{err}"))?;
+                .map_err(|err| {
+                    format!("Failed to clear the unattended key from the service Vault: {err}")
+                })?;
             secret_written = true;
         }
         DecodedSecretPatch::Set(raw) => {
             host.vault
                 .store_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, raw)
                 .await
-                .map_err(|err| format!("持久化服务无人值守密钥失败：{err}"))?;
+                .map_err(|err| format!("Failed to persist the service unattended key: {err}"))?;
             secret_written = true;
         }
     }
@@ -756,7 +764,9 @@ async fn apply_config_patch_inner(
                     )
                     .await;
                 }
-                return Err(format!("清除服务 Vault 云端会话失败：{err}"));
+                return Err(format!(
+                    "Failed to clear the cloud session from the service Vault: {err}"
+                ));
             }
             session_vault_written = true;
         }
@@ -768,8 +778,9 @@ async fn apply_config_patch_inner(
                 && prev_session_vault.is_some();
             if !skip_vault_write {
                 let encoded = if host.cloud_sync.is_some() {
-                    serde_json::to_vec(parsed.as_ref())
-                        .map_err(|err| format!("编码服务账号会话失败：{err}"))
+                    serde_json::to_vec(parsed.as_ref()).map_err(|err| {
+                        format!("Failed to encode the service account session: {err}")
+                    })
                 } else {
                     Ok(raw_json.as_bytes().to_vec())
                 };
@@ -800,7 +811,9 @@ async fn apply_config_patch_inner(
                         )
                         .await;
                     }
-                    return Err(format!("持久化服务云端会话失败：{err}"));
+                    return Err(format!(
+                        "Failed to persist the service cloud session: {err}"
+                    ));
                 }
                 session_vault_written = true;
             }
@@ -840,7 +853,7 @@ async fn apply_config_patch_inner(
             Ok(saved) => saved,
             Err(err) => {
                 if prefs_written && let Err(rb_err) = prev_prefs.save_atomic(host.layout.root()) {
-                    warn!("回滚服务运行时偏好文件失败：{rb_err}");
+                    warn!("Failed to roll back the service runtime preference file: {rb_err}");
                 }
                 if session_vault_written {
                     restore_vault_secret(
@@ -858,7 +871,7 @@ async fn apply_config_patch_inner(
                     )
                     .await;
                 }
-                return Err(format!("持久化服务设置失败：{err}"));
+                return Err(format!("Failed to persist the service settings: {err}"));
             }
         }
     } else {
@@ -931,7 +944,7 @@ async fn apply_config_patch_inner(
     } else {
         host.orchestrator
             .update_access_policy(settings.access_policy.clone())
-            .map_err(|err| format!("更新服务访问策略失败：{err}"))?;
+            .map_err(|err| format!("Failed to update the service access policy: {err}"))?;
         false
     };
     // 必须在 `apply_policy_and_name_local` / `update_access_policy` 之后提交 `assist_auth_mode`，
@@ -979,7 +992,7 @@ async fn apply_config_patch_inner(
         )
         .await
     {
-        warn!("IPC 配置热更新后刷新 mDNS 广播状态失败：{err}");
+        warn!("Failed to refresh the mDNS broadcast state after the IPC config hot update: {err}");
     }
 
     // 修订已在 Step 2 与偏好原子落盘并提交内存，先完成事务修订确认再异步派发中继热切换与云端同步，
@@ -1005,7 +1018,9 @@ async fn apply_config_patch_inner(
                 .map(|loaded| loaded.relay_policy)
                 .unwrap_or(fallback_policy);
             if let Err(err) = host_bg.endpoint.apply_relay_policy(target_policy).await {
-                warn!("后台异步更新服务中继策略失败：{err}");
+                warn!(
+                    "Failed to update the service relay policy asynchronously in the background: {err}"
+                );
             }
         });
     }
@@ -1040,7 +1055,7 @@ async fn kick_incoming_session(
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
             peer.send_control(&ControlMessage::SessionClosing {
-                reason: "被控端用户主动断开远控连接".to_owned(),
+                reason: "The host user disconnected the remote control connection".to_owned(),
             }),
         )
         .await;
@@ -1048,7 +1063,11 @@ async fn kick_incoming_session(
     let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(3));
     let _ = host
         .orchestrator
-        .revoke_session(session_id, "被控端用户主动断开远控连接", deadline)
+        .revoke_session(
+            session_id,
+            "The host user disconnected the remote control connection",
+            deadline,
+        )
         .await;
     host.reclaim_session(session_id).await;
     if requested_session_id != session_id {

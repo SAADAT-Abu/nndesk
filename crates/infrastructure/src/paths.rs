@@ -1,4 +1,5 @@
-//! NNDesk 本地数据根目录解析与标准文件布局，支持 `NNDESK_CONFIG_ROOT` 隔离测试与生产环境。
+//! NNDesk local data root directory resolution and standard file layout, supporting
+//! `NNDESK_CONFIG_ROOT` for isolated tests and production.
 //!
 //! @author kongweiguang
 
@@ -9,23 +10,27 @@ use std::{
 
 use crate::error::InfraError;
 
-/// 允许通过环境变量覆写配置与数据根目录，用于隔离集成测试、便携模式与多实例运行。
+/// Allows overriding the config and data root directory through an environment variable, for
+/// isolated integration tests, portable mode and multi-instance runs.
 pub const CONFIG_ROOT_ENV_VAR: &str = "NNDESK_CONFIG_ROOT";
 
-/// 正式发行版默认根目录名称（位于用户主目录下）。
+/// Default root directory name of release builds (under the user's home directory).
 pub const RELEASE_DATA_DIR_NAME: &str = ".nndesk";
 
-/// 开发构建默认根目录名称（位于用户主目录下），避免调试写入污染正式配置。
+/// Default root directory name of development builds (under the user's home directory), so debug
+/// writes do not pollute the release config.
 pub const DEV_DATA_DIR_NAME: &str = ".nndesk-dev";
 
-/// NNDesk 基础设施层统一文件布局，确保 SQLite、TOML 设置与 Vault 共享同一可预测目录结构。
+/// Unified file layout of the NNDesk infrastructure layer, making SQLite, TOML settings and the
+/// Vault share one predictable directory structure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataDirLayout {
     root: PathBuf,
 }
 
 impl DataDirLayout {
-    /// 按环境变量 `NNDESK_CONFIG_ROOT` 优先、其次按构建模式（正式 `~/.nndesk` / 开发 `~/.nndesk-dev`）解析根目录。
+    /// Resolves the root directory from the `NNDESK_CONFIG_ROOT` environment variable first, then
+    /// by build mode (release `~/.nndesk` / development `~/.nndesk-dev`).
     pub fn resolve_default() -> Result<Self, InfraError> {
         let env_override = env::var_os(CONFIG_ROOT_ENV_VAR);
         Self::resolve_with_inputs(
@@ -35,8 +40,10 @@ impl DataDirLayout {
         )
     }
 
-    /// 解析 Windows 机器级后台系统服务默认数据根目录（优先 `NNDESK_CONFIG_ROOT`，
-    /// 否则落于 `%ProgramData%\nnDesk\host`，确保 `LocalSystem` 服务在无用户登录开机阶段独立可读可写）。
+    /// Resolves the default data root directory of the Windows machine-level background system
+    /// service (`NNDESK_CONFIG_ROOT` first,
+    /// otherwise `%ProgramData%\nnDesk\host`, so the `LocalSystem` service can read and write
+    /// independently during boot without a logged-in user).
     pub fn resolve_windows_service_default() -> Result<Self, InfraError> {
         let env_override = env::var_os(CONFIG_ROOT_ENV_VAR);
         let program_data = env::var_os("ProgramData");
@@ -46,7 +53,8 @@ impl DataDirLayout {
         )
     }
 
-    /// 纯函数式 Windows 系统服务默认根目录解析，便于跨平台零副作用单测校验优先级。
+    /// Pure function Windows system service default root directory resolution, making it easy to
+    /// unit test the priority cross-platform with zero side effects.
     pub fn resolve_windows_service_with_inputs(
         env_override: Option<&str>,
         program_data: Option<&str>,
@@ -64,16 +72,22 @@ impl DataDirLayout {
         Self::from_root(PathBuf::from(base).join("nnDesk").join("host"))
     }
 
-    /// 显式绑定指定根目录，供依赖注入与 `tempfile` 隔离测试使用，绝不触碰用户真实主目录。
+    /// Explicitly binds the given root directory, for dependency injection and `tempfile` isolated
+    /// tests, never touching the user's real home directory.
     pub fn from_root(root: impl Into<PathBuf>) -> Result<Self, InfraError> {
         let root = root.into();
         if root.as_os_str().is_empty() {
-            return Err(InfraError::invalid_input("root", "数据根目录路径不能为空"));
+            return Err(InfraError::invalid_input(
+                "root",
+                "The data root directory path cannot be empty",
+            ));
         }
         Ok(Self { root })
     }
 
-    /// 纯函数式根目录解析入口：显式注入环境变量值、主目录与开发态标记，便于无全局副作用地验证解析优先级。
+    /// Pure function root directory resolution entry: explicitly injects the environment variable
+    /// value, home directory and development flag, to verify the resolution priority without global
+    /// side effects.
     pub fn resolve_with_inputs(
         env_override: Option<&str>,
         home_dir: Option<PathBuf>,
@@ -88,7 +102,7 @@ impl DataDirLayout {
         let home = home_dir.ok_or_else(|| {
             InfraError::invalid_input(
                 "home_dir",
-                "无法解析当前用户主目录，请通过 NNDESK_CONFIG_ROOT 显式指定数据根目录",
+                "Cannot resolve the current user's home directory; set the data root directory explicitly with NNDESK_CONFIG_ROOT",
             )
         })?;
         let folder = if is_debug_build {
@@ -99,52 +113,58 @@ impl DataDirLayout {
         Self::from_root(home.join(folder))
     }
 
-    /// 返回数据根目录路径。
+    /// Returns the data root directory path.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// 返回 SQLite 设备簿文件路径（`devices.sqlite`）。
+    /// Returns the SQLite device book file path (`devices.sqlite`).
     pub fn devices_db_path(&self) -> PathBuf {
         self.root.join("devices.sqlite")
     }
 
-    /// 返回全局 TOML 设置文件路径（`settings.toml`）。
+    /// Returns the global TOML settings file path (`settings.toml`).
     pub fn settings_path(&self) -> PathBuf {
         self.root.join("settings.toml")
     }
 
-    /// 返回本地加密 Vault 密文文件路径（`vault.toml`）。
+    /// Returns the local encrypted Vault ciphertext file path (`vault.toml`).
     pub fn vault_path(&self) -> PathBuf {
         self.root.join("vault.toml")
     }
 
-    /// 返回本地主密钥降级存储文件路径（`vault.key`），仅在系统密钥环不可用或显式文件模式时使用。
+    /// Returns the local master key fallback storage file path (`vault.key`), used only when the
+    /// system keyring is unavailable or file mode is explicit.
     pub fn local_vault_key_path(&self) -> PathBuf {
         self.root.join("vault.key")
     }
 
-    /// 返回虚拟显示器跨进程拓扑恢复状态文件路径（`virtual_display_state.json`）。
+    /// Returns the cross-process virtual display topology recovery state file path
+    /// (`virtual_display_state.json`).
     pub fn virtual_display_state_path(&self) -> PathBuf {
         self.root.join("virtual_display_state.json")
     }
 
-    /// 返回崩溃安全的默认麦克风录音端点备份文件路径（`audio_endpoint_state.json`）。
+    /// Returns the crash-safe default microphone recording endpoint backup file path
+    /// (`audio_endpoint_state.json`).
     pub fn audio_endpoint_state_path(&self) -> PathBuf {
         self.root.join("audio_endpoint_state.json")
     }
 
-    /// 返回按每档分辨率记忆最适系统 DPI 缩放比例的持久化文件路径（`display_dpi_memory.json`）。
+    /// Returns the persistence file path remembering the best system DPI scale per resolution tier
+    /// (`display_dpi_memory.json`).
     pub fn display_dpi_memory_path(&self) -> PathBuf {
         self.root.join("display_dpi_memory.json")
     }
 
-    /// 返回物理屏系统 DPI 缩放崩溃恢复状态文件路径（与 `virtual_display_state.json` 同级）。
+    /// Returns the physical display system DPI scale crash recovery state file path (next to
+    /// `virtual_display_state.json`).
     pub fn physical_display_dpi_state_path(&self) -> PathBuf {
         self.root.join("physical_display_dpi_state.json")
     }
 
-    /// 返回原物理屏活动窗口就地自适应 Write-Ahead 账本文件路径（`viewport_ledger.json`）。
+    /// Returns the Write-Ahead ledger file path for in-place adaptation of active windows on the
+    /// original physical displays (`viewport_ledger.json`).
     pub fn viewport_ledger_path(&self) -> PathBuf {
         self.root.join("viewport_ledger.json")
     }

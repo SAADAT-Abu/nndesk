@@ -147,7 +147,7 @@ async fn unattended_clear_timeout_cannot_land_delayed_pin_only_write() {
     .await
     .expect("join clear operation")
     .expect_err("偏好落盘超时必须让清除操作失败");
-    assert!(err.contains("超时"), "预期超时错误，实际：{err}");
+    assert!(err.contains("timed out"), "预期超时错误，实际：{err}");
 
     // 超时返回前，本地凭据回滚已经完成，不能等到延后任务释放后才恢复。
     let restored_hash = rt
@@ -244,7 +244,7 @@ async fn first_time_unattended_setup_pref_failure_rolls_back_and_surfaces_error(
     .expect("join first-time setup")
     .expect_err("Both 偏好持久化失败必须让首次设置返回失败");
     assert!(
-        err.contains("首次设置") && err.contains("持久化"),
+        err.contains("for the first time") && err.contains("ersist"),
         "错误必须明确暴露首次设置持久化失败，实际：{err}"
     );
 

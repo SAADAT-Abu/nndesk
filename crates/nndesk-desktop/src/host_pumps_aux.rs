@@ -94,7 +94,7 @@ pub(crate) fn spawn_primary_video_bridge(
                         frame.payload,
                         runner_generation,
                     ) {
-                        debug!("被控端发送视频帧结束：{err}");
+                        debug!("The host finished sending video frames: {err}");
                         break;
                     }
                 }
@@ -331,7 +331,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .is_err()
                                 {
                                     // 瞬时拥塞不得让剪贴板同步永久停摆，保留轮询等下一拍重试。
-                                    tracing::warn!("发送剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                    tracing::warn!("Failed to send the clipboard file offer; keeping the poll to retry next tick");
                                     continue;
                                 }
                                 last_polled_seq = seq_before;
@@ -357,7 +357,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .await
                                     .is_err()
                                 {
-                                    tracing::warn!("发送普通文件供给失败，保留轮询等待下一拍重试");
+                                    tracing::warn!("Failed to send the regular file offer; keeping the poll to retry next tick");
                                     continue;
                                 }
                                 last_polled_seq = seq_before;
@@ -388,7 +388,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             {
                                 tracing::warn!(
                                     bytes = nndesk_application::clipboard_payload_len(&payload),
-                                    "被控端剪贴板载荷超过单帧预算，本轮跳过同步"
+                                    "The host clipboard payload exceeds the single frame budget; skipping sync this round"
                                 );
                                 last_polled_seq = seq_before;
                                 continue;
@@ -402,7 +402,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 .await
                                 .is_err()
                             {
-                                tracing::warn!("发送被控端剪贴板更新失败，保留轮询等待下一拍重试");
+                                tracing::warn!("Failed to send the host clipboard update; keeping the poll to retry next tick");
                                 continue;
                             }
                             if let Some(digest) = digest {
@@ -414,7 +414,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             last_polled_seq = seq_before;
                         }
                         Err(_) => {
-                            debug!("读取被控端剪贴板失败，等待下一轮重试");
+                            debug!("Failed to read the host clipboard; waiting for the next round to retry");
                         }
                     }
                 }
@@ -637,7 +637,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                                         display_id = target_display,
                                         actual_display_id = runner.active_display_id(),
                                         max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                        "被控端切屏重试耗尽仍未确认，保留实际主屏并停止重发"
+                                        "The host display switch retries were exhausted without confirmation; keeping the actual primary display and stopping resends"
                                     );
                                 }
                                 DisplaySwitchAction::Send => {
@@ -683,7 +683,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                                 display_id = target_display,
                                 attempt = display_switch_retries,
                                 max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                "被控端确认切屏失败，保留待确认状态：{err}"
+                                "The host failed to confirm the display switch; keeping the pending confirmation state: {err}"
                             ),
                         }
                     }

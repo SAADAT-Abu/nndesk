@@ -128,7 +128,7 @@ where
                         })
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("链路诊断"),
+                        .child("Link diagnostics"),
                 ),
         )
         .child(
@@ -194,9 +194,9 @@ where
                 .text_color(theme.muted)
                 .child(model.detail),
         )
-        .child(diag_env_row("本机：", model.local_env_line, theme))
+        .child(diag_env_row("Local:", model.local_env_line, theme))
         .when_some(model.remote_env_line, |b, remote_line| {
-            b.child(diag_env_row("对端：", remote_line, theme))
+            b.child(diag_env_row("Peer:", remote_line, theme))
         })
         .child(
             div()

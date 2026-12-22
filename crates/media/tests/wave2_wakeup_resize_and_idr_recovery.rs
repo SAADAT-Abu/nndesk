@@ -1,4 +1,6 @@
-//! Wave 2 深度根因回归测试：750ms 静态保活瞬时唤醒、流中途分辨率热重建（免疫旧 ABR 尺寸抖动）、硬编解码升分辨率闭环与 500ms 周期 IDR 自愈。
+//! Wave 2 deep root-cause regression tests: instant wakeup from the 750ms static keepalive,
+//! mid-stream resolution hot rebuild (immune to old ABR size jitter), the hardware codec resolution
+//! increase closed loop and 500ms periodic IDR self-healing.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -69,8 +71,10 @@ fn make_patterned_bgra_frame(width: u32, height: u32, seed: u32) -> CapturedFram
     }
 }
 
-/// 模拟 DXGI 内核事件唤醒语义的可控采集器：无新帧时阻塞最多 `timeout_ms` 返回 `Unchanged`，
-/// 一旦外部触发桌面动作则 `<1ms` 立即唤醒返回最新帧（精确验证 `750ms` 保活期瞬时唤醒）。
+/// Controllable capturer simulating DXGI kernel event wakeup semantics: without new frames it
+/// blocks for at most `timeout_ms` and returns `Unchanged`,
+/// and once an external desktop action is triggered it wakes within `<1ms` and returns the latest
+/// frame (precisely verifying the instant wakeup during the `750ms` keepalive period).
 struct EventDrivenWakeupCapturer {
     width: u32,
     height: u32,
@@ -107,8 +111,10 @@ impl ScreenCapturer for EventDrivenWakeupCapturer {
     }
 }
 
-/// 验证当管线已收敛进入真实 `750ms`（`~1.33fps`）`STILL_KEEPALIVE` 静态保活阶段时，
-/// 突发桌面变化（如点击开始菜单/拖窗）在远小于 `50ms` 内立即唤醒采集与编码，绝不卡在 `750ms` 定时器里。
+/// Verifies that once the pipeline has converged into the real `750ms` (`~1.33fps`)
+/// `STILL_KEEPALIVE` static keepalive phase,
+/// a sudden desktop change (such as clicking the Start menu/dragging a window) wakes capture and
+/// encoding in far less than `50ms`, never stuck in the `750ms` timer.
 #[test]
 fn static_750ms_keepalive_wakes_on_motion_frame_with_sub_frame_latency() {
     let signal = Arc::new((Mutex::new(Some(1u32)), Condvar::new()));
@@ -148,7 +154,8 @@ fn static_750ms_keepalive_wakes_on_motion_frame_with_sub_frame_latency() {
     );
     while host.encoded_receiver().try_recv().is_ok() {}
 
-    // 仅等待 90ms（此时距离下一次 750ms 保活脉冲还有约 660ms！），突然注入桌面运动帧。
+    // Waits only 90ms (with about 660ms left before the next 750ms keepalive pulse!), then suddenly
+    // injects a desktop motion frame.
     std::thread::sleep(Duration::from_millis(90));
     let trigger_at = Instant::now();
     {
@@ -181,7 +188,8 @@ fn static_750ms_keepalive_wakes_on_motion_frame_with_sub_frame_latency() {
         .expect("clean shutdown");
 }
 
-/// 可在运行期热切换输出分辨率的合成采集器（模拟 `SetDisplayMode` / 虚拟屏缩放 / DPI 变更）。
+/// Synthetic capturer that can hot switch its output resolution at runtime (simulating
+/// `SetDisplayMode` / virtual display scaling / DPI changes).
 struct DynamicResolutionCapturer {
     packed_wh: Arc<AtomicUsize>,
     frame_counter: AtomicU32,
@@ -212,10 +220,12 @@ impl ScreenCapturer for DynamicResolutionCapturer {
     }
 }
 
-/// 验证流中途分辨率从 `320x192` 跳变至 `640x360` 时：
-/// 1. 编码器自动热重建并在新分辨率首帧强制输出携带新 `SPS/PPS` 的 `KEY_FRAME` IDR；
-/// 2. `ViewerMediaRunner` 零报错平滑解码出 `640x360` 新画面；
-/// 3. 随后周期性下发携带旧 `320x192` 初始宽高的 ABR `reconfigure` 绝不会把编码器打回旧尺寸或制造 IDR 风暴。
+/// Verifies that when the resolution jumps mid-stream from `320x192` to `640x360`:
+/// 1. the encoder hot rebuilds automatically and forces a `KEY_FRAME` IDR carrying the new
+///    `SPS/PPS` on the first frame at the new resolution;
+/// 2. `ViewerMediaRunner` decodes the new `640x360` picture smoothly with zero errors;
+/// 3. later periodic ABR `reconfigure` calls carrying the old `320x192` initial size never push the
+///    encoder back to the old size or create an IDR storm.
 #[test]
 fn mid_stream_resolution_change_hot_recreates_encoder_and_resists_stale_abr_reconfigure() {
     let packed_wh = Arc::new(AtomicUsize::new((320usize << 16) | 192usize));
@@ -243,7 +253,7 @@ fn mid_stream_resolution_change_hot_recreates_encoder_and_resists_stale_abr_reco
     let mut viewer = ViewerMediaRunner::spawn(decoder, 16, None).expect("spawn ViewerMediaRunner");
     let slot = viewer.latest_frame_slot();
 
-    // 1. 先稳定跑通 320x192 首阶段。
+    // 1. First runs the 320x192 phase stably.
     let mut got_initial_320 = false;
     let phase1_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < phase1_deadline && !got_initial_320 {
@@ -259,7 +269,7 @@ fn mid_stream_resolution_change_hot_recreates_encoder_and_resists_stale_abr_reco
     }
     assert!(got_initial_320, "首阶段必须成功解码出 320x192 画面");
 
-    // 2. 流中途热切采集分辨率至 640x360！
+    // 2. Hot switches the capture resolution mid-stream to 640x360!
     packed_wh.store((640usize << 16) | 360usize, Ordering::Release);
 
     let mut saw_resized_idr_with_sps_pps = false;
@@ -289,7 +299,8 @@ fn mid_stream_resolution_change_hot_recreates_encoder_and_resists_stale_abr_reco
     assert!(got_decoded_640, "解码器必须无缝输出新分辨率 640x360 画面");
     assert_eq!(viewer.stats().decode_errors, 0);
 
-    // 3. 模拟宿主 ABR 携旧初始宽高（320x192）连续下发 3 次码率热调：严禁把编码器打回 320x192！
+    // 3. Simulates the host ABR sending 3 consecutive bitrate hot adjustments carrying the old
+    //    initial size (320x192): pushing the encoder back to 320x192 is strictly forbidden!
     let kf_before_abr = host.stats().keyframes;
     for kbps in [2_600u32, 3_200, 3_900] {
         let mut stale_abr_cfg = initial_cfg.clone();
@@ -323,7 +334,8 @@ fn mid_stream_resolution_change_hot_recreates_encoder_and_resists_stale_abr_reco
     viewer.shutdown(deadline).expect("viewer shutdown");
 }
 
-/// 在具备物理 GPU 的 Windows 主机上验证真实硬件编码器/解码器流中途 `1280x720 -> 2560x1440` 动态升分辨率闭环。
+/// Verifies the closed loop of a dynamic mid-stream `1280x720 -> 2560x1440` resolution increase
+/// with real hardware encoders/decoders on Windows hosts with a physical GPU.
 #[cfg(windows)]
 #[test]
 fn hardware_hevc_mid_stream_resize_720p_to_1440p_loopback_when_available() {
@@ -397,7 +409,8 @@ fn hardware_hevc_mid_stream_resize_720p_to_1440p_loopback_when_available() {
     );
 }
 
-/// 模拟无参考帧时对非关键帧静默返回 `Ok(None)`（而非 `Err`）的硬件 MFT 解码器，仅在收到 `KEY_FRAME` 时恢复输出。
+/// Simulates a hardware MFT decoder that silently returns `Ok(None)` (not `Err`) for non-keyframes
+/// without a reference frame, recovering output only after receiving a `KEY_FRAME`.
 struct SilentDropUntilIdrDecoder(AtomicBool);
 
 impl VideoDecoder for SilentDropUntilIdrDecoder {
@@ -434,8 +447,10 @@ impl VideoDecoder for SilentDropUntilIdrDecoder {
     }
 }
 
-/// 验证当解码器因首帧 IDR 丢失或 `request_flush()` 对孤立 P 帧静默返回 `Ok(None)` 时，
-/// `ViewerMediaRunner` 立即触发 `on_idr_needed`，并在迟迟未收到关键帧期间按 `500ms` 周期自动重试，直至真 IDR 解出后停止。
+/// Verifies that when the decoder silently returns `Ok(None)` for orphan P frames because the first
+/// frame IDR was lost or after `request_flush()`,
+/// `ViewerMediaRunner` immediately triggers `on_idr_needed` and retries automatically on a `500ms`
+/// period while no keyframe arrives, stopping once a real IDR is decoded.
 #[test]
 fn viewer_runner_retries_on_idr_needed_every_500ms_on_orphan_none_until_idr_decoded() {
     let mut viewer = ViewerMediaRunner::spawn(
@@ -501,7 +516,8 @@ fn viewer_runner_retries_on_idr_needed_every_500ms_on_orphan_none_until_idr_deco
         .expect("clean shutdown");
 }
 
-/// 可控门闸记录解码器：首帧进入后阻塞等待测试线程放行，同时记录实际送入 `decode()` 的全部帧序号。
+/// Controllable gate recording decoder: after the first frame enters it blocks waiting for the test
+/// thread to release it, while recording every frame sequence actually passed to `decode()`.
 struct GatedRecordingDecoder {
     first_entered: Arc<AtomicBool>,
     release_first: Arc<AtomicBool>,
@@ -544,8 +560,10 @@ impl VideoDecoder for GatedRecordingDecoder {
     fn flush(&mut self) {}
 }
 
-/// 回归测试：验证 `ViewerMediaRunner` 在队列积压出更新的 IDR 关键帧时自动跳过前方注定被覆写的旧 P 帧（0ms 追平），
-/// 而在队列内无更新 IDR 时严格保序解码每一帧 P 帧，绝不破坏参考链。
+/// Regression test: verifies `ViewerMediaRunner` automatically skips old P frames ahead that are
+/// bound to be overwritten when a newer IDR keyframe is backlogged in the queue (0ms catch-up),
+/// while decoding every P frame strictly in order when there is no newer IDR in the queue, never
+/// breaking the reference chain.
 #[test]
 fn viewer_runner_fast_forwards_to_queued_idr_while_preserving_in_order_p_frames() {
     let first_entered = Arc::new(AtomicBool::new(false));
@@ -586,7 +604,8 @@ fn viewer_runner_fast_forwards_to_queued_idr_while_preserving_in_order_p_frames(
         }
     };
 
-    // 1. 送入首帧 1 并等待解码线程进入阻塞门闸，模拟窗口缩放/渲染瞬时卡顿。
+    // 1. Sends first frame 1 and waits for the decode thread to enter the blocking gate, simulating
+    //    a transient stall from window resizing/rendering.
     assert!(viewer.try_submit_encoded(mk_pkt(1, true)));
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     while !first_entered.load(Ordering::Acquire) {
@@ -594,7 +613,8 @@ fn viewer_runner_fast_forwards_to_queued_idr_while_preserving_in_order_p_frames(
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // 2. 在首帧阻塞期间向队列堆积 P2, P3, P4 与更新的 IDR5 + P6，然后放行。
+    // 2. While the first frame blocks, piles up P2, P3, P4 and a newer IDR5 + P6 in the queue, then
+    //    releases it.
     assert!(viewer.try_submit_encoded(mk_pkt(2, false)));
     assert!(viewer.try_submit_encoded(mk_pkt(3, false)));
     assert!(viewer.try_submit_encoded(mk_pkt(4, false)));
@@ -623,7 +643,8 @@ fn viewer_runner_fast_forwards_to_queued_idr_while_preserving_in_order_p_frames(
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // 3. 无新 IDR 时连续送入 P7/P8/P9，必须逐帧保序解码，绝不漏帧。
+    // 3. Without a new IDR, sends P7/P8/P9 in a row, which must be decoded strictly in order frame
+    //    by frame, never missing a frame.
     assert!(viewer.try_submit_encoded(mk_pkt(7, false)));
     assert!(viewer.try_submit_encoded(mk_pkt(8, false)));
     assert!(viewer.try_submit_encoded(mk_pkt(9, false)));

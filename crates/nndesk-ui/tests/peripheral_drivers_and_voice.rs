@@ -43,10 +43,10 @@ fn voice_capability_matrix_independently_gates_virtual_mic_and_voice_intercom() 
         Some(&no_virtual_mic_caps),
     );
     assert!(!mic_decision.enabled);
-    assert_eq!(mic_decision.badge_or_default(), "需虚拟声卡");
+    assert_eq!(mic_decision.badge_or_default(), "Virtual sound card needed");
     let mic_reason = mic_decision.disabled_reason.as_deref().unwrap_or_default();
     assert!(
-        mic_reason.contains("设置 → 驱动"),
+        mic_reason.contains("Settings → Drivers"),
         "虚拟麦克风禁用原因应引导至被控端设置页：{mic_reason}"
     );
 
@@ -67,9 +67,12 @@ fn voice_capability_matrix_independently_gates_virtual_mic_and_voice_intercom() 
         Some(&no_virtual_mic_caps),
     );
     assert!(!vd_decision.enabled);
-    assert_eq!(vd_decision.badge_or_default(), "需虚拟屏驱动");
+    assert_eq!(
+        vd_decision.badge_or_default(),
+        "Virtual display driver needed"
+    );
     let vd_reason = vd_decision.disabled_reason.as_deref().unwrap_or_default();
-    assert!(vd_reason.contains("设置 → 驱动"));
+    assert!(vd_reason.contains("Settings → Drivers"));
 
     // 反向场景：无扬声器但具备虚拟声卡 -> 允许虚拟麦克风，禁用语音对讲
     let no_speaker_caps = HostPlatformCapabilities {
@@ -91,7 +94,7 @@ fn voice_capability_matrix_independently_gates_virtual_mic_and_voice_intercom() 
         Some(&no_speaker_caps),
     );
     assert!(!disabled_intercom.enabled);
-    assert_eq!(disabled_intercom.badge_or_default(), "不支持");
+    assert_eq!(disabled_intercom.badge_or_default(), "Not supported");
 }
 
 #[test]
@@ -152,7 +155,11 @@ fn ack_tracker_voice_intercom_mutual_exclusion_timeout_and_reset() {
     let expired = tracker.expire_stale_pending(t0 + Duration::from_secs(8));
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].tone, BannerTone::Error);
-    assert!(expired[0].message.contains("语音对讲"));
+    assert!(
+        expired[0].message.contains("voice chat"),
+        "{}",
+        expired[0].message
+    );
     assert!(!tracker.has_any_pending());
     assert!(!tracker.voice_intercom_enabled);
     assert!(tracker.mic_passthrough_enabled);
@@ -181,7 +188,7 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
         virtual_display: VirtualDisplayDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
-            detail: "启用后可使用独占虚拟屏与无头远控".to_owned(),
+            detail: "Enables dedicated virtual displays and headless remote control".to_owned(),
             can_install_bundled: true,
             download_url: Some(
                 "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
@@ -192,8 +199,8 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
         },
         virtual_audio: VirtualAudioDriverSummary {
             readiness: DriverReadiness::ActionAvailable,
-            driver_label: "Steam 虚拟声卡".to_owned(),
-            detail: "检测到本机 Steam 驱动 · 可一键启用虚拟声卡".to_owned(),
+            driver_label: "Steam virtual sound card".to_owned(),
+            detail: "Steam driver detected on this computer · the virtual sound card can be enabled with one click".to_owned(),
             can_enable_steam_audio: true,
             vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
             available_drivers: Vec::new(),
@@ -205,17 +212,17 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
 
     assert_eq!(
         format_virtual_display_status(&initial.virtual_display),
-        "未安装 · 启用后可使用独占虚拟屏与无头远控"
+        "Not installed · Enables dedicated virtual displays and headless remote control"
     );
     assert!(
         VirtualDisplayDriverSummary::default()
             .detail
-            .contains("独占虚拟屏")
+            .contains("dedicated virtual display")
     );
     assert!(
         !VirtualDisplayDriverSummary::default()
             .detail
-            .contains("超级屏")
+            .contains("Super display")
     );
     assert_eq!(
         resolve_display_driver_action(&initial, None),
@@ -227,10 +234,10 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
     );
 
     // 按行独立 busy 态：虚拟屏安装中仅虚拟屏行 Busy，虚拟麦行保持原有动作不被串扰
-    let vdd_busy = DriverBusyState::new(DriverActionTarget::VirtualDisplay, "正在安装…");
+    let vdd_busy = DriverBusyState::new(DriverActionTarget::VirtualDisplay, "Installing…");
     assert_eq!(
         resolve_display_driver_action(&initial, Some(&vdd_busy)),
-        DisplayDriverAction::Busy("正在安装…".to_owned())
+        DisplayDriverAction::Busy("Installing…".to_owned())
     );
     assert_eq!(
         resolve_audio_driver_action(&initial, Some(&vdd_busy)),
@@ -238,14 +245,14 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
     );
 
     // 虚拟麦启用中仅虚拟麦行 Busy，虚拟屏行保持原有动作不被串扰
-    let audio_busy = DriverBusyState::new(DriverActionTarget::VirtualAudio, "正在启用…");
+    let audio_busy = DriverBusyState::new(DriverActionTarget::VirtualAudio, "Enabling…");
     assert_eq!(
         resolve_display_driver_action(&initial, Some(&audio_busy)),
         DisplayDriverAction::InstallBundled
     );
     assert_eq!(
         resolve_audio_driver_action(&initial, Some(&audio_busy)),
-        AudioDriverAction::Busy("正在启用…".to_owned())
+        AudioDriverAction::Busy("Enabling…".to_owned())
     );
 
     // 全局刷新时两行均展示「正在刷新…」
@@ -263,20 +270,20 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
     let vdd_msg = bridge
         .install_virtual_display_driver()
         .expect("bundled vdd install succeeds");
-    assert!(vdd_msg.contains("虚拟显示器驱动"));
+    assert!(vdd_msg.contains("virtual display driver"));
     let audio_msg = bridge
         .enable_steam_virtual_audio()
         .expect("steam audio enable succeeds");
-    assert!(audio_msg.contains("Steam 虚拟声卡"));
+    assert!(audio_msg.contains("Steam virtual sound card"));
 
     let ready_snap = bridge.peripheral_driver_snapshot();
     assert_eq!(
         format_virtual_display_status(&ready_snap.virtual_display),
-        "已就绪 · MttVDD"
+        "Ready · MttVDD"
     );
     assert_eq!(
         format_virtual_audio_status(&ready_snap.virtual_audio),
-        "已就绪 · Steam 虚拟声卡"
+        "Ready · Steam virtual sound card"
     );
     assert_eq!(
         resolve_display_driver_action(&ready_snap, None),
@@ -300,8 +307,8 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
         },
         virtual_audio: VirtualAudioDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
-            driver_label: "未配置".to_owned(),
-            detail: "仅可使用扬声器对讲".to_owned(),
+            driver_label: "Not configured".to_owned(),
+            detail: "Speaker-only voice chat available".to_owned(),
             can_enable_steam_audio: false,
             vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
             available_drivers: Vec::new(),
@@ -315,7 +322,7 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
     );
     assert_eq!(
         format_virtual_audio_status(&vb_snap.virtual_audio),
-        "未配置 · 仅可使用扬声器对讲"
+        "Not configured · Speaker-only voice chat available"
     );
     assert_eq!(
         resolve_audio_driver_action(&vb_snap, None),
@@ -346,7 +353,7 @@ fn settings_drivers_no_bundled_vdd_offers_download_page_and_ready_audio_keeps_de
         virtual_display: VirtualDisplayDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
-            detail: "启用后可使用独占虚拟屏与无头远控".to_owned(),
+            detail: "Enables dedicated virtual displays and headless remote control".to_owned(),
             can_install_bundled: false,
             download_url: Some(vdd_url.clone()),
             available_drivers: Vec::new(),
@@ -472,7 +479,10 @@ fn topbar_mic_button_reflects_both_virtual_mic_and_voice_intercom_states() {
     let mic_on = resolve_topbar_mic_button_state(true, None, true, None, true, false, false);
     assert!(mic_on.active);
     assert!(mic_on.clickable);
-    assert_eq!(mic_on.tooltip, "虚拟麦克风（已开启 · 点击关闭）");
+    assert_eq!(
+        mic_on.tooltip,
+        "Virtual microphone (on · click to turn off)"
+    );
     assert_eq!(
         mic_on.click_action,
         TopbarMicClickAction::ToggleMicPassthrough
@@ -490,7 +500,7 @@ fn topbar_mic_button_reflects_both_virtual_mic_and_voice_intercom_states() {
     );
     assert!(intercom_on.active);
     assert!(intercom_on.clickable);
-    assert_eq!(intercom_on.tooltip, "语音对讲（已开启 · 点击关闭）");
+    assert_eq!(intercom_on.tooltip, "Voice chat (on · click to turn off)");
     assert_eq!(
         intercom_on.click_action,
         TopbarMicClickAction::ToggleVoiceIntercom
@@ -573,7 +583,7 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
             DriverChoiceOption {
                 id: "parsec_vdd".to_owned(),
                 label: "Parsec Virtual Display Adapter".to_owned(),
-                detail: "已就绪".to_owned(),
+                detail: "Ready".to_owned(),
                 ready: true,
             },
         ],
@@ -585,7 +595,7 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
     assert!(!items[0].disabled);
     assert_eq!(items[1].value, "mtt_vdd");
     assert!(items[1].disabled);
-    assert!(items[1].label.contains("权限受限"));
+    assert!(items[1].label.contains("Permission limited"));
     assert_eq!(items[2].value, "parsec_vdd");
     assert!(!items[2].disabled);
     assert_eq!(selected_auto, DRIVER_AUTO_VALUE);
@@ -599,38 +609,42 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
         build_display_driver_select_items(&display_summary, Some("mtt_vdd"));
     assert_eq!(selected_restricted, "mtt_vdd");
     assert!(restricted_items[1].disabled);
-    assert!(restricted_items[1].label.contains("权限受限 · 已回退"));
+    assert!(
+        restricted_items[1]
+            .label
+            .contains("Permission limited · fell back")
+    );
     let (stale_items, selected_stale) =
         build_display_driver_select_items(&display_summary, Some("removed_driver"));
     assert_eq!(selected_stale, "removed_driver");
     assert_eq!(stale_items.len(), 4);
     assert!(stale_items[3].disabled);
-    assert!(stale_items[3].label.contains("已离线 · 已回退"));
+    assert!(stale_items[3].label.contains("offline · fell back"));
 
     // 第三方虚拟屏驱动离线回退展示中性技术名称，绝不暴露竞品产品名
     let (third_party_items, _) =
         build_display_driver_select_items(&display_summary, Some("gameviewer_vdd"));
     let fallback_label = third_party_items[3].label.as_ref();
-    assert!(fallback_label.contains("第三方 IddCx 虚拟显示器驱动"));
+    assert!(fallback_label.contains("Third-party IddCx virtual display driver"));
     assert!(!fallback_label.contains("UU") && !fallback_label.contains("GameViewer"));
 
     let (oray_items, _) = build_display_driver_select_items(&display_summary, Some("oray_vdd"));
     let oray_label = oray_items[3].label.as_ref();
-    assert!(oray_label.contains("第三方虚拟显示器驱动"));
+    assert!(oray_label.contains("Third-party virtual display driver"));
     assert!(!oray_label.contains("ToDesk") && !oray_label.contains("Oray"));
 
     // 2. 虚拟麦克风：双成对声卡 -> 首项自动选择，支持剥离 wasapi: 前缀匹配，
     //    离线 COM GUID 回显友好中文占位（绝不暴露裸 GUID）
     let audio_summary = VirtualAudioDriverSummary {
         readiness: DriverReadiness::Ready,
-        driver_label: "Steam 虚拟声卡".to_owned(),
+        driver_label: "Steam virtual sound card".to_owned(),
         detail: "当前生效 · Steam 虚拟声卡（Steam Streaming Microphone）".to_owned(),
         can_enable_steam_audio: true,
         vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
         available_drivers: vec![
             DriverChoiceOption {
                 id: "{0.0.1.00000000}.{steam-c}".to_owned(),
-                label: "Steam 虚拟声卡 · Steam Streaming Microphone".to_owned(),
+                label: "Steam virtual sound card · Steam Streaming Microphone".to_owned(),
                 detail: "注入 扬声器 → 录音 麦克风".to_owned(),
                 ready: true,
             },
@@ -652,7 +666,10 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
     assert_eq!(sel_missing, "{0.0.1.00000000}.{dead-beef-0000}");
     assert_eq!(missing_items.len(), 4);
     assert!(missing_items[3].disabled);
-    assert_eq!(missing_items[3].label, "原选虚拟声卡（已离线 · 已回退）");
+    assert_eq!(
+        missing_items[3].label,
+        "Previously selected virtual sound card (offline · fell back)"
+    );
 }
 
 /// 回归锁死 UI 层「断开远控后保留虚拟显示器」默认关闭并通过桥接往返保存。

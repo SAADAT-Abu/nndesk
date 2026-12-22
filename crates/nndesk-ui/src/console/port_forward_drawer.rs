@@ -102,7 +102,7 @@ pub(crate) fn render_port_forward_modal_card(
     let target_name = target_device_id
         .and_then(|id| view.devices.iter().find(|item| item.id == id))
         .map(|device| device.name.clone())
-        .unwrap_or_else(|| "当前设备".to_owned());
+        .unwrap_or_else(|| "Current device".to_owned());
     let card_w = (f32::from(window.viewport_size().width) - 32.0).clamp(340.0, 540.0);
     let max_card_h = (f32::from(window.viewport_size().height) - 32.0).clamp(240.0, 500.0);
 
@@ -116,9 +116,9 @@ pub(crate) fn render_port_forward_modal_card(
         list = list.child(empty_state(
             theme,
             IconName::Network,
-            "暂无端口映射规则",
+            "No port forwarding rules",
             Some(SharedString::from(
-                "点击上方快捷服务模板或填写端口，无需打开远控画面即可经加密 QUIC 隧道转发服务",
+                "Click a quick service template above or fill in ports to forward services through an encrypted QUIC tunnel without opening the remote view",
             )),
         ));
     } else {
@@ -162,7 +162,7 @@ pub(crate) fn render_port_forward_modal_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .truncate()
-                                .child(format!("端口映射 · {target_name}")),
+                                .child(format!("Port forwarding · {target_name}")),
                         ),
                 )
                 .child(
@@ -200,16 +200,20 @@ pub(crate) fn render_port_forward_modal_card(
                         .ghost()
                         .small()
                         .icon(IconName::RefreshCw)
-                        .label("刷新状态")
+                        .label("Refresh status")
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.refresh_port_forward_rules_for(target_device_id);
-                            view.show_notice(NoticeKind::Info, "已刷新端口映射运行状态", cx);
+                            view.show_notice(
+                                NoticeKind::Info,
+                                "Port forwarding status refreshed",
+                                cx,
+                            );
                         })),
                 )
                 .child(
                     Button::new("pf-modal-done")
                         .small()
-                        .label("完成")
+                        .label("Done")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_modal(cx);
                         })),
@@ -304,9 +308,9 @@ fn render_add_rule_form(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("新建本地→远端转发"),
+                        .child("New local → remote forward"),
                 )
-                .child(soft_tag(theme, "TCP · 支持内网跳板")),
+                .child(soft_tag(theme, "TCP · supports internal network jump hosts")),
         )
         .child(templates_row)
         .child(
@@ -321,7 +325,7 @@ fn render_add_rule_form(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(field_label(theme, "规则名称"))
+                        .child(field_label(theme, "Rule name"))
                         .child(Input::new(&view.pf_rule_name_input)),
                 )
                 .child(
@@ -331,7 +335,7 @@ fn render_add_rule_form(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(field_label(theme, "本地端口"))
+                        .child(field_label(theme, "Local port"))
                         .child(Input::new(&view.pf_local_port_input)),
                 ),
         )
@@ -353,7 +357,7 @@ fn render_add_rule_form(
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.0))
-                                .child(field_label(theme, "远端主机 / 内网 IP"))
+                                .child(field_label(theme, "Remote host / internal IP"))
                                 .when(is_lan_jump, |hdr| {
                                     hdr.child(
                                         div()
@@ -362,7 +366,7 @@ fn render_add_rule_form(
                                             .cursor_pointer()
                                             .text_size(px(10.5))
                                             .text_color(theme.accent)
-                                            .child("切回本机")
+                                            .child("Switch back to local")
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.pf_remote_host_input.update(cx, |s, cx| {
                                                     s.set_value("127.0.0.1".to_owned(), window, cx);
@@ -381,7 +385,7 @@ fn render_add_rule_form(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(field_label(theme, "远端端口"))
+                        .child(field_label(theme, "Remote port"))
                         .child(Input::new(&view.pf_remote_port_input)),
                 ),
         )
@@ -389,7 +393,7 @@ fn render_add_rule_form(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.subtle)
-                .child("远端主机填 127.0.0.1 访问被控端本机服务，也可填远端局域网内其他设备 IP（如 192.168.x.x）作为内网跳板。"),
+                .child("Use 127.0.0.1 as the remote host to reach services on the host itself, or another device IP on the remote LAN (such as 192.168.x.x) as an internal jump host."),
         )
         .when_some(conflict, |card, advice| {
             let rec = advice.recommended_port;
@@ -417,7 +421,7 @@ fn render_add_rule_form(
                     .child(
                         Button::new("pf-apply-recommended-port")
                             .xsmall()
-                            .label(format!("改用 {rec}"))
+                            .label(format!("Use {rec} instead"))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.pf_local_port_input.update(cx, |state, cx| {
                                     state.set_value(rec.to_string(), window, cx);
@@ -443,9 +447,9 @@ fn render_add_rule_form(
                 .disabled(busy)
                 .icon(IconName::Plus)
                 .label(if busy {
-                    "正在建立加密映射隧道…"
+                    "Establishing the encrypted forwarding tunnel…"
                 } else {
-                    "添加并启动映射"
+                    "Add and start forwarding"
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
                     submit_add_port_forward(view, target_device_id, window, cx);

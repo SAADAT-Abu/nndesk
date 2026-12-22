@@ -49,14 +49,20 @@ pub async fn handle_file_browser_stream_with_guard(
     cancel: CancellationToken,
 ) {
     if granted_mode != AccessMode::FullControl {
-        reject_file_browser_request(&*stream, "观看模式会话禁止浏览被控端文件系统".to_owned())
-            .await;
+        reject_file_browser_request(
+            &*stream,
+            "View-only sessions cannot browse the host file system".to_owned(),
+        )
+        .await;
         let _ = stream.close().await;
         return;
     }
     if file_guard.is_none() && !allow_file_transfer {
-        reject_file_browser_request(&*stream, "被控端策略已禁用文件传输与文件浏览".to_owned())
-            .await;
+        reject_file_browser_request(
+            &*stream,
+            "The host policy has disabled file transfer and file browsing".to_owned(),
+        )
+        .await;
         let _ = stream.close().await;
         return;
     }
@@ -83,7 +89,9 @@ pub async fn handle_file_browser_stream_with_guard(
                         path: String::new(),
                         parent: None,
                         entries: Vec::new(),
-                        error: Some(format!("枚举被控端根目录任务异常：{err}")),
+                        error: Some(format!(
+                            "The task enumerating host root directories failed: {err}"
+                        )),
                     },
                 }
             }
@@ -100,7 +108,7 @@ pub async fn handle_file_browser_stream_with_guard(
                         path,
                         parent: None,
                         entries: Vec::new(),
-                        error: Some(format!("读取被控端目录任务异常：{err}")),
+                        error: Some(format!("The task reading the host directory failed: {err}")),
                     },
                 }
             }
@@ -116,7 +124,9 @@ pub async fn handle_file_browser_stream_with_guard(
                     Err(err) => FileBrowserFrame::OpResult {
                         ok: false,
                         path: fallback_path,
-                        error: Some(format!("创建被控端目录任务异常：{err}")),
+                        error: Some(format!(
+                            "The task creating the host directory failed: {err}"
+                        )),
                     },
                 }
             }
@@ -190,7 +200,7 @@ fn restricted_root_listing_result(
                     parent: None,
                     entries,
                     error: Some(
-                        "当前未找到可用的已授权根目录，请确认被控端已有用户登录或刷新/重连后重试"
+                        "No usable authorized root directory found. Please make sure a user is signed in on the host, or refresh/reconnect and retry"
                             .to_owned(),
                     ),
                 }
@@ -237,7 +247,7 @@ pub fn list_roots_with_guard_blocking(guard: Option<&HostFileAccessGuard>) -> Fi
             parent: None,
             entries,
             error: Some(
-                "当前未找到可用的已授权根目录，请确认被控端已有用户登录或刷新/重连后重试"
+                "No usable authorized root directory found. Please make sure a user is signed in on the host, or refresh/reconnect and retry"
                     .to_owned(),
             ),
         },
@@ -281,7 +291,9 @@ pub fn list_directory_with_guard_blocking(
             path: trimmed.to_owned(),
             parent: None,
             entries: Vec::new(),
-            error: Some("目录路径不得包含相对回溯组件 `..`".to_owned()),
+            error: Some(
+                "Directory paths must not contain the relative parent component `..`".to_owned(),
+            ),
         };
     }
     if let Some(guard) = file_guard
@@ -303,7 +315,7 @@ pub fn list_directory_with_guard_blocking(
                 path: trimmed.to_owned(),
                 parent,
                 entries: Vec::new(),
-                error: Some(format!("无法读取目录 {trimmed}：{err}")),
+                error: Some(format!("Cannot read directory {trimmed}: {err}")),
             };
         }
     };
@@ -388,7 +400,7 @@ pub fn create_directory_with_guard_blocking(
         return FileBrowserFrame::OpResult {
             ok: false,
             path: String::new(),
-            error: Some("父目录路径不能为空".to_owned()),
+            error: Some("The parent directory path cannot be empty".to_owned()),
         };
     }
 
@@ -411,7 +423,10 @@ pub fn create_directory_with_guard_blocking(
         return FileBrowserFrame::OpResult {
             ok: false,
             path: trimmed_parent.to_owned(),
-            error: Some("父目录路径不得包含相对回溯组件 `..`".to_owned()),
+            error: Some(
+                "The parent directory path must not contain the relative parent component `..`"
+                    .to_owned(),
+            ),
         };
     }
     let target = parent.join(&safe_name);
@@ -419,7 +434,9 @@ pub fn create_directory_with_guard_blocking(
         return FileBrowserFrame::OpResult {
             ok: false,
             path: trimmed_parent.to_owned(),
-            error: Some(format!("新建目录路径越出父目录：{safe_name}")),
+            error: Some(format!(
+                "The new directory path escapes the parent directory: {safe_name}"
+            )),
         };
     }
     // 先完成 Guard 的语法、活体身份和写入边界校验，再探测父目录，避免身份失效时提前产生文件系统 I/O。
@@ -436,7 +453,9 @@ pub fn create_directory_with_guard_blocking(
         return FileBrowserFrame::OpResult {
             ok: false,
             path: trimmed_parent.to_owned(),
-            error: Some(format!("目标父目录不存在或非目录：{trimmed_parent}")),
+            error: Some(format!(
+                "The target parent directory does not exist or is not a directory: {trimmed_parent}"
+            )),
         };
     }
 
@@ -449,7 +468,7 @@ pub fn create_directory_with_guard_blocking(
         Err(err) => FileBrowserFrame::OpResult {
             ok: false,
             path: target.to_string_lossy().into_owned(),
-            error: Some(format!("创建文件夹失败：{err}")),
+            error: Some(format!("Failed to create the folder: {err}")),
         },
     }
 }

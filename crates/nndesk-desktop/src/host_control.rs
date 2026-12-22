@@ -480,7 +480,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     );
                 }
                 Err(err) => {
-                    debug!(session_id = %ctx.session_id, "处理控制消息被拒绝或失败：{err}");
+                    debug!(session_id = %ctx.session_id, "Handling the control message was refused or failed: {err}");
                     if is_interactive_input_msg
                         && ctx.granted_mode == AccessMode::FullControl
                         && matches!(err, nndesk_application::AppError::PermissionDenied(_))
@@ -556,7 +556,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 .await
                 .is_err()
             {
-                tracing::warn!("关闭单应用会话超时");
+                tracing::warn!("Timed out closing the single app session");
             }
             if let Err(error) = ctx
                 .orchestrator
@@ -567,7 +567,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 )
                 .await
             {
-                tracing::warn!(%error,"关闭应用连接失败");
+                tracing::warn!(%error,"Failed to close the app connection");
             }
             ctx.reclaim_notify.cancel();
             if let Some(task) = recovery_task {

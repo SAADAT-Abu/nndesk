@@ -1,28 +1,38 @@
-//! 拼音匹配引擎：汉字转全拼/首字母，以及应用搜索的多候选模糊匹配。
+//! Pinyin matching engine: converts Chinese characters to full pinyin/initials, plus
+//! multi-candidate fuzzy matching for app search.
 //!
-//! 纯 Rust 零依赖实现，数据来自 `pinyin_table` 的静态紧凑表（按码点 O(1) 查表），
-//! 不做 I/O、不维护全局可变状态，适合在 UI 每次按键输入时同步调用。
+//! Pure Rust with zero dependencies; data comes from the static compact table in `pinyin_table`
+//! (O(1) lookup by code point),
+//! with no I/O and no global mutable state, so it is safe to call synchronously on every UI
+//! keystroke.
 //!
 //! @author kongweiguang
 
 #[path = "pinyin_table.rs"]
 mod pinyin_table;
 
-/// 查询单个字符的最常用无声调小写拼音。
+/// Looks up the most common toneless lowercase pinyin of a single character.
 ///
-/// 设计原因：对外暴露最小粒度的查表能力，便于上层自行组合（例如高亮命中区间或做拼音排序）。
-/// 约束：覆盖 CJK 统一汉字基本区 `U+4E00..=U+9FFF`，多音字取最常用读音；
-/// 非汉字或表中无读音的字符返回 `None`。返回 `&'static str` 指向静态音节表，零分配。
+/// Design: exposes the smallest-grained lookup so upper layers can compose their own features (e.g.
+/// highlighting matched ranges or pinyin sorting).
+/// Constraint: covers the CJK Unified Ideographs basic block `U+4E00..=U+9FFF`; characters with
+/// multiple readings use the most common one;
+/// non-Chinese characters or characters without a reading return `None`. The returned `&'static
+/// str` points into the static syllable table, zero allocation.
 pub fn char_pinyin(ch: char) -> Option<&'static str> {
     pinyin_table::lookup(ch)
 }
 
-/// 将文本转换为小写无声调全拼连写字符串。
+/// Converts text into a concatenated lowercase toneless full-pinyin string.
 ///
-/// 设计原因：搜索与索引场景需要把 `微信` 归一为 `weixin`，便于与拉丁字母输入做子串比对。
-/// 约束：汉字转全拼（多音字取最常用读音），ASCII 字母数字转小写原样保留，
-/// 其余字符（空白、标点、无读音字符）一律丢弃，保证输出只含 `[a-z0-9]`。
-/// 取舍：不插入音节分隔符，使 `weix` 这类跨音节前缀也能直接子串命中。
+/// Design: search and indexing need to normalize `微信` to `weixin` for substring comparison with
+/// Latin input.
+/// Constraint: Chinese characters become full pinyin (most common reading for polyphones); ASCII
+/// letters and digits are lowercased and kept,
+/// all other characters (whitespace, punctuation, characters without a reading) are dropped, so the
+/// output only contains `[a-z0-9]`.
+/// Trade-off: no syllable separators are inserted, so cross-syllable prefixes like `weix` still
+/// match as substrings.
 pub fn to_pinyin_full(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     for ch in text.chars() {
@@ -35,11 +45,14 @@ pub fn to_pinyin_full(text: &str) -> String {
     out
 }
 
-/// 将文本转换为拼音首字母串。
+/// Converts text into a string of pinyin initials.
 ///
-/// 设计原因：支持 `wx` 命中 `微信`、`wyy` 命中 `网易云音乐` 这类最常见的简拼检索。
-/// 约束：汉字取最常用读音的首字母，ASCII 字母数字转小写原样保留，其他字符丢弃。
-/// 取舍：ASCII 字母数字不折叠为单字符，避免 `QQ音乐` 之类混合名称的首字母串失真。
+/// Design: supports the most common abbreviated searches, such as `wx` matching `微信` and `wyy`
+/// matching `网易云音乐`.
+/// Constraint: Chinese characters use the initial of their most common reading; ASCII letters and
+/// digits are lowercased and kept; other characters are dropped.
+/// Trade-off: ASCII letters and digits are not folded to a single character, so initials of mixed
+/// names like `QQ音乐` are not distorted.
 pub fn to_pinyin_initials(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -52,15 +65,18 @@ pub fn to_pinyin_initials(text: &str) -> String {
     out
 }
 
-/// 判断应用是否命中搜索查询。
+/// Returns whether an app matches the search query.
 ///
-/// 设计原因：应用启动器需同时支持原文、英文名、窗口标题以及全拼/简拼搜索，
-/// 统一收口在领域层，保证桌面端、移动端与 Web 端行为一致。
-/// 约束：`query` 去首尾空白后为空时视为“不过滤”，返回 `true`；
-/// 候选依次为 `name`、`english_name`、每个 `window_titles`，任一命中即返回 `true`。
-/// 取舍：查询含汉字或标点时只做原文子串匹配（大小写不敏感、可忽略空白），不把查询转拼音，
-/// 避免同音字（如 `未信`）误命中 `微信`；纯 ASCII 字母数字查询会启用多音字感知的全拼与首字母匹配，
-/// 确保 `yinyue` / `wyyyy` 能命中 `网易云音乐`、`chongqing` 能命中 `重庆`。
+/// Design: the app launcher must support original text, English name, window title and
+/// full/abbreviated pinyin search,
+/// all handled in the domain layer so desktop, mobile and web behave identically.
+/// Constraint: a `query` that is empty after trimming means "no filter" and returns `true`;
+/// candidates are `name`, `english_name` and each of `window_titles`; any match returns `true`.
+/// Trade-off: queries containing Chinese or punctuation only do original-text substring matching
+/// (case-insensitive, whitespace-tolerant) and are not converted to pinyin,
+/// so homophones (e.g. `未信`) do not falsely match `微信`; pure ASCII alphanumeric queries enable
+/// polyphone-aware full-pinyin and initials matching,
+/// so `yinyue` / `wyyyy` match `网易云音乐` and `chongqing` matches `重庆`.
 pub fn matches_app_query(
     query: &str,
     name: &str,
@@ -78,23 +94,29 @@ pub fn matches_app_query(
         .any(|candidate| normalized.matches(candidate))
 }
 
-/// 预先归一化的查询对象，避免对同一应用的多个候选重复规范化。
+/// Pre-normalized query object, avoiding repeated normalization across the candidates of one app.
 ///
-/// 设计原因：单次查询会依次匹配名称、英文名及多个窗口标题，前置一次归一化可消除重复分配。
+/// Design: a single query matches the name, English name and several window titles in turn;
+/// normalizing once up front removes repeated allocations.
 struct NormalizedQuery {
-    /// 小写化后的原文查询（保留内部空白），用于直接大小写不敏感子串匹配。
+    /// Lowercased original query (internal whitespace kept), for direct case-insensitive substring
+    /// matching.
     lower: String,
-    /// 去除全部空白后的小写查询，用于忽略空白的原文子串匹配。
+    /// Lowercased query with all whitespace removed, for whitespace-insensitive original-text
+    /// substring matching.
     compact: String,
-    /// 仅含 ASCII `[a-z0-9]` 的拼音匹配键；查询包含汉字或标点时为 `None`。
+    /// Pinyin match key containing only ASCII `[a-z0-9]`; `None` when the query contains Chinese
+    /// characters or punctuation.
     pinyin_key: Option<String>,
 }
 
 impl NormalizedQuery {
-    /// 从已 trim 的非空查询构建归一化结构。
+    /// Builds the normalized structure from an already-trimmed non-empty query.
     ///
-    /// 约束：仅当去除空白后的查询全部由 ASCII 字母数字构成时才启用拼音匹配键，
-    /// 从而自动排除含汉字（避免同音误命中）及纯标点查询。
+    /// Constraint: the pinyin match key is only enabled when the whitespace-stripped query is
+    /// entirely ASCII alphanumeric,
+    /// which automatically excludes queries with Chinese characters (avoiding homophone false
+    /// matches) and pure punctuation.
     fn new(query: &str) -> Self {
         let lower = query.to_lowercase();
         let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
@@ -108,10 +130,11 @@ impl NormalizedQuery {
         }
     }
 
-    /// 判断单个候选文本是否命中当前查询。
+    /// Returns whether a single candidate text matches the current query.
     ///
-    /// 设计原因：按由廉价到昂贵的顺序短路（原文子串 → 去空白子串 → 全拼 DP → 首字母 DP），
-    /// 常见英文与中文原文命中无需触发拼音查表。
+    /// Design: short-circuits from cheapest to most expensive (original substring ->
+    /// whitespace-free substring -> full-pinyin DP -> initials DP),
+    /// so common English and Chinese original-text matches never trigger a pinyin lookup.
     fn matches(&self, candidate: &str) -> bool {
         let lower = candidate.to_lowercase();
         if lower.contains(&self.lower) {
@@ -129,11 +152,14 @@ impl NormalizedQuery {
     }
 }
 
-/// 多音字感知的全拼子串匹配器（动态规划，无组合爆炸）。
+/// Polyphone-aware full-pinyin substring matcher (dynamic programming, no combinatorial explosion).
 ///
-/// 设计原因：直接穷举多音字组合在长窗口标题上会呈指数级退化；
-/// 改为按字符顺序推进前缀可达状态 `reached[0..=key.len()]`，时间复杂度稳定为 O(N * M * k)（k <= 4）。
-/// 约束：`key` 必须非空且仅含小写 ASCII 字节；非 ASCII 字母数字且无拼音的字符按 `to_pinyin_full` 规则丢弃。
+/// Design: enumerating polyphone combinations directly degrades exponentially on long window
+/// titles;
+/// instead, prefix reachability `reached[0..=key.len()]` advances character by character, giving a
+/// stable O(N * M * k) (k <= 4).
+/// Constraint: `key` must be non-empty lowercase ASCII bytes; characters that are not ASCII
+/// alphanumeric and have no pinyin are dropped per `to_pinyin_full`.
 fn matches_full_pinyin_polyphone(candidate: &str, key: &[u8]) -> bool {
     let m = key.len();
     if m == 0 {
@@ -169,11 +195,14 @@ fn matches_full_pinyin_polyphone(candidate: &str, key: &[u8]) -> bool {
     false
 }
 
-/// 将单个音节（或单字符 ASCII token）推进全拼 DP 状态。
+/// Advances the full-pinyin DP state by one syllable (or a single-character ASCII token).
 ///
-/// 设计原因：同时处理三种子串落点——整段落在当前 token 内、在当前 token 后缀起头、
-/// 以及承接上一字符的前缀状态并在当前 token 内收尾或继续延伸。
-/// 约束：返回 `true` 表示已经完整命中 `key`，调用方可立即短路。
+/// Design: handles three substring placements at once: entirely within the current token, starting
+/// at a suffix of the current token,
+/// and continuing a prefix state from the previous character that ends or keeps extending within
+/// the current token.
+/// Constraint: returning `true` means `key` is fully matched and the caller can short-circuit
+/// immediately.
 fn step_full_pinyin_token(token: &[u8], key: &[u8], reached: &[bool], next: &mut [bool]) -> bool {
     let m = key.len();
     if token.len() >= m && token.windows(m).any(|window| window == key) {
@@ -200,10 +229,11 @@ fn step_full_pinyin_token(token: &[u8], key: &[u8], reached: &[bool], next: &mut
     false
 }
 
-/// 多音字感知的拼音首字母子串匹配器（动态规划）。
+/// Polyphone-aware pinyin initials substring matcher (dynamic programming).
 ///
-/// 设计原因：支持“网易云音乐”同时命中 `wyyyl` 与 `wyyyy`、“重庆”同时命中 `cq` 与 `zq`。
-/// 约束：`key` 必须非空且仅含小写 ASCII 字节；每个汉字取其所有可用读音的首字节集合（去重）。
+/// Design: lets "网易云音乐" match both `wyyyl` and `wyyyy`, and "重庆" match both `cq` and `zq`.
+/// Constraint: `key` must be non-empty lowercase ASCII bytes; each Chinese character uses the
+/// deduplicated set of first bytes of all its readings.
 fn matches_initials_polyphone(candidate: &str, key: &[u8]) -> bool {
     let m = key.len();
     if m == 0 {
@@ -238,10 +268,13 @@ fn matches_initials_polyphone(candidate: &str, key: &[u8]) -> bool {
     false
 }
 
-/// 提取单个字符在首字母匹配中的候选 ASCII 字节集合（原地写入定长缓冲区并去重）。
+/// Extracts a character's candidate ASCII bytes for initials matching (written in place into a
+/// fixed-length buffer and deduplicated).
 ///
-/// 设计原因：多音字的不同读音常共享同一首字母（例如 `le` 与 `luo`），去重后减少无效比对。
-/// 约束：ASCII 字母数字返回其小写字节；非汉字且非 ASCII 字母数字返回 0。
+/// Design: different readings of a polyphone often share an initial (e.g. `le` and `luo`), so
+/// deduplication cuts useless comparisons.
+/// Constraint: ASCII letters and digits return their lowercase byte; characters that are neither
+/// Chinese nor ASCII alphanumeric return 0.
 fn collect_char_initials(ch: char, out: &mut [u8; pinyin_table::MAX_READINGS_PER_CHAR]) -> usize {
     if ch.is_ascii_alphanumeric() {
         out[0] = ch.to_ascii_lowercase() as u8;

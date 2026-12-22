@@ -22,9 +22,11 @@ pub(super) fn soft_actions(block: AppWindowInputBlock) -> Vec<(Action, String)> 
 /// 软恢复胶囊文案与按钮标签，保持与 `design.md` §2.3 一致；所有恢复入口只读取此单一真值。
 pub(super) fn soft_recovery_copy(block: AppWindowInputBlock) -> (&'static str, &'static str) {
     match block {
-        AppWindowInputBlock::FocusLost => ("远端窗口未激活", "继续控制"),
-        AppWindowInputBlock::Occluded => ("远端窗口被遮挡", "继续控制"),
-        AppWindowInputBlock::ObstructionPersistent => ("请在远端移开遮挡窗口", "重试"),
+        AppWindowInputBlock::FocusLost => ("Remote window is not active", "Continue control"),
+        AppWindowInputBlock::Occluded => ("Remote window is covered", "Continue control"),
+        AppWindowInputBlock::ObstructionPersistent => {
+            ("Move the covering window away on the remote side", "Retry")
+        }
     }
 }
 
@@ -82,7 +84,7 @@ pub(super) fn soft_pill_copy(
     state: Option<AppWindowInputBlock>,
 ) -> (&'static str, Option<&'static str>) {
     match state {
-        None => ("正在激活…", None),
+        None => ("Activating…", None),
         Some(block) => {
             let (message, label) = soft_recovery_copy(block);
             (message, Some(label))
@@ -184,43 +186,43 @@ pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {
         | Status::Reconnecting { .. }
         | Status::Launching {
             can_cancel: true, ..
-        } => (Action::Cancel, "取消"),
+        } => (Action::Cancel, "Cancel"),
         Status::SelectCandidate { candidates, .. } => {
             let mut rows: Vec<_> = candidates
                 .iter()
                 .map(|candidate| {
                     let title = if candidate.title.trim().is_empty() {
-                        format!("窗口 {}", candidate.window_id)
+                        format!("Window {}", candidate.window_id)
                     } else {
-                        format!("{} · 窗口 {}", candidate.title, candidate.window_id)
+                        format!("{} · Window {}", candidate.title, candidate.window_id)
                     };
                     (Action::Select(candidate.window_id), title)
                 })
                 .collect();
-            rows.push((Action::Cancel, "取消".into()));
+            rows.push((Action::Cancel, "Cancel".into()));
             return rows;
         }
         Status::Paused {
             reason: Pause::Minimized,
             can_restore: true,
-        } => (Action::Restore, "恢复窗口"),
+        } => (Action::Restore, "Restore window"),
         Status::Paused {
             reason: Pause::Occluded | Pause::FocusLost,
             ..
-        } => (Action::Focus, "继续控制"),
+        } => (Action::Focus, "Continue control"),
         Status::Paused {
             reason: Pause::BudgetSuspended,
             ..
-        } => (Action::Focus, "激活画面"),
+        } => (Action::Focus, "Activate view"),
         Status::Paused {
             reason: Pause::CaptureError,
             ..
         }
-        | Status::Failed { .. } => (Action::Reconnect, "重新连接"),
-        Status::RemoteClosed { .. } => (Action::Relaunch, "重新打开"),
-        Status::LaunchFailed { .. } => (Action::Relaunch, "重试"),
+        | Status::Failed { .. } => (Action::Reconnect, "Reconnect"),
+        Status::RemoteClosed { .. } => (Action::Relaunch, "Reopen"),
+        Status::LaunchFailed { .. } => (Action::Relaunch, "Retry"),
         Status::Conflict { .. } | Status::UpgradeRequired { .. } | Status::SessionEnded { .. } => {
-            (Action::Close, "关闭此窗口")
+            (Action::Close, "Close this window")
         }
         _ => return Vec::new(),
     };
@@ -230,19 +232,25 @@ pub(super) fn actions(status: &Status) -> Vec<(Action, String)> {
 /// 区分系统安全边界、资源暂停和可恢复遮挡，不暗示客户端可以解除远端锁定。
 fn message(status: &Status) -> (&'static str, String) {
     match status {
-        Status::Connecting { stage } => ("正在连接", stage.clone()),
-        Status::Launching { app_name, .. } => ("正在打开应用", app_name.clone()),
-        Status::SelectCandidate { app_name, .. } => ("选择要控制的窗口", app_name.clone()),
+        Status::Connecting { stage } => ("Connecting", stage.clone()),
+        Status::Launching { app_name, .. } => ("Opening app", app_name.clone()),
+        Status::SelectCandidate { app_name, .. } => {
+            ("Choose a window to control", app_name.clone())
+        }
         Status::Paused { reason, .. } => (
-            "画面已暂停",
+            "View paused",
             match reason {
-                Pause::Minimized => "远端窗口已最小化",
-                Pause::Occluded => "远端窗口被遮挡",
-                Pause::FocusLost => "远端窗口已失去焦点",
-                Pause::BudgetSuspended => "画面因资源限制暂停",
-                Pause::UacOrSecureDesktop => "远端处于安全桌面，请在远端完成确认。",
-                Pause::Locked => "远端设备已锁定，请在远端解锁。",
-                Pause::CaptureError => "无法获取远端窗口画面",
+                Pause::Minimized => "Remote window is minimized",
+                Pause::Occluded => "Remote window is covered",
+                Pause::FocusLost => "Remote window lost focus",
+                Pause::BudgetSuspended => "View paused due to resource limits",
+                Pause::UacOrSecureDesktop => {
+                    "The remote is on the secure desktop. Please confirm on the remote side."
+                }
+                Pause::Locked => {
+                    "The remote device is locked. Please unlock it on the remote side."
+                }
+                Pause::CaptureError => "Unable to get the remote window view",
             }
             .into(),
         ),
@@ -250,15 +258,20 @@ fn message(status: &Status) -> (&'static str, String) {
             attempt,
             max_attempts,
         } => (
-            "正在重新连接",
-            format!("第 {attempt} 次，共 {max_attempts} 次"),
+            "Reconnecting",
+            format!("Attempt {attempt} of {max_attempts}"),
         ),
-        Status::RemoteClosed { app_name } => ("应用已关闭", app_name.clone()),
-        Status::Conflict { message } => ("已有会话正在使用，未抢占连接", message.clone()),
-        Status::UpgradeRequired { message } => ("请先升级远端客户端", message.clone()),
-        Status::SessionEnded { message } => ("会话已结束", message.clone()),
-        Status::LaunchFailed { message } => ("应用打开失败", message.clone()),
-        Status::Failed { message } => ("无法连接应用", message.clone()),
+        Status::RemoteClosed { app_name } => ("App closed", app_name.clone()),
+        Status::Conflict { message } => (
+            "A session is already in use; the connection was not taken over",
+            message.clone(),
+        ),
+        Status::UpgradeRequired { message } => {
+            ("Please upgrade the remote client first", message.clone())
+        }
+        Status::SessionEnded { message } => ("Session ended", message.clone()),
+        Status::LaunchFailed { message } => ("Failed to open the app", message.clone()),
+        Status::Failed { message } => ("Unable to connect to the app", message.clone()),
         Status::Streaming => ("", String::new()),
     }
 }
@@ -271,7 +284,7 @@ pub(super) fn render(
 ) -> AnyElement {
     let waiting = view.waiting_for_frame();
     let (title, detail) = if waiting {
-        ("正在等待画面", String::new())
+        ("Waiting for video", String::new())
     } else {
         message(&view.interaction.snapshot.status)
     };

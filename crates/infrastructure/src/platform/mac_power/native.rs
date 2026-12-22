@@ -1,7 +1,10 @@
-//! macOS 电源原生桥接：IOKit `IOPMAssertion`、`login.framework` 锁屏与 AppleEvents 注销/重启/关机。
+//! macOS native power bridge: IOKit `IOPMAssertion`, `login.framework` lock screen and AppleEvents
+//! logout/reboot/shutdown.
 //!
-//! 设计取舍：仅在 `target_os = "macos"` 编译；所有 `unsafe` 均限定为 RAII 包装的 CoreFoundation/IOKit
-//! 调用，错误统一映射为 `InfraError::SystemControl`，由上层子模块决定是否转换为 `AppError`。
+//! Design trade-off: compiled only for `target_os = "macos"`; every `unsafe` is limited to
+//! RAII-wrapped CoreFoundation/IOKit
+//! calls, with errors mapped uniformly to `InfraError::SystemControl`, leaving it to upper
+//! submodules to decide whether to convert into `AppError`.
 //!
 //! @author kongweiguang
 
@@ -20,7 +23,8 @@ type CFStringEncoding = u32;
 
 const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
 const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
-/// `kIOPMUserActiveLocal`（IOKit `IOPMLib.h`）：声明本地用户活动以立即点亮已休眠的 macOS 显示器。
+/// `kIOPMUserActiveLocal` (IOKit `IOPMLib.h`): declares local user activity to light up a sleeping
+/// macOS display immediately.
 const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 
 const LOGIN_FRAMEWORK_CANDIDATES: [&str; 2] = [
@@ -56,17 +60,19 @@ unsafe extern "C" {
     fn IOPMAssertionRelease(assertion_id: u32) -> i32;
 }
 
-/// `CFStringRef` RAII 包装，保证离开作用域必然调用 `CFRelease`。
+/// RAII wrapper of `CFStringRef`, guaranteeing `CFRelease` is called on leaving scope.
 struct OwnedCfString(CFStringRef);
 
 impl OwnedCfString {
-    /// 以 UTF-8 字节创建 CFString；长度溢出或系统返回空指针时返回结构化错误。
+    /// Creates a CFString from UTF-8 bytes; returns a structured error on length overflow or when
+    /// the system returns a null pointer.
     fn from_str(text: &str) -> Result<Self, InfraError> {
         let num_bytes = isize::try_from(text.len()).map_err(|_| InfraError::SystemControl {
             action: "mac_cfstring",
-            reason: "字符串长度超出 CFIndex 范围".to_owned(),
+            reason: "String length exceeds the CFIndex range".to_owned(),
         })?;
-        // SAFETY: `text.as_ptr()` 为有效 UTF-8 字节切片，返回非空对象由 `Drop` 配对释放。
+        // SAFETY: `text.as_ptr()` is a valid UTF-8 byte slice, and the returned non-null object is
+        // released in a pair by `Drop`.
         let ptr_ref = unsafe {
             CFStringCreateWithBytes(
                 ptr::null(),
@@ -79,7 +85,7 @@ impl OwnedCfString {
         if ptr_ref.is_null() {
             return Err(InfraError::SystemControl {
                 action: "mac_cfstring",
-                reason: "创建 CoreFoundation CFString 失败".to_owned(),
+                reason: "Failed to create the CoreFoundation CFString".to_owned(),
             });
         }
         Ok(Self(ptr_ref))
@@ -89,19 +95,19 @@ impl OwnedCfString {
 impl Drop for OwnedCfString {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` 由 `CFStringCreateWithBytes` 拥有且仅释放一次。
+            // SAFETY: `self.0` is owned by `CFStringCreateWithBytes` and released only once.
             unsafe { CFRelease(self.0) };
         }
     }
 }
 
-/// `dlopen` 动态库句柄 RAII 守卫，确保退出作用域必然关闭句柄。
+/// RAII guard of the `dlopen` library handle, guaranteeing the handle is closed on leaving scope.
 struct OwnedDlHandle(*mut c_void);
 
 impl Drop for OwnedDlHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` 由 `libc::dlopen` 成功返回且仅关闭一次。
+            // SAFETY: `self.0` was returned successfully by `libc::dlopen` and is closed only once.
             unsafe {
                 libc::dlclose(self.0);
             }
@@ -109,11 +115,13 @@ impl Drop for OwnedDlHandle {
     }
 }
 
-/// 声明一次本地用户活动以主动唤醒已熄屏/休眠的 macOS 显示器，返回由调用方负责释放的断言 ID。
+/// Declares one local user activity to actively wake a screen-off/sleeping macOS display, returning
+/// an assertion ID the caller is responsible for releasing.
 pub(super) fn declare_user_activity(reason: &str) -> Result<u32, InfraError> {
     let cf_reason = OwnedCfString::from_str(reason)?;
     let mut assertion_id: u32 = 0;
-    // SAFETY: `cf_reason` 在调用期间有效，`assertion_id` 为有效可写栈变量。
+    // SAFETY: `cf_reason` is valid during the call, and `assertion_id` is a valid writable stack
+    // variable.
     let status = unsafe {
         IOPMAssertionDeclareUserActivity(cf_reason.0, K_IOPM_USER_ACTIVE_LOCAL, &mut assertion_id)
     };
@@ -122,17 +130,18 @@ pub(super) fn declare_user_activity(reason: &str) -> Result<u32, InfraError> {
     } else {
         Err(InfraError::SystemControl {
             action: "mac_display_wake",
-            reason: format!("IOKit IOPMAssertionDeclareUserActivity 失败（IOReturn={status}）"),
+            reason: format!("IOKit IOPMAssertionDeclareUserActivity failed (IOReturn={status})"),
         })
     }
 }
 
-/// 创建指定类型的 IOKit 电源断言并返回断言 ID。
+/// Creates an IOKit power assertion of the given type and returns the assertion ID.
 pub(super) fn create_pm_assertion(assertion_type: &str, reason: &str) -> Result<u32, InfraError> {
     let cf_type = OwnedCfString::from_str(assertion_type)?;
     let cf_reason = OwnedCfString::from_str(reason)?;
     let mut assertion_id: u32 = 0;
-    // SAFETY: 两个 `CFStringRef` 在调用期间有效，`assertion_id` 为有效可写栈变量。
+    // SAFETY: both `CFStringRef`s are valid during the call, and `assertion_id` is a valid writable
+    // stack variable.
     let status = unsafe {
         IOPMAssertionCreateWithName(
             cf_type.0,
@@ -147,27 +156,31 @@ pub(super) fn create_pm_assertion(assertion_type: &str, reason: &str) -> Result<
         Err(InfraError::SystemControl {
             action: "mac_sleep_inhibit",
             reason: format!(
-                "IOKit IOPMAssertionCreateWithName({assertion_type}) 失败（IOReturn={status}）"
+                "IOKit IOPMAssertionCreateWithName({assertion_type}) failed (IOReturn={status})"
             ),
         })
     }
 }
 
-/// 释放指定 ID 的 IOKit 电源断言。
+/// Releases the IOKit power assertion with the given ID.
 pub(super) fn release_pm_assertion(assertion_id: u32) -> Result<(), InfraError> {
-    // SAFETY: `assertion_id` 为此前 `IOPMAssertionCreateWithName` 返回的有效断言句柄。
+    // SAFETY: `assertion_id` is a valid assertion handle previously returned by
+    // `IOPMAssertionCreateWithName`.
     let status = unsafe { IOPMAssertionRelease(assertion_id) };
     if status == 0 {
         Ok(())
     } else {
         Err(InfraError::SystemControl {
             action: "mac_sleep_inhibit",
-            reason: format!("IOKit IOPMAssertionRelease({assertion_id}) 失败（IOReturn={status}）"),
+            reason: format!(
+                "IOKit IOPMAssertionRelease({assertion_id}) failed (IOReturn={status})"
+            ),
         })
     }
 }
 
-/// 优先通过 `dlopen(login.framework)` 调用 `SACLockScreenImmediate` 实现真锁屏；失败时降级至 `pmset displaysleepnow`。
+/// Prefers calling `SACLockScreenImmediate` through `dlopen(login.framework)` for a real lock
+/// screen; falls back to `pmset displaysleepnow` on failure.
 pub(super) fn lock_screen() -> Result<(), InfraError> {
     if try_sac_lock_screen_immediate().is_ok() {
         return Ok(());
@@ -184,42 +197,44 @@ pub(super) fn lock_screen() -> Result<(), InfraError> {
     })
 }
 
-/// 动态加载 `login.framework` 并调用 `SACLockScreenImmediate()` 立即锁定当前登录会话。
+/// Dynamically loads `login.framework` and calls `SACLockScreenImmediate()` to lock the current
+/// login session immediately.
 fn try_sac_lock_screen_immediate() -> Result<(), InfraError> {
     let symbol_name =
         CString::new("SACLockScreenImmediate").map_err(|_| InfraError::SystemControl {
             action: "lock_screen",
-            reason: "构造 SACLockScreenImmediate 符号名失败".to_owned(),
+            reason: "Failed to build the SACLockScreenImmediate symbol name".to_owned(),
         })?;
     for candidate in LOGIN_FRAMEWORK_CANDIDATES {
         let Ok(c_path) = CString::new(candidate) else {
             continue;
         };
-        // SAFETY: `c_path` 以 NUL 结尾，使用 `RTLD_LAZY` 加载系统框架。
+        // SAFETY: `c_path` is NUL-terminated, loading the system framework with `RTLD_LAZY`.
         let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY) };
         if handle.is_null() {
             continue;
         }
         let _guard = OwnedDlHandle(handle);
-        // SAFETY: `handle` 有效，`symbol_name` 以 NUL 结尾。
+        // SAFETY: `handle` is valid, and `symbol_name` is NUL-terminated.
         let symbol = unsafe { libc::dlsym(handle, symbol_name.as_ptr()) };
         if symbol.is_null() {
             continue;
         }
-        // SAFETY: Apple `login.framework` 中 `SACLockScreenImmediate` 签名为 `void SACLockScreenImmediate(void)`。
+        // SAFETY: the signature of `SACLockScreenImmediate` in Apple's `login.framework` is
+        // `void SACLockScreenImmediate(void)`.
         let lock_fn =
             unsafe { std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(symbol) };
-        // SAFETY: 同上，`_guard` 在调用期间保持库句柄存活。
+        // SAFETY: as above, `_guard` keeps the library handle alive during the call.
         unsafe { lock_fn() };
         return Ok(());
     }
     Err(InfraError::SystemControl {
         action: "lock_screen",
-        reason: "未能加载 login.framework::SACLockScreenImmediate".to_owned(),
+        reason: "Failed to load login.framework::SACLockScreenImmediate".to_owned(),
     })
 }
 
-/// 通过 AppleEvents 优雅注销当前 macOS GUI 会话。
+/// Gracefully logs out the current macOS GUI session through AppleEvents.
 pub(super) fn sign_out() -> Result<(), InfraError> {
     run_command_checked(
         "sign_out",
@@ -228,7 +243,7 @@ pub(super) fn sign_out() -> Result<(), InfraError> {
     )
 }
 
-/// 优先通过 AppleEvents 优雅重启，必要时回落至 `shutdown -r now`。
+/// Prefers a graceful reboot through AppleEvents, falling back to `shutdown -r now` when needed.
 pub(super) fn restart() -> Result<(), InfraError> {
     run_command_checked(
         "restart",
@@ -238,7 +253,7 @@ pub(super) fn restart() -> Result<(), InfraError> {
     .or_else(|_| run_command_checked("restart", "/sbin/shutdown", &["-r", "now"]))
 }
 
-/// 优先通过 AppleEvents 优雅关机，必要时回落至 `shutdown -h now`。
+/// Prefers a graceful shutdown through AppleEvents, falling back to `shutdown -h now` when needed.
 pub(super) fn shutdown() -> Result<(), InfraError> {
     run_command_checked(
         "shutdown",
@@ -248,7 +263,8 @@ pub(super) fn shutdown() -> Result<(), InfraError> {
     .or_else(|_| run_command_checked("shutdown", "/sbin/shutdown", &["-h", "now"]))
 }
 
-/// 执行外部系统命令并检查退出码，失败时附带 stderr 摘要。
+/// Runs an external system command and checks the exit code, attaching an stderr summary on
+/// failure.
 fn run_command_checked(
     action: &'static str,
     program: &str,
@@ -260,7 +276,7 @@ fn run_command_checked(
             .output()
             .map_err(|err| InfraError::SystemControl {
                 action,
-                reason: format!("执行 {program} 失败：{err}"),
+                reason: format!("Running {program} failed: {err}"),
             })?;
     if output.status.success() {
         Ok(())
@@ -269,7 +285,7 @@ fn run_command_checked(
         Err(InfraError::SystemControl {
             action,
             reason: format!(
-                "执行 {program} 返回非零退出码（{}）：{}",
+                "{program} returned a non-zero exit code ({}): {}",
                 output.status,
                 stderr.trim()
             ),

@@ -293,12 +293,15 @@ impl HostRuntimeService {
             return;
         }
         let reason = if want_inhibit {
-            "nnDesk 活跃远控连接期间保持系统唤醒与屏幕点亮"
+            "nnDesk keeps the system awake and the screen on during active remote control connections"
         } else {
-            "nnDesk 全部远控会话已结束，恢复系统正常休眠策略"
+            "All nnDesk remote control sessions have ended; restoring the normal system sleep policy"
         };
         if let Err(err) = inhibitor.set_inhibited(want_inhibit, reason) {
-            warn!(want_inhibit, "同步被控端防休眠抑制状态失败：{err}");
+            warn!(
+                want_inhibit,
+                "Failed to sync the host sleep inhibition state: {err}"
+            );
         }
     }
 

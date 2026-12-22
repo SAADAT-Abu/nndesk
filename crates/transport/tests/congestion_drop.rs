@@ -1,4 +1,5 @@
-//! Plane 2 视频零积压队列与拥塞弃旧（`reset()`）集成测试：验证关键帧优先保护与零 bufferbloat。
+//! Integration tests of the Plane 2 video zero-backlog queue and congestion drop-old (`reset()`):
+//! verifies keyframe priority protection and zero bufferbloat.
 //!
 //! @author kongweiguang
 
@@ -20,7 +21,8 @@ use nndesk_transport::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// 辅助函数：构造带有指定序号、关键帧标志与载荷大小的 `VideoFrameHeader`。
+/// Helper: builds a `VideoFrameHeader` with the given sequence number, keyframe flag and payload
+/// size.
 fn make_video_header(seq: u64, keyframe: bool, payload_len: usize) -> VideoFrameHeader {
     let flags = if keyframe {
         FrameFlags::empty()
@@ -39,7 +41,8 @@ fn make_video_header(seq: u64, keyframe: bool, payload_len: usize) -> VideoFrame
     )
 }
 
-/// 验证待发积压超过 2 帧时优先淘汰最旧的非关键帧，严密保护关键帧不被普通 P 帧挤出。
+/// Verifies that when the pending backlog exceeds 2 frames the oldest non-keyframe is evicted
+/// first, strictly protecting keyframes from being pushed out by ordinary P-frames.
 #[test]
 fn backlog_drops_oldest_delta_and_protects_keyframe() -> Result<(), Box<dyn std::error::Error>> {
     let mut backlog = VideoFrameBacklog::new(VideoQueueConfig {
@@ -62,8 +65,10 @@ fn backlog_drops_oldest_delta_and_protects_keyframe() -> Result<(), Box<dyn std:
 
     assert!(push_frame(&mut backlog, 1, true, base).is_empty());
     assert!(push_frame(&mut backlog, 2, false, base).is_empty());
-    // 第 3 帧（普通增量帧）入队后，应淘汰最旧的普通增量帧 #2；
-    // 依赖 #2 的后续尾帧 #3 已不可解码，必须一并清理并置断链标记（不得被前方关键帧 #1 掩盖）。
+    // After frame 3 (an ordinary delta frame) is enqueued, the oldest ordinary delta frame #2
+    // should be evicted;
+    // the following tail frame #3 that depends on #2 can no longer be decoded, so it must be
+    // cleared too and the break marker set (not hidden by the keyframe #1 ahead).
     let evicted = push_frame(&mut backlog, 3, false, base);
     assert_eq!(evicted, vec![2, 3]);
     assert_eq!(backlog.len(), 1);
@@ -71,7 +76,8 @@ fn backlog_drops_oldest_delta_and_protects_keyframe() -> Result<(), Box<dyn std:
         backlog.take_drop_idr_demand(),
         "淘汰增量帧造成参考链断裂时，即使关键帧 #1 仍在队列前方也必须置断链标记"
     );
-    // 断链后新到达的 P 帧仍依赖已丢帧，必须持续丢弃直到下一帧新 IDR 重建参考链。
+    // New P-frames arriving after the break still depend on the dropped frame and must keep being
+    // dropped until the next new IDR rebuilds the reference chain.
     let evicted_followup = push_frame(&mut backlog, 4, false, base);
     assert_eq!(evicted_followup, vec![4]);
     assert_eq!(backlog.len(), 1);
@@ -81,14 +87,15 @@ fn backlog_drops_oldest_delta_and_protects_keyframe() -> Result<(), Box<dyn std:
     assert!(first.is_keyframe());
     assert!(backlog.pop_next(base).is_none());
     assert_eq!(backlog.metrics().dropped_backlog_frames, 3);
-    // 新 IDR 重建参考链后恢复接收后续 P 帧。
+    // After a new IDR rebuilds the reference chain, later P-frames are accepted again.
     assert!(push_frame(&mut backlog, 5, true, base).is_empty());
     assert!(push_frame(&mut backlog, 6, false, base).is_empty());
     assert_eq!(backlog.len(), 2);
     Ok(())
 }
 
-/// 验证新关键帧（IDR）到达时立即清空队列中所有更旧的非关键帧，并正确处理超时帧过期清理。
+/// Verifies that a new keyframe (IDR) arriving immediately clears every older non-keyframe from the
+/// queue, and that expired frames are cleaned up correctly on timeout.
 #[test]
 fn new_keyframe_evicts_stale_deltas_and_timeout_prunes_expired()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -110,7 +117,8 @@ fn new_keyframe_evicts_stale_deltas_and_timeout_prunes_expired()
         );
     }
 
-    // 新 IDR #3 到来应立刻清除旧增量帧 #1 与 #2，并记为参考链正常替换（绝不伪造拥塞丢帧拉糊 ABR）。
+    // A new IDR #3 should immediately clear old delta frames #1 and #2, recorded as a normal
+    // reference chain replacement (never faking congestion drops that blur ABR).
     let evicted = backlog.push(
         QueuedVideoFrame {
             header: make_video_header(3, true, 2048),
@@ -124,7 +132,8 @@ fn new_keyframe_evicts_stale_deltas_and_timeout_prunes_expired()
     assert_eq!(backlog.metrics().superseded_by_keyframe_frames, 2);
     assert_eq!(backlog.metrics().total_send_drops(), 0);
 
-    // 经过 150ms：超过普通帧 100ms，但仍在关键帧 200ms 保护期内，关键帧 #3 应保留。
+    // After 150ms: beyond the 100ms for ordinary frames but still within the 200ms keyframe
+    // protection, keyframe #3 should be kept.
     assert!(
         backlog
             .prune_expired(t0 + Duration::from_millis(150))
@@ -132,7 +141,8 @@ fn new_keyframe_evicts_stale_deltas_and_timeout_prunes_expired()
     );
     assert_eq!(backlog.len(), 1);
 
-    // 经过 250ms：超过关键帧 200ms 上限，应被彻底过期淘汰，避免发送严重陈旧画面。
+    // After 250ms: beyond the 200ms keyframe cap, it should be fully expired and evicted, so a
+    // badly stale picture is not sent.
     let expired = backlog.prune_expired(t0 + Duration::from_millis(250));
     assert_eq!(expired, vec![3]);
     assert!(backlog.is_empty());
@@ -140,8 +150,10 @@ fn new_keyframe_evicts_stale_deltas_and_timeout_prunes_expired()
     Ok(())
 }
 
-/// 在真实双 Iroh Endpoint 环回连接上模拟突发高帧率大帧压测：
-/// 验证 Plane 2 严格执行拥塞丢旧/reset 不发生无限积压，且关键帧送达后控制流仍保持畅通。
+/// Simulates a burst of high frame rate large frames on a real dual Iroh Endpoint loopback
+/// connection:
+/// verifies Plane 2 strictly applies congestion drop-old/reset with no unbounded backlog, and the
+/// control stream stays clear after keyframes are delivered.
 #[tokio::test]
 async fn real_iroh_burst_video_triggers_congestion_drop_without_breaking_connection()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -166,7 +178,8 @@ async fn real_iroh_burst_video_triggers_congestion_drop_without_breaking_connect
     let viewer = viewer_res?;
     let host = host_res?;
 
-    // 突发连续压入 24 帧大载荷（256 KiB/帧）视频帧，其中第 1 帧和最后一帧 #24 为关键帧。
+    // Pushes a burst of 24 large-payload (256 KiB/frame) video frames back to back, where frame 1
+    // and the last frame #24 are keyframes.
     let big_delta = vec![0x55u8; 256 * 1024];
     let big_keyframe = vec![0xAAu8; 256 * 1024];
 
@@ -177,7 +190,8 @@ async fn real_iroh_burst_video_triggers_congestion_drop_without_breaking_connect
         host.send_video_frame(&header, payload).await?;
     }
 
-    // 故意暂缓一小段时间模拟解码端处理抖动，让发送端队列积压并淘汰/reset 旧帧。
+    // Deliberately holds off for a short while to simulate decoder processing jitter, letting the
+    // sender queue back up and evict/reset old frames.
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let mut received_seqs = Vec::new();
@@ -210,7 +224,8 @@ async fn real_iroh_burst_video_triggers_congestion_drop_without_breaking_connect
         "最新关键帧 #24 必须优先送达，实际收到序号：{received_seqs:?}"
     );
 
-    // 拥塞弃旧与 reset 后，连接和 Plane 0 控制面必须保持 100% 健康可用。
+    // After congestion drop-old and reset, the connection and the Plane 0 control plane must stay
+    // 100% healthy and usable.
     let ping = ControlMessage::Ping {
         seq: 777,
         client_ts_us: 42_000,
@@ -226,7 +241,8 @@ async fn real_iroh_burst_video_triggers_congestion_drop_without_breaking_connect
     Ok(())
 }
 
-/// 回归测试：并发执行 `recv_video_frame()` 与 `close()`，连续多轮压测绝不触发 `Notify` 唤醒丢失死锁。
+/// Regression test: runs `recv_video_frame()` and `close()` concurrently; many rounds of stress
+/// testing never trigger a lost `Notify` wakeup deadlock.
 #[tokio::test]
 async fn concurrent_recv_video_frame_and_close_never_deadlocks()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -243,7 +259,8 @@ async fn concurrent_recv_video_frame_and_close_never_deadlocks()
         let viewer = viewer_res?;
         let host = host_res?;
 
-        // 并发启动接收与关闭，精准覆盖 `IncomingVideoQueue::pop` 与 `close` 之间的竞态窗口。
+        // Starts receive and close concurrently, precisely covering the race window between
+        // `IncomingVideoQueue::pop` and `close`.
         let recv_fut =
             async { tokio::time::timeout(Duration::from_secs(2), viewer.recv_video_frame()).await };
         let close_fut = async {
@@ -270,8 +287,10 @@ async fn concurrent_recv_video_frame_and_close_never_deadlocks()
     Ok(())
 }
 
-/// 回归测试：高延迟 Relay（`rtt = 240ms`）下动态缩放超时预算、保护未送达首帧不被抢占，
-/// 且真实异步慢写入超过 300ms 时首个 IDR 关键帧必须完整送达而不被旧 240ms 固定超时误杀。
+/// Regression test: on a high-latency Relay (`rtt = 240ms`) the timeout budget scales dynamically,
+/// an undelivered first frame is protected from preemption,
+/// and when a real async slow write exceeds 300ms the first IDR keyframe must be fully delivered
+/// rather than killed by the old fixed 240ms timeout.
 #[tokio::test]
 async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -314,7 +333,8 @@ async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
             "Relay 普通 P 帧截止时间必须严格收敛为 160ms，绝不再膨胀到 1000ms+"
         );
 
-        // 首帧尚未送达时，即便队内已有更新关键帧等待，也不得抢占正在慢启动的首帧 IDR。
+        // While the first frame is not yet delivered, even with a newer keyframe waiting in the
+        // queue, the slow-starting first frame IDR must not be preempted.
         let _ = guard.push(kf2.clone(), now);
         assert!(
             !guard.should_preempt_in_flight(true),
@@ -323,8 +343,10 @@ async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
         kf_budget
     };
 
-    // 真实异步慢写入 350ms（超过旧 240ms 固定超时），并在 120ms 时注入新关键帧抢占信号：
-    // 首个关键帧必须完整写完返回 Sent，绝不出现 0 fps 黑屏死循环。
+    // A real async slow write of 350ms (beyond the old fixed 240ms timeout), injecting a new
+    // keyframe preemption signal at 120ms:
+    // the first keyframe must finish writing and return Sent, never producing a 0 fps black screen
+    // loop.
     let preempt_notify = Arc::new(Notify::new());
     let shutdown = CancellationToken::new();
     let trigger_backlog = Arc::clone(&backlog);
@@ -368,7 +390,8 @@ async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
         "超过 300ms 的首帧慢写入在高延迟 Relay 下必须完整送达"
     );
 
-    // 标记首帧送达后：后续新 IDR 可正常恢复抢占旧 IDR，且稳态 IDR 预算仍保持 >= 2000ms。
+    // After marking the first frame delivered: later new IDRs can preempt old IDRs normally again,
+    // and the steady IDR budget stays >= 2000ms.
     let mut guard = backlog
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -385,15 +408,18 @@ async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
     Ok(())
 }
 
-/// 回归测试：进入 `send.stopped()` 等待对端 QUIC ACK 阶段时，普通 P 帧入队绝不误杀在途帧，
-/// 仅在已送达首帧且队列出现更新 IDR 关键帧时才触发抢占。
+/// Regression test: during the `send.stopped()` wait for the peer's QUIC ACK, enqueueing ordinary
+/// P-frames never kills the in-flight frame by mistake;
+/// preemption only triggers once the first frame has been delivered and a newer IDR keyframe
+/// appears in the queue.
 #[test]
 fn awaiting_delivery_ack_never_preempts_on_delta_frames() {
     let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
     backlog.update_link_state(Duration::from_millis(260), TransportPathKind::Relay);
     let now = Instant::now();
 
-    // 首帧送达前，即便队列里有新 IDR 等待，也不抢占正在等待 ACK 的首帧。
+    // Before the first frame is delivered, even with a new IDR waiting in the queue, the first
+    // frame waiting for ACK is not preempted.
     let _ = backlog.push(
         QueuedVideoFrame {
             header: make_video_header(1, true, 100 * 1024),
@@ -404,7 +430,8 @@ fn awaiting_delivery_ack_never_preempts_on_delta_frames() {
     );
     assert!(!backlog.should_preempt_awaiting_ack());
 
-    // 模拟首帧已送达并清空旧 IDR 后，仅推入多帧普通 P 帧：等待 ACK 阶段绝不能抢占。
+    // Simulate the first frame delivered and old IDRs cleared, then push only several ordinary
+    // P-frames: the ACK wait must never be preempted.
     let _ = backlog.pop_next(now);
     backlog.record_sent();
     for seq in 2..=5 {
@@ -422,7 +449,8 @@ fn awaiting_delivery_ack_never_preempts_on_delta_frames() {
         "普通 P 帧入队绝不能在 send.stopped() 等待 ACK 期间抢占在途帧"
     );
 
-    // 推入更新的 IDR 后，允许立即抢占废止旧在途流。
+    // After pushing a newer IDR, the old in-flight stream may be preempted and abandoned
+    // immediately.
     let _ = backlog.push(
         QueuedVideoFrame {
             header: make_video_header(6, true, 120 * 1024),
@@ -434,8 +462,10 @@ fn awaiting_delivery_ack_never_preempts_on_delta_frames() {
     assert!(backlog.should_preempt_awaiting_ack());
 }
 
-/// 回归测试：流水线在途流数与字节窗按路径和 RTT 精确缩放，
-/// 低延迟国内中继（如 56ms）放行 4 路并发打破停等锁死，高延迟海外中继仍严格限流防 bufferbloat。
+/// Regression test: the pipeline's in-flight stream count and byte window scale precisely by path
+/// and RTT,
+/// a low-latency domestic relay (e.g. 56ms) allows 4 concurrent streams to break the stop-and-wait
+/// lock, while a high-latency overseas relay still throttles strictly against bufferbloat.
 #[test]
 fn in_flight_budget_scales_with_path_and_rtt() {
     let (lan_streams, lan_bytes) = in_flight_budget_for_link(TransportPathKind::DirectLan, 1);
@@ -445,7 +475,8 @@ fn in_flight_budget_scales_with_path_and_rtt() {
     let (slow_relay_s, slow_relay_b) = in_flight_budget_for_link(TransportPathKind::Relay, 450);
 
     assert!(lan_streams >= wan_streams && wan_streams >= fast_relay_s);
-    // Relay 字节水位按默认路径码率上限的 80ms 速率窗耦合计算，彻底移除旧 192~384 KiB 固定缓冲：
+    // The Relay byte watermark is computed coupled to the 80ms rate window of the default path
+    // bitrate cap, fully removing the old fixed 192~384 KiB buffer:
     // 56ms -> 4000 kbps -> 500000 B/s * 80ms = 40000 B
     // 220ms -> 3000 kbps -> 375000 B/s * 80ms = 30000 B
     // 450ms -> 2000 kbps -> 250000 B/s * 80ms = 20000 B
@@ -455,8 +486,10 @@ fn in_flight_budget_scales_with_path_and_rtt() {
     assert!(lan_bytes > wan_bytes && wan_bytes > fast_relay_b);
 }
 
-/// 回归测试：30fps 1080P 连续帧（1 帧 IDR + 29 帧 P 帧）在流水线发送与接收保序门控下，
-/// 必须严格按 `1..=30` 递增顺序零丢帧送达，杜绝中间 P 帧丢失或乱序触发参考链断裂。
+/// Regression test: 30fps 1080P consecutive frames (1 IDR + 29 P-frames) under pipelined sending
+/// and the receive-side order gate
+/// must arrive strictly in increasing `1..=30` order with zero drops, so no middle P-frame loss or
+/// reordering breaks the reference chain.
 #[tokio::test]
 async fn pipelined_loopback_30fps_delivers_ordered_p_frames_without_drops()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -508,8 +541,10 @@ async fn pipelined_loopback_30fps_delivers_ordered_p_frames_without_drops()
     Ok(())
 }
 
-/// 回归测试：GoP 保序单流下，连续发送大 P 帧（180 KiB）紧跟极小 P 帧（1 KiB）绝不会发生小帧超车乱序，
-/// 且中途正常发送新 IDR 刷新参考链时，拥塞丢帧计数器 `total_send_drops()` 必须保持为 0（彻底消除 IDR->ABR 降速死循环）。
+/// Regression test: under single GoP order-preserving streams, consecutive large P-frames (180 KiB)
+/// followed closely by tiny P-frames (1 KiB) never let small frames overtake out of order,
+/// and when a new IDR is sent normally midway to refresh the reference chain, the congestion drop
+/// counter `total_send_drops()` must stay 0 (fully removing the IDR->ABR slowdown loop).
 #[tokio::test]
 async fn gop_ordered_stream_prevents_small_overtaking_large_and_idr_false_drops()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -554,8 +589,10 @@ async fn gop_ordered_stream_prevents_small_overtaking_large_and_idr_false_drops(
         if seq == 16
             && let Some(rx) = gop1_done_rx.take()
         {
-            // 等待首个 GoP（1..=15）全部送达接收端再发送新 IDR，避免低速 CI 虚拟机上
-            // 尚未排空的大帧被新 IDR 合法 reset 顶掉而引发时序抖动。
+            // Wait for the first GoP (1..=15) to be fully delivered to the receiver before sending
+            // a new IDR, so on slow CI virtual machines
+            // large frames not yet drained are not legitimately reset and pushed out by the new
+            // IDR, causing timing jitter.
             let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
         }
         let is_kf = seq == 1 || seq == 16;
@@ -568,7 +605,8 @@ async fn gop_ordered_stream_prevents_small_overtaking_large_and_idr_false_drops(
         };
         let header = make_video_header(seq, is_kf, payload.len());
         host.send_video_frame(&header, payload).await?;
-        // 模拟 60fps 正常推流节奏，确保大 P 帧与紧随其后的极小 P 帧交替写入同一 GoP 流。
+        // Simulates the normal 60fps streaming rhythm, making sure large P-frames and the tiny
+        // P-frames right after them are written alternately to the same GoP stream.
         tokio::time::sleep(Duration::from_millis(8)).await;
     }
 
@@ -599,8 +637,10 @@ async fn gop_ordered_stream_prevents_small_overtaking_large_and_idr_false_drops(
     Ok(())
 }
 
-/// 回归测试：当被控端热重建媒体管线且发出序号回卷的新 IDR（例如 `10 -> 11 -> 12 -> 1(IDR) -> 2 -> 3`）时，
-/// 接收端 `IncomingVideoQueue` 必须在新 IDR 到来时重置已交付序号水位，绝不能把后续 `2, 3` 增量 P 帧误判为过期帧永久丢弃。
+/// Regression test: when the host hot rebuilds the media pipeline and sends a new IDR with wrapped
+/// sequence numbers (e.g. `10 -> 11 -> 12 -> 1(IDR) -> 2 -> 3`),
+/// the receiver's `IncomingVideoQueue` must reset the delivered sequence watermark when the new IDR
+/// arrives, never misjudging the later `2, 3` delta P-frames as expired and dropping them forever.
 #[tokio::test]
 async fn backward_idr_seq_resets_incoming_queue_cursor_for_subsequent_deltas()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -659,8 +699,9 @@ async fn backward_idr_seq_resets_incoming_queue_cursor_for_subsequent_deltas()
     Ok(())
 }
 
-/// 回归测试：验证 `IrohPeerTransport::try_enqueue_video_frame_owned` 零拷贝同步入队能无损送达常规帧与保活帧，
-/// 并精确计入 `sent_keepalive_frames`（不破坏 ABR 静态空闲感知）。
+/// Regression test: verifies that `IrohPeerTransport::try_enqueue_video_frame_owned` zero-copy
+/// synchronous enqueueing delivers regular and keepalive frames losslessly,
+/// and counts `sent_keepalive_frames` precisely (without breaking ABR's static idle sensing).
 #[tokio::test]
 async fn try_enqueue_video_frame_owned_delivers_zero_copy_and_tracks_keepalive()
 -> Result<(), Box<dyn std::error::Error>> {

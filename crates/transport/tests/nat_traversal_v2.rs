@@ -1,4 +1,5 @@
-//! 确定性 NAT 模拟回归：快速锥形直探、预测步长、非对称生日统计、认证 peer-reflexive 与跨网信令。
+//! Deterministic NAT simulation regression: fast cone direct probing, predicted steps, asymmetric
+//! birthday statistics, authenticated peer-reflexive and cross-network signalling.
 //!
 //! @author kongweiguang
 
@@ -69,7 +70,7 @@ fn config(
     }
 }
 
-/// 完成真实打洞后的双向模拟 NAT 转发与 QUIC 证书握手。
+/// Two-way simulated NAT forwarding and the QUIC certificate handshake after a real hole punch.
 async fn sidecar_roundtrip(
     left: Arc<Gateway>,
     right: Arc<Gateway>,
@@ -159,7 +160,8 @@ async fn run_punch(
     )
 }
 
-/// Cone-to-Cone 走直接候选快速优先级（<1.5s），并通过真实侧车 QUIC 往返。
+/// Cone-to-Cone uses the fast direct candidate priority (<1.5s) and passes a real sidecar QUIC
+/// round trip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cone_to_cone_is_fast_and_completes_quic_handshake() {
     let left = Arc::new(Gateway::new(NatKind::Full, 1).await);
@@ -194,7 +196,8 @@ async fn cone_to_cone_is_fast_and_completes_quic_handshake() {
     .unwrap();
 }
 
-/// 修正后的观测：只有异源一致才是 EIM；同 IP 多端口绝不升级为稳定端。
+/// Corrected observation: only distinct-source agreement is EIM; multiple ports on the same IP
+/// never upgrade to a stable side.
 #[test]
 fn stun_profile_separates_mapping_from_filtering_and_detects_jittered_strides() {
     let mapped = |port: u16| SocketAddr::from(([61, 183, 115, 203], port));
@@ -254,7 +257,8 @@ fn stun_profile_separates_mapping_from_filtering_and_detects_jittered_strides() 
     assert!(!one.to_cone_probe_result().unwrap().confirmed_cone);
 }
 
-/// EIM ↔ 可预测 APDM：真实串联网关 + 预测窗口 + QUIC 往返，覆盖 +2/+16 与 ±1/±2 抖动。
+/// EIM <-> predictable APDM: real chained gateways + prediction window + QUIC round trip, covering
+/// +2/+16 and +/-1/+/-2 jitter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn predictable_apdm_strides_succeed_against_stable_eim() {
     for (case, stride, jitter) in [(0_u64, 2_i32, 1_u16), (1, 16, 2)] {
@@ -271,7 +275,8 @@ async fn predictable_apdm_strides_succeed_against_stable_eim() {
             )
             .await,
         );
-        // 先占用模拟的 4 次 STUN 观测映射，再用分类器识别步长并形成预测窗口。
+        // First take up the 4 simulated STUN observation mappings, then let the classifier
+        // recognize the step and form the prediction window.
         right.reserve_observations(4);
         let observed: Vec<u16> = (0..4).map(|index| right.planned_port(index)).collect();
         let observations: Vec<StunServerObservation> = observed
@@ -375,7 +380,8 @@ async fn futures_len(count: usize) -> Vec<UdpSocket> {
     sockets
 }
 
-/// 认证的新来源可跨 IP 修复映射；错误 MAC 与未经挑战验证的源绝不被接受。
+/// An authenticated new source can repair the mapping across IPs; a wrong MAC or a source not
+/// verified by a challenge is never accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_peer_reflexive_alias_and_forgery_are_isolated() {
     let left = Arc::new(Gateway::new(NatKind::Full, 501).await);
@@ -414,7 +420,9 @@ async fn authenticated_peer_reflexive_alias_and_forgery_are_isolated() {
     assert!(l.remote_addr.port() != 0 && r.remote_addr.port() != 0);
 }
 
-/// 非对称生日调度：独立种子下稳定端猜测端口命中困难端池映射的统计成功率显著高于旧 0.4%。
+/// Asymmetric birthday scheduling: with independent seeds, the statistical success rate of the
+/// stable side's guessed ports hitting the hard side's pool mappings is clearly higher than the old
+/// 0.4%.
 #[test]
 fn asymmetric_birthday_schedule_collision_rate_beats_legacy_baseline() {
     let trials = 512_u64;
@@ -440,7 +448,8 @@ fn asymmetric_birthday_schedule_collision_rate_beats_legacy_baseline() {
     );
 }
 
-/// 困难端随机 APDM 映射端口推导，与真实网关分配同源分布。
+/// Derivation of the hard side's random APDM mapping ports, drawn from the same distribution as
+/// real gateway allocation.
 fn random_mapping_ports(seed: u64, count: usize) -> Vec<u16> {
     (0..count)
         .map(|index| {
@@ -455,7 +464,8 @@ fn random_mapping_ports(seed: u64, count: usize) -> Vec<u16> {
         .collect()
 }
 
-/// 真实双端 NAT 模拟：随机 APDM 困难端 + 稳定 EIM 的有界生日策略可打洞并完成 QUIC 往返。
+/// Real two-sided NAT simulation: a random APDM hard side + stable EIM with the bounded birthday
+/// strategy can hole punch and complete a QUIC round trip.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asymmetric_birthday_engine_succeeds_on_collision_seed() {
     let left = Arc::new(Gateway::new(NatKind::Full, 700).await);
@@ -545,7 +555,8 @@ async fn asymmetric_birthday_engine_succeeds_on_collision_seed() {
     .unwrap();
 }
 
-/// 过滤矩阵：地址限制与端口限制的 EIM 均能通过直接候选完成真实打洞与侧车绑定。
+/// Filtering matrix: both address-restricted and port-restricted EIM can complete a real hole punch
+/// and sidecar binding through direct candidates.
 async fn bind_many(count: usize) -> Vec<UdpSocket> {
     let mut sockets = Vec::with_capacity(count);
     for _ in 0..count {
@@ -598,7 +609,8 @@ async fn restricted_cone_filters_complete_direct_punch() {
     }
 }
 
-/// 调度器只对公网 IPv4 扩张；LAN/IPv6/环回默认不产生任何预测或生日扩张。
+/// The scheduler only expands for public IPv4; LAN/IPv6/loopback produce no prediction or birthday
+/// expansion by default.
 #[test]
 fn scheduler_never_expands_lan_ipv6_or_loopback_without_opt_in() {
     let public_ip = IpAddr::V4(Ipv4Addr::new(61, 183, 115, 203));
@@ -654,7 +666,8 @@ fn scheduler_never_expands_lan_ipv6_or_loopback_without_opt_in() {
     assert!(expanded.len() <= 320);
 }
 
-/// 配置默认行为：低 TTL 预热关闭，速率与超时处于生产安全范围。
+/// Config default behaviour: low TTL warm-up is off, and rates and timeouts are within
+/// production-safe ranges.
 #[test]
 fn punch_defaults_disable_unconditional_prewarm_and_bound_rate() {
     let config = OobPunchConfig::default();
@@ -664,14 +677,18 @@ fn punch_defaults_disable_unconditional_prewarm_and_bound_rate() {
     assert_eq!(PunchSchedule::new(&config, &[]).sequence().len(), 0);
 }
 
-/// 双侧可预测对称 NAT（APDM + 严格端口过滤）必须按「一步一条映射」协同收敛。
+/// Predictable symmetric NAT on both sides (APDM + strict port filtering) must converge together on
+/// "one mapping per step".
 ///
-/// 复现审计 P0-04：旧调度在预测步骤之前先向直连候选发包，每多一个目的地址就多消耗一条
-/// NAT 顺手分配，使后续所有预测端口与对端预测整体错位，双方即使步长估计完美也会全部落空。
+/// Reproduces audit P0-04: the old schedule sent packets to direct candidates before the prediction
+/// steps, and each extra destination address used up one more
+/// incidental NAT allocation, shifting every later predicted port out of line with the peer's
+/// prediction, so both sides missed everything even with perfect step estimates.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dual_predictable_apdm_converges_with_equal_and_unequal_strides() {
     for (case, stride_a, stride_b) in [(0_u64, 8_i32, 8_i32), (1, 8, 16)] {
-        // 基址必须落在 Windows 临时端口（49152–65535）之外，否则模拟出口套接字可能与系统套接字冲突。
+        // The base must fall outside the Windows ephemeral ports (49152–65535), or the simulated
+        // exit sockets may collide with system sockets.
         let base_a = 40_000_u16 + case as u16 * 1_000;
         let base_b = 44_000_u16 + case as u16 * 1_000;
         let left = Arc::new(
@@ -696,7 +713,8 @@ async fn dual_predictable_apdm_converges_with_equal_and_unequal_strides() {
             )
             .await,
         );
-        // 用 4 次 STUN 观测作为预测锚点：下一次分配严格等于「最后观测 + 步长」。
+        // Uses 4 STUN observations as prediction anchors: the next allocation equals exactly "last
+        // observation + step".
         left.reserve_observations(4);
         right.reserve_observations(4);
         let left_profile = stride_profile(&left, stride_a);
@@ -739,7 +757,8 @@ async fn dual_predictable_apdm_converges_with_equal_and_unequal_strides() {
         right_cfg.timeout = Duration::from_millis(plan.duration_ms.into());
         right_cfg.max_packets_per_sec = u32::from(plan.max_packets_per_sec);
 
-        // 每条侧都按生产布局给两条 IPv4 套接字：第一条走预测序列，第二条留给直连候选。
+        // Each side gets two IPv4 sockets per the production layout: the first follows the
+        // prediction sequence, the second is kept for direct candidates.
         let (l, r) = run_punch(
             left.clone(),
             right.clone(),
@@ -779,7 +798,8 @@ async fn dual_predictable_apdm_converges_with_equal_and_unequal_strides() {
     }
 }
 
-/// 以 4 次历史观测构造可预测 APDM 档案（与真实网关分配序号完全一致）。
+/// Builds a predictable APDM profile from 4 historical observations (matching real gateway
+/// allocation numbers exactly).
 fn stride_profile(gateway: &Gateway, stride: i32) -> NatProfile {
     NatProfile {
         mapping: MappingBehavior::AddressPortDependent,
@@ -799,8 +819,9 @@ fn stride_profile(gateway: &Gateway, stride: i32) -> NatProfile {
     }
 }
 
-/// 提名 Pong 丢包时双方必须仍然收敛：失败方不得在发送单个未确认 Pong 后立刻离场
-/// （pre-release 审计 P1-06）。
+/// Both sides must still converge when the nomination Pong is lost: the failing side must not leave
+/// right after sending a single unacknowledged Pong
+/// (pre-release audit P1-06).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nomination_pong_loss_still_converges_on_both_peers() {
     let left = Arc::new(Gateway::new(NatKind::Full, 910).await);
@@ -809,7 +830,8 @@ async fn nomination_pong_loss_still_converges_on_both_peers() {
     let nonce = 912_u64;
     let left_cfg = config(nonce, 0, &right, &ids.0, &ids.1, PunchMode::ConeDirect);
     let right_cfg = config(nonce, 1, &left, &ids.1, &ids.0, PunchMode::ConeDirect);
-    // 失败方 = local_id 较大的一侧；丢弃它发出的第一个提名 Pong，等价于单次下行丢包。
+    // Failing side = the side with the larger local_id; dropping the first nomination Pong it sends
+    // is equivalent to a single downlink loss.
     let follower_is_left = left_cfg.local_id > left_cfg.remote_id;
     let key = nndesk_transport::oob_punch_wire::derive_punch_key(
         nonce,
@@ -874,7 +896,7 @@ async fn nomination_pong_loss_still_converges_on_both_peers() {
     .unwrap();
 }
 
-/// 判断报文是否为带提名标记的 Pong。
+/// Returns whether a packet is a Pong carrying the nomination flag.
 fn is_nominated_pong(bytes: &[u8], nonce: u64, key: &[u8; 32]) -> bool {
     use nndesk_transport::oob_punch_wire::{PunchKind, decode_punch_packet};
     decode_punch_packet(bytes, nonce, key)

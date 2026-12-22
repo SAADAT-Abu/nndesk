@@ -111,13 +111,13 @@ impl VirtualAudioFamily {
     /// 返回面向用户界面的中文驱动家族展示名称。
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Nndesk => "NNDesk 虚拟音频",
-            Self::VbCable => "VB-Cable 虚拟声卡",
-            Self::SteamStreaming => "Steam 虚拟声卡",
-            Self::Voicemeeter => "VoiceMeeter 虚拟声卡",
-            Self::UuRemote => "UU 远程虚拟音频",
-            Self::ToDesk => "ToDesk 虚拟音频",
-            Self::GenericVirtual => "通用虚拟声卡",
+            Self::Nndesk => "NNDesk virtual audio",
+            Self::VbCable => "VB-Cable virtual sound card",
+            Self::SteamStreaming => "Steam virtual sound card",
+            Self::Voicemeeter => "VoiceMeeter virtual sound card",
+            Self::UuRemote => "UU Remote virtual audio",
+            Self::ToDesk => "ToDesk virtual audio",
+            Self::GenericVirtual => "Generic virtual sound card",
         }
     }
 }
@@ -571,23 +571,33 @@ pub(crate) fn load_audio_state(
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("读取麦克风恢复状态元数据", err)),
+        Err(err) => {
+            return Err(InfraError::storage_io(
+                "Reading the microphone restore state metadata",
+                err,
+            ));
+        }
     };
     if meta.len() > MAX_AUDIO_STATE_BYTES {
         return Err(InfraError::CorruptConfiguration {
             path: path.display().to_string(),
-            reason: "麦克风恢复状态文件异常过大".to_owned(),
+            reason: "The microphone restore state file is abnormally large".to_owned(),
         });
     }
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("读取麦克风恢复状态文件", err)),
+        Err(err) => {
+            return Err(InfraError::storage_io(
+                "Reading the microphone restore state file",
+                err,
+            ));
+        }
     };
     let parsed: PersistedAudioEndpointState =
         serde_json::from_str(&raw).map_err(|err| InfraError::CorruptConfiguration {
             path: path.display().to_string(),
-            reason: format!("解析 audio_endpoint_state.json 失败：{err}"),
+            reason: format!("Failed to parse audio_endpoint_state.json: {err}"),
         })?;
     Ok(Some(parsed))
 }
@@ -599,7 +609,7 @@ pub(crate) fn save_audio_state(
 ) -> Result<(), InfraError> {
     let bytes = serde_json::to_vec_pretty(state).map_err(|err| InfraError::SystemControl {
         action: "save_audio_endpoint_state",
-        reason: format!("序列化 audio_endpoint_state.json 失败：{err}"),
+        reason: format!("Failed to serialize audio_endpoint_state.json: {err}"),
     })?;
     atomic_write_file(path, &bytes)
 }
@@ -610,6 +620,9 @@ pub(crate) fn remove_audio_state(path: &Path) -> Result<(), InfraError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(InfraError::storage_io("清理麦克风恢复状态文件", err)),
+        Err(err) => Err(InfraError::storage_io(
+            "Cleaning up the microphone restore state file",
+            err,
+        )),
     }
 }

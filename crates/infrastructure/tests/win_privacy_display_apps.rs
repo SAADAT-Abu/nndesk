@@ -329,13 +329,13 @@ fn installed_app_discovery_filters_noise_dedupes_and_caps_at_500() -> TestResult
     }
 
     let builtins = vec![InstalledAppDescriptor {
-        name: "记事本".to_owned(),
+        name: "Notepad".to_owned(),
         executable_path: r"C:\Windows\System32\notepad.exe".to_owned(),
-        icon_key: infer_app_icon_key("记事本", r"C:\Windows\System32\notepad.exe"),
+        icon_key: infer_app_icon_key("Notepad", r"C:\Windows\System32\notepad.exe"),
     }];
     let discovered = discover_apps_from_dirs(&[menu_dir], builtins);
     assert_eq!(discovered.len(), MAX_DISCOVERED_APPS);
-    assert!(discovered.iter().any(|app| app.name == "记事本"));
+    assert!(discovered.iter().any(|app| app.name == "Notepad"));
     assert!(
         discovered
             .iter()

@@ -166,7 +166,8 @@ pub fn launch_windows_remote_app(
         let _ = (name, trimmed, args);
         Err(InfraError::Unsupported {
             feature: "quick_launch",
-            reason: "当前非 Windows 平台，不支持 Windows 快速启动应用".to_owned(),
+            reason: "This is not Windows, so Windows quick launch apps are not supported"
+                .to_owned(),
         })
     }
 }
@@ -177,13 +178,13 @@ pub fn validate_launch_path(executable_path: &str) -> Result<&str, InfraError> {
     if trimmed.is_empty() {
         return Err(InfraError::invalid_input(
             "executable_path",
-            "快速启动应用路径不能为空",
+            "The quick launch app path cannot be empty",
         ));
     }
     if trimmed.contains('\0') {
         return Err(InfraError::invalid_input(
             "executable_path",
-            "快速启动应用路径包含非法 NUL 字符",
+            "The quick launch app path contains an illegal NUL character",
         ));
     }
     Ok(trimmed)
@@ -299,7 +300,7 @@ fn collect_windows_builtin_apps(local_app_data: Option<&Path>) -> Vec<InstalledA
             "browser",
         ),
         (
-            "记事本",
+            "Notepad",
             vec![
                 PathBuf::from(&sys_root)
                     .join("System32")
@@ -308,7 +309,7 @@ fn collect_windows_builtin_apps(local_app_data: Option<&Path>) -> Vec<InstalledA
             "editor",
         ),
         (
-            "文件资源管理器",
+            "File Explorer",
             vec![PathBuf::from(&sys_root).join("explorer.exe")],
             "folder",
         ),
@@ -325,7 +326,7 @@ fn collect_windows_builtin_apps(local_app_data: Option<&Path>) -> Vec<InstalledA
             "terminal",
         ),
         (
-            "任务管理器",
+            "Task Manager",
             vec![
                 PathBuf::from(&sys_root)
                     .join("System32")
@@ -334,7 +335,7 @@ fn collect_windows_builtin_apps(local_app_data: Option<&Path>) -> Vec<InstalledA
             "system",
         ),
         (
-            "计算器",
+            "Calculator",
             vec![PathBuf::from(&sys_root).join("System32").join("calc.exe")],
             "calculator",
         ),
@@ -346,7 +347,7 @@ fn collect_windows_builtin_apps(local_app_data: Option<&Path>) -> Vec<InstalledA
         candidates.insert(
             3,
             (
-                "Windows 终端",
+                "Windows Terminal",
                 vec![
                     local_root
                         .join("Microsoft")
@@ -469,7 +470,7 @@ mod win_launch_impl {
     ) -> InfraError {
         InfraError::SystemControl {
             action: "launch_remote_app",
-            reason: format!("启动远端应用 {name}（{target}）失败：{error}"),
+            reason: format!("Failed to launch remote app {name} ({target}): {error}"),
         }
     }
 }

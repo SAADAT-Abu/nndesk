@@ -83,32 +83,37 @@ impl TransferManager {
             .map(ToOwned::to_owned)
         else {
             return Err(format!(
-                "无法解析本地待上传目录名称：{}",
+                "Cannot resolve the name of the local directory to upload: {}",
                 root_local_dir.display()
             ));
         };
         let path_kind = transport.stats().path_kind;
-        let root_remote_dir =
-            match ensure_remote_upload_dir(&*transport, &remote_parent_dir, &root_name).await {
-                Ok(dir) => dir,
-                Err(reason) => {
-                    warn!(
-                        local_dir = %root_local_dir.display(),
-                        remote_parent = %remote_parent_dir,
-                        "递归上传创建远端根目录失败，已中止该目录上传：{reason}"
-                    );
-                    self.record_failed_directory_upload(FailedDirectoryUpload {
-                        device_id,
-                        endpoint_id,
-                        local_dir: &root_local_dir,
-                        dir_name: &root_name,
-                        remote_parent_dir: &remote_parent_dir,
-                        path_kind,
-                        reason: reason.clone(),
-                    });
-                    return Err(reason);
-                }
-            };
+        let root_remote_dir = match ensure_remote_upload_dir(
+            &*transport,
+            &remote_parent_dir,
+            &root_name,
+        )
+        .await
+        {
+            Ok(dir) => dir,
+            Err(reason) => {
+                warn!(
+                    local_dir = %root_local_dir.display(),
+                    remote_parent = %remote_parent_dir,
+                    "Recursive upload failed to create the remote root directory; aborted uploading that directory: {reason}"
+                );
+                self.record_failed_directory_upload(FailedDirectoryUpload {
+                    device_id,
+                    endpoint_id,
+                    local_dir: &root_local_dir,
+                    dir_name: &root_name,
+                    remote_parent_dir: &remote_parent_dir,
+                    path_kind,
+                    reason: reason.clone(),
+                });
+                return Err(reason);
+            }
+        };
 
         let mut first_error: Option<String> = None;
         let mut stack = vec![(root_local_dir, root_remote_dir)];
@@ -116,8 +121,10 @@ impl TransferManager {
             let mut entries = match tokio::fs::read_dir(&cur_local).await {
                 Ok(rd) => rd,
                 Err(err) => {
-                    let reason =
-                        format!("读取本地待上传目录「{}」失败：{err}", cur_local.display());
+                    let reason = format!(
+                        "Failed to read the local directory to upload “{}”: {err}",
+                        cur_local.display()
+                    );
                     warn!(path = %cur_local.display(), "{reason}");
                     first_error.get_or_insert(reason);
                     continue;
@@ -138,7 +145,7 @@ impl TransferManager {
                                 warn!(
                                     local_dir = %entry_path.display(),
                                     remote_parent = %cur_remote,
-                                    "递归上传创建远端子目录失败，已跳过该子树：{reason}"
+                                    "Recursive upload failed to create a remote subdirectory; skipped that subtree: {reason}"
                                 );
                                 self.record_failed_directory_upload(FailedDirectoryUpload {
                                     device_id,
@@ -191,7 +198,7 @@ impl TransferManager {
         };
         let root_local = local_parent_dir.join(&folder_name);
         if let Err(err) = tokio::fs::create_dir_all(&root_local).await {
-            warn!(path = %root_local.display(), "创建本地下载目标目录失败：{err}");
+            warn!(path = %root_local.display(), "Failed to create the local download target directory: {err}");
             return;
         }
 
@@ -258,9 +265,12 @@ impl TransferManager {
         {
             Ok(s) => s,
             Err(err) => {
-                warn!(path = %local_path, "打开 Plane 3 文件上传流失败：{err}");
+                warn!(path = %local_path, "Failed to open the Plane 3 file upload stream: {err}");
                 if let Some(tid) = preset_id {
-                    self.mark_streaming_failed(tid, format!("打开文件上传通道失败：{err}"));
+                    self.mark_streaming_failed(
+                        tid,
+                        format!("Failed to open the file upload channel: {err}"),
+                    );
                 }
                 return;
             }
@@ -316,7 +326,7 @@ impl TransferManager {
         let ok_bytes = match res {
             Ok(task) => Some(task.transferred_bytes),
             Err(err) => {
-                warn!(path = %local_path, "流式文件上传失败：{err}");
+                warn!(path = %local_path, "Streaming file upload failed: {err}");
                 let target_id = *recorded_id.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(tid) = target_id {
                     self.finish_streaming_with_error(tid, &err);
@@ -350,9 +360,12 @@ impl TransferManager {
         {
             Ok(s) => s,
             Err(err) => {
-                warn!(path = %remote_path, "打开 Plane 3 文件下载流失败：{err}");
+                warn!(path = %remote_path, "Failed to open the Plane 3 file download stream: {err}");
                 if let Some(tid) = preset_id {
-                    self.mark_streaming_failed(tid, format!("打开文件下载通道失败：{err}"));
+                    self.mark_streaming_failed(
+                        tid,
+                        format!("Failed to open the file download channel: {err}"),
+                    );
                 }
                 return;
             }
@@ -410,7 +423,7 @@ impl TransferManager {
         let ok_bytes = match res {
             Ok(task) => Some(task.transferred_bytes),
             Err(err) => {
-                warn!(path = %remote_path, "流式文件下载失败：{err}");
+                warn!(path = %remote_path, "Streaming file download failed: {err}");
                 let target_id = *recorded_id.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(tid) = target_id {
                     self.finish_streaming_with_error(tid, &err);
@@ -455,12 +468,12 @@ async fn ensure_remote_upload_dir(
             match remote_list_dir(transport, &expected_remote_dir).await {
                 Ok(_) => Ok(expected_remote_dir),
                 Err(list_err) => Err(format!(
-                    "远端路径「{expected_remote_dir}」已存在但无法作为目录访问：{list_err}"
+                    "The remote path “{expected_remote_dir}” already exists but cannot be accessed as a directory: {list_err}"
                 )),
             }
         }
         Err(err) => Err(format!(
-            "在远端创建目录「{expected_remote_dir}」失败：{err}"
+            "Failed to create the directory “{expected_remote_dir}” on the remote: {err}"
         )),
     }
 }

@@ -23,7 +23,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "nnDesk {} - 跨平台低延迟点对点远程桌面客户端与被控端\n\n用法:\n  nnDesk [选项]\n\n选项:\n  -V, --version        输出版本号并退出\n  -h, --help           输出帮助说明并退出\n  --disable-hw-codec   禁用 GPU 硬件编解码探测与加速，强制使用软件编解码\n\n环境变量:\n  NNDESK_DISABLE_HW_CODEC=1  同 --disable-hw-codec",
+                    "nnDesk {} - cross-platform low-latency peer-to-peer remote desktop client and host\n\nUsage:\n  nnDesk [options]\n\nOptions:\n  -V, --version        Print the version and exit\n  -h, --help           Print help and exit\n  --disable-hw-codec   Disable GPU hardware codec probing and acceleration, forcing software encoding\n\nEnvironment variables:\n  NNDESK_DISABLE_HW_CODEC=1  Same as --disable-hw-codec",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;

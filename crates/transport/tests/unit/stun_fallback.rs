@@ -1,7 +1,8 @@
-//! 同一打洞端口上的双阶段 STUN 回归。@author kongweiguang
+//! Two-stage STUN regression on the same hole punching port. @author kongweiguang
 use super::*;
 
-/// 主节点返回无效映射时，备用节点应收到原端口的探测且返回可用候选。
+/// When the primary node returns an invalid mapping, the backup node should receive a probe from
+/// the original port and return a usable candidate.
 #[tokio::test]
 async fn fallback_preserves_punch_socket() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();

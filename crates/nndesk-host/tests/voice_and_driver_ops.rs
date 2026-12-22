@@ -193,16 +193,16 @@ async fn disconnect_voice_cleanup_cancels_first_and_serializes_with_voice_op_loc
 fn voice_intercom_detail_warns_when_host_muted_or_virtual_default_output() {
     assert_eq!(
         format_voice_intercom_opened_detail(false, None),
-        "已开启被控端扬声器语音对讲"
+        "Host speaker voice chat on"
     );
     assert_eq!(
         format_voice_intercom_opened_detail(true, None),
-        "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音）"
+        "Voice chat on (note: the host is muted, so unmute it first if the other side should hear)"
     );
     let virtual_only = format_voice_intercom_opened_detail(false, Some("Steam Streaming Speakers"));
     assert!(virtual_only.contains("Steam Streaming Speakers"));
-    assert!(virtual_only.contains("虚拟声卡"));
+    assert!(virtual_only.contains("virtual sound card"));
     let both = format_voice_intercom_opened_detail(true, Some("CABLE Input"));
-    assert!(both.contains("当前被控端已静音"));
+    assert!(both.contains("the host is muted"));
     assert!(both.contains("CABLE Input"));
 }

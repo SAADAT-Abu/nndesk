@@ -1,19 +1,32 @@
-//! `SetForceRelay` 底层强制中转拨号选项、纯 `TransportAddr::Relay` 寻址锁死、
-//! 单路径 QUIC 配置与连接期**失效即断开**的路径监视守卫。
+//! Underlying forced relay dial options for `SetForceRelay`, addressing locked to pure
+//! `TransportAddr::Relay`,
+//! single-path QUIC config, and a path watch guard that **disconnects on violation** during the
+//! connection.
 //!
-//! 设计原因与约束：
-//! - **严禁使用同一 `secret_key` 新建第二 `iroh::Endpoint`**：`iroh-relay` 按公钥单会话去重，
-//!   同私钥并存两个 `Endpoint` 会在中继侧互相踢下线引发断连风暴；
-//! - **寻址层锁死**：把拨号 `EndpointAddr` 严格收敛为单一 `TransportAddr::Relay`
-//!   （目标缺省 `relay_url` 时回退本机活跃 Home Relay），先剥掉全部直连 IP 候选；
-//! - **连接级参数收紧**：`iroh 1.5` 的 `QuicTransportConfigBuilder` 会静默忽略低于推荐下限的
-//!   多路径/QNT 取值（最低 9 条路径、8 个远端打洞地址），因此**无法**用连接级参数真正关闭原生
-//!   打洞；这一层只能削弱，不能作为保证；
-//! - **真正的保证在 `RelayOnlyGuard`**：`iroh 1.5` 允许对端（或先前同身份直连留下的选中路径）
-//!   在同一条连接上开出 IP 路径，公共 API 也不提供逐路径关闭能力，因此唯一可信的做法是
-//!   **持续监视实际选路与实际承载报文**：任何 IP 路径一旦被选中或真的承载过数据报，
-//!   立即关闭该连接（fail-closed），绝不让“强制安全中转”静默跑在直连上；
-//! - 仅有备用 IP 路径（尚未承载业务）时保持连接但把状态如实降级，供 UI/HUD 报告真实路径。
+//! Design and constraints:
+//! - **Never create a second `iroh::Endpoint` with the same `secret_key`**: `iroh-relay` dedupes
+//!   sessions per public key,
+//!   so two `Endpoint`s with the same private key kick each other off at the relay, causing a
+//!   disconnect storm;
+//! - **Locked at the addressing layer**: the dialed `EndpointAddr` is strictly narrowed to a single
+//!   `TransportAddr::Relay`
+//!   (falling back to the local active Home Relay when the target has no `relay_url`), stripping
+//!   every direct IP candidate first;
+//! - **Tightened connection-level parameters**: `iroh 1.5`'s `QuicTransportConfigBuilder` silently
+//!   ignores multipath/QNT values below the recommended minimum
+//!   (at least 9 paths, 8 remote hole punching addresses), so connection-level parameters
+//!   **cannot** really turn off native
+//!   hole punching; this layer only weakens it and cannot be relied on as a guarantee;
+//! - **The real guarantee is `RelayOnlyGuard`**: `iroh 1.5` lets the peer (or a selected path left
+//!   over from an earlier direct connection of the same identity)
+//!   open IP paths on the same connection, and the public API offers no per-path close, so the only
+//!   trustworthy approach is
+//!   **continuously watching the actual path selection and the packets actually carried**: as soon
+//!   as any IP path is selected or has really carried datagrams,
+//!   the connection is closed immediately (fail-closed), never letting "forced secure relay"
+//!   silently run direct;
+//! - when only a standby IP path exists (not yet carrying traffic), the connection is kept but its
+//!   state is honestly downgraded, so the UI/HUD reports the real path.
 //!
 //! @author kongweiguang
 
@@ -38,38 +51,45 @@ use nndesk_application::{
 
 use crate::endpoint_builder::{base_quic_transport_config_builder, parse_relay_policy_urls};
 
-/// 单次 `connect_peer_with_options` 拨号行为选项。
+/// Dial behaviour options for a single `connect_peer_with_options`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PeerConnectOptions {
-    /// 是否强制本次连接全程锚定 `iroh-relay` 中转路径，禁止拨号直连 IP 与打洞切换。
+    /// Whether this connection is forced to stay anchored on the `iroh-relay` relay path
+    /// throughout, forbidding direct IP dials and hole punching switches.
     pub force_relay: bool,
 }
 
 impl PeerConnectOptions {
-    /// 按给定 `force_relay` 布尔开关构造连接选项。
+    /// Builds connection options from the given `force_relay` flag.
     pub const fn new(force_relay: bool) -> Self {
         Self { force_relay }
     }
 
-    /// 构造开启强制中转模式的连接选项。
+    /// Builds connection options with forced relay mode on.
     pub const fn force_relay() -> Self {
         Self { force_relay: true }
     }
 }
 
-/// `iroh 1.5` 会忽略低于推荐下限的多路径/QNT 取值并告警，因此这里固定使用合法最小值：
-/// 多路径并发最低接受 `MAX_MULTIPATH_PATHS + 1 = 9`，QNT 远端地址最低接受 `8`。
-/// 真正的强制中转保证由 [`RelayOnlyGuard`] 在连接期兜底，而不是依赖这两个参数。
+/// `iroh 1.5` ignores multipath/QNT values below the recommended minimum and warns, so the legal
+/// minimums are used here:
+/// multipath concurrency accepts at least `MAX_MULTIPATH_PATHS + 1 = 9`, and QNT remote addresses
+/// at least `8`.
+/// The real forced relay guarantee comes from [`RelayOnlyGuard`] as a fallback during the
+/// connection, not from these two parameters.
 const FORCE_RELAY_MIN_MULTIPATH_PATHS: u32 = 9;
 const FORCE_RELAY_MIN_QNT_ADDRESSES: u8 = 8;
 
-/// 强制中转路径监视周期：必须远小于一次业务往返，才能在 IP 路径真正跑起业务前断开。
+/// Forced relay path watch period: must be far shorter than one business round trip, so it
+/// disconnects before an IP path really carries traffic.
 const RELAY_ONLY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
-/// 强制中转被底层破坏时使用的应用级关闭码，便于两端日志与统计区分。
+/// Application-level close code used when forced relay is broken underneath, so both sides' logs
+/// and statistics can tell it apart.
 pub const FORCE_RELAY_VIOLATION_CLOSE_CODE: u32 = 0x4641_494c;
 
-/// 构造受限最小并发、禁用观测地址上报的连接级 `QuicTransportConfig`。
+/// Builds a connection-level `QuicTransportConfig` with limited minimum concurrency and observed
+/// address reporting disabled.
 pub fn build_force_relay_quic_transport_config() -> QuicTransportConfig {
     base_quic_transport_config_builder()
         .max_concurrent_multipath_paths(FORCE_RELAY_MIN_MULTIPATH_PATHS)
@@ -79,15 +99,17 @@ pub fn build_force_relay_quic_transport_config() -> QuicTransportConfig {
         .build()
 }
 
-/// 构造强制中转专用的 `iroh::endpoint::ConnectOptions`。
+/// Builds the `iroh::endpoint::ConnectOptions` dedicated to forced relay.
 pub fn build_force_relay_connect_options() -> ConnectOptions {
     ConnectOptions::new().with_transport_config(build_force_relay_quic_transport_config())
 }
 
-/// 解析强制中转模式下的唯一生效 `RelayUrl`：
-/// 1. 优先使用目标显式携带的 `target.relay_url`；
-/// 2. 目标未携带时回退至本机 `Endpoint` 当前活跃 Home Relay（`local_home_relay`）；
-/// 3. 冷启动尚未握手完成且处于 `RelayPolicy::Custom` 时，回退首个已校验自定义中继 URL。
+/// Resolves the only effective `RelayUrl` in forced relay mode:
+/// 1. prefers the `target.relay_url` the target carries explicitly;
+/// 2. when the target carries none, falls back to the local `Endpoint`'s current active Home Relay
+///    (`local_home_relay`);
+/// 3. on cold start before the handshake completes under `RelayPolicy::Custom`, falls back to the
+///    first validated custom relay URL.
 pub fn resolve_force_relay_url(
     target: &PeerAddress,
     policy: &RelayPolicy,
@@ -95,7 +117,7 @@ pub fn resolve_force_relay_url(
 ) -> Result<RelayUrl, AppError> {
     if matches!(policy, RelayPolicy::Disabled) {
         return Err(AppError::InvalidState(
-            "当前已禁用公网中继（RelayPolicy::Disabled），无法开启强制安全中转连接".to_owned(),
+            "The public relay is disabled (RelayPolicy::Disabled), so a forced secure relay connection cannot be opened".to_owned(),
         ));
     }
 
@@ -105,13 +127,16 @@ pub fn resolve_force_relay_url(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return RelayUrl::from_str(raw)
-            .map_err(|err| AppError::InvalidState(format!("目标中继地址 `{raw}` 非法：{err}")));
+        return RelayUrl::from_str(raw).map_err(|err| {
+            AppError::InvalidState(format!("Invalid target relay address `{raw}`: {err}"))
+        });
     }
 
     if let Some(home) = local_home_relay.map(str::trim).filter(|s| !s.is_empty()) {
         return RelayUrl::from_str(home).map_err(|err| {
-            AppError::InvalidState(format!("本机活跃 Home Relay 地址 `{home}` 非法：{err}"))
+            AppError::InvalidState(format!(
+                "Invalid active local Home Relay address `{home}`: {err}"
+            ))
         });
     }
 
@@ -122,11 +147,12 @@ pub fn resolve_force_relay_url(
     }
 
     Err(AppError::InvalidState(
-        "目标未携带中继地址且本机尚未连通 Home Relay，暂时无法建立强制安全中转连接".to_owned(),
+        "The target has no relay address and this computer is not connected to its Home Relay yet, so a forced secure relay connection cannot be established for now".to_owned(),
     ))
 }
 
-/// 构造仅包含单一 `TransportAddr::Relay`（彻底剥离全部直连 `SocketAddr`）的强制中转 `EndpointAddr`。
+/// Builds a forced relay `EndpointAddr` containing only a single `TransportAddr::Relay` (stripping
+/// every direct `SocketAddr`).
 pub fn build_force_relay_endpoint_addr(
     target: &PeerAddress,
     policy: &RelayPolicy,
@@ -134,7 +160,7 @@ pub fn build_force_relay_endpoint_addr(
 ) -> Result<EndpointAddr, AppError> {
     let id = EndpointId::from_str(target.endpoint_id.as_str()).map_err(|err| {
         AppError::InvalidState(format!(
-            "非法 Iroh EndpointId `{}`：{err}",
+            "Invalid Iroh EndpointId `{}`: {err}",
             target.endpoint_id.as_str()
         ))
     })?;
@@ -145,33 +171,39 @@ pub fn build_force_relay_endpoint_addr(
     ))
 }
 
-/// 单条路径的监视样本：只保留判定强制中转契约所必需的事实。
+/// Watch sample of a single path: keeps only the facts needed to judge the forced relay contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForceRelayPathSample {
-    /// 该路径是否经 `iroh-relay`。
+    /// Whether the path goes through `iroh-relay`.
     pub is_relay: bool,
-    /// `iroh` 当前是否已把该路径选为业务路径。
+    /// Whether `iroh` has currently selected the path as the business path.
     pub selected: bool,
-    /// 该路径已实际发出的数据报数量（大于 0 即业务真的走过直连）。
+    /// Number of datagrams the path has actually sent (greater than 0 means traffic really went
+    /// direct).
     pub datagrams_sent: u64,
 }
 
-/// 强制中转路径判定结果。
+/// Forced relay path verdict.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ForceRelayPathVerdict {
-    /// 仅有中继路径（或尚无路径），契约成立。
+    /// Only relay paths (or no path yet); the contract holds.
     #[default]
     RelayOnly,
-    /// 存在尚未承载业务的 IP 路径：仍走中继，但必须如实降级报告。
+    /// An IP path not yet carrying traffic exists: still relayed, but must be reported as
+    /// downgraded honestly.
     BackupIpPath,
-    /// IP 路径已被选路或已承载报文：必须立刻断开（fail-closed）。
+    /// An IP path has been selected or has carried packets: must disconnect immediately
+    /// (fail-closed).
     DirectInUse,
 }
 
-/// 纯函数判定：只有“中继路径”可被视为满足强制中转契约。
+/// Pure verdict function: only "relay paths" can be considered as satisfying the forced relay
+/// contract.
 ///
-/// 设计约束：`iroh 1.5` 在 `select_path` 时会主动在新连接上打开历史选中路径，
-/// 因此“存在 IP 路径”本身不足以判定泄漏，但“被选路”或“已发出报文”足以判定业务已直连。
+/// Design constraint: `iroh 1.5` actively opens the historically selected path on a new connection
+/// during `select_path`,
+/// so "an IP path exists" alone is not enough to judge a leak, but "selected" or "has sent packets"
+/// is enough to judge that traffic went direct.
 pub fn classify_force_relay_paths(samples: &[ForceRelayPathSample]) -> ForceRelayPathVerdict {
     let mut backup_ip = false;
     for sample in samples {
@@ -190,17 +222,19 @@ pub fn classify_force_relay_paths(samples: &[ForceRelayPathSample]) -> ForceRela
     }
 }
 
-/// 强制中转连接期状态，供 HUD/诊断如实呈现（绝不把不满足契约的连接显示为已中转）。
+/// Forced relay connection state, for the HUD/diagnostics to show honestly (never showing a
+/// connection that breaks the contract as relayed).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RelayOnlyState {
-    /// 仅中继路径，契约成立。
+    /// Only relay paths; the contract holds.
     #[default]
     RelayOnly,
-    /// 存在备用 IP 路径但业务仍走中继：状态降级并继续监视。
+    /// A standby IP path exists but traffic still goes through the relay: state downgraded and
+    /// watching continues.
     BackupIpPath,
-    /// 已检测到直连业务：连接已被强制断开。
+    /// Direct traffic detected: the connection has been forcibly disconnected.
     Violated,
-    /// 连接已结束，监视停止。
+    /// The connection has ended and watching has stopped.
     Finished,
 }
 
@@ -223,13 +257,13 @@ impl RelayOnlyState {
         }
     }
 
-    /// 是否仍满足“业务全程走中继”的用户可见承诺。
+    /// Whether the user-visible promise "all traffic goes through the relay" still holds.
     pub const fn is_relay_only(self) -> bool {
         matches!(self, Self::RelayOnly | Self::BackupIpPath | Self::Finished)
     }
 }
 
-/// 读取 `iroh` 当前路径并投影为判定样本。
+/// Reads `iroh`'s current paths and projects them into verdict samples.
 fn sample_paths(conn: &Connection) -> Vec<ForceRelayPathSample> {
     conn.paths()
         .iter()
@@ -241,19 +275,22 @@ fn sample_paths(conn: &Connection) -> Vec<ForceRelayPathSample> {
         .collect()
 }
 
-/// 判定当前连接是否仍满足强制中转契约（拨号完成瞬间也要先验一次）。
+/// Judges whether the current connection still satisfies the forced relay contract (also checked
+/// once right when dialing completes).
 pub fn classify_force_relay_connection(conn: &Connection) -> ForceRelayPathVerdict {
     classify_force_relay_paths(&sample_paths(conn))
 }
 
-/// 强制中转连接期监视守卫：发现直连业务立即关闭连接并记录状态。
+/// Forced relay connection watch guard: closes the connection immediately and records the state
+/// when direct traffic is found.
 pub struct RelayOnlyGuard {
     state: Arc<AtomicU8>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl RelayOnlyGuard {
-    /// 为已建立的中转连接启动守卫；连接关闭或守卫被丢弃时任务自动结束。
+    /// Starts the guard for an established relayed connection; the task ends automatically when the
+    /// connection closes or the guard is dropped.
     pub fn spawn(conn: Connection) -> Self {
         let state = Arc::new(AtomicU8::new(RelayOnlyState::RelayOnly.code()));
         let published = state.clone();
@@ -262,7 +299,8 @@ impl RelayOnlyGuard {
                 Box<dyn Future<Output = iroh::endpoint::ConnectionError> + Send>,
             > = Box::pin(conn.closed());
             tokio::pin!(closed);
-            // 建链后的第一个采样与拨号前校验共用同一判定：越早发现越少报文落到直连。
+            // The first sample after connecting shares the verdict with the pre-dial check: the
+            // earlier it is found, the fewer packets land on the direct path.
             if classify_force_relay_connection(&conn) == ForceRelayPathVerdict::DirectInUse {
                 published.store(RelayOnlyState::Violated.code(), Ordering::Release);
                 conn.close(
@@ -301,14 +339,14 @@ impl RelayOnlyGuard {
         Self { state, task }
     }
 
-    /// 返回最近一次采样得到的强制中转状态。
+    /// Returns the forced relay state from the latest sample.
     pub fn state(&self) -> RelayOnlyState {
         RelayOnlyState::from_code(self.state.load(Ordering::Acquire))
     }
 }
 
 impl Drop for RelayOnlyGuard {
-    /// 会话结束时停止采样，避免后台任务泄漏。
+    /// Stops sampling when the session ends, so background tasks do not leak.
     fn drop(&mut self) {
         self.task.abort();
     }

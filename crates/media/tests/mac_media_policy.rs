@@ -1,7 +1,10 @@
-//! macOS 原生视频编解码策略与 Annex-B 参数集引擎跨平台单元测试（可在 Windows/Linux/macOS 三端 100% 运行）：
-//! 覆盖 `annex_b` Annex-B ↔ AVCC/HVCC 双向转换与参数集提取/剥离/变更检测/截断流防御、
-//! `mac_vt_policy` 全分支编码策略（H.264 `<=2560x1600` 低延迟码控、HEVC 禁用低延迟码控、`0.5s/1.35x` `DataRateLimits`）
-//! 以及 `-12903` 休眠恢复与在途序号门控状态机。
+//! Cross-platform unit tests for macOS native video codec policy and the Annex-B parameter set
+//! engine (running 100% on Windows/Linux/macOS):
+//! covers `annex_b` Annex-B <-> AVCC/HVCC bidirectional conversion and parameter set
+//! extraction/stripping/change detection/truncated stream defense,
+//! every branch of the `mac_vt_policy` encode policy (H.264 `<=2560x1600` low latency rate control,
+//! HEVC with low latency rate control disabled, `0.5s/1.35x` `DataRateLimits`)
+//! and the `-12903` sleep recovery and in-flight sequence gate state machine.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -23,10 +26,12 @@ use nndesk_media::codec::{
     },
 };
 
-/// 验证 Annex-B（3 字节与 4 字节起始码混合）↔ AVCC/HVCC 双向无损互转，覆盖 1/2/4 字节长度字段。
+/// Verifies lossless bidirectional conversion of Annex-B (mixed 3-byte and 4-byte start codes) <->
+/// AVCC/HVCC, covering 1/2/4-byte length fields.
 #[test]
 fn annex_b_and_length_prefixed_bidirectional_roundtrip() {
-    // 构造混合 3 字节与 4 字节起始码的 H.264 帧：SPS (0x67) + PPS (0x68) + IDR (0x65)
+    // Builds an H.264 frame mixing 3-byte and 4-byte start codes: SPS (0x67) + PPS (0x68) + IDR
+    // (0x65)
     let sps = [0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
     let pps = [0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
     let idr = [0x65, 0x88, 0x84, 0x00, 0x10, 0x20, 0x30];
@@ -59,7 +64,7 @@ fn annex_b_and_length_prefixed_bidirectional_roundtrip() {
         vec![sps.as_slice(), pps.as_slice(), idr.as_slice()]
     );
 
-    // 验证 1 字节与 2 字节长度前缀解析及转换
+    // Verifies parsing and conversion with 1-byte and 2-byte length prefixes
     let avcc_1b = [3u8, 0x65, 0xAA, 0xBB, 2u8, 0x41, 0xCC];
     let nals_1b = iter_length_prefixed_nals(&avcc_1b, 1).expect("1-byte length prefix");
     assert_eq!(nals_1b, vec![&[0x65, 0xAA, 0xBB][..], &[0x41, 0xCC][..]]);
@@ -79,7 +84,8 @@ fn annex_b_and_length_prefixed_bidirectional_roundtrip() {
     );
 }
 
-/// 验证 H.264 SPS/PPS 与 HEVC VPS/SPS/PPS 的提取、剥离、字节级变更检测与 IDR 前置补齐。
+/// Verifies extraction, stripping, byte-level change detection and IDR prefix completion of H.264
+/// SPS/PPS and HEVC VPS/SPS/PPS.
 #[test]
 fn parameter_set_extraction_stripping_and_change_detection() {
     let sps_v1 = [0x67, 0x42, 0xE0, 0x1F];
@@ -116,7 +122,8 @@ fn parameter_set_extraction_stripping_and_change_detection() {
         vec![idr.as_slice()]
     );
 
-    // 相同参数集换用 3 字节起始码时不应误报 changed=true
+    // The same parameter sets with 3-byte start codes instead should not report changed=true by
+    // mistake
     let mut frame1_3b = Vec::new();
     frame1_3b.extend_from_slice(&[0, 0, 1]);
     frame1_3b.extend_from_slice(&sps_v1);
@@ -132,7 +139,7 @@ fn parameter_set_extraction_stripping_and_change_detection() {
     assert!(u2.complete);
     assert!(!u2.summary.has_idr);
 
-    // SPS 实质变更时必须触发 changed=true
+    // A substantive SPS change must trigger changed=true
     let mut frame3 = Vec::new();
     frame3.extend_from_slice(&ANNEX_B_START_CODE);
     frame3.extend_from_slice(&sps_v2);
@@ -145,7 +152,7 @@ fn parameter_set_extraction_stripping_and_change_detection() {
     assert!(u3.changed);
     assert_eq!(cache.raw_sps(), Some(sps_v2.as_slice()));
 
-    // --- HEVC 路径：VPS(32) / SPS(33) / PPS(34) / IDR_W_RADL(19) ---
+    // --- HEVC path: VPS(32) / SPS(33) / PPS(34) / IDR_W_RADL(19) ---
     let vps = [32u8 << 1, 0x01, 0x0C, 0x01];
     let hsps = [33u8 << 1, 0x01, 0x01, 0x60];
     let hpps = [34u8 << 1, 0x01, 0xC1, 0x72];
@@ -186,7 +193,8 @@ fn parameter_set_extraction_stripping_and_change_detection() {
     assert_eq!(hvcc_stripped, hvcc_payload);
 }
 
-/// 验证 AVCC/HVCC 截断流、零长 NAL、非法长度宽度防御及失败时 `out` 缓冲原子回滚。
+/// Verifies defense against AVCC/HVCC truncated streams, zero-length NALs and illegal length
+/// widths, and the atomic rollback of the `out` buffer on failure.
 #[test]
 fn truncated_and_malformed_avcc_streams_are_rejected_atomically() {
     let prefix = b"PRESERVE";
@@ -227,10 +235,12 @@ fn truncated_and_malformed_avcc_streams_are_rejected_atomically() {
     assert!(iter_annex_b_nals(&orphan_start_code).is_empty());
 }
 
-/// 验证 `mac_vt_policy` 低延迟策略、H.264 Level 5.2 帧率封顶、`0.5s/1.35x` `DataRateLimits` 与 VUI 色彩映射全分支。
+/// Verifies every branch of the `mac_vt_policy` low latency policy, the H.264 Level 5.2 frame rate
+/// cap, `0.5s/1.35x` `DataRateLimits` and VUI color mapping.
 #[test]
 fn mac_vt_policy_encoder_rules_cover_all_branches() {
-    // 低延迟码控仅在 H.264 且像素 <= 2560x1600 开启；HEVC 与 4K H.264 禁用低延迟码控避免 2.4x 降速
+    // Low latency rate control is only on for H.264 with pixels <= 2560x1600; HEVC and 4K H.264
+    // disable it to avoid a 2.4x slowdown
     assert!(should_try_low_latency(VideoCodecKind::H264, 1920, 1080));
     assert!(should_try_low_latency(VideoCodecKind::H264, 2560, 1600));
     assert!(!should_try_low_latency(VideoCodecKind::H264, 3840, 2160));
@@ -240,7 +250,8 @@ fn mac_vt_policy_encoder_rules_cover_all_branches() {
     assert!(should_flush_each_frame(VideoCodecKind::H264, false));
     assert!(!should_flush_each_frame(VideoCodecKind::Hevc, false));
 
-    // DataRateLimits：低延迟禁用，标准实时模式启用 0.5s 窗口 1.35x 突发余量
+    // DataRateLimits: disabled in low latency, while the standard realtime mode enables a 0.5s
+    // window with 1.35x burst headroom
     assert!(!should_apply_data_rate_limits(true));
     assert!(should_apply_data_rate_limits(false));
     let limit = compute_data_rate_limit(20_000);
@@ -249,7 +260,7 @@ fn mac_vt_policy_encoder_rules_cover_all_branches() {
     assert_eq!(data_rate_limit_bytes_per_sec(20_000), 3_375_000);
     assert_eq!(data_rate_limit_bytes_per_sec(0), 1);
 
-    // H.264 Level 5.2 (MaxMBPS = 2_073_600) 封顶计算
+    // H.264 Level 5.2 (MaxMBPS = 2_073_600) cap computation
     assert_eq!(cap_expected_fps(VideoCodecKind::H264, 3840, 2160, 120), 64);
     assert_eq!(cap_expected_fps(VideoCodecKind::H264, 3840, 2160, 60), 60);
     assert_eq!(cap_expected_fps(VideoCodecKind::H264, 5120, 2880, 60), 36);
@@ -257,7 +268,7 @@ fn mac_vt_policy_encoder_rules_cover_all_branches() {
     assert_eq!(cap_expected_fps(VideoCodecKind::Hevc, 3840, 2160, 120), 120);
     assert_eq!(cap_expected_fps(VideoCodecKind::H264, 0, 1080, 60), 60);
 
-    // VUI 色彩空间映射：SDR BT.709 vs HDR10 BT.2020-PQ
+    // VUI color space mapping: SDR BT.709 vs HDR10 BT.2020-PQ
     let sdr = select_vt_colorimetry(VideoCodecKind::H264, ColorDepth::Bit8);
     assert_eq!(sdr, VtColorimetry::sdr_bt709());
     assert_eq!(sdr.primaries, VtColorPrimaries::ItuR709);
@@ -294,7 +305,8 @@ fn mac_vt_policy_encoder_rules_cover_all_branches() {
     assert!(!bt2020_sdr.is_hdr10);
 }
 
-/// 验证 `VtDecodeRecoveryState` 对 `kVTInvalidSessionErr (-12903)` 休眠重建、连续 3 次错误重建及 250ms IDR 节流。
+/// Verifies `VtDecodeRecoveryState` handles `kVTInvalidSessionErr (-12903)` sleep rebuilds,
+/// rebuilds after 3 consecutive errors and 250ms IDR throttling.
 #[test]
 fn vt_decode_recovery_handles_invalid_session_and_250ms_idr_throttle() {
     let t0 = Instant::now();
@@ -351,7 +363,8 @@ fn vt_decode_recovery_handles_invalid_session_and_250ms_idr_throttle() {
     assert_eq!(state.consecutive_errors(), 0);
 }
 
-/// 验证 `VtEncodeSeqGate` 在编码回调 1s 超时后作废在途序号、标记会话需重建并彻底丢弃迟到旧帧回调。
+/// Verifies `VtEncodeSeqGate` voids in-flight sequences after a 1s encode callback timeout, marks
+/// the session as needing a rebuild and fully drops late old frame callbacks.
 #[test]
 fn vt_encode_seq_gate_rejects_late_callbacks_after_timeout_and_rebuild() {
     let mut gate = VtEncodeSeqGate::new();

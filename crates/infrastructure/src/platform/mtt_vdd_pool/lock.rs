@@ -1,11 +1,16 @@
-//! MttVDD 跨进程文件锁：单写者活动租约 + 操作闸门，内核在进程崩溃时自动释放。
+//! MttVDD cross-process file lock: a single-writer active lease + an operation gate, released
+//! automatically by the kernel when the process crashes.
 //!
-//! 锁协议：
-//! - `offset 0` 为独占活动租约（active owner lease），同一时刻只允许一个进程持有并操作全局
-//!   XML/PnP 屏数，彻底避免多进程同时活跃导致全局 PnP 重启互相破坏或互锁；
-//! - `offset 1` 为操作闸门，串行化锁探测、事务进入与复用激活；
-//! - 只读占用探测通过 `open` 不创建文件 + `try_lock_shared` 完成，消除 `exists() -> open` TOCTOU，
-//!   且本池自身持有租约时直接判定无其它进程占用。
+//! Lock protocol:
+//! - `offset 0` is the exclusive active owner lease, allowing only one process at a time to hold it
+//!   and operate the global
+//!   XML/PnP display count, fully avoiding several active processes breaking or deadlocking each
+//!   other through global PnP restarts;
+//! - `offset 1` is the operation gate, serializing lock probes, transaction entry and reuse
+//!   activation;
+//! - the read-only occupancy probe uses `open` without creating the file + `try_lock_shared`,
+//!   removing the `exists() -> open` TOCTOU,
+//!   and when this pool holds the lease itself it is judged that no other process occupies it.
 //!
 //! @author kongweiguang
 
@@ -17,34 +22,37 @@ use std::{
 
 use crate::platform::{win_idd_mtt::MttVddOpError, win_mtt_settings::is_mtt_path_reparse_point};
 
-/// 锁尝试失败的内部结果，显式区分冲突与 I/O 错误。
+/// Internal result of a failed lock attempt, explicitly distinguishing conflicts from I/O errors.
 pub(super) enum LockAttemptError {
     WouldBlock,
     Io(MttVddOpError),
 }
 
-/// 将内部锁尝试失败转为结构化错误，`WouldBlock` 永远是 `Busy` 绝不转为 `Ok`。
+/// Converts an internal lock attempt failure into a structured error; `WouldBlock` is always
+/// `Busy`, never turned into `Ok`.
 pub(super) fn lock_attempt_to_error(err: LockAttemptError) -> MttVddOpError {
     match err {
         LockAttemptError::WouldBlock => MttVddOpError::Busy(
-            "其它进程持有 MttVDD 活跃显示租约或正在执行配置事务，请稍后重试".to_owned(),
+            "Another process holds an active MttVDD display lease or is running a config transaction. Try again later".to_owned(),
         ),
         LockAttemptError::Io(err) => err,
     }
 }
 
-/// 将锁文件 I/O 错误映射为结构化错误，权限拒绝保留提权语义。
+/// Maps lock file I/O errors into structured errors, keeping the elevation semantics for permission
+/// denials.
 fn map_lock_io_error(context: &str, err: std::io::Error) -> MttVddOpError {
     if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(5) {
         MttVddOpError::ElevationRequired(format!(
-            "{context}被拒绝访问（ERROR_ACCESS_DENIED）：{err}"
+            "{context} was denied access (ERROR_ACCESS_DENIED): {err}"
         ))
     } else {
-        MttVddOpError::IoFailure(format!("{context}失败：{err}"))
+        MttVddOpError::IoFailure(format!("{context} failed: {err}"))
     }
 }
 
-/// 文件锁守卫：Windows 使用单文件双字节区间（0=活动租约，1=闸门）；其他平台使用独立文件锁。
+/// File lock guard: Windows uses two byte ranges of a single file (0=active lease, 1=gate); other
+/// platforms use separate file locks.
 pub(super) struct LockGuard {
     file: File,
     #[cfg(windows)]
@@ -52,7 +60,8 @@ pub(super) struct LockGuard {
 }
 
 impl Drop for LockGuard {
-    /// Windows 上显式解锁对应字节区间，保证同进程多池实例的锁状态及时释放。
+    /// On Windows the matching byte range is unlocked explicitly, so the lock state of multiple
+    /// pool instances in the same process is released promptly.
     fn drop(&mut self) {
         #[cfg(windows)]
         {
@@ -93,7 +102,8 @@ fn lock_file_range(file: &File, offset: u64, exclusive: bool) -> Result<(), Lock
     if exclusive {
         flags |= LOCKFILE_EXCLUSIVE_LOCK;
     }
-    // SAFETY: `file` 句柄在调用期间有效，`overlapped` 生命周期覆盖同步锁定调用。
+    // SAFETY: the `file` handle is valid during the call, and the `overlapped` lifetime covers the
+    // synchronous lock call.
     let result = unsafe {
         LockFileEx(
             HANDLE(file.as_raw_handle()),
@@ -110,7 +120,7 @@ fn lock_file_range(file: &File, offset: u64, exclusive: bool) -> Result<(), Lock
             return Err(LockAttemptError::WouldBlock);
         }
         return Err(LockAttemptError::Io(MttVddOpError::IoFailure(format!(
-            "锁定 MttVDD 跨进程锁文件失败（Win32 错误码 {raw}）：{err}"
+            "Failed to lock the MttVDD cross-process lock file (Win32 error code {raw}): {err}"
         ))));
     }
     Ok(())
@@ -123,11 +133,13 @@ fn unlock_file_range(file: &File, offset: u64) {
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::UnlockFileEx};
 
     let mut overlapped = file_range_overlapped(offset);
-    // SAFETY: 与成功 `LockFileEx` 配对解锁同一字节区间；句柄与重叠结构有效。
+    // SAFETY: unlocks the same byte range in a pair with a successful `LockFileEx`; the handle and
+    // overlapped struct are valid.
     let _ = unsafe { UnlockFileEx(HANDLE(file.as_raw_handle()), Some(0), 1, 0, &mut overlapped) };
 }
 
-/// 打开并校验锁文件（拒绝符号链接/重解析点）；`create_file=false` 时缺失返回 `Ok(None)` 供无创建探测。
+/// Opens and validates the lock file (refusing symlinks/reparse points); with `create_file=false` a
+/// missing file returns `Ok(None)` for probing without creating.
 fn open_lock_file(
     path: &Path,
     create_parent: bool,
@@ -137,15 +149,18 @@ fn open_lock_file(
         if create_parent {
             if !parent.exists() {
                 fs::create_dir_all(parent).map_err(|err| {
-                    LockAttemptError::Io(map_lock_io_error("创建 MttVDD 锁目录", err))
+                    LockAttemptError::Io(map_lock_io_error(
+                        "Creating the MttVDD lock directory",
+                        err,
+                    ))
                 })?;
             }
             let meta = fs::symlink_metadata(parent).map_err(|err| {
-                LockAttemptError::Io(map_lock_io_error("检查 MttVDD 锁目录", err))
+                LockAttemptError::Io(map_lock_io_error("Checking the MttVDD lock directory", err))
             })?;
             if !meta.is_dir() || is_mtt_path_reparse_point(&meta) {
                 return Err(LockAttemptError::Io(MttVddOpError::IoFailure(format!(
-                    "MttVDD 锁目录 {} 为符号链接或重解析点，已拒绝访问",
+                    "The MttVDD lock directory {} is a symbolic link or reparse point; access refused",
                     parent.display()
                 ))));
             }
@@ -154,13 +169,13 @@ fn open_lock_file(
                 Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(err) => {
                     return Err(LockAttemptError::Io(map_lock_io_error(
-                        "检查 MttVDD 锁目录",
+                        "Checking the MttVDD lock directory",
                         err,
                     )));
                 }
                 Ok(meta) if !meta.is_dir() || is_mtt_path_reparse_point(&meta) => {
                     return Err(LockAttemptError::Io(MttVddOpError::IoFailure(format!(
-                        "MttVDD 锁目录 {} 为符号链接或重解析点，已拒绝访问",
+                        "The MttVDD lock directory {} is a symbolic link or reparse point; access refused",
                         parent.display()
                     ))));
                 }
@@ -168,7 +183,8 @@ fn open_lock_file(
             }
         }
     }
-    // 锁文件本身直接打开后再按句柄元数据校验，Windows 使用 OPEN_REPARSE_POINT 防止校验后被替换。
+    // The lock file itself is opened directly and then validated by handle metadata, with Windows
+    // using OPEN_REPARSE_POINT so it cannot be replaced after validation.
     #[cfg(not(windows))]
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -178,13 +194,13 @@ fn open_lock_file(
         }
         Err(err) => {
             return Err(LockAttemptError::Io(map_lock_io_error(
-                "检查 MttVDD 锁文件",
+                "Checking the MttVDD lock file",
                 err,
             )));
         }
         Ok(meta) if is_mtt_path_reparse_point(&meta) || !meta.is_file() => {
             return Err(LockAttemptError::Io(MttVddOpError::IoFailure(format!(
-                "MttVDD 锁文件 {} 为符号链接、重解析点或非常规文件，已拒绝访问",
+                "The MttVDD lock file {} is a symbolic link, reparse point or irregular file; access refused",
                 path.display()
             ))));
         }
@@ -204,11 +220,14 @@ fn open_lock_file(
     match options.open(path) {
         Ok(file) => {
             let meta = file.metadata().map_err(|err| {
-                LockAttemptError::Io(map_lock_io_error("检查 MttVDD 锁文件句柄", err))
+                LockAttemptError::Io(map_lock_io_error(
+                    "Checking the MttVDD lock file handle",
+                    err,
+                ))
             })?;
             if is_mtt_path_reparse_point(&meta) || !meta.is_file() {
                 return Err(LockAttemptError::Io(MttVddOpError::IoFailure(format!(
-                    "MttVDD 锁文件 {} 为符号链接、重解析点或非常规文件，已拒绝访问",
+                    "The MttVDD lock file {} is a symbolic link, reparse point or irregular file; access refused",
                     path.display()
                 ))));
             }
@@ -216,13 +235,13 @@ fn open_lock_file(
         }
         Err(err) if err.kind() == ErrorKind::NotFound && !create_file => Ok(None),
         Err(err) => Err(LockAttemptError::Io(map_lock_io_error(
-            "打开 MttVDD 跨进程锁文件",
+            "Opening the MttVDD cross-process lock file",
             err,
         ))),
     }
 }
 
-/// 在指定文件上尝试加锁并生成带解锁 Drop 的守卫。
+/// Tries to lock the given file and produces a guard that unlocks on Drop.
 fn lock_file_guard(
     file: File,
     #[cfg(windows)] offset: u64,
@@ -244,7 +263,7 @@ fn lock_file_guard(
             Err(std::fs::TryLockError::WouldBlock) => return Err(LockAttemptError::WouldBlock),
             Err(std::fs::TryLockError::Error(err)) => {
                 return Err(LockAttemptError::Io(map_lock_io_error(
-                    "锁定 MttVDD 跨进程锁文件",
+                    "Locking the MttVDD cross-process lock file",
                     err,
                 )));
             }
@@ -257,7 +276,8 @@ fn lock_file_guard(
     })
 }
 
-/// 独立锁路径集合：Windows 共用单文件双区间；其他平台闸门使用独立 `.gate` 文件。
+/// Set of separate lock paths: Windows shares two ranges of a single file; on other platforms the
+/// gate uses a separate `.gate` file.
 pub(super) struct MttVddLock {
     path: PathBuf,
 }
@@ -267,13 +287,14 @@ impl MttVddLock {
         Self { path }
     }
 
-    /// 获取操作闸门独占锁（Windows 字节 1；非 Windows 独立 `.gate` 文件）。
+    /// Takes the operation gate exclusive lock (byte 1 on Windows; a separate `.gate` file on
+    /// non-Windows).
     pub(super) fn try_lock_gate_exclusive(&self) -> Result<LockGuard, LockAttemptError> {
         #[cfg(windows)]
         {
             let Some(file) = open_lock_file(&self.path, true, true)? else {
                 return Err(LockAttemptError::Io(MttVddOpError::IoFailure(
-                    "无法创建 MttVDD 跨进程锁文件".to_owned(),
+                    "Cannot create the MttVDD cross-process lock file".to_owned(),
                 )));
             };
             lock_file_guard(file, 1, true)
@@ -283,18 +304,19 @@ impl MttVddLock {
             let path = self.path.with_extension("lock.gate");
             let Some(file) = open_lock_file(&path, true, true)? else {
                 return Err(LockAttemptError::Io(MttVddOpError::IoFailure(
-                    "无法创建 MttVDD 闸门锁文件".to_owned(),
+                    "Cannot create the MttVDD gate lock file".to_owned(),
                 )));
             };
             lock_file_guard(file, true)
         }
     }
 
-    /// 获取独占活动租约（Windows 字节 0；非 Windows 整文件独占）。
+    /// Takes the exclusive active lease (byte 0 on Windows; a whole-file exclusive lock on
+    /// non-Windows).
     pub(super) fn try_lock_owner_exclusive(&self) -> Result<LockGuard, LockAttemptError> {
         let Some(file) = open_lock_file(&self.path, true, true)? else {
             return Err(LockAttemptError::Io(MttVddOpError::IoFailure(
-                "无法创建 MttVDD 跨进程锁文件".to_owned(),
+                "Cannot create the MttVDD cross-process lock file".to_owned(),
             )));
         };
         #[cfg(windows)]
@@ -307,8 +329,10 @@ impl MttVddLock {
         }
     }
 
-    /// 无创建探测是否存在其它进程持有的活动租约或正在进行的独占事务；
-    /// 同时用共享闸门锁排除“已拿闸门尚未拿租约”的转换窗口。
+    /// Probes without creating whether another process holds the active lease or an exclusive
+    /// transaction is in progress;
+    /// also uses a shared gate lock to rule out the transition window of "gate taken but lease not
+    /// yet taken".
     pub(super) fn probe_owner_busy_existing(&self) -> Result<bool, LockAttemptError> {
         #[cfg(windows)]
         {

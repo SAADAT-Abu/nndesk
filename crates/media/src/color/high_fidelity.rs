@@ -1,5 +1,7 @@
-//! 高色深 10-bit `P010`（SIMD `yuvutils-rs::p010_to_bgra`）与 4:4:4 `AYUV`（`[V, U, Y, A]`）
-//! 到渲染端 `BGRA8` 的色彩空间转换，严格校验尺寸、步长与缓冲边界，避免偏色与越界读。
+//! Color space conversion from high bit depth 10-bit `P010` (SIMD `yuvutils-rs::p010_to_bgra`) and
+//! 4:4:4 `AYUV` (`[V, U, Y, A]`)
+//! to render-side `BGRA8`, strictly checking size, stride and buffer bounds to avoid color casts
+//! and out-of-bounds reads.
 //!
 //! @author kongweiguang
 
@@ -8,7 +10,8 @@ use yuvutils_rs::{YuvBiPlanarImage, YuvConversionMode, p010_to_bgra};
 
 use crate::color::layout::{ColorSpace, validate_bgra_stride};
 
-/// 10-bit 半平面 `P010` 帧布局（每采样 2 字节小端高位对齐：`Y` 平面 + 半高交错 `UV` 平面）。
+/// 10-bit semi-planar `P010` frame layout (2 bytes per sample, little-endian, high-bit aligned: a
+/// `Y` plane + a half-height interleaved `UV` plane).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct P010Layout {
     pub width: u32,
@@ -21,15 +24,17 @@ pub struct P010Layout {
 }
 
 impl P010Layout {
-    /// 构造无额外行填充的紧凑 `P010` 布局（要求正偶数宽高）。
+    /// Builds a compact `P010` layout without extra row padding (requiring positive even width and
+    /// height).
     pub fn packed(width: u32, height: u32) -> Result<Self, AppError> {
         let row_bytes = width
             .checked_mul(2)
-            .ok_or_else(|| AppError::Media("P010 行字节宽度溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("P010 row byte width overflowed".to_owned()))?;
         Self::with_byte_strides(width, height, row_bytes, row_bytes)
     }
 
-    /// 构造带自定义字节行步长的 `P010` 布局，严格校验偶数对齐与无乘法溢出。
+    /// Builds a `P010` layout with a custom byte row stride, strictly checking even alignment and
+    /// no multiplication overflow.
     pub fn with_byte_strides(
         width: u32,
         height: u32,
@@ -38,30 +43,30 @@ impl P010Layout {
     ) -> Result<Self, AppError> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(AppError::Media(format!(
-                "P010 要求正偶数分辨率，实际为 {width}x{height}"
+                "P010 requires a positive even resolution, actual {width}x{height}"
             )));
         }
         let min_row_bytes = width
             .checked_mul(2)
-            .ok_or_else(|| AppError::Media("P010 行字节宽度溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("P010 row byte width overflowed".to_owned()))?;
         if y_stride_bytes < min_row_bytes
             || uv_stride_bytes < min_row_bytes
             || !y_stride_bytes.is_multiple_of(2)
             || !uv_stride_bytes.is_multiple_of(2)
         {
             return Err(AppError::Media(format!(
-                "P010 步长非法：y_stride={y_stride_bytes}, uv_stride={uv_stride_bytes}, min={min_row_bytes}"
+                "Invalid P010 stride: y_stride={y_stride_bytes}, uv_stride={uv_stride_bytes}, min={min_row_bytes}"
             )));
         }
         let y_len = (y_stride_bytes as usize)
             .checked_mul(height as usize)
-            .ok_or_else(|| AppError::Media("P010 Y 平面字节长度溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("P010 Y plane byte length overflowed".to_owned()))?;
         let uv_len = (uv_stride_bytes as usize)
             .checked_mul((height / 2) as usize)
-            .ok_or_else(|| AppError::Media("P010 UV 平面字节长度溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("P010 UV plane byte length overflowed".to_owned()))?;
         let total_len = y_len
             .checked_add(uv_len)
-            .ok_or_else(|| AppError::Media("P010 总字节长度溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("P010 total byte length overflowed".to_owned()))?;
         Ok(Self {
             width,
             height,
@@ -74,7 +79,7 @@ impl P010Layout {
     }
 }
 
-/// 打包 4:4:4 `AYUV` 帧布局（每像素 4 字节 `[V, U, Y, A]`）。
+/// Packed 4:4:4 `AYUV` frame layout (4 bytes per pixel `[V, U, Y, A]`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AyuvLayout {
     pub width: u32,
@@ -84,24 +89,24 @@ pub struct AyuvLayout {
 }
 
 impl AyuvLayout {
-    /// 构造带自定义字节行步长的 `AYUV` 布局并校验边界。
+    /// Builds an `AYUV` layout with a custom byte row stride and checks the bounds.
     pub fn with_stride(width: u32, height: u32, stride_bytes: u32) -> Result<Self, AppError> {
         if width == 0 || height == 0 {
             return Err(AppError::Media(format!(
-                "AYUV 要求正分辨率，实际为 {width}x{height}"
+                "AYUV requires a positive resolution, actual {width}x{height}"
             )));
         }
         let min_row = width
             .checked_mul(4)
-            .ok_or_else(|| AppError::Media("AYUV 行字节数溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("AYUV row byte count overflowed".to_owned()))?;
         if stride_bytes < min_row {
             return Err(AppError::Media(format!(
-                "AYUV 步长 {stride_bytes} 小于最小行宽 {min_row}"
+                "AYUV stride {stride_bytes} is smaller than the minimum row width {min_row}"
             )));
         }
         let total_len = (stride_bytes as usize)
             .checked_mul(height as usize)
-            .ok_or_else(|| AppError::Media("AYUV 总字节数溢出".to_owned()))?;
+            .ok_or_else(|| AppError::Media("AYUV total byte count overflowed".to_owned()))?;
         Ok(Self {
             width,
             height,
@@ -111,8 +116,9 @@ impl AyuvLayout {
     }
 }
 
-/// 将连续存储的 10-bit `P010`（小端高位对齐）通过 SIMD `p010_to_bgra` 转换为 `BGRA8`，
-/// 复用 `u16_scratch` 避免每帧重复堆分配。
+/// Converts contiguously stored 10-bit `P010` (little-endian, high-bit aligned) into `BGRA8`
+/// through SIMD `p010_to_bgra`,
+/// reusing `u16_scratch` to avoid repeated per-frame heap allocation.
 pub fn p010_to_bgra_into(
     p010_bytes: &[u8],
     layout: P010Layout,
@@ -123,7 +129,7 @@ pub fn p010_to_bgra_into(
 ) -> Result<(), AppError> {
     if p010_bytes.len() < layout.total_len {
         return Err(AppError::Media(format!(
-            "P010 缓冲区长度不足：actual={}, expected>={}",
+            "The P010 buffer is too short: actual={}, expected>={}",
             p010_bytes.len(),
             layout.total_len
         )));
@@ -173,11 +179,12 @@ pub fn p010_to_bgra_into(
         matrix,
         YuvConversionMode::Balanced,
     )
-    .map_err(|err| AppError::Media(format!("P010 -> BGRA 色彩转换失败：{err}")))
+    .map_err(|err| AppError::Media(format!("P010 -> BGRA color conversion failed: {err}")))
 }
 
-/// 将 4:4:4 打包 `AYUV`（每像素 `[V, U, Y, A]`）按指定 `ColorSpace`（BT.709 / BT.601、Limited / Full）
-/// 逆矩阵无损转换为 `BGRA8`。
+/// Converts packed 4:4:4 `AYUV` (`[V, U, Y, A]` per pixel) losslessly into `BGRA8` with the inverse
+/// matrix of the given `ColorSpace`
+/// (BT.709 / BT.601, Limited / Full).
 pub fn ayuv_to_bgra_into(
     ayuv_bytes: &[u8],
     layout: AyuvLayout,
@@ -189,17 +196,18 @@ pub fn ayuv_to_bgra_into(
         .saturating_sub(1)
         .checked_mul(layout.stride_bytes as usize)
         .and_then(|v| v.checked_add((layout.width as usize) * 4))
-        .ok_or_else(|| AppError::Media("AYUV 源长度计算溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("AYUV source length calculation overflowed".to_owned()))?;
     if ayuv_bytes.len() < min_src_len {
         return Err(AppError::Media(format!(
-            "AYUV 缓冲区长度不足：actual={}, expected>={min_src_len}",
+            "The AYUV buffer is too short: actual={}, expected>={min_src_len}",
             ayuv_bytes.len()
         )));
     }
     let dst_len = validate_bgra_stride(layout.width, layout.height, bgra_stride)?;
     dst_bgra.resize(dst_len, 0);
 
-    // 完整匹配 BT.709 / BT.601 与 Limited / Full 四种色彩空间组合的精确 ITU-R 逆矩阵系数
+    // Exact ITU-R inverse matrix coefficients matching all four color space combinations of BT.709
+    // / BT.601 and Limited / Full
     let (limited, cr_to_r, cb_to_g, cr_to_g, cb_to_b) = match color_space {
         ColorSpace::Bt709Limited => (true, 1.5748f32, 0.187_324f32, 0.468_124f32, 1.8556f32),
         ColorSpace::Bt709Full => (false, 1.5748f32, 0.187_324f32, 0.468_124f32, 1.8556f32),

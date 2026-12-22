@@ -1,8 +1,13 @@
-//! 实时音频线程专用的单生产单消费（SPSC）无锁 `f32` 环形缓冲区：
-//! 内部容量向上对齐 2 的整数次幂，通过 `Acquire/Release` 原子读写游标同步。
-//! 环形缓冲所有权在创建时一次性拆分为不可克隆的 `SpscProducer` / `SpscConsumer`：
-//! 写游标、读游标与非原子样本槽位只能分别由持有对应独占句柄的线程访问，安全 Rust
-//! 因而无法构造两个生产者或两个消费者；只读统计句柄不暴露任何修改入口。
+//! Single-producer single-consumer (SPSC) lock-free `f32` ring buffer dedicated to real-time audio
+//! threads:
+//! the internal capacity is rounded up to a power of 2, and synchronized through `Acquire/Release`
+//! atomic read/write cursors.
+//! Ring buffer ownership is split once at creation into the non-cloneable `SpscProducer` /
+//! `SpscConsumer`:
+//! the write cursor, read cursor and non-atomic sample slots can each only be accessed by the
+//! thread holding the corresponding exclusive handle, so safe Rust
+//! cannot construct two producers or two consumers; the read-only statistics handle exposes no
+//! mutation entry.
 //!
 //! @author kongweiguang
 
@@ -14,7 +19,8 @@ use std::{
     },
 };
 
-/// SPSC 共享存储。该类型私有，公开入口只能通过下面的独占端点或只读统计句柄访问。
+/// SPSC shared storage. This type is private; the public entries can only reach it through the
+/// exclusive endpoints below or the read-only statistics handle.
 struct RingInner {
     storage: UnsafeCell<Box<[f32]>>,
     mask: usize,
@@ -24,35 +30,41 @@ struct RingInner {
     dropped_samples: AtomicU64,
 }
 
-// SAFETY: `RingInner` 不直接公开。`SpscProducer` 是唯一写 `write_pos` 和空闲槽位的入口，
-// `SpscConsumer` 是唯一写 `read_pos` 和已发布槽位的入口；二者均以 `&mut self` 修改状态，
-// 且不可克隆。Acquire/Release 发布顺序保证跨线程样本可见性，统计原子可安全并发读取。
+// SAFETY: `RingInner` is not exposed directly. `SpscProducer` is the only entry writing `write_pos`
+// and free slots,
+// and `SpscConsumer` is the only entry writing `read_pos` and published slots; both mutate state
+// through `&mut self`
+// and are not cloneable. The Acquire/Release publishing order guarantees cross-thread sample
+// visibility, and the statistics atomics can be read concurrently safely.
 unsafe impl Send for RingInner {}
 unsafe impl Sync for RingInner {}
 
-/// 环形缓冲构造器/所有者。调用 `split` 后所有权转移给唯一生产者和消费者。
+/// Ring buffer constructor/owner. After `split`, ownership moves to the single producer and
+/// consumer.
 pub struct LockFreeAudioRingBuffer {
     inner: Box<RingInner>,
 }
 
-/// 只读环形统计快照入口；可以克隆，但不包含推入、弹出或游标修改方法。
+/// Read-only ring statistics snapshot entry; it can be cloned, but has no push, pop or cursor
+/// mutation methods.
 #[derive(Clone)]
 pub struct RingStats {
     inner: Arc<RingInner>,
 }
 
-/// 唯一 SPSC 生产者句柄（不可克隆，写入方法要求 `&mut self`）。
+/// The single SPSC producer handle (not cloneable; write methods require `&mut self`).
 pub struct SpscProducer {
     inner: Arc<RingInner>,
 }
 
-/// 唯一 SPSC 消费者句柄（不可克隆，读取方法要求 `&mut self`）。
+/// The single SPSC consumer handle (not cloneable; read methods require `&mut self`).
 pub struct SpscConsumer {
     inner: Arc<RingInner>,
 }
 
 impl LockFreeAudioRingBuffer {
-    /// 创建不小于 `min_samples` 的 2 次幂容量无锁环形缓冲（下限 1024 样本）。
+    /// Creates a lock-free ring buffer with a power-of-2 capacity of at least `min_samples` (floor
+    /// 1024 samples).
     pub fn with_min_capacity(min_samples: usize) -> Self {
         let capacity = min_samples.max(1024).next_power_of_two();
         Self {
@@ -67,7 +79,8 @@ impl LockFreeAudioRingBuffer {
         }
     }
 
-    /// 一次性拆分唯一生产者和消费者；构造器本身随后被消费，无法再次拆分或克隆端点。
+    /// Splits the single producer and consumer once; the constructor itself is then consumed and
+    /// cannot split or clone endpoints again.
     pub fn split(self) -> (SpscProducer, SpscConsumer) {
         let inner: Arc<RingInner> = Arc::from(self.inner);
         (
@@ -78,58 +91,62 @@ impl LockFreeAudioRingBuffer {
         )
     }
 
-    /// 返回环形缓冲最大可容纳样本数（构造期只读查询）。
+    /// Returns the maximum number of samples the ring buffer can hold (read-only query at
+    /// construction).
     pub fn capacity(&self) -> usize {
         self.inner.capacity
     }
 }
 
 impl RingStats {
-    /// 返回环形缓冲最大可容纳样本数。
+    /// Returns the maximum number of samples the ring buffer can hold.
     pub fn capacity(&self) -> usize {
         self.inner.capacity
     }
 
-    /// 返回当前可读样本数量快照。
+    /// Returns a snapshot of the current readable sample count.
     pub fn available_read(&self) -> usize {
         available_read(&self.inner)
     }
 
-    /// 返回当前空闲可写样本数量快照。
+    /// Returns a snapshot of the current free writable sample count.
     pub fn available_write(&self) -> usize {
         available_write(&self.inner)
     }
 
-    /// 返回自创建以来因环形缓冲已满而丢弃的样本总数。
+    /// Returns the total samples dropped because the ring buffer was full since creation.
     pub fn dropped_samples(&self) -> u64 {
         self.inner.dropped_samples.load(Ordering::Relaxed)
     }
 }
 
 impl SpscProducer {
-    /// 返回只读统计句柄，供另一线程查询占用而不取得生产权。
+    /// Returns a read-only statistics handle, so another thread can query occupancy without taking
+    /// production rights.
     pub fn stats(&self) -> RingStats {
         RingStats {
             inner: Arc::clone(&self.inner),
         }
     }
 
-    /// 返回当前空闲可写样本数量快照。
+    /// Returns a snapshot of the current free writable sample count.
     pub fn available_write(&self) -> usize {
         available_write(&self.inner)
     }
 
-    /// 返回当前可读样本数量快照（只读，不改变生产者游标）。
+    /// Returns a snapshot of the current readable sample count (read-only, not changing the
+    /// producer cursor).
     pub fn available_read(&self) -> usize {
         available_read(&self.inner)
     }
 
-    /// 返回自创建以来因环形缓冲已满而丢弃的样本总数。
+    /// Returns the total samples dropped because the ring buffer was full since creation.
     pub fn dropped_samples(&self) -> u64 {
         self.inner.dropped_samples.load(Ordering::Relaxed)
     }
 
-    /// 生产者侧无锁写入样本切片；空间不足时仅写入可容纳前缀并累计丢弃样本。
+    /// Producer-side lock-free write of a sample slice; when space runs out only the prefix that
+    /// fits is written and the dropped samples counted.
     pub fn push_slice(&mut self, samples: &[f32]) -> usize {
         if samples.is_empty() {
             return 0;
@@ -152,7 +169,8 @@ impl SpscProducer {
         let start = w & inner.mask;
         let first = to_write.min(inner.capacity - start);
         let second = to_write - first;
-        // SAFETY: 当前独占生产者只写消费者尚未读取的空闲区间；消费者不会同时写这些槽位。
+        // SAFETY: the current exclusive producer only writes the free range the consumer has not
+        // read yet; the consumer does not write these slots at the same time.
         unsafe {
             let buf = &mut *inner.storage.get();
             buf[start..start + first].copy_from_slice(&samples[..first]);
@@ -166,7 +184,8 @@ impl SpscProducer {
         to_write
     }
 
-    /// 按完整帧粒度写入交错样本，绝不提交半帧；返回样本数（必为 `channels` 整数倍）。
+    /// Writes interleaved samples at whole-frame granularity, never committing half frames; returns
+    /// the sample count (always a multiple of `channels`).
     pub fn push_slice_frames(&mut self, samples: &[f32], channels: usize) -> usize {
         let ch = channels.max(1);
         let complete_samples = (samples.len() / ch) * ch;
@@ -191,7 +210,7 @@ impl SpscProducer {
         let start = w & inner.mask;
         let first = to_write.min(inner.capacity - start);
         let second = to_write - first;
-        // SAFETY: 与 `push_slice` 相同，独占生产者仅写空闲完整帧区间。
+        // SAFETY: same as `push_slice`; the exclusive producer only writes free whole-frame ranges.
         unsafe {
             let buf = &mut *inner.storage.get();
             buf[start..start + first].copy_from_slice(&samples[..first]);
@@ -205,7 +224,8 @@ impl SpscProducer {
         to_write
     }
 
-    /// 将多声道交错样本按帧均值下混为单声道写入，实时回调内不分配临时堆内存。
+    /// Downmixes multichannel interleaved samples into mono by per-frame averaging and writes them,
+    /// without allocating temporary heap memory in the real-time callback.
     pub fn push_downmixed_mono(&mut self, interleaved: &[f32], channels: usize) -> usize {
         let ch = channels.max(1);
         let frames = interleaved.len() / ch;
@@ -227,7 +247,8 @@ impl SpscProducer {
             return 0;
         }
 
-        // SAFETY: 独占生产者仅写空闲槽位，最后以 Release 一次性发布写游标。
+        // SAFETY: the exclusive producer only writes free slots, finally publishing the write
+        // cursor once with Release.
         unsafe {
             let buf = &mut *inner.storage.get();
             for i in 0..to_write {
@@ -245,36 +266,40 @@ impl SpscProducer {
 }
 
 impl SpscConsumer {
-    /// 返回只读统计句柄。
+    /// Returns the read-only statistics handle.
     pub fn stats(&self) -> RingStats {
         RingStats {
             inner: Arc::clone(&self.inner),
         }
     }
 
-    /// 返回当前可读样本数量快照。
+    /// Returns a snapshot of the current readable sample count.
     pub fn available_read(&self) -> usize {
         available_read(&self.inner)
     }
 
-    /// 读取并清零溢出丢弃样本计数（仅消费者可执行，避免统计清零竞态）。
+    /// Reads and clears the overflow dropped sample count (only the consumer may do this, avoiding
+    /// a statistics reset race).
     pub fn take_dropped_samples(&mut self) -> u64 {
         self.inner.dropped_samples.swap(0, Ordering::AcqRel)
     }
 
-    /// 无锁读取最多 `out.len()` 个样本直接写入调用方切片，不分配堆内存。
+    /// Lock-free read of up to `out.len()` samples directly into the caller's slice, without
+    /// allocating heap memory.
     pub fn pop_into_slice(&mut self, out: &mut [f32]) -> usize {
         pop_into_slice_inner(&self.inner, out)
     }
 
-    /// 按完整帧读取交错样本；尾部不足一帧的输出空间保持不变，避免声道旋转。
+    /// Reads interleaved samples in whole frames; output space short of a full frame at the tail is
+    /// left unchanged, avoiding channel rotation.
     pub fn pop_into_slice_frames(&mut self, out: &mut [f32], channels: usize) -> usize {
         let ch = channels.max(1);
         let aligned = (out.len() / ch) * ch;
         pop_into_slice_inner(&self.inner, &mut out[..aligned])
     }
 
-    /// 无锁读取最多 `max_samples` 个样本追加到 `out`（非实时消费者使用）。
+    /// Lock-free read of up to `max_samples` samples appended to `out` (for non-real-time
+    /// consumers).
     pub fn pop_into(&mut self, out: &mut Vec<f32>, max_samples: usize) -> usize {
         if max_samples == 0 {
             return 0;
@@ -292,7 +317,8 @@ impl SpscConsumer {
         let first = to_read.min(inner.capacity - start);
         let second = to_read - first;
         out.reserve(to_read);
-        // SAFETY: 独占消费者只读取生产者已 Release 发布、且尚未被覆写的区间。
+        // SAFETY: the exclusive consumer only reads ranges the producer has published with Release
+        // and that have not been overwritten yet.
         unsafe {
             let buf = &*inner.storage.get();
             out.extend_from_slice(&buf[start..start + first]);
@@ -335,7 +361,8 @@ fn pop_into_slice_inner(inner: &RingInner, out: &mut [f32]) -> usize {
     let start = r & inner.mask;
     let first = to_read.min(inner.capacity - start);
     let second = to_read - first;
-    // SAFETY: 独占消费者只读取已发布区间；生产者在 read_pos 前进前不会覆写这些槽位。
+    // SAFETY: the exclusive consumer only reads published ranges; the producer does not overwrite
+    // these slots before read_pos advances.
     unsafe {
         let buf = &*inner.storage.get();
         out[..first].copy_from_slice(&buf[start..start + first]);

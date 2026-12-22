@@ -1,12 +1,20 @@
-//! 剪贴板四重防回环状态机：容量 `32` 环形多指纹池 + 像素感知哈希 + 1000ms 空读保护窗 + 本地未变去重。
+//! Clipboard four-layer anti-loopback state machine: a capacity `32` ring of multiple
+//! fingerprints + a pixel perceptual hash + a 1000ms empty read protection window + local unchanged dedup.
 //!
-//! 设计要点（吸收 OpenUU `ClipboardSyncManager` 的 `recentHashes` 与 `computeCanonicalImagePixelHash`）：
-//! - **多指纹**：文本只有一个规范 BLAKE3；图片同时携带「解码后 RGBA 规范摘要」「原始编码字节摘要」与
-//!   「`64×64` 预乘 sRGB RGBA 每通道 `& 0xF8` 像素感知哈希」，任意一枚命中即判定为回环；
-//! - **环形池**：最近 `32` 次远端写入全部留档（带 TTL），A→B→C→A 多机中继或延迟重编码回弹都能被吸收；
-//! - **感知哈希限时生效**：像素感知哈希只在远端写入后 `CLIPBOARD_PERCEPTUAL_MATCH_WINDOW` 内参与匹配，
-//!   首次感知命中会把重编码后的精确摘要「学习」进同一条记录，之后靠精确摘要持续抑制；
-//!   这样既免疫 macOS ColorSync / Win GDI+ / Snipaste 的重编码乒乓，又不会把用户稍后截取的「相似新图」误吞。
+//! Design points (adopting `recentHashes` and `computeCanonicalImagePixelHash` from OpenUU's
+//! `ClipboardSyncManager`):
+//! - **multiple fingerprints**: text has only one canonical BLAKE3; images carry a "decoded RGBA
+//!   canonical digest", a "raw encoded byte digest" and
+//!   a "`64x64` premultiplied sRGB RGBA per-channel `& 0xF8` pixel perceptual hash", and any one
+//!   hit counts as loopback;
+//! - **ring**: the last `32` remote writes are all kept (with a TTL), absorbing A->B->C->A
+//!   multi-machine relays and delayed re-encode bounces;
+//! - **time-limited perceptual hash**: the pixel perceptual hash only takes part in matching within
+//!   `CLIPBOARD_PERCEPTUAL_MATCH_WINDOW` after a remote write,
+//!   and the first perceptual hit "learns" the exact digest after re-encoding into the same record,
+//!   relying on the exact digest to keep suppressing afterwards;
+//!   this way it is immune to macOS ColorSync / Win GDI+ / Snipaste re-encode ping-pong, without
+//!   wrongly swallowing a "similar new image" the user captures later.
 //!
 //! @author kongweiguang
 
@@ -23,26 +31,29 @@ use crate::{
     platform::clipboard_codec::{canonical_clipboard_digest, decode_png_to_rgba},
 };
 
-/// 剪贴板远端写入后的默认回环抑制保护窗口（毫秒）。
+/// Default loopback suppression protection window (milliseconds) after a remote clipboard write.
 pub const CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS: u64 = 1_000;
-/// 剪贴板远端写入后的默认回环抑制保护时长（1000ms）。
+/// Default loopback suppression protection duration (1000ms) after a remote clipboard write.
 pub const CLIPBOARD_LOOP_SUPPRESSION_WINDOW: Duration =
     Duration::from_millis(CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS);
-/// 环形多指纹池容量（最近 32 次远端写入）。
+/// Capacity of the multi-fingerprint ring (the last 32 remote writes).
 pub const CLIPBOARD_FINGERPRINT_POOL_CAPACITY: usize = 32;
-/// 环形池历史条目的精确摘要有效期：超过后即便内容相同也视为用户主动重新复制。
+/// Validity of the exact digests of ring history entries: after it, even identical content counts
+/// as the user actively copying again.
 pub const CLIPBOARD_FINGERPRINT_HISTORY_TTL: Duration = Duration::from_secs(60);
-/// 像素感知哈希参与匹配的时间窗口：系统/截图工具重编码通常发生在写入后数百毫秒内。
+/// Time window in which the pixel perceptual hash takes part in matching: system/screenshot tool
+/// re-encoding usually happens within a few hundred milliseconds of the write.
 pub const CLIPBOARD_PERCEPTUAL_MATCH_WINDOW: Duration = Duration::from_secs(3);
-/// 像素感知哈希缩略边长（`64×64`）。
+/// Thumbnail side length of the pixel perceptual hash (`64x64`).
 pub const PERCEPTUAL_HASH_SIDE: u32 = 64;
-/// 像素感知哈希每通道掩码：保留高 5 位、抹除低 3 位（±7/255）色彩管理与重采样误差。
+/// Per-channel mask of the pixel perceptual hash: keeps the high 5 bits and erases the low 3 bits
+/// (+/-7/255) of color management and resampling error.
 pub const PERCEPTUAL_CHANNEL_MASK: u8 = 0xF8;
 
 const PERCEPTUAL_DIGEST_DOMAIN: &[u8] = b"nndesk:clipboard:perceptual64:v1:";
 const RAW_BYTES_DIGEST_DOMAIN: &[u8] = b"nndesk:clipboard:raw-png:v1:";
 
-/// 剪贴板读取防回环状态机判定结果。
+/// Decision result of the clipboard read anti-loopback state machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClipboardReadDecision {
     SuppressRemoteEcho,
@@ -50,17 +61,19 @@ pub enum ClipboardReadDecision {
     Emit,
 }
 
-/// 一次剪贴板内容的多重指纹集合。
+/// The set of multiple fingerprints of one piece of clipboard content.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ClipboardFingerprintSet {
-    /// 精确摘要：首项为规范内容摘要（文本归一化 / 图片解码 RGBA），其后可附原始编码字节摘要。
+    /// Exact digests: the first is the canonical content digest (normalized text / decoded image
+    /// RGBA), optionally followed by the raw encoded byte digest.
     pub exact: Vec<blake3::Hash>,
-    /// 图片专属像素感知哈希；文本为 `None`。
+    /// Image-only pixel perceptual hash; `None` for text.
     pub perceptual: Option<blake3::Hash>,
 }
 
 impl ClipboardFingerprintSet {
-    /// 由单枚规范摘要构造（兼容旧版单指纹调用方与文件列表摘要）。
+    /// Builds from a single canonical digest (compatible with old single-fingerprint callers and
+    /// file list digests).
     pub fn from_digest(digest: blake3::Hash) -> Self {
         Self {
             exact: vec![digest],
@@ -68,22 +81,25 @@ impl ClipboardFingerprintSet {
         }
     }
 
-    /// 返回首枚规范摘要，供 `last_suppressed_digest` 等兼容接口展示。
+    /// Returns the first canonical digest, for display through compatibility interfaces such as
+    /// `last_suppressed_digest`.
     pub fn primary(&self) -> Option<blake3::Hash> {
         self.exact.first().copied()
     }
 
-    /// 判断两组指纹的精确摘要是否存在交集。
+    /// Returns whether the exact digests of two fingerprint sets intersect.
     fn exact_intersects(&self, other: &Self) -> bool {
         self.exact.iter().any(|hash| other.exact.contains(hash))
     }
 
-    /// 判断两组指纹的像素感知哈希是否相同（任一方缺失即不相同）。
+    /// Returns whether the pixel perceptual hashes of two fingerprint sets are the same (not the
+    /// same if either is missing).
     fn perceptual_matches(&self, other: &Self) -> bool {
         matches!((self.perceptual, other.perceptual), (Some(a), Some(b)) if a == b)
     }
 
-    /// 把另一组的精确摘要并入本组（去重），用于学习重编码后的新字节指纹；上限 8 枚防无界增长。
+    /// Merges another set's exact digests into this one (deduplicated), for learning new byte
+    /// fingerprints after re-encoding; capped at 8 to prevent unbounded growth.
     fn absorb_exact(&mut self, other: &Self) {
         for hash in &other.exact {
             if self.exact.len() >= 8 {
@@ -96,7 +112,9 @@ impl ClipboardFingerprintSet {
     }
 }
 
-/// 计算剪贴板载荷的多重指纹：文本仅规范摘要；图片一次解码同时得出 RGBA 规范摘要、原始字节摘要与像素感知哈希。
+/// Computes the multiple fingerprints of a clipboard payload: text has only the canonical digest;
+/// an image is decoded once to get the RGBA canonical digest, raw byte digest and pixel perceptual
+/// hash together.
 pub fn clipboard_fingerprints(
     payload: &ClipboardPayload,
 ) -> Result<ClipboardFingerprintSet, InfraError> {
@@ -118,7 +136,8 @@ pub fn clipboard_fingerprints(
     }
 }
 
-/// 与 `canonical_clipboard_digest` 完全一致的 RGBA 规范摘要，复用已解码像素避免二次解码。
+/// RGBA canonical digest exactly matching `canonical_clipboard_digest`, reusing already decoded
+/// pixels to avoid decoding twice.
 fn canonical_rgba_digest(width: u32, height: u32, rgba: &[u8]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"nndesk:clipboard:rgba:v1:");
@@ -128,11 +147,15 @@ fn canonical_rgba_digest(width: u32, height: u32, rgba: &[u8]) -> blake3::Hash {
     hasher.finalize()
 }
 
-/// 计算 `64×64` 预乘 sRGB RGBA 每通道 `& 0xF8` 的像素感知哈希（附原始宽高）。
+/// Computes the `64x64` premultiplied sRGB RGBA per-channel `& 0xF8` pixel perceptual hash (with
+/// the original width and height attached).
 ///
-/// 取舍：先预乘 alpha 使全透明像素归零（GDI+ 会清零透明像素颜色、macOS 则保留），
-/// 再以三角滤波缩略并掩掉低 3 位，令 PNG↔TIFF↔DIB 往返与色彩管理的 ±7/255 误差得到同一摘要；
-/// 原始宽高一并入摘要，避免不同尺寸的纯色图互相误判。
+/// Trade-off: alpha is premultiplied first so fully transparent pixels become zero (GDI+ zeroes the
+/// color of transparent pixels, while macOS keeps it),
+/// then it is downscaled with a triangle filter and the low 3 bits masked, so PNG<->TIFF<->DIB
+/// round trips and +/-7/255 color management errors get the same digest;
+/// the original width and height are included in the digest, so solid color images of different
+/// sizes are not confused.
 pub fn perceptual_image_hash(
     width: u32,
     height: u32,
@@ -142,12 +165,12 @@ pub fn perceptual_image_hash(
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| InfraError::Clipboard {
-            reason: "感知哈希图像尺寸计算溢出".to_owned(),
+            reason: "Perceptual hash image size calculation overflowed".to_owned(),
         })?;
     if width == 0 || height == 0 || rgba.len() != expected {
         return Err(InfraError::Clipboard {
             reason: format!(
-                "感知哈希 RGBA 缓冲区非法：{width}x{height} 期望 {expected} 字节，实际 {} 字节",
+                "Invalid perceptual hash RGBA buffer: {width}x{height} expected {expected} bytes, actual {} bytes",
                 rgba.len()
             ),
         });
@@ -162,7 +185,7 @@ pub fn perceptual_image_hash(
     }
     let image =
         RgbaImage::from_raw(width, height, premultiplied).ok_or_else(|| InfraError::Clipboard {
-            reason: "构造感知哈希 RGBA 图像矩阵失败".to_owned(),
+            reason: "Failed to build the perceptual hash RGBA image matrix".to_owned(),
         })?;
     let thumb = image::imageops::resize(
         &image,
@@ -189,8 +212,10 @@ struct RemoteWriteRecord {
 }
 
 impl RemoteWriteRecord {
-    /// 判断读取指纹是否为本条远端写入的回环：精确摘要在 TTL 内（或作为当前生效条目）命中，
-    /// 或像素感知哈希在感知窗口内命中；感知命中时学习新精确摘要。
+    /// Returns whether a read fingerprint is loopback of this remote write: an exact digest hit
+    /// within the TTL (or as the current active entry),
+    /// or a pixel perceptual hash hit within the perceptual window; a perceptual hit learns the new
+    /// exact digest.
     fn matches_and_learn(
         &mut self,
         read: &ClipboardFingerprintSet,
@@ -211,32 +236,39 @@ impl RemoteWriteRecord {
     }
 }
 
-/// 纯逻辑剪贴板回环抑制状态机（容量 `32` 环形多指纹池 + 最近 `16` 次虚拟文件挂载序列号环）。
+/// Pure logic clipboard loopback suppression state machine (a capacity `32` multi-fingerprint
+/// ring + a ring of the last `16` virtual file mount sequence numbers).
 #[derive(Clone, Debug)]
 pub struct ClipboardLoopSuppressor {
     suppression_window: Duration,
-    /// 当前生效（armed）的最近一次远端写入：在本地出现不同内容前无限期抑制。
+    /// The most recent remote write currently in effect (armed): suppressed indefinitely until
+    /// different content appears locally.
     armed: Option<RemoteWriteRecord>,
-    /// 最近 32 次远端写入的历史环形池（含当前生效条目的副本）。
+    /// History ring of the last 32 remote writes (including a copy of the current active entry).
     history: VecDeque<RemoteWriteRecord>,
-    /// 最近 16 次本机挂载远端虚拟文件剪贴板产生的系统序列号，杜绝双向文件轮询回环。
+    /// System sequence numbers from the last 16 local mounts of remote virtual file clipboards,
+    /// preventing bidirectional file polling loopback.
     virtual_offer_sequences: VecDeque<u64>,
-    /// 文本/图像通道的本地上次观测值（可被非载荷格式清空）。
+    /// The last local observation of the text/image channel (can be cleared by non-payload
+    /// formats).
     last_observed_local: Option<ClipboardFingerprintSet>,
-    /// 文件列表通道的本地上次观测摘要：与文本/图像槽物理隔离，
-    /// 本地复制 `CF_HDROP` 时文本读取触发的 `on_non_payload_format()` 绝不会清空它，根治每拍无限重发风暴。
+    /// The last local observation digest of the file list channel: physically isolated from the
+    /// text/image slot,
+    /// so `on_non_payload_format()` triggered by a text read during a local `CF_HDROP` copy never
+    /// clears it, fixing at the root an endless resend storm every beat.
     last_observed_local_files: Option<blake3::Hash>,
 }
 
 impl Default for ClipboardLoopSuppressor {
-    /// 以默认 `1000ms` 空读保护窗口构造四重防回环状态机。
+    /// Builds the four-layer anti-loopback state machine with the default `1000ms` empty read
+    /// protection window.
     fn default() -> Self {
         Self::new(CLIPBOARD_LOOP_SUPPRESSION_WINDOW)
     }
 }
 
 impl ClipboardLoopSuppressor {
-    /// 以指定空读保护窗口构造防回环状态机。
+    /// Builds the anti-loopback state machine with the given empty read protection window.
     pub fn new(suppression_window: Duration) -> Self {
         Self {
             suppression_window,
@@ -248,7 +280,8 @@ impl ClipboardLoopSuppressor {
         }
     }
 
-    /// 登记一次本机挂载或撤回远端虚拟文件剪贴板后的系统序列号（保留最近 16 条，严防 C↔H 乒乓风暴）。
+    /// Registers the system sequence number after a local mount or withdrawal of a remote virtual
+    /// file clipboard (keeping the last 16, strictly preventing a C<->H ping-pong storm).
     pub fn record_virtual_offer_sequence(&mut self, seq: u64) {
         if seq == 0 {
             return;
@@ -261,23 +294,27 @@ impl ClipboardLoopSuppressor {
         }
     }
 
-    /// 判断当前系统剪贴板序列号是否由本机自身的虚拟文件供给挂载产生。
+    /// Returns whether the current system clipboard sequence number was produced by this machine's
+    /// own virtual file supply mount.
     pub fn is_virtual_offer_sequence(&self, seq: Option<u64>) -> bool {
         seq.is_some_and(|s| s != 0 && self.virtual_offer_sequences.contains(&s))
     }
 
-    /// 登记一次成功的远端文件列表写入：压入防回环池并同步标记文件通道本地观测值。
+    /// Registers a successful remote file list write: pushes it into the anti-loopback pool and
+    /// marks the file channel's local observation in sync.
     pub fn record_remote_file_write(&mut self, digest: blake3::Hash, now: Instant) {
         self.record_remote_write(digest, now);
         self.last_observed_local_files = Some(digest);
     }
 
-    /// 登记一次成功的远端剪贴板写入单指纹（兼容旧接口，文件列表等无感知哈希场景使用）。
+    /// Registers the single fingerprint of a successful remote clipboard write (old compatible
+    /// interface, used where there is no perceptual hash such as file lists).
     pub fn record_remote_write(&mut self, digest: blake3::Hash, now: Instant) {
         self.record_remote_write_set(ClipboardFingerprintSet::from_digest(digest), now);
     }
 
-    /// 登记一次成功的远端剪贴板写入多指纹：设为当前生效条目并压入环形池，满 32 条淘汰最旧。
+    /// Registers the multiple fingerprints of a successful remote clipboard write: sets it as the
+    /// current active entry and pushes it into the ring, evicting the oldest at 32.
     pub fn record_remote_write_set(&mut self, fingerprints: ClipboardFingerprintSet, now: Instant) {
         let record = RemoteWriteRecord {
             fingerprints: fingerprints.clone(),
@@ -291,27 +328,30 @@ impl ClipboardLoopSuppressor {
         self.last_observed_local = Some(fingerprints);
     }
 
-    /// 判断给定时刻 `now` 是否仍处于最近一次远端写入后的空读保护窗口内。
+    /// Returns whether the given time `now` is still within the empty read protection window after
+    /// the most recent remote write.
     pub fn is_within_suppression_window(&self, now: Instant) -> bool {
         self.armed.as_ref().is_some_and(|record| {
             now.saturating_duration_since(record.written_at) < self.suppression_window
         })
     }
 
-    /// 返回当前生效的远端写入规范指纹。
+    /// Returns the canonical fingerprint of the remote write currently in effect.
     pub fn last_suppressed_digest(&self) -> Option<blake3::Hash> {
         self.armed
             .as_ref()
             .and_then(|record| record.fingerprints.primary())
     }
 
-    /// 返回环形池当前留档条数（诊断与测试用）。
+    /// Returns the number of entries currently kept in the ring (for diagnostics and tests).
     pub fn fingerprint_pool_len(&self) -> usize {
         self.history.len()
     }
 
-    /// 处理空剪贴板读取：保护窗口内保留全部状态抗 X11/Wayland 瞬时空读抖动；
-    /// 窗口外视为剪贴板被真实清空，清除生效条目、环形池与本地去重，之后任何内容都是用户新动作。
+    /// Handles an empty clipboard read: within the protection window all state is kept against
+    /// X11/Wayland transient empty read jitter;
+    /// outside the window the clipboard is treated as really cleared, clearing the active entry,
+    /// the ring and local dedup, after which any content is a new user action.
     pub fn on_empty_read(&mut self, now: Instant) {
         if self.is_within_suppression_window(now) {
             return;
@@ -322,18 +362,23 @@ impl ClipboardLoopSuppressor {
         self.last_observed_local_files = None;
     }
 
-    /// 处理非文本/非图像自定义格式（如 `OleSetClipboard` 挂载虚拟文件、`CF_HDROP` 或 Excel/图形应用私有格式）：
-    /// 仅清除文本/图像通道的本地上次观测值，**严格保留文件列表观测槽、容量 32 的远端防回环历史指纹池与当前抑制态**。
+    /// Handles custom non-text/non-image formats (such as virtual files mounted by
+    /// `OleSetClipboard`, `CF_HDROP` or private formats of Excel/graphics apps):
+    /// only clears the last local observation of the text/image channel, **strictly keeping the
+    /// file list observation slot, the capacity-32 remote anti-loopback history fingerprint pool
+    /// and the current suppression state**.
     pub fn on_non_payload_format(&mut self) {
         self.last_observed_local = None;
     }
 
-    /// 剪贴板已不含文件列表时清空文件通道观测槽，使用户之后重新复制同一批文件仍作为新动作上报。
+    /// When the clipboard no longer contains a file list the file channel observation slot is
+    /// cleared, so the user copying the same files again later is still reported as a new action.
     pub fn on_file_list_absent(&mut self) {
         self.last_observed_local_files = None;
     }
 
-    /// 评估一次读取到的本地文件列表规范摘要：先匹配远端回环，再与独立的文件通道观测槽去重。
+    /// Evaluates the canonical digest of a file list read: first matching remote loopback, then
+    /// deduplicating against the separate file channel observation slot.
     pub fn evaluate_file_list_read(
         &mut self,
         digest: blake3::Hash,
@@ -342,9 +387,11 @@ impl ClipboardLoopSuppressor {
         self.evaluate_file_list_read_since(digest, false, now)
     }
 
-    /// 带序列号语义的文件列表评估：`sequence_changed == true` 表示 OS 已确认消费者没见过的新一代剪贴板，
-    /// 此时必须放行（仍拦远端回环），否则第二个消费者（Desktop / RemoteApp）会因共享的文件去重槽
-    /// 被第一个消费者消费而永远错过同一次 Explorer 复制。
+    /// File list evaluation with sequence number semantics: `sequence_changed == true` means the OS
+    /// has confirmed a new clipboard generation the consumer has not seen,
+    /// which must be let through (still blocking remote loopback), otherwise the second consumer
+    /// (Desktop / RemoteApp) would forever miss the same Explorer copy
+    /// because the first consumer consumed the shared file dedup slot.
     pub fn evaluate_file_list_read_since(
         &mut self,
         digest: blake3::Hash,
@@ -362,7 +409,8 @@ impl ClipboardLoopSuppressor {
         ClipboardReadDecision::Emit
     }
 
-    /// 判断读取结果是否命中当前生效条目（精确不限时）或环形池任一条目（精确 TTL / 感知限窗）。
+    /// Returns whether a read result hits the current active entry (exact, unlimited in time) or
+    /// any ring entry (exact within the TTL / perceptual within the window).
     fn matches_remote_echo(&mut self, read: &ClipboardFingerprintSet, now: Instant) -> bool {
         if let Some(armed) = self.armed.as_mut()
             && armed.matches_and_learn(read, now, true)
@@ -375,7 +423,7 @@ impl ClipboardLoopSuppressor {
             .any(|record| record.matches_and_learn(read, now, false))
     }
 
-    /// 评估一次读取到的单枚规范指纹（兼容旧接口）。
+    /// Evaluates a single canonical fingerprint read (old compatible interface).
     pub fn evaluate_read(
         &mut self,
         digest: blake3::Hash,
@@ -389,11 +437,14 @@ impl ClipboardLoopSuppressor {
         )
     }
 
-    /// 评估一次读取到的多指纹应被抑制还是放行：
-    /// 1. 命中当前生效条目（精确摘要不限时 / 感知哈希限窗）→ 回环；
-    /// 2. 命中环形池任一条目（精确摘要 TTL 内 / 感知哈希限窗）→ 回环；
-    /// 3. 否则视为本地新内容：解除生效条目；若开启本地去重且与上次观测相同 → 未变化；
-    /// 4. 其余放行并记为最新本地观测。
+    /// Evaluates whether a set of multiple fingerprints read should be suppressed or let through:
+    /// 1. hitting the current active entry (exact digest unlimited in time / perceptual hash within
+    ///    the window) -> loopback;
+    /// 2. hitting any ring entry (exact digest within the TTL / perceptual hash within the window)
+    ///    -> loopback;
+    /// 3. otherwise it is new local content: the active entry is lifted; if local dedup is on and
+    ///    it matches the last observation -> unchanged;
+    /// 4. everything else is let through and recorded as the latest local observation.
     pub fn evaluate_read_set(
         &mut self,
         read: &ClipboardFingerprintSet,

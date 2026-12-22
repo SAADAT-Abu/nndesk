@@ -59,11 +59,11 @@ fn recent_target_resolution_distinguishes_device_book_and_favorite() {
 
     for favorite in [false, true] {
         let notice = recent_favorite_change_notice(favorite);
-        assert!(notice.contains("外部连接仍需验证"));
-        assert!(!notice.contains("已信任"));
-        assert!(!notice.contains("免密授权"));
+        assert!(notice.contains("external connections still need verification"));
+        assert!(!notice.contains("trusted"));
+        assert!(!notice.contains("passwordless authorization"));
     }
-    assert!(recent_favorite_change_notice(true).contains("已加入设备簿收藏"));
+    assert!(recent_favorite_change_notice(true).contains("Added to device list favorites"));
 }
 
 /// 验证收藏和移除图标在浅深主题的静止、悬停及选中表面上均满足非文本控件 3:1 对比度。

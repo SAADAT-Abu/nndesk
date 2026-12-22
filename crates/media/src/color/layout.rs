@@ -1,11 +1,13 @@
-//! 色彩空间矩阵/量化范围与 NV12 / I420 / YUV444 平面布局及步长不变量校验。
+//! Color space matrix/quantization range and invariant checks of NV12 / I420 / YUV444 plane layouts
+//! and strides.
 //!
 //! @author kongweiguang
 
 use nndesk_application::AppError;
 use yuvutils_rs::{YuvRange, YuvStandardMatrix};
 
-/// 色彩矩阵与量化范围组合，默认推荐 `Bt709Limited`（硬件编解码标准）与 `Bt709Full`（PC 全范围）。
+/// Combination of color matrix and quantization range, recommending `Bt709Limited` (the hardware
+/// codec standard) and `Bt709Full` (PC full range) by default.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ColorSpace {
     #[default]
@@ -16,7 +18,7 @@ pub enum ColorSpace {
 }
 
 impl ColorSpace {
-    /// 映射为 `yuvutils-rs` 的矩阵标准与取值范围。
+    /// Maps to the matrix standard and value range of `yuvutils-rs`.
     pub const fn to_yuvutils(self) -> (YuvStandardMatrix, YuvRange) {
         match self {
             Self::Bt709Limited => (YuvStandardMatrix::Bt709, YuvRange::Limited),
@@ -27,7 +29,8 @@ impl ColorSpace {
     }
 }
 
-/// 紧凑或对齐 NV12 平面布局描述符（Y 平面紧跟交错 UV 平面）。
+/// Compact or aligned NV12 plane layout descriptor (the Y plane followed immediately by the
+/// interleaved UV plane).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Nv12Layout {
     pub width: u32,
@@ -40,7 +43,8 @@ pub struct Nv12Layout {
 }
 
 impl Nv12Layout {
-    /// 按给定宽高与行步长构造并校验 NV12 布局（4:2:0 要求宽高为正偶数）。
+    /// Builds and validates an NV12 layout from the given width, height and row stride (4:2:0
+    /// requires positive even width and height).
     pub fn with_strides(
         width: u32,
         height: u32,
@@ -50,19 +54,19 @@ impl Nv12Layout {
         validate_420_dimensions(width, height)?;
         if y_stride < width {
             return Err(AppError::Media(format!(
-                "NV12 y_stride ({y_stride}) 小于宽度 ({width})"
+                "NV12 y_stride ({y_stride}) is smaller than the width ({width})"
             )));
         }
         if uv_stride < width {
             return Err(AppError::Media(format!(
-                "NV12 uv_stride ({uv_stride}) 小于宽度 ({width})"
+                "NV12 uv_stride ({uv_stride}) is smaller than the width ({width})"
             )));
         }
         let y_len = checked_plane_bytes(y_stride, height)?;
         let uv_len = checked_plane_bytes(uv_stride, height / 2)?;
-        let total_len = y_len
-            .checked_add(uv_len)
-            .ok_or_else(|| AppError::Media("NV12 缓冲区长度计算溢出".to_owned()))?;
+        let total_len = y_len.checked_add(uv_len).ok_or_else(|| {
+            AppError::Media("NV12 buffer length calculation overflowed".to_owned())
+        })?;
         Ok(Self {
             width,
             height,
@@ -74,13 +78,14 @@ impl Nv12Layout {
         })
     }
 
-    /// 构造无行尾填充的紧凑 NV12 布局。
+    /// Builds a compact NV12 layout without row padding.
     pub fn packed(width: u32, height: u32) -> Result<Self, AppError> {
         Self::with_strides(width, height, width, width)
     }
 }
 
-/// I420（YUV420p）三平面布局描述符，支持与 OpenH264 解码输出一致的独立步长。
+/// I420 (YUV420p) three-plane layout descriptor, supporting separate strides consistent with
+/// OpenH264 decode output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct I420Layout {
     pub width: u32,
@@ -95,7 +100,7 @@ pub struct I420Layout {
 }
 
 impl I420Layout {
-    /// 按指定三平面步长构造并校验 I420 布局。
+    /// Builds and validates an I420 layout from the given three plane strides.
     pub fn with_strides(
         width: u32,
         height: u32,
@@ -108,7 +113,7 @@ impl I420Layout {
         let chroma_h = height / 2;
         if y_stride < width || u_stride < chroma_w || v_stride < chroma_w {
             return Err(AppError::Media(format!(
-                "I420 步长非法：width={width}, strides=({y_stride}, {u_stride}, {v_stride})"
+                "Invalid I420 stride: width={width}, strides=({y_stride}, {u_stride}, {v_stride})"
             )));
         }
         let y_len = checked_plane_bytes(y_stride, height)?;
@@ -117,7 +122,9 @@ impl I420Layout {
         let total_len = y_len
             .checked_add(u_len)
             .and_then(|v| v.checked_add(v_len))
-            .ok_or_else(|| AppError::Media("I420 缓冲区长度计算溢出".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::Media("I420 buffer length calculation overflowed".to_owned())
+            })?;
         Ok(Self {
             width,
             height,
@@ -131,13 +138,14 @@ impl I420Layout {
         })
     }
 
-    /// 构造无填充的紧凑 I420 布局。
+    /// Builds a compact I420 layout without padding.
     pub fn packed(width: u32, height: u32) -> Result<Self, AppError> {
         Self::with_strides(width, height, width, width / 2, width / 2)
     }
 }
 
-/// YUV444（全色度三平面）布局描述符，用于办公真彩模式保留红蓝细字锐度。
+/// YUV444 (full chroma three-plane) layout descriptor, used by the office true color mode to keep
+/// red/blue thin text sharp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Yuv444Layout {
     pub width: u32,
@@ -152,7 +160,7 @@ pub struct Yuv444Layout {
 }
 
 impl Yuv444Layout {
-    /// 按指定步长构造并校验 YUV444 三平面布局。
+    /// Builds and validates a YUV444 three-plane layout from the given strides.
     pub fn with_strides(
         width: u32,
         height: u32,
@@ -163,7 +171,7 @@ impl Yuv444Layout {
         validate_nonzero_dimensions(width, height)?;
         if y_stride < width || u_stride < width || v_stride < width {
             return Err(AppError::Media(format!(
-                "YUV444 步长非法：width={width}, strides=({y_stride}, {u_stride}, {v_stride})"
+                "Invalid YUV444 stride: width={width}, strides=({y_stride}, {u_stride}, {v_stride})"
             )));
         }
         let y_len = checked_plane_bytes(y_stride, height)?;
@@ -172,7 +180,9 @@ impl Yuv444Layout {
         let total_len = y_len
             .checked_add(u_len)
             .and_then(|v| v.checked_add(v_len))
-            .ok_or_else(|| AppError::Media("YUV444 缓冲区长度计算溢出".to_owned()))?;
+            .ok_or_else(|| {
+                AppError::Media("YUV444 buffer length calculation overflowed".to_owned())
+            })?;
         Ok(Self {
             width,
             height,
@@ -186,41 +196,43 @@ impl Yuv444Layout {
         })
     }
 
-    /// 构造无填充的紧凑 YUV444 布局。
+    /// Builds a compact YUV444 layout without padding.
     pub fn packed(width: u32, height: u32) -> Result<Self, AppError> {
         Self::with_strides(width, height, width, width, width)
     }
 }
 
-/// 校验基础非零宽高。
+/// Validates a basic non-zero width and height.
 pub(crate) fn validate_nonzero_dimensions(width: u32, height: u32) -> Result<(), AppError> {
     if width == 0 || height == 0 {
         return Err(AppError::Media(format!(
-            "图像尺寸不能为零：{width}x{height}"
+            "The image size cannot be zero: {width}x{height}"
         )));
     }
     Ok(())
 }
 
-/// 校验 4:2:0 色度抽样要求的偶数正尺寸。
+/// Validates the even positive size that 4:2:0 chroma subsampling requires.
 pub(crate) fn validate_420_dimensions(width: u32, height: u32) -> Result<(), AppError> {
     validate_nonzero_dimensions(width, height)?;
     if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(AppError::Media(format!(
-            "YUV420/NV12 要求宽高为偶数，实际为 {width}x{height}"
+            "YUV420/NV12 requires even width and height, actual {width}x{height}"
         )));
     }
     Ok(())
 }
 
-/// 安全计算单平面字节数，避免超大步长触发算术溢出。
+/// Computes a single plane's byte count safely, so huge strides cannot trigger arithmetic overflow.
 pub(crate) fn checked_plane_bytes(stride: u32, rows: u32) -> Result<usize, AppError> {
-    (stride as usize)
-        .checked_mul(rows as usize)
-        .ok_or_else(|| AppError::Media(format!("平面字节数计算溢出：{stride} * {rows}")))
+    (stride as usize).checked_mul(rows as usize).ok_or_else(|| {
+        AppError::Media(format!(
+            "Plane byte count calculation overflowed: {stride} * {rows}"
+        ))
+    })
 }
 
-/// 校验 BGRA 行步长并返回目标缓冲区所需总字节数。
+/// Validates the BGRA row stride and returns the total bytes the target buffer needs.
 pub(crate) fn validate_bgra_stride(
     width: u32,
     height: u32,
@@ -229,16 +241,16 @@ pub(crate) fn validate_bgra_stride(
     validate_nonzero_dimensions(width, height)?;
     let min_stride = width
         .checked_mul(4)
-        .ok_or_else(|| AppError::Media("BGRA 宽度步长溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("BGRA width stride overflowed".to_owned()))?;
     if bgra_stride < min_stride {
         return Err(AppError::Media(format!(
-            "BGRA stride ({bgra_stride}) 小于最小行宽 ({min_stride})"
+            "BGRA stride ({bgra_stride}) is smaller than the minimum row width ({min_stride})"
         )));
     }
     checked_plane_bytes(bgra_stride, height)
 }
 
-/// 校验源 BGRA 切片满足步长与高度边界。
+/// Validates that the source BGRA slice meets the stride and height bounds.
 pub(crate) fn validate_bgra_slice(
     bgra: &[u8],
     width: u32,
@@ -248,7 +260,7 @@ pub(crate) fn validate_bgra_slice(
     let required = validate_bgra_stride(width, height, bgra_stride)?;
     if bgra.len() < required {
         return Err(AppError::Media(format!(
-            "BGRA 源缓冲区长度不足：实际 {}，期望至少 {required}",
+            "The BGRA source buffer is too short: actual {}, expected at least {required}",
             bgra.len()
         )));
     }

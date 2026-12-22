@@ -1,4 +1,5 @@
-//! 传输层端口 Trait：Iroh 1.x 四平面 QUIC 复用端点、对端连接、批量子流与局域网 mDNS 发现。
+//! Transport layer port traits: Iroh 1.x four-plane multiplexed QUIC endpoint, peer connections,
+//! bulk substreams and LAN mDNS discovery.
 //!
 //! @author kongweiguang
 
@@ -21,7 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
-/// Iroh 中继访问策略，支持默认 N0 中继、自建私有 `iroh-relay` 或纯局域网禁用公网中继。
+/// Iroh relay access policy: the default N0 relays, a self-hosted private `iroh-relay`, or LAN-only
+/// with public relays disabled.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RelayPolicy {
     #[default]
@@ -30,7 +32,7 @@ pub enum RelayPolicy {
     Disabled,
 }
 
-/// 发起 P2P 建链所需的对端寻址信息。
+/// Peer addressing information needed to start a P2P connection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerAddress {
     pub endpoint_id: EndpointIdentity,
@@ -39,7 +41,8 @@ pub struct PeerAddress {
 }
 
 impl PeerAddress {
-    /// 仅凭 `EndpointIdentity` 构造默认寻址信息，由 Iroh 节点自动解析直连或中继地址。
+    /// Builds default addressing from just an `EndpointIdentity`, letting the Iroh node resolve
+    /// direct or relay addresses automatically.
     pub fn from_endpoint(endpoint_id: EndpointIdentity) -> Self {
         Self {
             endpoint_id,
@@ -49,7 +52,8 @@ impl PeerAddress {
     }
 }
 
-/// 从底层 QUIC 连接实时采样的链路统计，供 ABR 自适应码率、顶栏信号详情浮层与 HUD 真实展示。
+/// Link statistics sampled live from the underlying QUIC connection, for ABR, the top bar signal
+/// details popover and an honest HUD.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerConnectionStats {
     pub path_kind: TransportPathKind,
@@ -57,15 +61,19 @@ pub struct PeerConnectionStats {
     pub packet_loss_pct: f32,
     pub tx_bitrate_kbps: u32,
     pub rx_bitrate_kbps: u32,
-    /// 当前活跃路径的对端 IP（直连时为已去映射的纯 IP，中继时为活跃中继主机名）。
+    /// Peer IP of the current active path (the unmapped plain IP when direct, the active relay
+    /// hostname when relayed).
     pub remote_addr: Option<String>,
     pub p2p_upgrade_phase: P2pUpgradePhase,
-    /// 已选路径及实际升级切换结果的脱敏摘要，后台探测阶段由独立字段提供。
+    /// Redacted summary of the selected path and the actual upgrade switch result; background probe
+    /// stages are provided by separate fields.
     pub p2p_diagnostics: String,
 }
 
-/// 默认视频发送积压背压触发阈值（25ms）：当某屏幕全部活跃订阅发送槽位的最旧待发帧滞留均超过该阈值时，
-/// 置位跨层背压令牌，供上游采集/编码线程原地覆盖最新采集槽位并抑制无谓编码。
+/// Default video send backlog backpressure threshold (25ms): when the oldest pending frame in every
+/// active subscription send slot of a display has waited longer than this,
+/// the cross-layer backpressure token is set, so upstream capture/encode threads overwrite the
+/// latest capture slot in place and skip pointless encoding.
 pub const DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Default)]
@@ -74,38 +82,45 @@ struct VideoBackpressureInner {
     oldest_pending_lag_us: AtomicU64,
 }
 
-/// 跨层轻量无锁视频发送背压采样令牌（由 `nndesk-transport` 生产、`nndesk-media` 消费）。
+/// Lightweight lock-free cross-layer video send backpressure sampling token (produced by
+/// `nndesk-transport`, consumed by `nndesk-media`).
 ///
-/// 设计原因与约束：
-/// - 仅使用标准库 `Arc` + 原子布尔/微秒水位，保持 `nndesk-transport` 与 `nndesk-media` 严格零横向依赖；
-/// - 144fps/240fps 采集编码热路径仅需单条 `Acquire` 原子读即可判断是否背压，零锁竞争、零系统调用。
+/// Design and constraints:
+/// - uses only standard library `Arc` + atomic boolean/microsecond watermark, keeping
+///   `nndesk-transport` and `nndesk-media` strictly free of lateral dependencies;
+/// - the 144fps/240fps capture/encode hot path needs only a single `Acquire` atomic read to check
+///   backpressure, with zero lock contention and zero system calls.
 #[derive(Clone, Debug, Default)]
 pub struct VideoSendBackpressureToken {
     inner: Arc<VideoBackpressureInner>,
 }
 
 impl VideoSendBackpressureToken {
-    /// 创建初始处于非背压健康态（滞留 `0µs`）的共享背压令牌。
+    /// Creates a shared backpressure token starting in the healthy non-backpressured state (`0µs`
+    /// lag).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 无锁读取当前目标屏幕是否处于全部订阅槽位均积压的编码背压态。
+    /// Lock-free read of whether the target display is in the encode backpressure state with every
+    /// subscription slot backlogged.
     pub fn is_backpressured(&self) -> bool {
         self.inner.backpressured.load(Ordering::Acquire)
     }
 
-    /// 无锁读取当前聚合后的有效待发滞留微秒水位（多订阅者时取全部活跃槽位的最小滞留水位）。
+    /// Lock-free read of the current aggregated effective pending lag watermark in microseconds
+    /// (with multiple subscribers, the minimum lag across all active slots).
     pub fn oldest_pending_lag_us(&self) -> u64 {
         self.inner.oldest_pending_lag_us.load(Ordering::Acquire)
     }
 
-    /// 返回当前聚合后的有效待发滞留时长快照。
+    /// Returns a snapshot of the current aggregated effective pending lag.
     pub fn oldest_pending_lag(&self) -> Duration {
         Duration::from_micros(self.oldest_pending_lag_us())
     }
 
-    /// 以最新有效滞留时长与给定阈值原子刷新水位及布尔背压标志（严格 `oldest_lag > threshold` 触发）。
+    /// Atomically refreshes the watermark and boolean backpressure flag from the latest effective
+    /// lag and the given threshold (strictly triggered by `oldest_lag > threshold`).
     pub fn update_lag(&self, oldest_lag: Duration, threshold: Duration) {
         let lag_us = u64::try_from(oldest_lag.as_micros()).unwrap_or(u64::MAX);
         let active = oldest_lag > threshold;
@@ -115,7 +130,8 @@ impl VideoSendBackpressureToken {
         self.inner.backpressured.store(active, Ordering::Release);
     }
 
-    /// 显式置位或解除背压布尔标志（解除时同步清零滞留微秒水位，便于测试与快速排空重置）。
+    /// Explicitly sets or clears the backpressure flag (clearing also zeroes the lag watermark, for
+    /// tests and fast drain resets).
     pub fn set_backpressured(&self, active: bool) {
         if !active {
             self.inner.oldest_pending_lag_us.store(0, Ordering::Release);
@@ -123,49 +139,54 @@ impl VideoSendBackpressureToken {
         self.inner.backpressured.store(active, Ordering::Release);
     }
 
-    /// 清零滞留水位并解除背压态（当最后一路活跃订阅槽位退订或断开时调用）。
+    /// Zeroes the lag watermark and clears backpressure (called when the last active subscription
+    /// slot unsubscribes or disconnects).
     pub fn clear(&self) {
         self.inner.oldest_pending_lag_us.store(0, Ordering::Release);
         self.inner.backpressured.store(false, Ordering::Release);
     }
 
-    /// 判断两个令牌句柄是否指向同一底层共享原子状态。
+    /// Returns whether two token handles point to the same underlying shared atomic state.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
-/// 从 Plane 2 独立 Uni-Stream 接收到的完整编码视频帧。
+/// A complete encoded video frame received from a Plane 2 standalone uni-stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingVideoFrame {
     pub header: VideoFrameHeader,
     pub payload: Vec<u8>,
 }
 
-/// Plane 3 低优先级双向批量子流（承载文件传输、端口映射或远端终端），与画面/输入严格隔离。
+/// Plane 3 low-priority bidirectional bulk substream (carrying file transfer, port mapping or
+/// remote terminal), strictly isolated from video and input.
 #[async_trait::async_trait]
 pub trait BulkStream: Send + Sync {
-    /// 发送一条批量流协议帧。
+    /// Sends one bulk stream protocol frame.
     async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError>;
 
-    /// 读取下一条批量流协议帧；对端正常关闭返回 `Ok(None)`。
+    /// Reads the next bulk stream protocol frame; returns `Ok(None)` when the peer closes normally.
     async fn recv_frame(&self) -> Result<Option<BulkFrame>, AppError>;
 
-    /// 优雅关闭该批量子流。
+    /// Gracefully closes the bulk substream.
     async fn close(&self) -> Result<(), AppError>;
 }
 
-/// 单条 P2P 对端四平面复用连接端口。
+/// Port for a single four-plane multiplexed P2P peer connection.
 #[async_trait::async_trait]
 pub trait PeerTransport: Send + Sync {
-    /// 只信任传输层协商的用途；未扩展的旧适配器仅支持桌面。
+    /// Only trusts the purpose negotiated by the transport layer; older adapters without the
+    /// extension only support desktop.
     fn connection_purpose(&self) -> ConnectionPurpose {
         ConnectionPurpose::Desktop
     }
 
-    /// 实时策略可以在既有中继连接上开启，必须立即约束正在准备的升级轮次。
+    /// The live policy can be enabled on an existing relay connection and must constrain the
+    /// upgrade round being prepared immediately.
     fn set_p2p_force_relay(&self, _enabled: bool) {}
-    /// 三个组合入口共用相同分派，能力帧继续交给应用层保存，专属升级信令在此消费。
+    /// The three combined entry points share the same dispatch; capability frames still go to the
+    /// application layer to be stored, while dedicated upgrade signalling is consumed here.
     fn route_p2p_control(&self, message: &ControlMessage) -> bool {
         match message {
             ControlMessage::SetForceRelay { enabled } => self.set_p2p_force_relay(*enabled),
@@ -180,91 +201,105 @@ pub trait PeerTransport: Send + Sync {
         }
         false
     }
-    /// 由当前连接持有端点策略，编排层仅提供鉴权后收到的能力位。
+    /// The current connection holds the endpoint policy; the orchestration layer only provides the
+    /// capability bits received after authentication.
     fn configure_p2p_upgrade(&self, _bits: u64) {}
-    /// 在线路实现之外保持空操作，旧传输可以继续复用会话编排。
+    /// A no-op outside the wire implementation, so older transports can keep reusing session
+    /// orchestration.
     fn handle_p2p_upgrade_signal(&self, _msg: nndesk_protocol::P2pUpgradeMessage) {}
-    /// 返回经 TLS 1.3 公钥验证的对端节点标识。
+    /// Returns the peer node identity verified through the TLS 1.3 public key.
     fn remote_endpoint_id(&self) -> EndpointIdentity;
 
-    /// 采样当前活跃传输路径（DirectLan / DirectWan / Relay）、RTT 与丢包率。
+    /// Samples the current active transport path (DirectLan / DirectWan / Relay), RTT and packet
+    /// loss.
     fn stats(&self) -> PeerConnectionStats;
 
-    /// 默认端口未实现升级，明确报告不可用以隐藏旧适配器的升级入口。
+    /// The default port does not implement upgrades and reports them explicitly as unavailable,
+    /// hiding the upgrade entry of older adapters.
     fn p2p_upgrade_phase(&self) -> P2pUpgradePhase {
         P2pUpgradePhase::Unavailable
     }
 
-    /// 仅在受理手动探测时返回真；不支持、正在探测或强制中转时返回假。
+    /// Returns true only when a manual probe is accepted; false when unsupported, already probing
+    /// or forced through the relay.
     fn trigger_p2p_upgrade(&self) -> bool {
         false
     }
 
-    /// Plane 0：发送最高优先级可靠控制消息（鉴权、按键、光标形状、配置热切、PLI）。
+    /// Plane 0: sends a highest-priority reliable control message (authentication, keys, cursor
+    /// shape, config hot switch, PLI).
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError>;
 
-    /// Plane 0：接收下一条可靠控制消息；连接正常关闭返回 `Ok(None)`。
+    /// Plane 0: receives the next reliable control message; returns `Ok(None)` when the connection
+    /// closes normally.
     async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError>;
 
-    /// Plane 1：发送超低延迟不可靠 Datagram（合并鼠标移动、Opus 音频、RTT 探测）。
+    /// Plane 1: sends an ultra-low-latency unreliable datagram (coalesced mouse moves, Opus audio,
+    /// RTT probes).
     async fn send_datagram(&self, packet: &DatagramPacket) -> Result<(), AppError>;
 
-    /// Plane 1：接收下一条 Datagram；连接关闭返回 `Ok(None)`。
+    /// Plane 1: receives the next datagram; returns `Ok(None)` when the connection closes.
     async fn recv_datagram(&self) -> Result<Option<DatagramPacket>, AppError>;
 
-    /// Plane 2：通过每帧独立 Uni-Stream 发送视频帧；底层拥塞队列超限时应 `reset()` 弃旧保新。
+    /// Plane 2: sends a video frame on its own uni-stream per frame; when the underlying congestion
+    /// queue overflows it should `reset()` to drop old frames and keep new ones.
     async fn send_video_frame(
         &self,
         header: &VideoFrameHeader,
         payload: &[u8],
     ) -> Result<(), AppError>;
 
-    /// Plane 2：接收下一帧解码输入视频包；连接关闭返回 `Ok(None)`。
+    /// Plane 2: receives the next video packet for decoding; returns `Ok(None)` when the connection
+    /// closes.
     async fn recv_video_frame(&self) -> Result<Option<IncomingVideoFrame>, AppError>;
 
-    /// Plane 3：主动打开指定业务类型的低优先级双向批量流。
+    /// Plane 3: opens a low-priority bidirectional bulk stream of the given business type.
     async fn open_bulk_stream(
         &self,
         kind: BulkChannelKind,
     ) -> Result<Box<dyn BulkStream>, AppError>;
 
-    /// Plane 3：接收对端打开的低优先级双向批量流。
+    /// Plane 3: accepts a low-priority bidirectional bulk stream opened by the peer.
     async fn accept_bulk_stream(
         &self,
     ) -> Result<Option<(BulkChannelKind, Box<dyn BulkStream>)>, AppError>;
 
-    /// 在给定绝对截止时间内优雅关闭连接并通知对端原因。
+    /// Gracefully closes the connection within the given absolute deadline, telling the peer the
+    /// reason.
     async fn close(&self, reason: &str, deadline: Instant) -> Result<(), AppError>;
 }
 
-/// 本地 P2P 传输端点端口（由 `nndesk-transport` 使用 Iroh 1.x 实现）。
+/// Local P2P transport endpoint port (implemented by `nndesk-transport` with Iroh 1.x).
 #[async_trait::async_trait]
 pub trait TransportEndpoint: Send + Sync {
-    /// 返回本机节点公钥标识。
+    /// Returns this node's public key identity.
     fn local_endpoint_id(&self) -> EndpointIdentity;
 
-    /// 返回本机端点当前已观测到的直连地址候选列表（`IP:Port` 字符串，含局域网与 STUN/QAD 公网地址），
-    /// 供遥测模块按活跃传输路径类型匹配展示真实本机 IP；测试桩默认返回空列表。
+    /// Returns the direct address candidates the local endpoint has observed so far (`IP:Port`
+    /// strings, including LAN and STUN/QAD public addresses),
+    /// so telemetry can show the real local IP matching the active transport path type; test stubs
+    /// return an empty list by default.
     fn local_direct_addrs(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// 采样本机当前网络环境快照（NAT 类型、全局 IPv6、TUN 虚拟网卡与系统代理状态），测试桩默认返回空快照。
+    /// Samples the local network environment snapshot (NAT type, global IPv6, TUN virtual adapter
+    /// and system proxy state); test stubs return an empty snapshot by default.
     fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
         PeerNetEnvSnapshot::default()
     }
 
-    /// 热更新中继策略（默认 N0 / 自定义中继 / 禁用公网中继）。
+    /// Hot-updates the relay policy (default N0 / custom relay / public relays disabled).
     async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError>;
 
-    /// 在绝对截止时间前发起对目标节点的 QUIC P2P 建链。
+    /// Starts a QUIC P2P connection to the target node before the absolute deadline.
     async fn connect(
         &self,
         target: PeerAddress,
         deadline: Instant,
     ) -> Result<Box<dyn PeerTransport>, AppError>;
 
-    /// 未实现独立 ALPN 的端点必须失败，禁止退回桌面拨号。
+    /// Endpoints without a separate ALPN must fail and never fall back to desktop dialing.
     async fn connect_with_purpose(
         &self,
         target: PeerAddress,
@@ -273,20 +308,22 @@ pub trait TransportEndpoint: Send + Sync {
     ) -> Result<Box<dyn PeerTransport>, AppError> {
         match purpose {
             ConnectionPurpose::Desktop => self.connect(target, deadline).await,
-            ConnectionPurpose::StandaloneApp => {
-                Err(AppError::Transport("端点不支持独立应用 ALPN".into()))
-            }
+            ConnectionPurpose::StandaloneApp => Err(AppError::Transport(
+                "The endpoint does not support the separate app ALPN".into(),
+            )),
         }
     }
 
-    /// 等待并接受下一个入站 P2P 连接。
+    /// Waits for and accepts the next inbound P2P connection.
     async fn accept(&self) -> Result<Box<dyn PeerTransport>, AppError>;
 
-    /// 在绝对截止时间前优雅关闭本地端点并释放所有 UDP/Relay 资源。
+    /// Gracefully closes the local endpoint and releases all UDP/relay resources before the
+    /// absolute deadline.
     async fn shutdown(&self, deadline: Instant) -> Result<(), AppError>;
 }
 
-/// 用途在 TLS 协商时固定，不能由 Hello 或会话内控制消息切换。
+/// The purpose is fixed during TLS negotiation and cannot be switched by Hello or in-session
+/// control messages.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ConnectionPurpose {
     #[default]
@@ -295,7 +332,8 @@ pub enum ConnectionPurpose {
 }
 
 impl ConnectionPurpose {
-    /// 在阻塞式显示操作、诊断快速路径和普通路由之前共用白名单，新增桌面消息默认拒绝。
+    /// The allowlist is shared before blocking display operations, the diagnostics fast path and
+    /// normal routing; new desktop messages are refused by default.
     pub fn allows_host_control(self, message: &ControlMessage) -> bool {
         if matches!(message, ControlMessage::SessionReconnectClaim { .. }) {
             return false;
@@ -329,7 +367,7 @@ impl ConnectionPurpose {
     }
 }
 
-/// 通过局域网 mDNS 自动发现的同网段 NNDesk 节点。
+/// An NNDesk node on the same subnet discovered automatically via LAN mDNS.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveredLanPeer {
     pub endpoint_id: EndpointIdentity,
@@ -339,15 +377,15 @@ pub struct DiscoveredLanPeer {
     pub discovered_at: DateTime<Utc>,
 }
 
-/// 局域网零配置发现端口（mDNS 广播与扫描）。
+/// LAN zero-config discovery port (mDNS advertising and scanning).
 #[async_trait::async_trait]
 pub trait LanDiscovery: Send + Sync {
-    /// 启动本机 mDNS 局域网广播，公布设备名称与操作系统类型。
+    /// Starts advertising this machine over LAN mDNS, publishing the device name and OS type.
     async fn start_advertising(&self, device_name: &str, os: DeviceOs) -> Result<(), AppError>;
 
-    /// 停止局域网广播。
+    /// Stops LAN advertising.
     async fn stop_advertising(&self) -> Result<(), AppError>;
 
-    /// 返回当前可见的局域网 NNDesk 设备快照。
+    /// Returns a snapshot of the NNDesk devices currently visible on the LAN.
     async fn discovered_peers(&self) -> Result<Vec<DiscoveredLanPeer>, AppError>;
 }

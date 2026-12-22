@@ -139,7 +139,9 @@ pub fn create_desktop_power_and_viewport_control(
     if !loopback_only {
         nndesk_infrastructure::configure_global_state_watchdog_dir(config_root.to_path_buf());
         if let Err(err) = controller.startup_self_heal() {
-            warn!("启动自检恢复历史活动窗口视口自适应账本失败：{err}");
+            warn!(
+                "Startup self-check failed to restore the historical active window viewport adaptation ledger: {err}"
+            );
         }
     }
     let _ = create_host_power_control;

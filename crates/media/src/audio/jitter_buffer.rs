@@ -1,13 +1,23 @@
-//! 自适应音频抗抖动缓冲（`AdaptiveJitterBuffer`）与 5ms 线性交叉淡入淡出防爆音引擎（Declick）：
-//! 1. 基于 `seq` 展开序号的轻量有序重排窗口，吸收 QUIC Datagram 乱序到达与重复包；
-//! 2. 真正基于到达抖动的自适应播放延迟（RFC 3550 EWMA 抖动 + 到达延迟峰值 + 硬件回调量子余量）：
-//!    初始 40ms、下限 `20ms + callback_margin`、上限 150ms；抖动突增/迟到/欠载时立即扩张，持续稳定后缓慢收缩；
-//! 3. 包播放截止时间锚定在发送端采样/序号时间轴上：**绝不在数据包真正播放截止时间之前合成 PLC 并推进期望序号**，
-//!    从根因上消除 30ms 突发到达 + 512/1024 帧声卡回调下把稍晚到达的有效包误判为迟到而丢弃的问题；
-//! 4. 仅在截止时间到达仍缺包时才执行有界连续 PLC（`MAX_CONSECUTIVE_PLC`），持续断流后 5ms 平滑淡出至静音，
-//!    恢复到达时 5ms 平滑淡入，全程无硬阶跃爆音；
-//! 5. 超限积压仅在超过自适应上限 `max(target + 60ms, 120ms)` 时触发交叉淡化裁剪，且使用预分配 scratch
-//!    精确裁掉目标帧数（无每次裁剪堆分配、无额外 fade 窗口过裁）。
+//! Adaptive audio jitter buffer (`AdaptiveJitterBuffer`) and 5ms linear crossfade anti-pop engine
+//! (Declick):
+//! 1. a lightweight ordered reorder window based on unwrapped `seq` numbers, absorbing out-of-order
+//!    arrival and duplicates of QUIC datagrams;
+//! 2. adaptive playout delay really based on arrival jitter (RFC 3550 EWMA jitter + peak arrival
+//!    delay + hardware callback quantum margin):
+//!    initial 40ms, floor `20ms + callback_margin`, cap 150ms; it expands immediately on jitter
+//!    surges/late packets/underruns, and shrinks slowly after sustained stability;
+//! 3. packet playout deadlines are anchored on the sender's sample/sequence timeline: **PLC is
+//!    never synthesized and the expected sequence never advanced before a packet's real playout
+//!    deadline**,
+//!    removing at the root the problem of slightly late valid packets being misjudged as late and
+//!    dropped under 30ms burst arrivals + 512/1024-frame sound card callbacks;
+//! 4. bounded consecutive PLC (`MAX_CONSECUTIVE_PLC`) runs only when the packet is still missing at
+//!    its deadline, fading smoothly to silence over 5ms after a sustained gap,
+//!    and fading in smoothly over 5ms when arrivals resume, with no hard step pops throughout;
+//! 5. excess backlog triggers crossfade trimming only beyond the adaptive cap
+//!    `max(target + 60ms, 120ms)`, using a preallocated scratch
+//!    to trim exactly the target frame count (no heap allocation per trim, no over-trimming by an
+//!    extra fade window).
 //!
 //! @author kongweiguang
 
@@ -16,50 +26,64 @@ use std::collections::{BTreeMap, VecDeque};
 use super::monotonic_now_us;
 use nndesk_application::AppError;
 
-/// 默认起播预缓冲/最小延迟基准（20 ms）。
+/// Default startup prebuffer/minimum delay baseline (20 ms).
 pub const DEFAULT_PREBUFFER_MS: usize = 20;
-/// 默认最高允许缓冲水位（60 ms，保留兼容常量；实际自适应上限由 `upper_trim_frames` 动态计算）。
+/// Default maximum allowed buffer watermark (60 ms, kept as a compatibility constant; the real
+/// adaptive cap is computed dynamically by `upper_trim_frames`).
 pub const DEFAULT_MAX_BUFFER_MS: usize = 60;
-/// 默认超限裁剪回落目标水位（35 ms，保留兼容常量；自适应实现回落到动态 target delay）。
+/// Default target watermark to fall back to after excess trimming (35 ms, kept as a compatibility
+/// constant; the adaptive implementation falls back to the dynamic target delay).
 pub const DEFAULT_TRIM_TARGET_MS: usize = 35;
-/// 自适应初始目标延迟（40 ms，覆盖 30ms 突发到达与声卡回调抖动）。
+/// Adaptive initial target delay (40 ms, covering 30ms burst arrivals and sound card callback
+/// jitter).
 pub const DEFAULT_INITIAL_TARGET_MS: usize = 40;
-/// 自适应最大目标延迟（150 ms）。
+/// Adaptive maximum target delay (150 ms).
 pub const DEFAULT_MAX_TARGET_MS: usize = 150;
-/// 自适应最小目标延迟基准（20 ms，再叠加硬件回调量子余量）。
+/// Adaptive minimum target delay baseline (20 ms, plus the hardware callback quantum margin).
 pub const DEFAULT_MIN_TARGET_MS: usize = 20;
-/// 强制防爆音线性交叉淡入淡出窗口时长（5 ms = 48kHz 下严格 240 samples/ch）。
+/// Mandatory anti-pop linear crossfade window length (5 ms = exactly 240 samples/ch at 48kHz).
 pub const DECLICK_CROSSFADE_MS: usize = 5;
-/// 乱序重排窗口最大包数上限。
+/// Maximum packet count of the reorder window.
 const MAX_REORDER_WINDOW_PACKETS: usize = 64;
-/// 突发空窗期最多连续生成的 PLC 帧数（3 × 10ms = 30ms），随后平滑淡出归零等待新预缓冲。
+/// Maximum consecutive PLC frames generated during a burst gap (3 x 10ms = 30ms), after which it
+/// fades smoothly to zero and waits for a new prebuffer.
 pub const MAX_CONSECUTIVE_PLC: usize = 3;
-/// 序号跳变重锚定阈值：若发送端重绑重置序号导致偏移超过该窗口，需经确认后重锚定而非死锁丢包。
+/// Sequence jump re-anchoring threshold: if a sender rebind resets the sequence and the offset
+/// exceeds this window, it re-anchors after confirmation instead of deadlocking and dropping
+/// packets.
 const SEQ_RESET_THRESHOLD: i32 = 120;
-/// 持续无新包超过该时长（300ms）后的首个序号外跳变包可直接视为流重启，无需等待第二包确认。
+/// After no new packets for longer than this (300ms), the first packet jumping outside the sequence
+/// range can be treated directly as a stream restart without waiting for a second packet to
+/// confirm.
 const RESTART_GAP_US: u64 = 300_000;
-/// 自适应收缩所需的持续稳定时长（500ms）。
+/// Sustained stable duration required for adaptive shrinking (500ms).
 const STABLE_SHRINK_US: u64 = 500_000;
-/// 自适应收缩最小间隔（200ms）与单次收缩步长（1ms）。
+/// Minimum interval of adaptive shrinking (200ms) and single shrink step (1ms).
 const SHRINK_INTERVAL_US: u64 = 200_000;
-/// 超限裁剪上限相对目标延迟的额外余量（60ms）。
+/// Extra margin of the excess trim cap relative to the target delay (60ms).
 const TRIM_HEADROOM_MS: usize = 60;
-/// 超限裁剪绝对下限（120ms），避免小目标延迟下频繁裁剪。
+/// Absolute floor of the excess trim cap (120ms), avoiding frequent trims with small target delays.
 const TRIM_FLOOR_MS: usize = 120;
 
-/// 供 `AdaptiveJitterBuffer` 驱动的音频帧解码策略接口（支持真 Opus FEC/PLC 及测试解码器）。
+/// Audio frame decoding strategy interface driven by `AdaptiveJitterBuffer` (supporting real Opus
+/// FEC/PLC and test decoders).
 pub trait JitterPacketDecoder {
-    /// 在修改序号、到达锚点或播放时间轴之前，校验线缆 `frame_ms` 与载荷实际时长是否一致。
-    /// 测试用裸 PCM 解码器可保留默认实现；真 Opus 解码器必须检查 TOC。
+    /// Checks that the wire `frame_ms` matches the payload's actual duration before changing the
+    /// sequence, arrival anchor or playout timeline.
+    /// Raw PCM test decoders may keep the default implementation; real Opus decoders must check the
+    /// TOC.
     fn validate_packet_duration(&self, _payload: &[u8], _frame_ms: u8) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// 解码正常到达的一包载荷，将交错 `f32` 样本（采样率与声道由解码器固定）写入 `out`。
+    /// Decodes one normally arrived packet payload, writing interleaved `f32` samples (sample rate
+    /// and channels fixed by the decoder) into `out`.
     fn decode_packet(&mut self, payload: &[u8], out: &mut Vec<f32>) -> Result<(), AppError>;
 
-    /// 尝试使用紧邻下一包（`seq + 1`）携带的带内 FEC 信息恢复当前丢失包；
-    /// 成功恢复时写入 `out` 并返回 `Ok(true)`，不支持或无真实 FEC 数据返回 `Ok(false)`。
+    /// Tries to recover the current lost packet using the in-band FEC information carried by the
+    /// immediately following packet (`seq + 1`);
+    /// on successful recovery writes into `out` and returns `Ok(true)`; returns `Ok(false)` when
+    /// unsupported or there is no real FEC data.
     fn decode_inband_fec(
         &mut self,
         next_payload: &[u8],
@@ -67,55 +91,62 @@ pub trait JitterPacketDecoder {
         out: &mut Vec<f32>,
     ) -> Result<bool, AppError>;
 
-    /// 调用解码器原生丢包隐藏（PLC）合成 `frame_samples_per_ch` 帧平滑过渡波形写入 `out`。
+    /// Calls the decoder's native packet loss concealment (PLC) to synthesize
+    /// `frame_samples_per_ch` frames of smooth transition waveform into `out`.
     fn decode_plc(
         &mut self,
         frame_samples_per_ch: usize,
         out: &mut Vec<f32>,
     ) -> Result<(), AppError>;
 
-    /// 重置解码器历史状态；当确认流重启/序号重置时调用，避免旧流状态串入新流。
+    /// Resets the decoder's history state; called when a stream restart/sequence reset is
+    /// confirmed, so old stream state does not leak into the new stream.
     fn reset(&mut self) {}
 }
 
-/// 抖动缓冲内部等待重排的未解码数据包。
+/// An undecoded packet waiting to be reordered inside the jitter buffer.
 #[derive(Clone, Debug)]
 struct QueuedPacket {
     frame_ms: u8,
     payload: Vec<u8>,
 }
 
-/// 待确认的流重启候选包：单包序号大幅回跳可能是极迟到旧包，需连续下一序号确认才真正重置流状态。
+/// Pending stream restart candidate packet: a single packet jumping far back in sequence may be a
+/// very late old packet, so the stream state is only really reset once the next consecutive
+/// sequence confirms it.
 #[derive(Clone, Debug)]
 struct RestartProbe {
     raw_seq: u32,
     frame_ms: u8,
     payload: Vec<u8>,
     arrival_us: u64,
-    /// 没有 generation 时，只有大幅序号跳变才允许旧式双包确认；短回跳必须等待显式 generation。
+    /// Without a generation, only large sequence jumps allow the old two-packet confirmation; short
+    /// back jumps must wait for an explicit generation.
     allow_legacy_confirmation: bool,
 }
 
-/// 抖动缓冲运行统计指标（供诊断日志与确定性单元测试断言）。
+/// Jitter buffer runtime statistics (for diagnostic logs and deterministic unit test assertions).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct JitterBufferStats {
     pub received_packets: u64,
     pub reordered_packets: u64,
     pub late_dropped_packets: u64,
-    /// 真实通过带内 LBRR FEC 恢复的帧数（CELT-only 的 PLC 回退绝不计入）。
+    /// Frames really recovered through in-band LBRR FEC (CELT-only PLC fallbacks are never
+    /// counted).
     pub fec_recovered_frames: u64,
     pub plc_concealed_frames: u64,
     pub underrun_events: u64,
     pub overrun_trim_events: u64,
-    /// 确认发生的发送端流序号重置次数。
+    /// Number of confirmed sender stream sequence resets.
     pub sequence_resets: u64,
-    /// 持续欠载进入平滑淡出静音状态的次数。
+    /// Number of times sustained underrun entered the smooth fade-out silent state.
     pub sustained_underrun_events: u64,
-    /// 收到但解码失败的畸形音频包数量（已由 PLC 兜底恢复，不中断流）。
+    /// Number of malformed audio packets received but failing to decode (recovered by the PLC
+    /// fallback without interrupting the stream).
     pub decode_errors: u64,
 }
 
-/// 自适应抗抖动缓冲与 5ms 交叉淡入淡出防爆音器。
+/// Adaptive jitter buffer and 5ms crossfade anti-pop processor.
 pub struct AdaptiveJitterBuffer {
     sample_rate: u32,
     channels: usize,
@@ -141,34 +172,40 @@ pub struct AdaptiveJitterBuffer {
     playing: bool,
     in_sustained_underrun: bool,
     consecutive_plc: usize,
-    /// 每个声道最近一次输出的线性样本值（未乘外部音量），用于欠载/恢复 5ms 平滑斜坡。
+    /// The last linear sample value output on each channel (before external volume), used for the
+    /// 5ms smooth ramps on underrun/recovery.
     last_output_frame: Vec<f32>,
-    /// 欠载衰减起点与当前已执行的衰减帧数（`fade_frames` 表示已衰减至 `0.0`）。
+    /// Underrun fade start point and number of fade frames already applied (`fade_frames` means
+    /// faded down to `0.0`).
     underrun_fade_start: Vec<f32>,
     underrun_fade_pos: usize,
-    /// 起播/恢复交叉淡入起点与已执行帧数（`< fade_frames` 时处于 5ms 交叉淡入期）。
+    /// Startup/recovery crossfade-in start point and frames already applied (`< fade_frames` means
+    /// in the 5ms crossfade-in period).
     resume_fade_start: Vec<f32>,
     resume_fade_pos: usize,
     decode_scratch: Vec<f32>,
     trim_scratch: Vec<f32>,
     fec_payload_scratch: Vec<u8>,
-    /// RFC 3550 EWMA 到达抖动（微秒）与最近一次到达时间/序号。
+    /// RFC 3550 EWMA arrival jitter (microseconds) and the latest arrival time/sequence.
     jitter_us: f64,
     last_jitter_arrival_us: Option<u64>,
     last_jitter_seq: Option<i64>,
-    /// 相对发送端序号时间轴的最小到达传输时间与峰值超额延迟（微秒）。
+    /// Minimum arrival transit time and peak excess delay relative to the sender's sequence
+    /// timeline (microseconds).
     min_transit_us: i64,
     peak_transit_us: f64,
     last_packet_arrival_us: u64,
     last_instability_us: u64,
     last_shrink_us: u64,
-    /// 旧版拉取式 `pop_samples` 使用的虚拟播放时钟（按已弹出帧数推进）。
+    /// Virtual playout clock used by the legacy pull-style `pop_samples` (advanced by frames
+    /// popped).
     legacy_now_us: Option<u64>,
     stats: JitterBufferStats,
 }
 
 impl AdaptiveJitterBuffer {
-    /// 创建默认自适应抗抖动缓冲（初始目标 40ms / 下限 20ms+callback_margin / 上限 150ms / 5ms Declick）。
+    /// Creates the default adaptive jitter buffer (initial target 40ms / floor 20ms+callback_margin
+    /// / cap 150ms / 5ms Declick).
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         Self::build(
             sample_rate,
@@ -179,7 +216,8 @@ impl AdaptiveJitterBuffer {
         )
     }
 
-    /// 按自定义水位毫秒数创建抗抖动缓冲（兼容旧调用：prebuffer 作为最小延迟基准，max_buffer 作为目标上限）。
+    /// Creates a jitter buffer with custom watermarks in milliseconds (compatible with old calls:
+    /// prebuffer is the minimum delay baseline, max_buffer the target cap).
     pub fn with_watermarks(
         sample_rate: u32,
         channels: usize,
@@ -192,7 +230,8 @@ impl AdaptiveJitterBuffer {
         Self::build(sample_rate, channels, prebuffer_ms, initial_ms, max_ms)
     }
 
-    /// 内部构造器：统一初始化自适应目标延迟、预分配缓冲与 5ms Declick 状态。
+    /// Internal constructor: initializes the adaptive target delay, preallocated buffers and 5ms
+    /// Declick state uniformly.
     fn build(
         sample_rate: u32,
         channels: usize,
@@ -255,47 +294,48 @@ impl AdaptiveJitterBuffer {
         }
     }
 
-    /// 返回当前累计统计快照。
+    /// Returns the current cumulative statistics snapshot.
     pub const fn stats(&self) -> JitterBufferStats {
         self.stats
     }
 
-    /// 返回 5ms Declick 窗口对应的每声道帧数（48kHz 下为 `240`）。
+    /// Returns the per-channel frame count of the 5ms Declick window (`240` at 48kHz).
     pub const fn declick_fade_frames(&self) -> usize {
         self.fade_frames
     }
 
-    /// 返回当前已解码 PCM 队列中缓存的每声道帧数。
+    /// Returns the per-channel frames currently cached in the decoded PCM queue.
     pub fn buffered_pcm_frames(&self) -> usize {
         self.pcm_queue.len() / self.channels
     }
 
-    /// 返回重排窗口待解码包与已解码 PCM 的总缓存帧数（不含下游 SPSC 环形）。
+    /// Returns the total cached frames of packets pending decode in the reorder window plus decoded
+    /// PCM (excluding the downstream SPSC ring).
     pub fn total_queued_frames(&self) -> usize {
         self.total_available_frames()
     }
 
-    /// 返回当前自适应目标延迟（每声道帧数）。
+    /// Returns the current adaptive target delay (per-channel frames).
     pub const fn target_delay_frames(&self) -> usize {
         self.target_frames
     }
 
-    /// 返回当前自适应目标延迟（毫秒）。
+    /// Returns the current adaptive target delay (milliseconds).
     pub fn target_delay_ms(&self) -> f32 {
         (self.target_frames as f64 * 1000.0 / f64::from(self.sample_rate)) as f32
     }
 
-    /// 返回当前估计的到达抖动（毫秒）。
+    /// Returns the current estimated arrival jitter (milliseconds).
     pub fn jitter_ms(&self) -> f32 {
         (self.jitter_us / 1000.0) as f32
     }
 
-    /// 返回当前硬件回调量子余量（48kHz 每声道帧数）。
+    /// Returns the current hardware callback quantum margin (per-channel frames at 48kHz).
     pub const fn callback_quantum_frames(&self) -> usize {
         self.callback_quantum_frames
     }
 
-    /// 返回自适应超限裁剪上限（帧数）：`max(target + 60ms, 120ms)`。
+    /// Returns the adaptive excess trim cap (frames): `max(target + 60ms, 120ms)`.
     pub fn upper_trim_frames(&self) -> usize {
         let sr = self.sample_rate as usize;
         (self.target_frames + (sr * TRIM_HEADROOM_MS) / 1000)
@@ -303,10 +343,13 @@ impl AdaptiveJitterBuffer {
             .max(self.target_frames + self.fade_frames * 2)
     }
 
-    /// 更新硬件输出回调量子对应的余量（48kHz 每声道帧数），并同步抬高最小/初始目标延迟。
+    /// Updates the margin corresponding to the hardware output callback quantum (per-channel frames
+    /// at 48kHz), raising the minimum/initial target delay accordingly.
     ///
-    /// 设计原因：512/1024 帧 CoreAudio/CPAL 回调的块大小大于 10ms 音频帧，必须把回调块时长计入
-    /// 最小目标延迟，否则回调跨包边界时会在下一包到达前误触发 PLC。
+    /// Design: 512/1024-frame CoreAudio/CPAL callback blocks are larger than 10ms audio frames, so
+    /// the callback block duration must be counted in
+    /// the minimum target delay, otherwise a callback crossing a packet boundary would trigger PLC
+    /// wrongly before the next packet arrives.
     pub fn set_callback_quantum_frames(&mut self, frames_48k: usize) {
         self.callback_quantum_frames = frames_48k;
         let sr = self.sample_rate as usize;
@@ -325,17 +368,19 @@ impl AdaptiveJitterBuffer {
         self.recompute_anchor_playout();
     }
 
-    /// 返回当前是否已进入播放态。
+    /// Returns whether playback has started.
     pub const fn is_playing(&self) -> bool {
         self.playing
     }
 
-    /// 返回当前是否处于持续欠载淡出/静音等待恢复状态。
+    /// Returns whether it is currently in the sustained underrun fade-out/silent state waiting to
+    /// recover.
     pub const fn is_in_sustained_underrun(&self) -> bool {
         self.in_sustained_underrun
     }
 
-    /// 推入一包到达的网络音频帧（使用进程单调时钟作为到达时间）。
+    /// Pushes an arrived network audio frame (using the process monotonic clock as the arrival
+    /// time).
     pub fn push_packet<D: JitterPacketDecoder>(
         &mut self,
         seq: u32,
@@ -347,7 +392,8 @@ impl AdaptiveJitterBuffer {
         self.push_packet_at(seq, frame_ms, payload, now_us, decoder)
     }
 
-    /// 推入一包带显式到达时间戳（微秒）的网络音频帧；用于确定性时序测试与实时工作线程。
+    /// Pushes a network audio frame with an explicit arrival timestamp (microseconds); used by
+    /// deterministic timing tests and the real-time worker thread.
     pub fn push_packet_at<D: JitterPacketDecoder>(
         &mut self,
         seq: u32,
@@ -359,8 +405,10 @@ impl AdaptiveJitterBuffer {
         self.push_packet_internal(seq, frame_ms, payload, now_us, None, decoder)
     }
 
-    /// 推入带明确 stream generation 的包。generation 变化是权威重启边界，
-    /// 可区分真正的 `100 -> 1` 短重启与健康流中的连续迟到旧包。
+    /// Pushes a packet with an explicit stream generation. A generation change is an authoritative
+    /// restart boundary,
+    /// telling a real short `100 -> 1` restart apart from consecutive late old packets in a healthy
+    /// stream.
     pub fn push_packet_with_generation_at<D: JitterPacketDecoder>(
         &mut self,
         seq: u32,
@@ -386,14 +434,16 @@ impl AdaptiveJitterBuffer {
             return Ok(());
         }
         self.stats.received_packets += 1;
-        // 解码器最大支持 20ms/包；拒绝 0 或超长 frame_ms，避免畸形 Datagram
-        // 把 PLC/暂存缓冲撑到非法尺寸或破坏发送端时间轴。
+        // The decoder supports at most 20ms per packet; 0 or overlong frame_ms is refused, so
+        // malformed datagrams cannot
+        // stretch the PLC/staging buffers to illegal sizes or break the sender timeline.
         if frame_ms == 0 || frame_ms > 20 {
             self.stats.decode_errors += 1;
             return Ok(());
         }
         if decoder.validate_packet_duration(payload, frame_ms).is_err() {
-            // 元数据与 TOC 不一致的包在 begin_stream/序号展开之前拒绝，绝不能污染时间轴。
+            // Packets whose metadata disagrees with the TOC are refused before
+            // begin_stream/sequence unwrapping, so they can never pollute the timeline.
             self.stats.decode_errors += 1;
             return Ok(());
         }
@@ -401,7 +451,8 @@ impl AdaptiveJitterBuffer {
         if let Some(next_generation) = generation {
             let generation_changed = self.generation != Some(next_generation);
             if generation_changed && self.anchor_raw_seq.is_some() {
-                // Explicit generation 是唯一能无歧义区分短重启与迟到旧包的身份边界。
+                // An explicit generation is the only identity boundary that tells a short restart
+                // from late old packets unambiguously.
                 self.generation = Some(next_generation);
                 self.begin_stream(seq, now_us, decoder, true);
                 self.enqueue_packet_internal(i64::from(seq), frame_ms, payload, now_us, decoder)?;
@@ -410,7 +461,9 @@ impl AdaptiveJitterBuffer {
             self.generation = Some(next_generation);
         }
 
-        // 1. 先处理待确认的流重启候选：仅当连续下一序号到达时才确认重启，单包极迟到旧包绝不重置健康流。
+        // 1. First handle a pending stream restart candidate: the restart is confirmed only when
+        //    the next consecutive sequence arrives, and a single very late old packet never resets
+        //    a healthy stream.
         if self.restart_probe.is_some() {
             let is_continuation = self
                 .restart_probe
@@ -422,8 +475,9 @@ impl AdaptiveJitterBuffer {
                     .take()
                     .expect("restart probe checked above");
                 if !probe.allow_legacy_confirmation {
-                    // 短回跳没有 generation 时无法与连续迟到旧包区分：宁可丢弃候选，
-                    // 也绝不能把健康流误重置。
+                    // Without a generation a short back jump cannot be told apart from consecutive
+                    // late old packets: it would rather drop the candidate
+                    // than ever reset a healthy stream by mistake.
                     self.stats.late_dropped_packets += 2;
                     return Ok(());
                 }
@@ -435,26 +489,29 @@ impl AdaptiveJitterBuffer {
                     probe.arrival_us,
                     decoder,
                 )?;
-                // 当前包继续走下方常规展开路径（此时与新锚点连续）。
+                // The current packet continues through the regular unwrapping path below (now
+                // consecutive with the new anchor).
             } else if let Some(prev_raw) = self.anchor_raw_seq {
                 let delta = seq.wrapping_sub(prev_raw) as i32;
                 if (-SEQ_RESET_THRESHOLD..=SEQ_RESET_THRESHOLD).contains(&delta) {
-                    // 健康流收到正常序号包：丢弃此前的迟到候选。
+                    // A healthy stream received a normally sequenced packet: drop the earlier late
+                    // candidate.
                     self.restart_probe = None;
                     self.stats.late_dropped_packets += 1;
                 }
             }
         }
 
-        // 2. 首包初始化新流锚点。
+        // 2. The first packet initializes the new stream anchor.
         if self.anchor_raw_seq.is_none() {
             self.begin_stream(seq, now_us, decoder, false);
             self.enqueue_packet_internal(i64::from(seq), frame_ms, payload, now_us, decoder)?;
             return Ok(());
         }
 
-        // 短回跳（例如 100 -> 1）先进入不可确认候选，绝不直接按普通乱序包处理；
-        // 只有显式 generation 或后续大跳/长空窗路径才能确认重启。
+        // A short back jump (e.g. 100 -> 1) first enters an unconfirmable candidate, never handled
+        // directly as an ordinary out-of-order packet;
+        // only an explicit generation or the later large jump/long gap paths can confirm a restart.
         let short_delta = seq.wrapping_sub(self.anchor_raw_seq.unwrap_or(seq)) as i32;
         let short_candidate = self.anchor_unwrapped + i64::from(short_delta);
         let short_expected = self.expected_seq.unwrap_or(self.anchor_unwrapped);
@@ -475,7 +532,7 @@ impl AdaptiveJitterBuffer {
             return Ok(());
         }
 
-        // 3. 序号展开与流重启/迟到判定。
+        // 3. Sequence unwrapping and stream restart/late decisions.
         let prev_raw = self.anchor_raw_seq.unwrap_or(seq);
         let delta = seq.wrapping_sub(prev_raw) as i32;
         let unwrapped = if (-SEQ_RESET_THRESHOLD..=SEQ_RESET_THRESHOLD).contains(&delta) {
@@ -492,7 +549,8 @@ impl AdaptiveJitterBuffer {
             let candidate = self.anchor_unwrapped + i64::from(delta);
             let expected = self.expected_seq.unwrap_or(self.anchor_unwrapped);
             if candidate < expected - MAX_REORDER_WINDOW_PACKETS as i64 {
-                // 序号大幅回退：可能是极迟到旧包，也可能是发送端重启到较小起始序号。
+                // A large sequence fallback: possibly a very late old packet, or the sender
+                // restarting at a smaller starting sequence.
                 if now_us.saturating_sub(self.last_packet_arrival_us) >= RESTART_GAP_US {
                     if self.restart_probe.take().is_some() {
                         self.stats.late_dropped_packets += 1;
@@ -520,7 +578,8 @@ impl AdaptiveJitterBuffer {
                 });
                 return Ok(());
             }
-            // 序号大幅前跳（长丢包/断流后恢复）：接受为未来包，不重置流状态。
+            // A large forward sequence jump (recovering after long loss/a gap): accepted as a
+            // future packet without resetting stream state.
             if self.restart_probe.take().is_some() {
                 self.stats.late_dropped_packets += 1;
             }
@@ -531,8 +590,11 @@ impl AdaptiveJitterBuffer {
             candidate
         };
 
-        // 4. 已经播放/隐藏过的序号（极迟到旧包）直接丢弃，并轻微抬高抖动目标防再犯；
-        //    但起播预缓冲期（尚未解码/播放任何帧）允许更早序号的乱序首包回填并修正起播锚点。
+        // 4. Sequence numbers already played/concealed (very late old packets) are dropped
+        //    directly, and the jitter target raised slightly to prevent repeats;
+        //    but during the startup prebuffer period (before any frame has been decoded/played), an
+        //    out-of-order first packet with an earlier sequence may backfill and correct the
+        //    startup anchor.
         if let Some(exp) = self.expected_seq
             && unwrapped < exp
         {
@@ -551,7 +613,8 @@ impl AdaptiveJitterBuffer {
             }
         }
 
-        // 5. 持续欠载恢复：接受新包并重置恢复淡入状态；若序号前跳则直接对齐新包。
+        // 5. Recovery from sustained underrun: accept the new packet and reset the recovery fade-in
+        //    state; if the sequence jumped forward, align directly to the new packet.
         if self.in_sustained_underrun {
             if let Some(exp) = self.expected_seq
                 && unwrapped > exp
@@ -570,14 +633,17 @@ impl AdaptiveJitterBuffer {
             && let Some(exp) = self.expected_seq
             && unwrapped > exp
         {
-            // 空窗缓冲态下收到序号前跳的首包：直接作为新起播锚点，免除对已流逝静音期的无效等待。
+            // The first packet with a forward sequence jump in the empty buffer state: used
+            // directly as the new startup anchor, skipping a pointless wait over the silent period
+            // already elapsed.
             self.expected_seq = Some(unwrapped);
         }
 
         self.enqueue_packet_internal(unwrapped, frame_ms, payload, now_us, decoder)
     }
 
-    /// 推入已展开序号的包：更新到达抖动/自适应目标、入重排窗口、满足条件时按序解码并裁剪超限积压。
+    /// Pushes a packet with an unwrapped sequence: updates arrival jitter/adaptive target, enters
+    /// the reorder window, decodes in order when conditions are met and trims excess backlog.
     fn enqueue_packet_internal<D: JitterPacketDecoder>(
         &mut self,
         unwrapped: i64,
@@ -606,7 +672,8 @@ impl AdaptiveJitterBuffer {
                 payload: payload.to_vec(),
             });
 
-        // 限制重排窗口内存上限：仅丢弃最远的未来包，绝不在截止时间之前提前消费/推进期望序号。
+        // Caps the reorder window's memory: only the farthest future packets are dropped, never
+        // consuming/advancing the expected sequence early before the deadline.
         while self.reorder_map.len() > MAX_REORDER_WINDOW_PACKETS {
             let Some((&furthest, _)) = self.reorder_map.last_key_value() else {
                 break;
@@ -618,7 +685,8 @@ impl AdaptiveJitterBuffer {
             self.stats.late_dropped_packets += 1;
         }
 
-        // 仅在已播放或攒满自适应目标预缓冲后才解码出窗，为起播期首包乱序留足重排窗口。
+        // Only decodes out of the window once playing or once the adaptive target prebuffer is
+        // full, leaving enough reorder window for out-of-order first packets at startup.
         if self.playing || self.total_available_frames() >= self.target_frames {
             self.drain_in_order_packets(decoder)?;
             self.trim_overrun_with_crossfade();
@@ -626,8 +694,10 @@ impl AdaptiveJitterBuffer {
         Ok(())
     }
 
-    /// 旧版拉取式弹出交错 `f32` 播放样本填充整个 `dst`（供移动端与同步测试调用）：
-    /// 内部使用按弹出帧数推进的虚拟播放时钟，保持与真实时间线一致的截止时间/PLC/淡出语义。
+    /// Legacy pull-style pop of interleaved `f32` playback samples filling the whole `dst` (for
+    /// mobile and synchronous test callers):
+    /// internally uses a virtual playout clock advanced by popped frames, keeping
+    /// deadline/PLC/fade-out semantics consistent with the real timeline.
     pub fn pop_samples<D: JitterPacketDecoder>(
         &mut self,
         dst: &mut [f32],
@@ -660,15 +730,18 @@ impl AdaptiveJitterBuffer {
                 *sample = 0.0;
             }
         }
-        // 硬件回调期间即使本次没有可播放样本，真实时间也已流逝；虚拟时钟必须按
-        // 整个请求帧数推进，否则欠载时 now_us 永远停留在同一截止时间前，PLC/恢复会永久卡死。
+        // Even when a hardware callback has no playable samples this time, real time has still
+        // passed; the virtual clock must advance by
+        // the whole requested frame count, otherwise during underrun now_us stays before the same
+        // deadline forever and PLC/recovery stall permanently.
         self.legacy_now_us = Some(start_now.saturating_add(
             (requested_frames as u64).saturating_mul(1_000_000) / u64::from(self.sample_rate),
         ));
         Ok(())
     }
 
-    /// 从抖动缓冲弹出当前可立即播放的样本（使用进程单调时钟作为播放时间）。
+    /// Pops the samples that can be played right now from the jitter buffer (using the process
+    /// monotonic clock as the playout time).
     pub fn pop_available<D: JitterPacketDecoder>(
         &mut self,
         dst: &mut [f32],
@@ -678,12 +751,16 @@ impl AdaptiveJitterBuffer {
         self.pop_available_at(dst, now_us, decoder)
     }
 
-    /// 在显式播放时间 `now_us` 下弹出可播放的样本，返回实际写入的每声道帧数。
+    /// Pops playable samples at the explicit playout time `now_us`, returning the per-channel
+    /// frames actually written.
     ///
-    /// 核心不变量：
-    /// - 仅在 `now_us >= anchor_playout_us` 且攒够目标预缓冲后起播；
-    /// - 若下一期望包尚未到达且 `now_us < deadline(expected)`，立即停止返回（等待），绝不提前生成 PLC 或推进序号；
-    /// - 仅当 `now_us >= deadline(expected)` 才执行有界 FEC/PLC，超过 `MAX_CONSECUTIVE_PLC` 后平滑淡出至静音。
+    /// Core invariants:
+    /// - playback starts only when `now_us >= anchor_playout_us` and enough target prebuffer has
+    ///   accumulated;
+    /// - if the next expected packet has not arrived and `now_us < deadline(expected)`, it stops
+    ///   returning immediately (waits), never generating PLC or advancing the sequence early;
+    /// - bounded FEC/PLC only runs when `now_us >= deadline(expected)`, fading smoothly to silence
+    ///   beyond `MAX_CONSECUTIVE_PLC`.
     pub fn pop_available_at<D: JitterPacketDecoder>(
         &mut self,
         dst: &mut [f32],
@@ -703,9 +780,12 @@ impl AdaptiveJitterBuffer {
                     && now_us >= self.anchor_playout_us
                     && self.total_available_frames() >= self.target_frames
                 {
-                    // 预缓冲完成时刻晚于原 anchor 时，旧时间轴尚未实际播放；以本次真实起播时刻
-                    // 重新锚定，避免把 worker/relay 排队延迟误算成已流逝的音频而提前 PLC。
-                    // anchor_arrival 仅用于 recompute_anchor_playout，调整它可让后续 target 变更保留本次 rebase。
+                    // When the prebuffer completes later than the original anchor, the old timeline
+                    // has not actually played yet; re-anchor at this real startup moment,
+                    // so worker/relay queueing delay is not miscounted as elapsed audio and PLC
+                    // triggered early.
+                    // anchor_arrival is only used by recompute_anchor_playout; adjusting it lets
+                    // later target changes keep this rebase.
                     if now_us > self.anchor_playout_us {
                         let target_us = (self.target_frames as u64).saturating_mul(1_000_000)
                             / u64::from(self.sample_rate);
@@ -715,8 +795,10 @@ impl AdaptiveJitterBuffer {
                     if self.pcm_queue.is_empty() {
                         self.drain_in_order_packets(decoder)?;
                     }
-                    // 起播期若首个期望包已丢失：截止时间到达后执行有界 PLC；
-                    // 连续丢失达到上限时跳到重排窗口中最早的有效包，避免永久等待首包。
+                    // If the first expected packet was lost at startup: bounded PLC runs once its
+                    // deadline arrives;
+                    // when consecutive losses reach the cap it jumps to the earliest valid packet
+                    // in the reorder window, avoiding waiting forever for the first packet.
                     loop {
                         if self.buffered_pcm_frames() > 0 {
                             break;
@@ -778,7 +860,7 @@ impl AdaptiveJitterBuffer {
                 continue;
             }
 
-            // 已解码 PCM 队列耗尽。
+            // The decoded PCM queue is exhausted.
             if self.in_sustained_underrun {
                 if self.underrun_fade_pos < self.fade_frames {
                     self.underrun_fade_pos += 1;
@@ -800,7 +882,8 @@ impl AdaptiveJitterBuffer {
             };
             let deadline_us = self.packet_deadline_us(exp);
             if now_us < deadline_us {
-                // 包尚未到播放截止时间：等待而不是提前合成 PLC/推进 expected_seq。
+                // The packet has not reached its playout deadline: wait instead of synthesizing
+                // PLC/advancing expected_seq early.
                 break;
             }
             if self.consecutive_plc >= MAX_CONSECUTIVE_PLC {
@@ -821,7 +904,8 @@ impl AdaptiveJitterBuffer {
         Ok(produced)
     }
 
-    /// 重置/初始化一条流的时间轴与全部缓冲状态（确认重启时同时重置解码器历史）。
+    /// Resets/initializes the timeline and every buffer state of a stream (also resetting decoder
+    /// history when a restart is confirmed).
     fn begin_stream<D: JitterPacketDecoder>(
         &mut self,
         raw_seq: u32,
@@ -832,7 +916,8 @@ impl AdaptiveJitterBuffer {
         if is_restart {
             self.stats.sequence_resets += 1;
             decoder.reset();
-            // 流重启彻底清零上一流的最后输出电平，避免淡入起点携带旧流音频样本。
+            // A stream restart fully clears the previous stream's last output level, so the fade-in
+            // start point does not carry old stream audio samples.
             self.last_output_frame.fill(0.0);
         }
         let unwrapped = i64::from(raw_seq);
@@ -868,7 +953,8 @@ impl AdaptiveJitterBuffer {
         self.frame_duration_us = 10_000;
     }
 
-    /// 依据当前目标延迟重新计算流锚点的起播时间（`anchor_arrival + target_delay`）。
+    /// Recomputes the stream anchor's startup playout time from the current target delay
+    /// (`anchor_arrival + target_delay`).
     fn recompute_anchor_playout(&mut self) {
         if self.anchor_raw_seq.is_some() {
             let target_us =
@@ -877,17 +963,19 @@ impl AdaptiveJitterBuffer {
         }
     }
 
-    /// 计算指定发送序号的播放截止时间：`anchor_playout_us + (seq - anchor_seq) * frame_duration_us`。
+    /// Computes the playout deadline of a given send sequence:
+    /// `anchor_playout_us + (seq - anchor_seq) * frame_duration_us`.
     fn packet_deadline_us(&self, seq: i64) -> u64 {
         let delta = seq.saturating_sub(self.stream_anchor_seq).max(0) as u64;
         self.anchor_playout_us
             .saturating_add(delta.saturating_mul(self.frame_duration_us))
     }
 
-    /// 更新 RFC 3550 EWMA 到达抖动、到达延迟峰值与自适应目标延迟。
+    /// Updates the RFC 3550 EWMA arrival jitter, peak arrival delay and adaptive target delay.
     ///
-    /// 扩张即时生效（抖动峰值/迟到/欠载），收缩仅在持续稳定 500ms 后每 200ms 收缩 1ms，
-    /// 避免目标延迟在边界来回震荡导致反复欠载/裁剪。
+    /// Expansion takes effect immediately (jitter peaks/late packets/underruns), while shrinking
+    /// only happens by 1ms every 200ms after 500ms of sustained stability,
+    /// so the target delay does not oscillate at the boundary causing repeated underruns/trims.
     fn update_jitter_and_target(&mut self, unwrapped: i64, arrival_us: u64, now_us: u64) {
         let seq_delta = unwrapped.saturating_sub(self.stream_anchor_seq).max(0);
         let sender_offset_us = seq_delta.saturating_mul(self.frame_duration_us as i64);
@@ -934,7 +1022,8 @@ impl AdaptiveJitterBuffer {
         }
     }
 
-    /// 记录一次不稳定事件（迟到/欠载/PLC）并立即小幅抬高目标延迟，重置稳定收缩计时。
+    /// Records one instability event (late packet/underrun/PLC), raising the target delay slightly
+    /// at once and resetting the stability shrink timer.
     fn note_instability(&mut self, now_us: u64, extra_ms: usize) {
         self.last_instability_us = now_us;
         let extra_frames = (self.sample_rate as usize * extra_ms) / 1000;
@@ -948,7 +1037,8 @@ impl AdaptiveJitterBuffer {
         }
     }
 
-    /// 估算已解码 PCM 帧与重排窗口待解码包合计可用的每声道总帧数。
+    /// Estimates the total per-channel frames available from decoded PCM frames plus packets
+    /// pending decode in the reorder window.
     fn total_available_frames(&self) -> usize {
         let queued_pkt_frames: usize = self
             .reorder_map
@@ -958,8 +1048,10 @@ impl AdaptiveJitterBuffer {
         self.buffered_pcm_frames() + queued_pkt_frames
     }
 
-    /// 将重排窗口中所有连续命中的 `expected_seq` 数据包依次解码推入 `pcm_queue`。
-    /// 畸形包解码失败时用 PLC 兜底并计数，绝不向调用方传播错误中断整个音频流。
+    /// Decodes every consecutive `expected_seq` packet in the reorder window in turn and pushes it
+    /// into `pcm_queue`.
+    /// When a malformed packet fails to decode, PLC covers it and it is counted, never propagating
+    /// an error to the caller to interrupt the whole audio stream.
     fn drain_in_order_packets<D: JitterPacketDecoder>(
         &mut self,
         decoder: &mut D,
@@ -978,8 +1070,10 @@ impl AdaptiveJitterBuffer {
             } else {
                 self.stats.decode_errors += 1;
                 self.decode_scratch.clear();
-                // 畸形包的 PLC 兜底也失败时，重置解码器并填充等长静音，
-                // 保持 expected_seq 与播放时间线继续前进，绝不让单个坏包卡死整条流。
+                // When the PLC fallback for a malformed packet also fails, the decoder is reset and
+                // equal-length silence filled,
+                // keeping expected_seq and the playout timeline moving, so a single bad packet can
+                // never stall the whole stream.
                 if decoder
                     .decode_plc(self.default_frame_samples_per_ch, &mut self.decode_scratch)
                     .is_err()
@@ -1000,7 +1094,8 @@ impl AdaptiveJitterBuffer {
         Ok(())
     }
 
-    /// 针对当前缺失的 `expected_seq` 在截止时间执行一次真 FEC 恢复或有界原生 PLC 补偿并推进期望序号。
+    /// Runs one real FEC recovery or bounded native PLC concealment for the currently missing
+    /// `expected_seq` at its deadline and advances the expected sequence.
     fn conceal_or_advance_one<D: JitterPacketDecoder>(
         &mut self,
         decoder: &mut D,
@@ -1023,7 +1118,8 @@ impl AdaptiveJitterBuffer {
             ) {
                 Ok(recovered) => recovered,
                 Err(_) => {
-                    // FEC 数据损坏只计入错误并回退 PLC，不能阻止后续包播放。
+                    // Corrupted FEC data only counts as an error and falls back to PLC; it cannot
+                    // stop later packets from playing.
                     self.stats.decode_errors += 1;
                     false
                 }
@@ -1058,7 +1154,8 @@ impl AdaptiveJitterBuffer {
         Ok(())
     }
 
-    /// 进入持续欠载态：停止 PLC 生成，从最后输出样本开始 5ms 线性淡出至静音，等待后续包恢复淡入。
+    /// Enters the sustained underrun state: stops generating PLC, fades linearly to silence over
+    /// 5ms from the last output sample, and waits for later packets to fade back in.
     fn enter_sustained_underrun(&mut self, now_us: u64) {
         if self.in_sustained_underrun {
             return;
@@ -1073,11 +1170,15 @@ impl AdaptiveJitterBuffer {
         self.note_instability(now_us, 10);
     }
 
-    /// 当已缓冲样本超过自适应上限时，用预分配 scratch 做 5ms 交叉淡化并**精确**净裁掉 `trim_frames` 帧。
+    /// When buffered samples exceed the adaptive cap, does a 5ms crossfade with the preallocated
+    /// scratch and trims exactly `trim_frames` frames net.
     ///
-    /// 正确裁剪语义：将队首 `A[0..fade]` 与跳过 `trim_frames` 后的 `B[trim..trim+fade]` 线性融合，
-    /// 删除 `old[0..trim+fade]`，再把融合后的 `fade` 帧放回队首；最终队列长度 = 原长度 - trim_frames，
-    /// 彻底修复旧实现 drain 掉 `fade + trim_frames` 导致额外多裁 5ms 窗口的缺陷。
+    /// Correct trim semantics: linearly blend the head `A[0..fade]` with `B[trim..trim+fade]` after
+    /// skipping `trim_frames`,
+    /// delete `old[0..trim+fade]`, then put the blended `fade` frames back at the head; the final
+    /// queue length = original length - trim_frames,
+    /// fully fixing the old implementation's defect of draining `fade + trim_frames` and trimming
+    /// an extra 5ms window.
     fn trim_overrun_with_crossfade(&mut self) {
         let pcm_frames = self.buffered_pcm_frames();
         let upper = self.upper_trim_frames();

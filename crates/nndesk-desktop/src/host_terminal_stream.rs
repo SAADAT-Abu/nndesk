@@ -103,7 +103,12 @@ async fn handle_inbound_frame(
                 }
                 Ok(Err(err)) => send_exit_error(stream, session_id, err.to_string()).await,
                 Err(err) => {
-                    send_exit_error(stream, session_id, format!("启动终端异常：{err}")).await
+                    send_exit_error(
+                        stream,
+                        session_id,
+                        format!("Failed to start the terminal: {err}"),
+                    )
+                    .await
                 }
             }
         }
@@ -135,7 +140,12 @@ async fn handle_inbound_frame(
                 }
                 Ok(Err(err)) => send_exit_error(stream, session_id, err.to_string()).await,
                 Err(err) => {
-                    send_exit_error(stream, session_id, format!("附着终端异常：{err}")).await
+                    send_exit_error(
+                        stream,
+                        session_id,
+                        format!("Failed to attach the terminal: {err}"),
+                    )
+                    .await
                 }
             }
         }

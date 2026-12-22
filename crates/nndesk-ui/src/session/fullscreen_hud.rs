@@ -215,7 +215,7 @@ pub fn render(
                     .ghost()
                     .xsmall()
                     .icon(IconName::SlidersHorizontal)
-                    .label("控制中心")
+                    .label("Control center")
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_control_center(Some(window), cx);
                     })),
@@ -229,11 +229,7 @@ pub fn render(
                     } else {
                         IconName::Pin
                     })
-                    .tooltip(if pinned {
-                        "取消固定"
-                    } else {
-                        "固定悬浮栏"
-                    })
+                    .tooltip(if pinned { "Unpin" } else { "Pin toolbar" })
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.fullscreen_hud.toggle_pinned();
                         cx.notify();
@@ -244,9 +240,9 @@ pub fn render(
                     .secondary()
                     .xsmall()
                     .icon(IconName::Minimize2)
-                    .label("退出全屏")
+                    .label("Exit full screen")
                     .tooltip(format!(
-                        "退出全屏 ({} / F11)",
+                        "Exit full screen ({} / F11)",
                         crate::session::input_bridge::format_local_shortcut(
                             crate::session::input_bridge::LocalShortcutAction::ToggleFullscreen,
                         )

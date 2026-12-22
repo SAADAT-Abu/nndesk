@@ -77,7 +77,9 @@ impl DesktopUiBridge {
         if let Some(ref svc) = self.runtime.service_host {
             if is_real_gui_thread() {
                 if !svc.mark_session_disconnecting(session_id) {
-                    return Err("当前无匹配的入站远控会话可断开".to_owned());
+                    return Err(
+                        "No matching inbound remote control session to disconnect".to_owned()
+                    );
                 }
                 let _ = self
                     .runtime
@@ -110,7 +112,7 @@ impl DesktopUiBridge {
                 .host_service
                 .mark_session_disconnecting(session_id)
             {
-                return Err("当前无匹配的入站远控会话可断开".to_owned());
+                return Err("No matching inbound remote control session to disconnect".to_owned());
             }
             let _ = self
                 .runtime
@@ -120,7 +122,10 @@ impl DesktopUiBridge {
             self.runtime.runtime_handle.spawn(async move {
                 let _ = rt
                     .host_service
-                    .disconnect_incoming_session(session_id, "被控端用户主动断开远控连接")
+                    .disconnect_incoming_session(
+                        session_id,
+                        "The host user disconnected the remote control connection",
+                    )
                     .await;
                 let _ = rt.window_cmd_tx.send(WindowCommand::SyncIncomingHostState);
             });
@@ -134,14 +139,17 @@ impl DesktopUiBridge {
             async move {
                 let removed = rt
                     .host_service
-                    .disconnect_incoming_session(session_id, "被控端用户主动断开远控连接")
+                    .disconnect_incoming_session(
+                        session_id,
+                        "The host user disconnected the remote control connection",
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 let _ = rt.window_cmd_tx.send(WindowCommand::SyncIncomingHostState);
                 if removed {
                     Ok(())
                 } else {
-                    Err("当前无匹配的入站远控会话可断开".to_owned())
+                    Err("No matching inbound remote control session to disconnect".to_owned())
                 }
             },
         )
@@ -187,7 +195,9 @@ impl DesktopUiBridge {
             self.runtime.runtime_handle.spawn(async move {
                 let _ = rt
                     .host_service
-                    .disconnect_all_incoming_sessions("被控端用户主动断开全部远控连接")
+                    .disconnect_all_incoming_sessions(
+                        "The host user disconnected all remote control connections",
+                    )
                     .await;
                 let _ = rt.window_cmd_tx.send(WindowCommand::SyncIncomingHostState);
             });
@@ -200,7 +210,9 @@ impl DesktopUiBridge {
             Duration::from_secs(6),
             async move {
                 rt.host_service
-                    .disconnect_all_incoming_sessions("被控端用户主动断开全部远控连接")
+                    .disconnect_all_incoming_sessions(
+                        "The host user disconnected all remote control connections",
+                    )
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())?;
@@ -218,16 +230,16 @@ impl DesktopUiBridge {
         let trimmed = target_input.trim();
         let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
         if token.is_empty() {
-            return Err("目标协助标识不能为空".to_owned());
+            return Err("The target assist identifier cannot be empty".to_owned());
         }
         let ticket = self
             .runtime
             .directory
             .parse_connect_target(token)
-            .map_err(|e| format!("解析最近连接目标失败：{e}"))?;
+            .map_err(|e| format!("Failed to parse the recent connection target: {e}"))?;
         let ep = ticket.address.endpoint_id.clone();
         if self.runtime.is_local_self_endpoint(&ep) {
-            return Err("不能将本机自身加入远端收藏设备".to_owned());
+            return Err("This computer cannot be added to the remote favorite devices".to_owned());
         }
 
         let lan_match = self

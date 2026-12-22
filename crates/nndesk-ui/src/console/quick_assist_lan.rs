@@ -49,17 +49,17 @@ pub fn render_lan_discovery_card(
                                 .text_size(theme.text_body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("局域网附近设备 (mDNS)"),
+                                .child("Nearby LAN devices (mDNS)"),
                         )
                         .when(peer_count > 0, |row| {
-                            row.child(soft_tag(theme, format!("{peer_count} 台在线")))
+                            row.child(soft_tag(theme, format!("{peer_count} online")))
                         }),
                 )
                 .child(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("同网段直连"),
+                        .child("Same-subnet direct connection"),
                 ),
         );
 
@@ -74,9 +74,9 @@ pub fn render_lan_discovery_card(
                 .child(empty_state(
                     theme,
                     IconName::Wifi,
-                    "当前局域网暂未发现其他设备",
+                    "No other devices found on the LAN yet",
                     Some(SharedString::from(
-                        "同一子网内开启 mDNS 的 nnDesk 设备将自动显示于此，支持零延迟直连",
+                        "nnDesk devices on the same subnet with mDNS enabled appear here automatically for zero-latency direct connections",
                     )),
                 )),
         );
@@ -142,14 +142,14 @@ pub fn render_lan_discovery_card(
                                 .items_center()
                                 .flex_shrink_0()
                                 .gap(px(6.0))
-                                .child(soft_tag(theme, "LAN 直连"))
+                                .child(soft_tag(theme, "LAN direct"))
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "lan-connect-{}",
                                         peer.endpoint_id
                                     )))
                                     .xsmall()
-                                    .label("连接")
+                                    .label("Connect")
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.open_lan_connect_modal(
                                             &peer,
@@ -209,7 +209,16 @@ fn is_ticket_char(ch: char) -> bool {
 
 /// 从分享口令辅助文本中提取 6 位数字验证码（优先匹配带中文/英文标签字段，其次匹配分组 `NNN NNN` 或 6 位独立数字）。
 fn extract_pin_from_text(text: &str) -> Option<String> {
-    for label in ["验证码", "PIN", "pin", "Pin", "口令", "密码"] {
+    for label in [
+        "PIN",
+        "PIN",
+        "pin",
+        "Pin",
+        "Passphrase",
+        "Password",
+        "Passphrase",
+        "Password",
+    ] {
         if let Some(pos) = text.find(label) {
             let tail = &text[pos + label.len()..];
             let mut digits = String::with_capacity(6);
@@ -322,7 +331,7 @@ pub fn preferred_lan_address_label(addresses: &[String]) -> String {
         .iter()
         .find(|addr| is_private_lan(addr))
         .map(|addr| strip_port(addr.trim()).to_owned())
-        .unwrap_or_else(|| "同网段直连".to_owned())
+        .unwrap_or_else(|| "Same-subnet direct connection".to_owned())
 }
 
 /// 压缩过长的分享票据或节点标识以便展示，按 Unicode 字符数切分防止多字节 UTF-8 越界 panic；复制操作仍复制完整字符串。

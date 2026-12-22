@@ -119,7 +119,7 @@ impl HostRuntimePrefs {
         match serde_json::from_str::<Self>(&raw) {
             Ok(prefs) => prefs,
             Err(err) => {
-                warn!(path = %path.display(), "解析服务运行时偏好文件失败，使用默认值：{err}");
+                warn!(path = %path.display(), "Failed to parse the service runtime preference file; using defaults: {err}");
                 Self::default()
             }
         }
@@ -134,9 +134,10 @@ impl HostRuntimePrefs {
         static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
         let path = Self::file_path(root);
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|err| format!("创建服务偏好目录失败：{err}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create the service preference directory: {err}"))?;
         let json = serde_json::to_vec_pretty(self)
-            .map_err(|err| format!("编码服务运行时偏好失败：{err}"))?;
+            .map_err(|err| format!("Failed to encode the service runtime preferences: {err}"))?;
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -145,12 +146,16 @@ impl HostRuntimePrefs {
         let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
         if let Err(err) = std::fs::write(&tmp, &json) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("写入服务偏好临时文件失败：{err}"));
+            return Err(format!(
+                "Failed to write the service preference temporary file: {err}"
+            ));
         }
         // 原子替换：任何失败都保留原有效文件并清理临时文件，绝不先删除原文件。
         if let Err(err) = atomic_replace_file(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("原子替换服务偏好文件失败（原文件已保留）：{err}"));
+            return Err(format!(
+                "Failed to atomically replace the service preference file (the original file was kept): {err}"
+            ));
         }
         Ok(())
     }

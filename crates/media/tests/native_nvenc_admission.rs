@@ -1,4 +1,5 @@
-//! 父进程原生 NVENC 准入快照、重测替换与 MF 回退回归测试。
+//! Regression tests for the parent process native NVENC admission snapshot, reprobe replacement and
+//! MF fallback.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -19,7 +20,8 @@ use nndesk_media::{
 
 static ADMISSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// 测试结束自动恢复原生 NVENC 准入默认态，避免跨用例污染。
+/// Restores the native NVENC admission default state automatically when the test ends, avoiding
+/// cross-case pollution.
 struct AdmissionResetOnDrop;
 
 impl Drop for AdmissionResetOnDrop {
@@ -57,7 +59,8 @@ fn report_with_native_codecs(codecs: &[VideoCodecKind]) -> CodecProbeReport {
     }
 }
 
-/// 未准入的编码标准必须完全跳过原生 NVENC 构造，不得唤醒对应驱动。
+/// A codec standard that is not admitted must skip native NVENC construction entirely, without
+/// waking the matching driver.
 #[test]
 fn unsupported_native_codec_skips_nvenc_creation() {
     let _lock = ADMISSION_TEST_LOCK
@@ -66,7 +69,7 @@ fn unsupported_native_codec_skips_nvenc_creation() {
     let _reset = AdmissionResetOnDrop;
     clear_admitted_native_nvenc_codecs();
 
-    // 报告只准入 H264 原生 NVENC，HEVC 明确未准入。
+    // The report only admits H264 native NVENC, with HEVC explicitly not admitted.
     update_admitted_native_nvenc_codecs_from_report(&report_with_native_codecs(&[
         VideoCodecKind::H264,
     ]));
@@ -95,7 +98,8 @@ fn unsupported_native_codec_skips_nvenc_creation() {
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
-/// 每次权威重测报告必须完整替换父进程准入集合，不保留旧报告遗留编码标准。
+/// Every authoritative reprobe report must fully replace the parent process admission set, without
+/// keeping codec standards left over from the old report.
 #[test]
 fn reprobe_replaces_native_admission() {
     let _lock = ADMISSION_TEST_LOCK
@@ -104,7 +108,8 @@ fn reprobe_replaces_native_admission() {
     let _reset = AdmissionResetOnDrop;
     clear_admitted_native_nvenc_codecs();
 
-    // 尚未权威探测前默认全放行，兼容独立调用方与既有行为。
+    // Before an authoritative probe, everything is allowed by default, compatible with standalone
+    // callers and existing behavior.
     assert!(is_native_nvenc_admitted_for(VideoCodecKind::H264));
     assert!(is_native_nvenc_admitted_for(VideoCodecKind::Hevc));
 
@@ -114,14 +119,14 @@ fn reprobe_replaces_native_admission() {
     assert!(is_native_nvenc_admitted_for(VideoCodecKind::H264));
     assert!(!is_native_nvenc_admitted_for(VideoCodecKind::Hevc));
 
-    // 重测后仅准入 HEVC：旧 H264 准入必须立即失效。
+    // After a reprobe admits only HEVC: the old H264 admission must be invalidated immediately.
     update_admitted_native_nvenc_codecs_from_report(&report_with_native_codecs(&[
         VideoCodecKind::Hevc,
     ]));
     assert!(!is_native_nvenc_admitted_for(VideoCodecKind::H264));
     assert!(is_native_nvenc_admitted_for(VideoCodecKind::Hevc));
 
-    // 软件兜底报告必须清空全部原生 NVENC 准入。
+    // A software fallback report must clear every native NVENC admission.
     update_admitted_native_nvenc_codecs_from_report(&software_only_codec_probe_report());
     assert!(!is_native_nvenc_admitted_for(VideoCodecKind::H264));
     assert!(!is_native_nvenc_admitted_for(VideoCodecKind::Hevc));
@@ -131,7 +136,8 @@ fn reprobe_replaces_native_admission() {
     assert!(is_native_nvenc_admitted_for(VideoCodecKind::Hevc));
 }
 
-/// M6 回归：准入拒绝时必须在加载 NVENC DLL 与构造编码器之前短路，两者均零次调用。
+/// M6 regression: when admission is refused it must short circuit before loading the NVENC DLL and
+/// constructing the encoder, with zero calls to both.
 #[test]
 fn rejected_admission_skips_both_dll_loader_and_constructor() {
     let _lock = ADMISSION_TEST_LOCK
@@ -162,7 +168,8 @@ fn rejected_admission_skips_both_dll_loader_and_constructor() {
     assert_eq!(dll_probe_calls, 0, "准入拒绝时不得调用 NVENC DLL 加载器");
     assert_eq!(constructor_calls, 0, "准入拒绝时不得调用原生 NVENC 构造器");
 
-    // 已准入编码标准仍需经过 DLL 可用性检查，DLL 不可用时同样跳过构造器。
+    // An admitted codec standard still has to pass the DLL availability check, and construction is
+    // likewise skipped when the DLL is unavailable.
     let dll_missing = try_native_nvenc_if_admitted(
         VideoCodecKind::H264,
         || {
@@ -194,7 +201,8 @@ fn rejected_admission_skips_both_dll_loader_and_constructor() {
     assert_eq!(constructor_calls, 1);
 }
 
-/// 原生 NVENC 准入失败或运行期失败后，MF 硬件与 OpenH264 软件回退路径保持完整可用。
+/// After native NVENC admission fails or fails at runtime, the MF hardware and OpenH264 software
+/// fallback paths stay fully available.
 #[test]
 fn mf_fallback_survives_native_failure() {
     let _lock = ADMISSION_TEST_LOCK

@@ -184,7 +184,7 @@ impl ServiceHostClient {
                             current = self.snapshot();
                             continue;
                         }
-                        return Err("服务未返回配置修订回执，拒绝恢复 Ready".to_owned());
+                        return Err("The service returned no config revision receipt; refusing to restore Ready".to_owned());
                     }
                     None => false,
                 }
@@ -199,7 +199,7 @@ impl ServiceHostClient {
                     if self.is_online() {
                         return Ok(self.snapshot());
                     }
-                    return Err("配置修订已记录但身份或连接尚未进入 Ready".to_owned());
+                    return Err("The config revision was recorded but the identity or connection has not reached Ready yet".to_owned());
                 }
                 // 同修订号下若服务侧配置已漂移，先撤回已确认标记并向下走重试推送，绝不直接恢复 Ready。
                 self.mark_revision_unconfirmed(generation, revision.saturating_sub(1), false);
@@ -215,12 +215,18 @@ impl ServiceHostClient {
                         continue;
                     }
                     RevisionProgress::Stale => {
-                        return Err("连接代次已变化，请重试配置收敛".to_owned());
+                        return Err(
+                            "The connection generation changed. Please retry config convergence"
+                                .to_owned(),
+                        );
                     }
                 }
             }
             if !force && !self.retry_allowed(generation, revision) {
-                return Err("配置同步正在退避，最新 revision 尚未确认".to_owned());
+                return Err(
+                    "Config sync is backing off; the latest revision is not confirmed yet"
+                        .to_owned(),
+                );
             }
             self.mark_syncing(generation);
             let wire_patch = if current.config_revision.is_none() && self.allow_legacy_fallback {
@@ -233,7 +239,9 @@ impl ServiceHostClient {
                     if self.allow_legacy_fallback
                         && (patch.unattended_secret_b64.is_unchanged()
                             || patch.account_session_json.is_unchanged())
-                        && message.contains("版本化同步必须携带完整配置快照") =>
+                        && (message.contains("版本化同步必须携带完整配置快照")
+                            || message
+                                .contains("Versioned sync must carry a full config snapshot")) =>
                 {
                     // 旧版带 revision 服务在 Vault 异常时拒绝 Unchanged：仅关闭 revisioned 并下发适配补丁重试，
                     // 绝不把 Unchanged 转为 Clear 抹除服务侧已存密钥或会话。
@@ -269,7 +277,7 @@ impl ServiceHostClient {
                     Some(actual) => {
                         self.record_failure(generation, revision);
                         return Err(format!(
-                            "服务确认修订 #{actual} 低于本次期望 #{revision}，配置未收敛"
+                            "The revision #{actual} the service confirmed is lower than the expected #{revision}; the config has not converged"
                         ));
                     }
                     None if self.allow_legacy_fallback => {
@@ -278,23 +286,26 @@ impl ServiceHostClient {
                     }
                     None => {
                         self.record_failure(generation, revision);
-                        return Err("服务未返回配置修订回执，拒绝进入 Ready".to_owned());
+                        return Err("The service returned no config revision receipt; refusing to enter Ready".to_owned());
                     }
                 }
             }
             if !observable_config_matches(&current, &patch, false) {
                 self.record_failure(generation, revision);
-                return Err("服务回读配置与完整期望快照不一致，拒绝进入 Ready".to_owned());
+                return Err("The config the service read back does not match the full expected snapshot; refusing to enter Ready".to_owned());
             }
             match self.complete_revision(generation, revision) {
                 RevisionProgress::Ready => return Ok(self.snapshot()),
                 RevisionProgress::Pending => current = self.snapshot(),
                 RevisionProgress::Stale => {
-                    return Err("连接代次已变化，请重试配置收敛".to_owned());
+                    return Err(
+                        "The connection generation changed. Please retry config convergence"
+                            .to_owned(),
+                    );
                 }
             }
         }
-        Err("配置在并发修改下未能收敛，请稍后重试".to_owned())
+        Err("The config could not converge under concurrent changes. Please retry later".to_owned())
     }
 
     /// 后台轮询与手动刷新共用的单次入口；锁忙时只应用只读快照，不并发 Adopt 或写配置。
@@ -342,7 +353,7 @@ impl ServiceHostClient {
         {
             Ok(_) => true,
             Err(err) => {
-                debug!("后台配置收敛尚未完成：{err}");
+                debug!("Background config convergence has not finished yet: {err}");
                 !lock_unpoison(&self.connected_online).endpoint_rejected
             }
         }
@@ -470,12 +481,12 @@ impl ServiceHostClient {
                 Err(UpdateConfigSendError::ServiceRejected(message))
             }
             Ok(other) => Err(UpdateConfigSendError::Failed(format!(
-                "同步配置到系统服务返回异常：{other:?}"
+                "Syncing the config to the system service returned an abnormal response: {other:?}"
             ))),
             Err(err) => {
                 self.mark_offline_if_stamp_fresh(start_stamp);
                 Err(UpdateConfigSendError::Failed(format!(
-                    "同步配置到系统服务失败：{err}"
+                    "Failed to sync the config to the system service: {err}"
                 )))
             }
         }

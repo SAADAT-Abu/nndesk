@@ -48,5 +48,5 @@ fn explicit_recovery_actions_rearm_auto_activation() {
 fn first_frame_timeout_offers_keyboard_retry_action() {
     assert!(first_frame_actions(false).is_empty());
     let rows = first_frame_actions(true);
-    assert!(matches!(rows.as_slice(), [(Action::Focus, label)] if label == "重试"));
+    assert!(matches!(rows.as_slice(), [(Action::Focus, label)] if label == "Retry"));
 }

@@ -1,6 +1,7 @@
-//! 可选 `webrtc-host` `str0m` Sans-IO P2P 桥端到端集成测试：
-//! RFC 3758 PR-SCTP (`ordered = false, maxRetransmits = 0`) + 15KiB 分片重组、按屏丢片 P 帧锁死自愈、
-//! 1.8s 初始憋帧、2.5s 无感软回退与真实 ICE RTT 采样。
+//! End-to-end integration tests of the optional `webrtc-host` `str0m` Sans-IO P2P bridge:
+//! RFC 3758 PR-SCTP (`ordered = false, maxRetransmits = 0`) + 15KiB fragment reassembly,
+//! per-display P-frame lock self-healing on fragment loss,
+//! the 1.8s initial frame hold, the 2.5s unobtrusive soft fallback and real ICE RTT sampling.
 //!
 //! @author kongweiguang
 
@@ -40,9 +41,11 @@ mod fixtures;
 mod lifecycle;
 use fixtures::{expect_fallback, make_video_header};
 
-/// 验证 `nndesk-media` PR-SCTP 配置为 `ordered = false, maxRetransmits = 0`，
-/// 且 `WebRtcVideoRxGate` 在某块屏幕丢失分片时仅锁死该 `display_id` 的后续 P 帧并请求按屏 IDR，
-/// 另一块屏幕的 P 帧照常零阻塞出画，收到新 IDR 后自动解锁自愈。
+/// Verifies that `nndesk-media` PR-SCTP is configured as `ordered = false, maxRetransmits = 0`,
+/// and that when one display loses a fragment `WebRtcVideoRxGate` locks only the later P-frames of
+/// that `display_id` and requests a per-display IDR,
+/// while the other display's P-frames keep displaying with zero blocking, unlocking and healing
+/// automatically after a new IDR arrives.
 #[test]
 fn pr_sctp_channel_config_and_per_display_dropped_chunk_pframe_lock_self_heal() {
     let media_cfg = media_pr_sctp_channel_config();
@@ -68,7 +71,8 @@ fn pr_sctp_channel_config_and_per_display_dropped_chunk_pframe_lock_self_heal() 
         assert!(matches!(out, VideoChunkFeedOutcome::Frame { .. }));
     }
 
-    // 副屏 1 的 3 分片大 P 帧丢失中间第 1 片，紧接着下一帧 P 帧到达触发缺片检测。
+    // Secondary display 1's 3-fragment large P-frame loses the middle fragment 1, and the next
+    // P-frame arriving right after triggers missing fragment detection.
     let p_multi_disp1 = make_wire(1, 2, false, WEBRTC_MAX_CHUNK_PAYLOAD * 2 + 500);
     let chunks_lost =
         split_webrtc_message(WebRtcChannelKind::Video, 10, &p_multi_disp1).expect("3 chunks");
@@ -94,7 +98,7 @@ fn pr_sctp_channel_config_and_per_display_dropped_chunk_pframe_lock_self_heal() 
     assert!(gate.is_display_locked(1));
     assert!(!gate.is_display_locked(0));
 
-    // 主屏 0 的常规 P 帧完全不受副屏 1 锁死影响。
+    // Primary display 0's regular P-frames are completely unaffected by secondary display 1's lock.
     let p_disp0 = make_wire(0, 2, false, 900);
     let chunks_disp0 =
         split_webrtc_message(WebRtcChannelKind::Video, 12, &p_disp0).expect("disp0 chunk");
@@ -106,7 +110,8 @@ fn pr_sctp_channel_config_and_per_display_dropped_chunk_pframe_lock_self_heal() 
         other => panic!("display 0 P-frame must never be blocked: {other:?}"),
     }
 
-    // 副屏 1 收到全新多片 IDR 后立即解锁恢复。
+    // Secondary display 1 unlocks and recovers immediately after receiving a brand-new
+    // multi-fragment IDR.
     let idr_disp1 = make_wire(1, 4, true, WEBRTC_MAX_CHUNK_PAYLOAD * 2 + 200);
     let idr_chunks =
         split_webrtc_message(WebRtcChannelKind::Video, 13, &idr_disp1).expect("idr chunks");
@@ -124,7 +129,8 @@ fn pr_sctp_channel_config_and_per_display_dropped_chunk_pframe_lock_self_heal() 
     assert!(!gate.is_display_locked(1));
 }
 
-/// 缩短双截止时间验证独立生命周期，硬超时后通过信令通道关闭确认任务退出。
+/// Shortens both deadlines to verify the separate lifecycle; after the hard timeout the signalling
+/// channel close confirms the task exited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webrtc_host_bridge_enforces_1800ms_initial_hold_and_emits_soft_fallback() {
     let mut offerer = Rtc::builder().build(Instant::now());
@@ -188,8 +194,9 @@ async fn webrtc_host_bridge_enforces_1800ms_initial_hold_and_emits_soft_fallback
     );
 }
 
-/// 完整双端 `str0m` Offerer <-> `WebRtcHostBridge` UDP 环回端到端验证：
-/// 覆盖 `UpgradeReady`、真实 ICE RTT 采样、`nndesk-ctrl` 控制帧、>68KiB 多分片视频帧与音频 Datagram、`nndesk-bulk` 64KiB 文件块双向互通。
+/// Full two-sided `str0m` Offerer <-> `WebRtcHostBridge` UDP loopback end-to-end check:
+/// covers `UpgradeReady`, real ICE RTT sampling, `nndesk-ctrl` control frames, >68KiB
+/// multi-fragment video frames and audio datagrams, and two-way `nndesk-bulk` 64KiB file chunks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_roundtrip() {
     let browser_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("browser udp"));
@@ -430,8 +437,10 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
     );
     let host_sid = bridge.allocate_host_bulk_stream_id();
     assert_eq!(host_sid, 2);
-    // 连续通过 send_bulk_frame().await 推送 96 × 64 KiB = 6.144 MiB（超过 4 MiB SCTP 缓冲上限），
-    // 验证 ChannelBufferedAmountLow 端到端异步背压无损传输零丢块、零乱序！
+    // Pushes 96 x 64 KiB = 6.144 MiB back to back through send_bulk_frame().await (beyond the 4 MiB
+    // SCTP buffer cap),
+    // verifying lossless ChannelBufferedAmountLow end-to-end async backpressure transfer with zero
+    // chunk drops and zero reordering!
     let total_bulk_chunks: usize = 96;
     let mut observed_tx = false;
     for idx in 0..total_bulk_chunks {

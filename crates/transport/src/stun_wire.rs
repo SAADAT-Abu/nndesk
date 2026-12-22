@@ -1,4 +1,5 @@
-//! RFC 5389 STUN 线缆编解码与四服异源观测纯确定性 NAT 拓扑判定模块。
+//! RFC 5389 STUN wire codec and pure deterministic NAT topology classification from four
+//! distinct-source server observations.
 //!
 //! @author kongweiguang
 
@@ -22,22 +23,27 @@ const ATTR_LEGACY_XOR_MAPPED_ADDRESS: u16 = 0x8020;
 
 use nndesk_domain::{FilteringBehavior, MappingBehavior, NatProfile, PortAllocation};
 
-/// 四服 STUN 异源对比得出的本机 UDP NAT 拓扑分类。
+/// Local UDP NAT topology classification derived from comparing four distinct-source STUN servers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StunNatTopology {
-    /// 多异源确认的端点无关型锥形 NAT（或公网直通 / 1:1 端口保持），支持跨网 UDP P2P 打洞。
+    /// Endpoint-independent cone NAT confirmed by multiple distinct sources (or public passthrough
+    /// / 1:1 port preservation), supporting cross-network UDP P2P hole punching.
     Cone,
-    /// 地址/端口相关型对称 NAT，每次访问不同目标 IP 分配不同外部端口，常规双端对称打洞受阻。
+    /// Address/port-dependent symmetric NAT, which assigns a different external port for every
+    /// destination IP, blocking regular two-sided hole punching.
     Symmetric,
-    /// 本机套接字正常绑定但全部异源 STUN UDP 探测均无响应（企业防火墙或校园网封禁出站 UDP）。
+    /// The local socket binds normally but every distinct-source STUN UDP probe gets no response
+    /// (outbound UDP blocked by a corporate firewall or campus network).
     UdpBlocked,
-    /// 尚未探测、只有单次 Reflexive 观测或证据不足；绝不能仅凭单包标成确定锥形。
+    /// Not yet probed, only a single reflexive observation, or insufficient evidence; it must never
+    /// be labelled a definite cone from a single packet.
     #[default]
     Unknown,
 }
 
 impl StunNatTopology {
-    /// 返回与诊断报告、日志及协议侧一致的稳定小写分类码。
+    /// Returns a stable lowercase classification code consistent with diagnostic reports, logs and
+    /// the protocol side.
     pub const fn as_code(self) -> &'static str {
         match self {
             Self::Cone => "cone",
@@ -47,7 +53,8 @@ impl StunNatTopology {
         }
     }
 
-    /// 转换为领域层统一的 `NatTopologyKind` 值对象（供 `PeerNetEnvSnapshot` 与 `LinkDiagReport` 直接填充）。
+    /// Converts to the domain layer's unified `NatTopologyKind` value object (filled directly into
+    /// `PeerNetEnvSnapshot` and `LinkDiagReport`).
     pub const fn into_domain(self) -> nndesk_domain::NatTopologyKind {
         match self {
             Self::Cone => nndesk_domain::NatTopologyKind::Cone,
@@ -64,16 +71,18 @@ impl From<StunNatTopology> for nndesk_domain::NatTopologyKind {
     }
 }
 
-/// 单台异源 STUN 服务器返回的公网映射观测样本。
+/// Public mapping observation sample returned by a single distinct-source STUN server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StunServerObservation {
-    /// 实际发送探测包的目标 STUN 服务器 IP（用于异源去重，防止同源两包伪造锥形确认）。
+    /// IP of the STUN server the probe was actually sent to (used for distinct-source dedup, so two
+    /// packets from the same source cannot fake cone confirmation).
     pub server_ip: IpAddr,
-    /// 该服务器观测到的本机出口 `IP:Port`。
+    /// The local exit `IP:Port` observed by this server.
     pub mapped_addr: SocketAddr,
 }
 
-/// 四服 STUN 异源探测完整报告（同时服务 NAT 拓扑诊断、`iroh` 候选注入与 `webrtc-host` `srflx` 候选生成）。
+/// Full report of the four-server distinct-source STUN probe (serving NAT topology diagnostics,
+/// `iroh` candidate injection and `webrtc-host` `srflx` candidate generation).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StunTopologyProbe {
     pub local_port: u16,
@@ -83,19 +92,23 @@ pub struct StunTopologyProbe {
     pub port_preserved: bool,
     pub port_stride: Option<i32>,
     pub observations: Vec<StunServerObservation>,
-    /// 映射行为独立于拓扑概要保存，避免把单观测或同 IP 双端口误算成 EIM。
+    /// Mapping behaviour is kept separate from the topology summary, so a single observation or two
+    /// ports on the same IP are not miscounted as EIM.
     pub mapping: MappingBehavior,
-    /// 基础 STUN Binding 不携带过滤行为证据，保持 Unknown 直到未来 RFC 5780 支持。
+    /// A basic STUN Binding carries no filtering behaviour evidence, so it stays Unknown until RFC
+    /// 5780 is supported in the future.
     pub filtering: FilteringBehavior,
-    /// 端口分配模型（保持/可预测步长/随机）。
+    /// Port allocation model (preserving/predictable step/random).
     pub allocation: PortAllocation,
     pub public_ipv4_count: u8,
     pub confidence: u8,
 }
 
 impl StunTopologyProbe {
-    /// 提取可安全静态注入 `iroh` QNT 打洞列表的候选；对称 NAT 与 UDP 封禁严格返回 `None`。
-    /// 单次观测只提供 Reflexive 候选，明确标记 `confirmed_cone = false`。
+    /// Extracts candidates safe to inject statically into the `iroh` QNT hole punching list;
+    /// symmetric NAT and UDP blocked strictly return `None`.
+    /// A single observation only provides a reflexive candidate, explicitly marked
+    /// `confirmed_cone = false`.
     pub fn to_cone_probe_result(&self) -> Option<StunNatProbeResult> {
         if self.topology == StunNatTopology::Symmetric
             || self.topology == StunNatTopology::UdpBlocked
@@ -110,7 +123,8 @@ impl StunTopologyProbe {
         })
     }
 
-    /// 仅对已证实的稳定映射或可预测步长产生预测候选；未知单观测不产生端口预测。
+    /// Prediction candidates are produced only for proven stable mappings or predictable steps;
+    /// unknown single observations produce no port prediction.
     pub fn predicted_external_addrs(&self) -> Vec<SocketAddr> {
         let Some(last) = self.external_addr else {
             return Vec::new();
@@ -132,12 +146,14 @@ impl StunTopologyProbe {
             .collect()
     }
 
-    /// 本套接字实测 Reflexive 映射候选（单观测也保留，但不冒充端口预测）。
+    /// Measured reflexive mapping candidate of this socket (kept even for a single observation, but
+    /// never posing as a port prediction).
     pub fn reflexive_candidate_addrs(&self) -> Vec<SocketAddr> {
         self.external_addr.into_iter().collect()
     }
 
-    /// 端点初始化与候选注入共用：保留实测 Reflexive 映射并附加已验证的预测窗口。
+    /// Shared by endpoint initialization and candidate injection: keeps the measured reflexive
+    /// mapping and appends the verified prediction window.
     pub fn initial_candidate_addrs(&self) -> Vec<SocketAddr> {
         let mut addrs = self.reflexive_candidate_addrs();
         for addr in self.predicted_external_addrs() {
@@ -156,7 +172,8 @@ impl StunTopologyProbe {
         addrs
     }
 
-    /// 将 STUN 观测事实投影为领域 NAT 档案，证据不足时保持 Unknown。
+    /// Projects STUN observation facts into a domain NAT profile, keeping Unknown when evidence is
+    /// insufficient.
     pub fn to_nat_profile(&self) -> NatProfile {
         let mut observed = Vec::new();
         if self.mapping == MappingBehavior::EndpointIndependent {
@@ -197,18 +214,20 @@ impl StunTopologyProbe {
     }
 }
 
-/// 国内 STUN 并发探测确认的可注入公网映射结果（保持与既有调用方 100% 兼容）。
+/// Injectable public mapping result confirmed by concurrent domestic STUN probes (kept 100%
+/// compatible with existing callers).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StunNatProbeResult {
-    /// 探测所绑定的本机 IPv4 UDP 端口。
+    /// Local IPv4 UDP port the probe was bound to.
     pub local_port: u16,
-    /// 国内直连出口侧真实公网 IPv4 `IP:Port`。
+    /// Real public IPv4 `IP:Port` on the domestic direct exit side.
     pub external_addr: SocketAddr,
-    /// 是否由至少两个独立异源 STUN 节点交叉确认端点无关型锥形 NAT。
+    /// Whether endpoint-independent cone NAT was cross-confirmed by at least two independent
+    /// distinct-source STUN nodes.
     pub confirmed_cone: bool,
 }
 
-/// 构造标准 20 字节 RFC 5389 STUN Binding Request 报文。
+/// Builds a standard 20-byte RFC 5389 STUN Binding Request packet.
 pub fn build_stun_binding_request(transaction_id: [u8; 12]) -> [u8; STUN_HEADER_LEN] {
     let mut packet = [0u8; STUN_HEADER_LEN];
     packet[0..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
@@ -218,8 +237,10 @@ pub fn build_stun_binding_request(transaction_id: [u8; 12]) -> [u8; STUN_HEADER_
     packet
 }
 
-/// 解析 RFC 5389 STUN Binding Response，严格校验事务 ID 与 Magic Cookie，
-/// 优先提取 `XOR-MAPPED-ADDRESS`（含兼容国内部分节点的 `0x8020` 草案属性），回退 `MAPPED-ADDRESS`。
+/// Parses an RFC 5389 STUN Binding Response, strictly validating the transaction ID and Magic
+/// Cookie,
+/// preferring `XOR-MAPPED-ADDRESS` (including the `0x8020` draft attribute some domestic nodes use)
+/// and falling back to `MAPPED-ADDRESS`.
 pub fn parse_stun_binding_response(packet: &[u8], expected_tx_id: &[u8; 12]) -> Option<SocketAddr> {
     if packet.len() < STUN_HEADER_LEN {
         return None;
@@ -261,7 +282,8 @@ pub fn parse_stun_binding_response(packet: &[u8], expected_tx_id: &[u8; 12]) -> 
     fallback_mapped
 }
 
-/// 根据无服务器来源标签的公网观测列表提取可安全用于 UDP 打洞的锥形候选（保留纯地址列表兼容入口）。
+/// Extracts cone candidates safe for UDP hole punching from a list of public observations without
+/// server source labels (keeping the plain address list compatibility entry).
 pub fn select_cone_external_addr(
     local_port: u16,
     observations: &[SocketAddr],
@@ -299,11 +321,15 @@ pub fn select_cone_external_addr(
     None
 }
 
-/// 基于异源 STUN 观测集合纯确定性判定 `Cone` / `Symmetric` / `Unknown`。
+/// Purely deterministic `Cone` / `Symmetric` / `Unknown` classification from a set of
+/// distinct-source STUN observations.
 ///
-/// 注意：纯观测切片入口在无有效公网回包（空观测或全部回包均为 `198.18.0.0/15` Fake-IP / 内网地址）时
-/// 严格返回 `StunNatTopology::Unknown`，绝不在未证实公网基础连通性的前提下误报 `UdpBlocked`；
-/// 需要结合真实公网发包数与公网 TCP 可达性判定 `UdpBlocked` 时请调用 `classify_stun_topology_with_reachability`。
+/// Note: the plain observation slice entry, with no valid public reply (empty observations, or all
+/// replies being `198.18.0.0/15` Fake-IP / private addresses),
+/// strictly returns `StunNatTopology::Unknown`, never falsely reporting `UdpBlocked` without proven
+/// basic public connectivity;
+/// to decide `UdpBlocked` together with the real number of public sends and public TCP
+/// reachability, call `classify_stun_topology_with_reachability`.
 pub fn classify_stun_topology(
     local_port: u16,
     observations: &[StunServerObservation],
@@ -317,20 +343,25 @@ pub fn classify_stun_topology(
         if !is_valid_public_ipv4_mapping(obs.mapped_addr) {
             continue;
         }
-        // 保留同目的 IP 的不同端口观测以识别 APDM，仅去掉完全重复项。
+        // Keeps observations of different ports on the same destination IP to recognize APDM,
+        // removing only exact duplicates.
         if !deduped.contains(obs) {
             deduped.push(*obs);
         }
     }
 
-    // 同一服务器在多个端口回送同一映射时会退化成单条观测：这正是必须保持 Unknown 的形态。
+    // When the same server echoes the same mapping on several ports it degrades into a single
+    // observation: exactly the shape that must stay Unknown.
     classify_distinct_stun_observations(local_port, deduped)
 }
 
-/// 从观测序列提取自适应主步长（支持正负步长、小抖动与邻居偏差）。
+/// Extracts an adaptive main step from the observation sequence (supporting positive and negative
+/// steps, small jitter and neighbour deviation).
 ///
-/// 取舍：仅两次观测且差值 <= 8 时给低置信步长；三次观测要求两个步长完全一致；
-/// 四次及以上才用中位数容忍分配器噪声，避免把偶然端口差当成强预测证据。
+/// Trade-off: with only two observations and a difference <= 8 a low-confidence step is given;
+/// three observations require both steps to match exactly;
+/// only four or more use the median to tolerate allocator noise, so accidental port differences are
+/// not taken as strong prediction evidence.
 fn detect_adaptive_stride(ports: &[u16]) -> Option<(i32, u8, u16)> {
     if ports.len() < 2 {
         return None;
@@ -353,7 +384,8 @@ fn detect_adaptive_stride(ports: &[u16]) -> Option<(i32, u8, u16)> {
                 let average = (f64::from(first) + f64::from(second)) / 2.0;
                 let stride = average.round_ties_even() as i32;
                 let magnitude = stride.abs();
-                // 大跨度步长的 ±1/±2 抖动可在三观测下保守识别；小步长仍要求严格一致。
+                // +/-1/+/-2 jitter on large steps can be recognized conservatively with three
+                // observations; small steps still require an exact match.
                 if (8..=2048).contains(&magnitude) {
                     let deviation = first
                         .abs_diff(stride)
@@ -368,7 +400,8 @@ fn detect_adaptive_stride(ports: &[u16]) -> Option<(i32, u8, u16)> {
             }
         }
         _ => {
-            // 四次及以上用最小二乘斜率吸收 ±1/±2 分配抖动，再以残差上限拒绝随机跳变。
+            // With four or more, a least squares slope absorbs +/-1/+/-2 allocation jitter, and a
+            // residual cap rejects random jumps.
             let n = ports.len() as f64;
             let mean_index = (n - 1.0) / 2.0;
             let mean_port = ports.iter().map(|port| f64::from(*port)).sum::<f64>() / n;
@@ -407,7 +440,8 @@ fn detect_adaptive_stride(ports: &[u16]) -> Option<(i32, u8, u16)> {
     }
 }
 
-/// 接收按发包顺序排列且已验证来源的样本，区分异源 EIM 共识、同 IP 双端口与对称步长。
+/// Takes samples in send order with verified sources, distinguishing distinct-source EIM consensus,
+/// two ports on the same IP and symmetric steps.
 pub(crate) fn classify_distinct_stun_observations(
     local_port: u16,
     deduped: Vec<StunServerObservation>,
@@ -433,7 +467,8 @@ pub(crate) fn classify_distinct_stun_observations(
     }
     let public_ipv4_count = ports_by_ext_ip.len().min(4) as u8;
 
-    // 只有两个及以上不同目的 IP 返回同一映射才能确认 EIM；同 IP 双端口绝不伪造共识。
+    // Only two or more different destination IPs returning the same mapping can confirm EIM; two
+    // ports on the same IP never fake consensus.
     let best_confirmed = servers_by_addr
         .iter()
         .filter(|(_, servers)| servers.len() >= 2)
@@ -470,11 +505,14 @@ pub(crate) fn classify_distinct_stun_observations(
     }
 
     let same_external_ip = ports_by_ext_ip.len() == 1;
-    // 关键门槛：对称判定必须有「映射分歧」证据。
+    // Key threshold: a symmetric verdict must have evidence of "mapping divergence".
     //
-    // 设计原因：单台自建双端口 STUN 在两个 UDP 端口上回送**完全相同**的外部 IP:端口时，
-    // 既不能升级为 EIM（缺异源共识），也绝不能判成 APDM/Randomized（未观测到任何分歧），
-    // 否则稳定 NAT 会被误标成对称 NAT 并选到 `RelayMaintenance`（审计 P1-01）。
+    // Design: when a single self-hosted dual-port STUN echoes **exactly the same** external IP:port
+    // on its two UDP ports,
+    // it can neither be upgraded to EIM (no distinct-source consensus) nor be judged
+    // APDM/Randomized (no divergence observed at all),
+    // otherwise a stable NAT would be mislabelled symmetric and `RelayMaintenance` chosen (audit
+    // P1-01).
     if servers_by_addr.len() == 1 && same_external_ip {
         let single = *servers_by_addr.keys().next().expect("已判定非空");
         return StunTopologyProbe {
@@ -508,7 +546,8 @@ pub(crate) fn classify_distinct_stun_observations(
             },
             None => PortAllocation::Randomized,
         };
-        // 不同目的得到不同端口即呈现 APDM；同 IP 双端口同样不能升级为 EIM。
+        // Different ports for different destinations show APDM; two ports on the same IP likewise
+        // cannot be upgraded to EIM.
         let mapping = MappingBehavior::AddressPortDependent;
         return StunTopologyProbe {
             local_port,
@@ -527,7 +566,8 @@ pub(crate) fn classify_distinct_stun_observations(
     }
 
     if deduped.len() >= 2 {
-        // 多公网出口且无多数共识：来源相关或分流 egress，保留观测但拒绝强预测。
+        // Multiple public exits with no majority consensus: source-dependent or split egress, so
+        // observations are kept but strong prediction refused.
         return StunTopologyProbe {
             local_port,
             topology: StunNatTopology::Symmetric,
@@ -544,7 +584,8 @@ pub(crate) fn classify_distinct_stun_observations(
         };
     }
 
-    // 单次观测只提供实际套接字的 Reflexive 候选，映射行为严格保持 Unknown。
+    // A single observation only provides the actual socket's reflexive candidate, and mapping
+    // behaviour strictly stays Unknown.
     let single = deduped[0].mapped_addr;
     StunTopologyProbe {
         local_port,
@@ -562,9 +603,12 @@ pub(crate) fn classify_distinct_stun_observations(
     }
 }
 
-/// 结合「已向真实公网 IP 发出的 STUN 探测数」与「公网 TCP 基础连通性」精确区分 `Unknown` 与 `UdpBlocked`：
-/// - 离线、无公网路由、DNS 失败、全部目标/回包为 Fake-IP 或公网 TCP 亦不可达 -> `Unknown`（绝不误报红点）；
-/// - 已确认公网 TCP 可达、确实向真实公网 STUN 节点发出 UDP 包且 100% 零响应超时 -> `UdpBlocked`。
+/// Combines "the number of STUN probes already sent to real public IPs" with "basic public TCP
+/// connectivity" to tell `Unknown` from `UdpBlocked` precisely:
+/// - offline, no public route, DNS failure, all targets/replies being Fake-IP, or public TCP also
+///   unreachable -> `Unknown` (never a false red dot);
+/// - public TCP reachability confirmed, UDP packets really sent to real public STUN nodes and 100%
+///   timed out with zero responses -> `UdpBlocked`.
 pub fn classify_stun_topology_with_reachability(
     local_port: u16,
     observations: &[StunServerObservation],
@@ -589,7 +633,8 @@ pub fn classify_stun_topology_with_reachability(
     }
 }
 
-/// 校验 STUN 返回地址是否为真实可用的公网单播 IPv4（自动拦截私网、CGNAT、保留段与 Fake-IP）。
+/// Validates that the address STUN returned is a really usable public unicast IPv4 (blocking
+/// private, CGNAT, reserved and Fake-IP automatically).
 pub(crate) fn is_valid_public_ipv4_mapping(addr: SocketAddr) -> bool {
     addr.is_ipv4()
         && addr.port() > 0
@@ -600,7 +645,7 @@ pub(crate) fn is_valid_public_ipv4_mapping(addr: SocketAddr) -> bool {
         && !is_unusable_direct_ip(addr.ip())
 }
 
-/// 解码 RFC 5389 IPv4/IPv6 `MAPPED-ADDRESS` 或 `XOR-MAPPED-ADDRESS` 属性值。
+/// Decodes an RFC 5389 IPv4/IPv6 `MAPPED-ADDRESS` or `XOR-MAPPED-ADDRESS` attribute value.
 fn decode_mapped_attr(value: &[u8], tx_id: &[u8; 12], xored: bool) -> Option<SocketAddr> {
     if value.len() < 8 {
         return None;

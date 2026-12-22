@@ -72,7 +72,7 @@ pub fn create_host_control_pipe_server(
     if !pipe_name.starts_with(r"\\.\pipe\") || pipe_name.len() <= r"\\.\pipe\".len() {
         return Err(InfraError::InvalidInput {
             field: "pipe_name",
-            reason: format!("非法 Windows 命名管道路径：{pipe_name}"),
+            reason: format!("Invalid Windows named pipe path: {pipe_name}"),
         });
     }
 
@@ -94,7 +94,7 @@ pub fn create_host_control_pipe_server(
     }
     .map_err(|err| InfraError::InvalidInput {
         field: "pipe_sddl",
-        reason: format!("编译控制面命名管道 SDDL 失败：{err}"),
+        reason: format!("Failed to compile the control plane named pipe SDDL: {err}"),
     })?;
 
     let sec_attrs = SECURITY_ATTRIBUTES {
@@ -128,7 +128,7 @@ pub fn create_host_control_pipe_server(
 
     if raw_handle.is_invalid() || raw_handle == INVALID_HANDLE_VALUE {
         return Err(InfraError::storage_io(
-            "创建控制面命名管道",
+            "Creating the control plane named pipe",
             std::io::Error::last_os_error(),
         ));
     }
@@ -136,7 +136,7 @@ pub fn create_host_control_pipe_server(
     // SAFETY: `raw_handle` 是由 `CreateNamedPipeW` 新建并带 `FILE_FLAG_OVERLAPPED` 的独占管道句柄；
     // `NamedPipeServer::from_raw_handle` 会先将所有权移交给 Mio 再注册 IOCP，失败时由其 `Drop` 自动关闭句柄。
     unsafe { tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(raw_handle.0) }
-        .map_err(|err| InfraError::storage_io("绑定控制面命名管道至 IOCP", err))
+        .map_err(|err| InfraError::storage_io("Binding the control plane named pipe to IOCP", err))
 }
 
 /// 在服务端 `connect()` 成功后核验客户端进程身份：
@@ -150,7 +150,7 @@ pub fn verify_host_control_pipe_client(
     unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut client_pid) }.map_err(
         |err| InfraError::InvalidInput {
             field: "pipe_client",
-            reason: format!("查询命名管道客户端 PID 失败：{err}"),
+            reason: format!("Failed to query the named pipe client PID: {err}"),
         },
     )?;
 
@@ -163,7 +163,7 @@ pub fn verify_host_control_pipe_client(
     unsafe { ProcessIdToSessionId(client_pid, &mut client_session) }.map_err(|err| {
         InfraError::InvalidInput {
             field: "pipe_client_session",
-            reason: format!("查询命名管道客户端会话 ID 失败：{err}"),
+            reason: format!("Failed to query the named pipe client session ID: {err}"),
         }
     })?;
 
@@ -171,7 +171,7 @@ pub fn verify_host_control_pipe_client(
     let client_sid =
         query_token_user_sid(token_guard.0).ok_or_else(|| InfraError::InvalidInput {
             field: "pipe_client_sid",
-            reason: "无法解析控制面管道客户端用户 SID".to_owned(),
+            reason: "Cannot resolve the control plane pipe client user SID".to_owned(),
         })?;
 
     if client_sid.eq_ignore_ascii_case("S-1-5-18") {
@@ -185,14 +185,14 @@ pub fn verify_host_control_pipe_client(
         crate::platform::win_session::active_console_session_id().ok_or_else(|| {
             InfraError::InvalidInput {
                 field: "console_session",
-                reason: "当前无物理控制台活跃会话，已拒绝控制面管道请求".to_owned(),
+                reason: "There is no active physical console session; the control plane pipe request was refused".to_owned(),
             }
         })?;
     if client_session != active_console {
         return Err(InfraError::InvalidInput {
             field: "pipe_client_session",
             reason: format!(
-                "控制面管道客户端会话 {client_session} 不匹配当前物理控制台会话 {active_console}"
+                "Control plane pipe client session {client_session} does not match the current physical console session {active_console}"
             ),
         });
     }
@@ -212,13 +212,13 @@ pub fn verify_host_control_pipe_client(
         }
         return Err(InfraError::InvalidInput {
             field: "pipe_client_sid",
-            reason: "控制面管道客户端用户 SID 与当前控制台登录用户不匹配".to_owned(),
+            reason: "The control plane pipe client user SID does not match the current console logon user".to_owned(),
         });
     }
 
     Err(InfraError::InvalidInput {
         field: "pipe_client_sid",
-        reason: "当前控制台尚无已登录交互用户，拒绝非特权控制面请求".to_owned(),
+        reason: "The console has no logged-in interactive user yet; unprivileged control plane requests are refused".to_owned(),
     })
 }
 
@@ -231,7 +231,7 @@ pub fn verify_host_control_pipe_server(
     unsafe { GetNamedPipeServerProcessId(HANDLE(client.as_raw_handle()), &mut server_pid) }
         .map_err(|err| InfraError::InvalidInput {
             field: "pipe_server",
-            reason: format!("查询控制面命名管道服务端 PID 失败：{err}"),
+            reason: format!("Failed to query the control plane named pipe server PID: {err}"),
         })?;
 
     if server_pid == std::process::id() {
@@ -247,7 +247,7 @@ pub fn verify_host_control_pipe_server(
             let server_sid =
                 query_token_user_sid(token_guard.0).ok_or_else(|| InfraError::InvalidInput {
                     field: "pipe_server_sid",
-                    reason: "无法解析控制面命名管道服务端 SID，已中止敏感传输".to_owned(),
+                    reason: "Cannot resolve the control plane named pipe server SID; the sensitive transfer was aborted".to_owned(),
                 })?;
             if server_sid.eq_ignore_ascii_case("S-1-5-18") {
                 Ok(())
@@ -255,7 +255,7 @@ pub fn verify_host_control_pipe_server(
                 Err(InfraError::InvalidInput {
                     field: "pipe_server_sid",
                     reason: format!(
-                        "检测到非 LocalSystem 进程（SID={server_sid}, PID={server_pid}）监听控制面管道，已拒绝通信"
+                        "A non-LocalSystem process (SID={server_sid}, PID={server_pid}) is listening on the control plane pipe; communication refused"
                     ),
                 })
             }
@@ -273,7 +273,7 @@ pub fn verify_host_control_pipe_server(
                     return Err(InfraError::InvalidInput {
                         field: "pipe_server",
                         reason: format!(
-                            "检测到未知进程 ({}) 监听控制面管道，已拒绝通信",
+                            "An unknown process ({}) is listening on the control plane pipe; communication refused",
                             image_path.display()
                         ),
                     });
@@ -289,7 +289,7 @@ pub fn verify_host_control_pipe_server(
             } else {
                 Err(InfraError::InvalidInput {
                     field: "pipe_server",
-                    reason: "控制面管道服务端进程不可核验且系统服务未运行，已拒绝发送敏感配置"
+                    reason: "The control plane pipe server process cannot be verified and the system service is not running; sending sensitive config was refused"
                         .to_owned(),
                 })
             }
@@ -313,12 +313,18 @@ pub(super) async fn send_host_control_request_win(
             Ok(c) => break c,
             Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(InfraError::storage_io("等待控制面命名管道空闲超时", err));
+                    return Err(InfraError::storage_io(
+                        "Timed out waiting for the control plane named pipe to become idle",
+                        err,
+                    ));
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(err) => {
-                return Err(InfraError::storage_io("连接控制面命名管道", err));
+                return Err(InfraError::storage_io(
+                    "Connecting to the control plane named pipe",
+                    err,
+                ));
             }
         }
     };
@@ -329,7 +335,7 @@ pub(super) async fn send_host_control_request_win(
     if remaining.is_zero() {
         return Err(InfraError::InvalidInput {
             field: "ipc_timeout",
-            reason: "控制面请求在写入前已超时".to_owned(),
+            reason: "The control plane request timed out before writing".to_owned(),
         });
     }
 
@@ -339,13 +345,14 @@ pub(super) async fn send_host_control_request_win(
             .await?
             .ok_or_else(|| InfraError::InvalidInput {
                 field: "ipc_eof",
-                reason: "控制面命名管道在返回响应前被关闭".to_owned(),
+                reason: "The control plane named pipe was closed before returning a response"
+                    .to_owned(),
             })
     })
     .await
     .map_err(|_| InfraError::InvalidInput {
         field: "ipc_timeout",
-        reason: "等待系统服务控制面响应超时".to_owned(),
+        reason: "Timed out waiting for the system service control plane response".to_owned(),
     })?
 }
 
@@ -377,7 +384,9 @@ fn open_process_query_token(pid: u32, field: &'static str) -> Result<HandleGuard
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .map_err(|err| InfraError::InvalidInput {
             field,
-            reason: format!("打开进程 {pid} 句柄以核验身份失败：{err}"),
+            reason: format!(
+                "Failed to open the handle of process {pid} to verify its identity: {err}"
+            ),
         })?;
     let _proc_guard = HandleGuard(proc_handle);
 
@@ -386,7 +395,7 @@ fn open_process_query_token(pid: u32, field: &'static str) -> Result<HandleGuard
     unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token_handle) }.map_err(|err| {
         InfraError::InvalidInput {
             field,
-            reason: format!("读取进程 {pid} 令牌失败：{err}"),
+            reason: format!("Failed to read the token of process {pid}: {err}"),
         }
     })?;
     Ok(HandleGuard(token_handle))

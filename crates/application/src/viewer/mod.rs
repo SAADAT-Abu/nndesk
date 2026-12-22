@@ -1,4 +1,4 @@
-//! 主控端（Viewer）会话编排模块导出。
+//! Exports for the viewer session orchestration module.
 //!
 //! @author kongweiguang
 

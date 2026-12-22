@@ -28,7 +28,7 @@ use crate::{
 
 /// 左侧栏顶层主导航固定标签顺序（极简直达：仅保留「快速连接」，不含冗余列表、收藏与设置），
 /// 供外置测试核验导航信息架构。
-pub const SIDEBAR_PRIMARY_NAV_LABELS: [&str; 1] = ["快速连接"];
+pub const SIDEBAR_PRIMARY_NAV_LABELS: [&str; 1] = ["Quick connect"];
 
 /// 渲染 `228px` 极简左侧导航栏。
 pub fn render(
@@ -60,7 +60,7 @@ pub fn render(
         .child(primary_nav_item(
             "sidebar-nav-quick-assist",
             IconName::Link2,
-            "快速连接",
+            "Quick connect",
             view.active_nav == ConsoleNav::QuickAssist,
             theme,
             cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
@@ -77,7 +77,7 @@ pub fn render(
 
     let mut device_section = div().flex().flex_col().child(section_group_header(
         "sidebar-group-devices",
-        "我的设备",
+        "My devices",
         device_count_label,
         devices_expanded,
         theme,
@@ -95,7 +95,7 @@ pub fn render(
                     .py(px(8.0))
                     .text_size(theme.text_xs)
                     .text_color(theme.subtle)
-                    .child("暂无已保存设备，可登录同步或使用快速连接"),
+                    .child("No saved devices yet. Sign in to sync or use Quick connect"),
             );
         } else {
             for device in remote_devices {
@@ -175,7 +175,7 @@ fn render_controlled_message_card(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(Icon::new(IconName::Shield).size(px(14.0)))
-                        .child("本机被控中"),
+                        .child("This computer is being controlled"),
                 )
                 .child(Icon::new(IconName::Maximize2).size(px(13.0))),
         )
@@ -184,7 +184,9 @@ fn render_controlled_message_card(
                 .text_size(theme.text_xs)
                 .text_color(theme.primary_foreground.opacity(0.9))
                 .truncate()
-                .child(format!("当前有 {count} 台设备正在控制此电脑")),
+                .child(format!(
+                    "{count} devices are currently controlling this computer"
+                )),
         )
         .into_any_element()
 }

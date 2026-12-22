@@ -1,10 +1,11 @@
-//! 独立应用 TLS 用途隔离回归。@author kongweiguang
+//! Standalone app TLS purpose isolation regression. @author kongweiguang
 
 use nndesk_application::ports::transport::{ConnectionPurpose, TransportEndpoint};
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
 use std::time::{Duration, Instant};
 
-/// 旧端点必须在建流前拒绝，连可读取桌面帧的 PeerTransport 都不能创建。
+/// Old endpoints must be refused before streams are set up; not even a PeerTransport able to read
+/// desktop frames may be created.
 #[tokio::test]
 async fn app_dial_never_falls_back() {
     let host = IrohTransportEndpoint::bind(EndpointConfig::loopback())
@@ -22,7 +23,8 @@ async fn app_dial_never_falls_back() {
     }
 }
 
-/// 真实双端握手必须按各自协商结果分类，不能通过控制消息更改用途。
+/// A real two-sided handshake must classify by each side's negotiated result, and control messages
+/// cannot change the purpose.
 #[tokio::test]
 async fn dual_alpn_classifies_both_ends() {
     let mut config = EndpointConfig::loopback();

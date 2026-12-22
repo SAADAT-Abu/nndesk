@@ -1,4 +1,5 @@
-//! 媒体层防静置死锁、4K 动态能力、虚拟屏适配器过滤与 Win11 XOR 光标回归测试。
+//! Media layer regression tests for idle deadlock prevention, 4K dynamic capability, virtual
+//! display adapter filtering and Win11 XOR cursors.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -32,7 +33,8 @@ use nndesk_media::{
 };
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 
-/// 模拟连接瞬间桌面完全静止（首帧起永远返回 `Unchanged` / `WAIT_TIMEOUT`）的采集器。
+/// A capturer simulating a completely still desktop at the moment of connection (returning
+/// `Unchanged` / `WAIT_TIMEOUT` forever from the first frame).
 struct AlwaysTimeoutCapturer {
     width: u32,
     height: u32,
@@ -59,7 +61,8 @@ impl ScreenCapturer for AlwaysTimeoutCapturer {
     }
 }
 
-/// 吐出 1 帧真实图案后持续静止（`Unchanged`）的采集器，用于验证 30fps 收敛 → 1~2fps `STILL_KEEPALIVE` P 帧状态机。
+/// A capturer that emits 1 real pattern frame then stays still (`Unchanged`), for verifying the
+/// 30fps convergence -> 1~2fps `STILL_KEEPALIVE` P frame state machine.
 struct OneMotionThenStillCapturer {
     width: u32,
     height: u32,
@@ -109,8 +112,10 @@ impl ScreenCapturer for OneMotionThenStillCapturer {
     }
 }
 
-/// 验证连接或切屏瞬间若首帧即 `WAIT_TIMEOUT`，管线立即以初始桌面快照编码出带内联 `SPS/PPS` 的首帧 IDR，
-/// 且后续任意静止时刻收到 `request_idr()` 均立即输出新 IDR。
+/// Verifies that if the first frame is `WAIT_TIMEOUT` right at connection or display switch, the
+/// pipeline immediately encodes a first-frame IDR with inline `SPS/PPS` from the initial desktop
+/// snapshot,
+/// and that any later `request_idr()` received at a still moment outputs a new IDR immediately.
 #[test]
 fn initial_wait_timeout_immediately_emits_snapshot_idr_with_inline_sps_pps() {
     let cfg = EncoderConfig {
@@ -176,7 +181,9 @@ fn initial_wait_timeout_immediately_emits_snapshot_idr_with_inline_sps_pps() {
         .expect("clean shutdown");
 }
 
-/// 验证画面由动转静后先完成细化收敛，随后稳定输出带 `FrameFlags::STILL_KEEPALIVE` 的超低体积重复 P 帧且绝不误发大体积 IDR。
+/// Verifies that after the picture goes from motion to still it first completes refinement
+/// convergence, then steadily outputs ultra-small repeat P frames tagged
+/// `FrameFlags::STILL_KEEPALIVE`, never wrongly sending a large IDR.
 #[test]
 fn motion_to_still_emits_low_volume_keepalive_p_frames_without_unsolicited_idr() {
     let cfg = EncoderConfig {
@@ -196,7 +203,8 @@ fn motion_to_still_emits_low_volume_keepalive_p_frames_without_unsolicited_idr()
         sent_first: false,
     });
 
-    // 将保活脉冲间隔设为 80ms 以便单测在 ~350ms 内确定性观测多拍保活脉冲。
+    // Sets the keepalive pulse interval to 80ms so the unit test can observe several keepalive
+    // pulses deterministically within ~350ms.
     let mut host = HostMediaRunner::spawn(
         capturer,
         encoder,
@@ -247,7 +255,8 @@ fn motion_to_still_emits_low_volume_keepalive_p_frames_without_unsolicited_idr()
         .expect("clean shutdown");
 }
 
-/// 可注入故障的测试解码器：遇到坏载荷报错，用于验证 `ViewerMediaRunner` ≥3 次错误原地重建与参数集预热。
+/// Test decoder with fault injection: fails on bad payloads, for verifying the `ViewerMediaRunner`
+/// in-place rebuild after >=3 errors and parameter set prewarming.
 struct FaultInjectableDecoder {
     recorded_payloads: Arc<Mutex<Vec<Vec<u8>>>>,
     fail_on_magic: u8,
@@ -270,7 +279,8 @@ impl VideoDecoder for FaultInjectableDecoder {
         if packet.payload.first().copied() == Some(self.fail_on_magic) {
             return Err(AppError::Media("模拟硬件解码器参考帧断裂报错".to_owned()));
         }
-        // 参数集预热包（frame_seq == 0）仅吸收参数集不产出图像帧。
+        // The parameter set prewarm packet (frame_seq == 0) only absorbs parameter sets and
+        // produces no image frame.
         if packet.header.frame_seq == 0 {
             return Ok(None);
         }
@@ -289,7 +299,8 @@ impl VideoDecoder for FaultInjectableDecoder {
     fn flush(&mut self) {}
 }
 
-/// 验证 `ViewerMediaRunner` 即时 IDR 回调、连续 ≥3 次错误原地热重建预热 `SPS+PPS` 与 `ms frm.` 统计。
+/// Verifies the `ViewerMediaRunner` immediate IDR callback, the hot in-place rebuild after >=3
+/// consecutive errors with `SPS+PPS` prewarming, and `ms frm.` statistics.
 #[test]
 fn viewer_runner_fires_idr_callback_rebuilds_decoder_with_cached_sps_pps_and_tracks_ms_frm() {
     let first_gen_payloads = Arc::new(Mutex::new(Vec::new()));
@@ -325,7 +336,8 @@ fn viewer_runner_fires_idr_callback_rebuilds_decoder_with_cached_sps_pps_and_tra
         idr_cb_clone.fetch_add(1, Ordering::SeqCst);
     }));
 
-    // 1. 送入含合法 H.264 SPS(7) + PPS(8) + IDR(5) 的首帧（encode_time_us = 1_550us）。
+    // 1. Sends a first frame containing a legal H.264 SPS(7) + PPS(8) + IDR(5) (encode_time_us =
+    //    1_550us).
     let idr_annex_b = vec![
         0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, // SPS
         0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS
@@ -355,7 +367,8 @@ fn viewer_runner_fires_idr_callback_rebuilds_decoder_with_cached_sps_pps_and_tra
     // 1_550us (encode) + 1_450us (decode) = 3_000us = 3.0 ms frm.
     assert!((viewer.last_frame_delay_ms() - 3.0).abs() < 0.01);
 
-    // 2. 连续投递 3 帧损坏帧（0xFF 开头），触发即时 IDR 回调与第 3 次原地热重建。
+    // 2. Delivers 3 consecutive corrupt frames (starting with 0xFF), triggering the immediate IDR
+    //    callback and the hot in-place rebuild on the 3rd.
     for seq in 2..=(1 + u64::from(DECODER_REBUILD_ERROR_THRESHOLD)) {
         let bad_hdr = VideoFrameHeader::new(
             seq,
@@ -371,7 +384,8 @@ fn viewer_runner_fires_idr_callback_rebuilds_decoder_with_cached_sps_pps_and_tra
         }));
     }
 
-    // 紧随其后送入恢复帧（seq = 5），验证重建后的新解码器先收到缓存 SPS+PPS 预热包再正常解码第 5 帧。
+    // Right after, a recovery frame (seq = 5) is sent, verifying the rebuilt decoder first receives
+    // the cached SPS+PPS prewarm packet and then decodes frame 5 normally.
     let next_valid_hdr = VideoFrameHeader::new(
         5,
         150_000,
@@ -415,12 +429,15 @@ fn viewer_runner_fires_idr_callback_rebuilds_decoder_with_cached_sps_pps_and_tra
         .expect("clean viewer shutdown");
 }
 
-/// 验证 Win11 单色/反色 XOR 光标不透明深色核心 + 触边外扩 1px 白色高对比描边 Halo，
-/// 以及 `GetCursorInfo` 二次校验修复 NVIDIA 拖拽窗口误报隐藏与 `(0, 0)` 跳变。
+/// Verifies the opaque dark core of Win11 monochrome/inverted XOR cursors + a 1px white high
+/// contrast outline halo expanding past the edges,
+/// and the `GetCursorInfo` second check fixing NVIDIA drag windows falsely reporting hidden and
+/// `(0, 0)` jumps.
 #[test]
 fn xor_cursor_halo_and_nvidia_window_drag_cursor_visibility_crosscheck() {
-    // 构造紧贴画布边缘的 1×4 MONOCHROME 全 XOR 竖线 I-Beam 光标（AND=1, XOR=1）。
-    // total_height = 8（前 4 行 AND=0x80，后 4 行 XOR=0x80）。
+    // Builds a 1x4 MONOCHROME full XOR vertical I-Beam cursor right against the canvas edge (AND=1,
+    // XOR=1).
+    // total_height = 8 (AND=0x80 in the first 4 rows, XOR=0x80 in the last 4 rows).
     let raw_mono = [0x80u8; 8];
     let mono = convert_monochrome_pointer_to_rgba(&raw_mono, 1, 8, 1, 0, 2, true).expect("mono");
     assert_eq!(
@@ -452,7 +469,8 @@ fn xor_cursor_halo_and_nvidia_window_drag_cursor_visibility_crosscheck() {
         .expect("zero alpha color fallback");
     assert_eq!((zero_alpha.width, zero_alpha.height), (3, 3));
 
-    // NVIDIA 拖拽窗口误报 dxgi_visible = false 且 dxgi_pos = (0, 0)，GetCursorInfo 二次校验恢复为相对坐标 (920, 420)。
+    // An NVIDIA drag window falsely reports dxgi_visible = false and dxgi_pos = (0, 0), and the
+    // GetCursorInfo second check restores relative coordinates (920, 420).
     let resolved = resolve_cursor_visibility_with_os_check(CursorVisibilityCheckInput {
         mouse_updated: true,
         dxgi_visible: false,
@@ -466,7 +484,8 @@ fn xor_cursor_halo_and_nvidia_window_drag_cursor_visibility_crosscheck() {
     assert_eq!(resolved, Some((true, (920, 420))));
 }
 
-/// 验证 IddCx 软件标志间接显示适配器被正确纳入枚举、EDID 真实显示器型号保留及 4K 硬编默认上限。
+/// Verifies IddCx software-flagged indirect display adapters are correctly included in enumeration,
+/// the real EDID display model is kept, and the 4K hardware encode default cap.
 #[test]
 fn iddcx_virtual_adapter_inclusion_edid_model_name_and_4k_encoder_cap() {
     assert!(should_include_dxgi_adapter_output(

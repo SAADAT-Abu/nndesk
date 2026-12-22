@@ -122,7 +122,7 @@ pub(super) fn render(
                         });
                     }
                 }
-                Err(error) => tracing::warn!(%error, "独立应用画面绘制失败"),
+                Err(error) => tracing::warn!(%error, "Failed to render the app view"),
             }
         },
     )

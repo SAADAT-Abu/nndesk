@@ -1,6 +1,9 @@
-//! macOS 输入注入与 CoreAudio Process Tap 音频跨平台策略单元测试（可在 Windows/Linux/macOS 三端 100% 运行）：
-//! 覆盖 Retina 逻辑点坐标换算、Grapheme 字素簇 ≤20 UTF-16 分块、连击 `clickState`、权威 `CGEventFlags`、
-//! 滚轮 `Pixel`/`Line` + `Shift+Scroll`、左右独立修饰键追踪以及 CoreAudio Process Tap 版本门控与无锁环形缓冲。
+//! Cross-platform policy unit tests for macOS input injection and CoreAudio Process Tap audio
+//! (running 100% on Windows/Linux/macOS):
+//! covers Retina logical point coordinate conversion, grapheme cluster chunking of <=20 UTF-16
+//! units, repeated click `clickState`, authoritative `CGEventFlags`,
+//! scroll `Pixel`/`Line` + `Shift+Scroll`, separate left/right modifier tracking, and the CoreAudio
+//! Process Tap version gate and lock-free ring buffer.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -24,7 +27,8 @@ use nndesk_media::{
 };
 use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
 
-/// 验证 Retina 2x / 1.5x / 多屏负坐标下逻辑点坐标换算精确且绝不越界。
+/// Verifies logical point coordinate conversion is exact and never out of bounds under Retina 2x /
+/// 1.5x / multi-display negative coordinates.
 #[test]
 fn mac_retina_logical_point_coordinate_mapping_is_exact() {
     let retina = DisplayInfo {
@@ -79,7 +83,8 @@ fn mac_retina_logical_point_coordinate_mapping_is_exact() {
     );
 }
 
-/// 验证 Grapheme 字素簇切分与 ≤20 UTF-16 码元分块：覆盖 ASCII、中文、代理对 Emoji、ZWJ 家庭与国旗。
+/// Verifies grapheme cluster splitting and chunking of <=20 UTF-16 code units: covering ASCII,
+/// Chinese text, surrogate pair Emoji, ZWJ families and flags.
 #[test]
 fn mac_unicode_grapheme_chunking_respects_20_utf16_limit_and_clusters() {
     assert!(chunk_unicode_for_cgevent("").is_empty());
@@ -111,7 +116,8 @@ fn mac_unicode_grapheme_chunking_respects_20_utf16_limit_and_clusters() {
     assert_eq!(split_grapheme_clusters("a\r\nb"), vec!["a", "\r\n", "b"]);
 }
 
-/// 验证连击 `MacClickStateTracker`、权威 `CGEventFlags`、滚轮 `Pixel`/`Line` 与 `Shift+Scroll` 规则。
+/// Verifies the repeated click `MacClickStateTracker`, authoritative `CGEventFlags`, scroll
+/// `Pixel`/`Line` and `Shift+Scroll` rules.
 #[test]
 fn mac_click_state_flags_and_scroll_rules_are_accurate() {
     let t0 = Instant::now();
@@ -218,7 +224,8 @@ fn mac_click_state_flags_and_scroll_rules_are_accurate() {
     );
 }
 
-/// 验证 CoreAudio Process Tap 14.2+ 版本门控与无锁 SPSC 环形缓冲回绕读写完整性。
+/// Verifies the CoreAudio Process Tap 14.2+ version gate and the wraparound read/write integrity of
+/// the lock-free SPSC ring buffer.
 #[test]
 fn coreaudio_tap_version_gate_and_lockfree_ring_buffer() {
     assert_eq!(parse_macos_product_version("14.2.1"), Some((14, 2)));
@@ -254,7 +261,8 @@ fn coreaudio_tap_version_gate_and_lockfree_ring_buffer() {
     assert_eq!(consumer.available_read(), 0);
 }
 
-/// 验证 CoreAudio Process Tap 非交错（Planar）双声道缓冲零堆分配交织写入环形缓冲，绝不丢失右声道。
+/// Verifies the CoreAudio Process Tap non-interleaved (Planar) stereo buffer is interleaved into
+/// the ring buffer with zero heap allocation, never losing the right channel.
 #[test]
 fn coreaudio_tap_planar_audio_interleaves_left_and_right_channels_losslessly() {
     let ring = LockFreeAudioRingBuffer::with_min_capacity(2048);
@@ -274,7 +282,8 @@ fn coreaudio_tap_planar_audio_interleaves_left_and_right_channels_losslessly() {
     }
 }
 
-/// 验证左右独立修饰键追踪：同时按左右 Shift 放开一侧后仍保持 SHIFT，且普通键不会抹除物理按住状态。
+/// Verifies separate left/right modifier tracking: with both left and right Shift held, releasing
+/// one side keeps SHIFT, and ordinary keys do not erase the physically held state.
 #[test]
 fn mac_modifier_tracker_preserves_independent_left_right_keys() {
     let mut tracker = MacModifierTracker::default();

@@ -1,5 +1,6 @@
-//! Windows WASAPI 渲染端点解析、静默保活流（`SilentRenderKeepAlive`）与
-//! Win10 Build 20348+ `ActivateAudioInterfaceAsync` 进程树排除环回激活器。
+//! Windows WASAPI render endpoint resolution, the silent keepalive stream (`SilentRenderKeepAlive`)
+//! and
+//! the Win10 Build 20348+ `ActivateAudioInterfaceAsync` process tree exclusion loopback activator.
 //!
 //! @author kongweiguang
 
@@ -36,19 +37,19 @@ use windows::{
 
 use crate::audio::{STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE};
 
-/// `WAVE_FORMAT_IEEE_FLOAT` 标准常量（`0x0003`）。
+/// Standard `WAVE_FORMAT_IEEE_FLOAT` constant (`0x0003`).
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
-/// `WAVE_FORMAT_EXTENSIBLE` 标准常量（`0xFFFE`）。
+/// Standard `WAVE_FORMAT_EXTENSIBLE` constant (`0xFFFE`).
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
-/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID。
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` GUID.
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-/// `KSDATAFORMAT_SUBTYPE_PCM` GUID。
+/// `KSDATAFORMAT_SUBTYPE_PCM` GUID.
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
-/// COM `VT_BLOB` 变体类型编码（`65`）。
+/// COM `VT_BLOB` variant type code (`65`).
 const VT_BLOB_TAG: u16 = 65;
-/// WASAPI 共享模式环形缓冲时长（40ms = 400,000 × 100ns）。
+/// WASAPI shared mode ring buffer duration (40ms = 400,000 x 100ns).
 pub(crate) const HNS_BUFFER_DURATION_40MS: i64 = 400_000;
-/// Process Loopback 异步激活有界等待上限。
+/// Bounded wait cap for async Process Loopback activation.
 const ACTIVATE_ASYNC_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[link(name = "mmdevapi")]
@@ -62,7 +63,7 @@ unsafe extern "system" {
     ) -> HRESULT;
 }
 
-/// 标准 Win32 `PROPVARIANT` 的 `VT_BLOB` 二进制兼容内存布局。
+/// Binary-compatible memory layout of the standard Win32 `PROPVARIANT` `VT_BLOB`.
 #[repr(C)]
 struct RawPropVariantBlob {
     vt: u16,
@@ -73,7 +74,8 @@ struct RawPropVariantBlob {
     p_blob_data: *const u8,
 }
 
-/// WASAPI 底层样本编码格式（全面覆盖 16/24/32-bit 整型与 32-bit 浮点设备）。
+/// WASAPI underlying sample encoding format (fully covering 16/24/32-bit integer and 32-bit float
+/// devices).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WasapiSampleEncoding {
     Float32,
@@ -82,11 +84,12 @@ pub(crate) enum WasapiSampleEncoding {
     Pcm32,
 }
 
-/// 已激活并完成 `Initialize` + `SetEventHandle` 的捕获客户端组。
+/// Group of capture clients activated and finished with `Initialize` + `SetEventHandle`.
 pub(crate) struct ActivatedLoopbackCapture {
     pub audio_client: IAudioClient,
     pub capture_client: IAudioCaptureClient,
-    /// 可选设备时钟：用于区分瞬时调度超时与真实设备时间轴推进造成的采样缺口。
+    /// Optional device clock: used to tell momentary scheduling timeouts from sample gaps caused by
+    /// the real device timeline advancing.
     pub audio_clock: Option<IAudioClock>,
     pub src_rate: u32,
     pub src_channels: usize,
@@ -95,7 +98,8 @@ pub(crate) struct ActivatedLoopbackCapture {
 
 pub(crate) use crate::audio::win_wasapi_keepalive::SilentRenderKeepAlive;
 
-/// `ActivateAudioInterfaceAsync` 异步完成回调 COM 对象（实现 `IAgileObject` 支持跨套间自由回调）。
+/// COM object for the async completion callback of `ActivateAudioInterfaceAsync` (implementing
+/// `IAgileObject` to support free callbacks across apartments).
 #[repr(C)]
 struct ActivateCompletionCom {
     vtbl: *const ActivateCompletionVtbl,
@@ -122,7 +126,8 @@ static ACTIVATE_COMPLETION_VTBL: ActivateCompletionVtbl = ActivateCompletionVtbl
     activate_completed: completion_activate_completed,
 };
 
-/// 实现完成处理器 `QueryInterface`：响应 `IUnknown`、`IAgileObject` 与 `IActivateAudioInterfaceCompletionHandler`。
+/// Implements the completion handler's `QueryInterface`: answers `IUnknown`, `IAgileObject` and
+/// `IActivateAudioInterfaceCompletionHandler`.
 unsafe extern "system" fn completion_qi(
     this: *mut c_void,
     iid: *const GUID,
@@ -144,13 +149,14 @@ unsafe extern "system" fn completion_qi(
     }
 }
 
-/// 原子递增 COM 引用计数。
+/// Atomically increments the COM reference count.
 unsafe extern "system" fn completion_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*this.cast::<ActivateCompletionCom>() };
     obj.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// 原子递减 COM 引用计数，归零时安全回收堆内存。
+/// Atomically decrements the COM reference count, reclaiming heap memory safely when it reaches
+/// zero.
 unsafe extern "system" fn completion_release(this: *mut c_void) -> u32 {
     let prev = unsafe {
         (*this.cast::<ActivateCompletionCom>())
@@ -165,7 +171,7 @@ unsafe extern "system" fn completion_release(this: *mut c_void) -> u32 {
     rem
 }
 
-/// 接收 WASAPI 异步激活完成信号并唤醒等待者。
+/// Receives the WASAPI async activation completion signal and wakes the waiter.
 unsafe extern "system" fn completion_activate_completed(
     this: *mut c_void,
     _operation: *mut c_void,
@@ -180,7 +186,8 @@ unsafe extern "system" fn completion_activate_completed(
     S_OK
 }
 
-/// 解析目标渲染端点 `IMMDevice`（严格限定 `eRender` 输出方向，绝不回退打开物理麦克风）。
+/// Resolves the target render endpoint `IMMDevice` (strictly limited to the `eRender` output
+/// direction, never falling back to opening the physical microphone).
 pub(crate) fn resolve_wasapi_render_endpoint(
     enumerator: &IMMDeviceEnumerator,
     endpoint_id: Option<&str>,
@@ -191,17 +198,19 @@ pub(crate) fn resolve_wasapi_render_endpoint(
             .chain(std::iter::once(0))
             .collect();
         return unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.map_err(|err| {
-            AppError::NotFound(format!("未找到指定 WASAPI 输出端点 `{id}`：{err}"))
+            AppError::NotFound(format!(
+                "The specified WASAPI output endpoint `{id}` was not found: {err}"
+            ))
         });
     }
     unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.map_err(|err| {
         AppError::NotFound(format!(
-            "本机无可用默认音频播放输出端点（已拒绝回退麦克风）：{err}"
+            "This computer has no usable default audio playback output endpoint (refused to fall back to the microphone): {err}"
         ))
     })
 }
 
-/// 通过 `IMMDevice::Activate` 原始虚表激活 `IAudioClient`。
+/// Activates `IAudioClient` through the raw vtable of `IMMDevice::Activate`.
 pub(crate) fn activate_audio_client_on_device(
     device: &IMMDevice,
 ) -> Result<IAudioClient, AppError> {
@@ -215,17 +224,19 @@ pub(crate) fn activate_audio_client_on_device(
             &mut raw_client,
         )
     };
-    hr.ok()
-        .map_err(|err| AppError::Media(format!("IMMDevice::Activate(IAudioClient) 失败：{err}")))?;
+    hr.ok().map_err(|err| {
+        AppError::Media(format!("IMMDevice::Activate(IAudioClient) failed: {err}"))
+    })?;
     if raw_client.is_null() {
         return Err(AppError::Media(
-            "Activate 返回空 IAudioClient 指针".to_owned(),
+            "Activate returned a null IAudioClient pointer".to_owned(),
         ));
     }
     Ok(unsafe { IAudioClient::from_raw(raw_client) })
 }
 
-/// 在 Windows 10 Build 20348+ 上通过 `ActivateAudioInterfaceAsync` 创建排除当前进程树的环回流。
+/// Creates a loopback stream excluding the current process tree through
+/// `ActivateAudioInterfaceAsync` on Windows 10 Build 20348+.
 pub(crate) fn init_process_exclude_loopback(
     capture_event: HANDLE,
 ) -> Result<ActivatedLoopbackCapture, AppError> {
@@ -268,12 +279,12 @@ pub(crate) fn init_process_exclude_loopback(
     }
     async_hr.ok().map_err(|err| {
         AppError::Media(format!(
-            "ActivateAudioInterfaceAsync(ProcessLoopback) 失败：{err}"
+            "ActivateAudioInterfaceAsync(ProcessLoopback) failed: {err}"
         ))
     })?;
     if op_raw.is_null() {
         return Err(AppError::Media(
-            "ProcessLoopback 返回空异步操作句柄".to_owned(),
+            "ProcessLoopback returned a null async operation handle".to_owned(),
         ));
     }
     let operation = unsafe {
@@ -287,7 +298,7 @@ pub(crate) fn init_process_exclude_loopback(
         let now = Instant::now();
         if now >= deadline {
             return Err(AppError::Timeout(
-                "等待 ProcessLoopback 激活超时".to_owned(),
+                "Timed out waiting for ProcessLoopback activation".to_owned(),
             ));
         }
         let (next, _) = cvar
@@ -300,14 +311,22 @@ pub(crate) fn init_process_exclude_loopback(
     let mut activate_hr = HRESULT(0);
     let mut unk: Option<IUnknown> = None;
     unsafe { operation.GetActivateResult(&mut activate_hr, &mut unk) }
-        .map_err(|err| AppError::Media(format!("GetActivateResult 调用失败：{err}")))?;
-    activate_hr
-        .ok()
-        .map_err(|err| AppError::Media(format!("ProcessLoopback 激活结果失败：{err}")))?;
+        .map_err(|err| AppError::Media(format!("The GetActivateResult call failed: {err}")))?;
+    activate_hr.ok().map_err(|err| {
+        AppError::Media(format!(
+            "The ProcessLoopback activation result failed: {err}"
+        ))
+    })?;
     let audio_client: IAudioClient = unk
-        .ok_or_else(|| AppError::Media("ProcessLoopback 激活接口为空".to_owned()))?
+        .ok_or_else(|| {
+            AppError::Media("The ProcessLoopback activation interface is null".to_owned())
+        })?
         .cast()
-        .map_err(|err| AppError::Media(format!("转换 ProcessLoopback IAudioClient 失败：{err}")))?;
+        .map_err(|err| {
+            AppError::Media(format!(
+                "Failed to convert the ProcessLoopback IAudioClient: {err}"
+            ))
+        })?;
 
     let target_fmt = build_float32_48k_stereo_waveformat();
     let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
@@ -324,13 +343,13 @@ pub(crate) fn init_process_exclude_loopback(
             None,
         )
     }
-    .map_err(|err| AppError::Media(format!("ProcessLoopback Initialize 失败：{err}")))?;
+    .map_err(|err| AppError::Media(format!("ProcessLoopback Initialize failed: {err}")))?;
     unsafe { audio_client.SetEventHandle(capture_event) }
-        .map_err(|err| AppError::Media(format!("ProcessLoopback SetEventHandle 失败：{err}")))?;
+        .map_err(|err| AppError::Media(format!("ProcessLoopback SetEventHandle failed: {err}")))?;
     let capture_client: IAudioCaptureClient =
         unsafe { audio_client.GetService() }.map_err(|err| {
             AppError::Media(format!(
-                "ProcessLoopback GetService(IAudioCaptureClient) 失败：{err}"
+                "ProcessLoopback GetService(IAudioCaptureClient) failed: {err}"
             ))
         })?;
     let audio_clock: Option<IAudioClock> = unsafe { audio_client.GetService() }.ok();
@@ -344,7 +363,8 @@ pub(crate) fn init_process_exclude_loopback(
     })
 }
 
-/// 在常规 `IMMDevice` 渲染端点上初始化 Loopback 流（优先请求 48kHz F32 自动转换，失败回退原生 MixFormat）。
+/// Initializes a loopback stream on a regular `IMMDevice` render endpoint (requesting 48kHz F32
+/// auto conversion first, falling back to the native MixFormat on failure).
 pub(crate) fn init_endpoint_loopback(
     endpoint: &IMMDevice,
     capture_event: HANDLE,
@@ -375,7 +395,7 @@ pub(crate) fn init_endpoint_loopback(
         )
     } else {
         let mix_ptr = unsafe { audio_client.GetMixFormat() }
-            .map_err(|err| AppError::Media(format!("GetMixFormat 失败：{err}")))?;
+            .map_err(|err| AppError::Media(format!("GetMixFormat failed: {err}")))?;
         let parsed = unsafe { parse_waveformat(mix_ptr) };
         let init_res = unsafe {
             audio_client.Initialize(
@@ -389,14 +409,17 @@ pub(crate) fn init_endpoint_loopback(
         };
         unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
         let (r, ch, enc) = parsed?;
-        init_res.map_err(|err| AppError::Media(format!("端点 Loopback Initialize 失败：{err}")))?;
+        init_res.map_err(|err| {
+            AppError::Media(format!("Endpoint Loopback Initialize failed: {err}"))
+        })?;
         (r, ch, enc)
     };
 
-    unsafe { audio_client.SetEventHandle(capture_event) }
-        .map_err(|err| AppError::Media(format!("端点 Loopback SetEventHandle 失败：{err}")))?;
+    unsafe { audio_client.SetEventHandle(capture_event) }.map_err(|err| {
+        AppError::Media(format!("Endpoint Loopback SetEventHandle failed: {err}"))
+    })?;
     let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
-        .map_err(|err| AppError::Media(format!("获取 IAudioCaptureClient 失败：{err}")))?;
+        .map_err(|err| AppError::Media(format!("Failed to get IAudioCaptureClient: {err}")))?;
     let audio_clock: Option<IAudioClock> = unsafe { audio_client.GetService() }.ok();
     Ok(ActivatedLoopbackCapture {
         audio_client,
@@ -408,7 +431,7 @@ pub(crate) fn init_endpoint_loopback(
     })
 }
 
-/// 构造标准 48kHz 双声道 32-bit IEEE Float `WAVEFORMATEX`。
+/// Builds a standard 48kHz stereo 32-bit IEEE Float `WAVEFORMATEX`.
 const fn build_float32_48k_stereo_waveformat() -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
@@ -421,12 +444,13 @@ const fn build_float32_48k_stereo_waveformat() -> WAVEFORMATEX {
     }
 }
 
-/// 解析非对齐 packed `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` 获取采样率、声道数与样本编码。
+/// Parses an unaligned packed `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` to get the sample rate,
+/// channel count and sample encoding.
 unsafe fn parse_waveformat(
     fmt_ptr: *const WAVEFORMATEX,
 ) -> Result<(u32, usize, WasapiSampleEncoding), AppError> {
     if fmt_ptr.is_null() {
-        return Err(AppError::Media("MixFormat 指针为空".to_owned()));
+        return Err(AppError::Media("The MixFormat pointer is null".to_owned()));
     }
     let wf = unsafe { ptr::read_unaligned(fmt_ptr) };
     let (tag, bits) = (wf.wFormatTag, wf.wBitsPerSample);
@@ -448,13 +472,13 @@ unsafe fn parse_waveformat(
                 WasapiSampleEncoding::Pcm32
             } else {
                 return Err(AppError::Media(format!(
-                    "不支持的 WASAPI Extensible 子格式：bits={bits}"
+                    "Unsupported WASAPI Extensible subformat: bits={bits}"
                 )));
             }
         }
         _ => {
             return Err(AppError::Media(format!(
-                "不支持的 WASAPI 格式：tag={tag}, bits={bits}"
+                "Unsupported WASAPI format: tag={tag}, bits={bits}"
             )));
         }
     };

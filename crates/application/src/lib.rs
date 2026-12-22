@@ -1,6 +1,8 @@
-//! NNDesk 应用层：全部出站端口 Trait、共享异步任务执行器、有界关闭截止时间、纯 Rust 终端网格与核心用例编排器。
+//! NNDesk application layer: every outbound port trait, the shared async task executor, bounded
+//! shutdown deadlines, a pure Rust terminal grid and core use case orchestrators.
 //!
-//! 本层严禁依赖具体网络/媒体/存储/UI 适配器，供 `nndesk-ui`、`nndesk-desktop` 与 `nndesk-host` 面向契约协作。
+//! This layer must never depend on concrete network/media/storage/UI adapters, so `nndesk-ui`,
+//! `nndesk-desktop` and `nndesk-host` cooperate against contracts.
 //!
 //! @author kongweiguang
 

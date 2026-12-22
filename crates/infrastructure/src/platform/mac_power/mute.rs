@@ -1,11 +1,15 @@
-//! macOS 默认音频输出静音控制（CoreAudio）与 Process Tap 运行时能力探测。
+//! macOS default audio output mute control (CoreAudio) and Process Tap runtime capability probing.
 //!
-//! 设计取舍：
-//! - 能力上报必须只读探测当前默认输出设备是否具备可读可写的原生静音属性或音量标量回退，
-//!   不再盲报 `supports_host_mute = true`；
-//! - 接管前先按稳定设备 UID 与真实 StreamConfiguration 通道列表完整读取基线，任一读取失败即拒绝修改；
-//! - 恢复按保存的设备 UID 重新解析 `AudioDeviceID`，绝不盲改当前默认设备；
-//! - 多通道写入失败立即回滚已写通道；`discard_saved_audio_state()` 释放快照后 `Drop` 不再反向取消静音。
+//! Design trade-offs:
+//! - capability reporting must only probe read-only whether the current default output device has a
+//!   readable and writable native mute property or volume scalar fallback,
+//!   no longer blindly reporting `supports_host_mute = true`;
+//! - before taking over, the full baseline is read by the stable device UID and the real
+//!   StreamConfiguration channel list, and any read failure refuses the change;
+//! - restoration re-resolves the `AudioDeviceID` by the saved device UID, never blindly changing
+//!   the current default device;
+//! - a multichannel write failure rolls back the written channels immediately; after
+//!   `discard_saved_audio_state()` releases the snapshot, `Drop` no longer reverse-unmutes.
 //!
 //! @author kongweiguang
 
@@ -28,17 +32,20 @@ use nndesk_application::AppError;
 
 use crate::error::InfraError;
 
-/// 追踪 macOS 宿主机扬声器静音接管前的完整基线，供恢复与 `Drop` 自动还原。
+/// Tracks the full baseline before taking over macOS host speaker mute, for restoration and
+/// automatic `Drop` restore.
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct MacMuteState {
     baseline: Option<MacAudioBaseline>,
     active: bool,
-    /// 上次事务可能已部分写入，必须保留基线并允许重试，不能按普通幂等态短路。
+    /// The last transaction may have written partially, so the baseline must be kept and retries
+    /// allowed, never short circuiting on the ordinary idempotent state.
     recovery_pending: bool,
 }
 
-/// macOS 宿主机默认输出静音控制器（含接管前完整设备基线记忆）。
+/// macOS host default output mute controller (with full device baseline memory from before
+/// takeover).
 #[derive(Default)]
 pub(super) struct MacHostMute {
     #[cfg(target_os = "macos")]
@@ -46,7 +53,8 @@ pub(super) struct MacHostMute {
 }
 
 impl MacHostMute {
-    /// 通过 CoreAudio 开关默认输出设备静音，并记录首次静音前的完整 UID/通道基线以便恢复。
+    /// Toggles the default output device mute through CoreAudio, recording the full UID/channel
+    /// baseline before the first mute for restoration.
     pub(super) fn set_muted(&self, muted: bool) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         {
@@ -66,7 +74,7 @@ impl MacHostMute {
             let Some(baseline) = state.baseline.clone() else {
                 return Err(AppError::from(InfraError::SystemControl {
                     action: "host_audio_mute",
-                    reason: "macOS 默认输出静音基线缺失，无法安全重试".to_owned(),
+                    reason: "The macOS default output mute baseline is missing, so retrying cannot be done safely".to_owned(),
                 }));
             };
             let mut status = MacAudioTransactionStatus::default();
@@ -81,12 +89,14 @@ impl MacHostMute {
                 }
                 Err(err) => {
                     if should_reprobe_mac_default_after_set_failure(status, previous_active) {
-                        // 零写入且当前未持有静音时可重新探测；已持有时仅 UID 解析失败清理旧基线。
+                        // With zero writes and no mute currently held it may reprobe; when held,
+                        // only a UID resolution failure clears the old baseline.
                         state.baseline = None;
                         state.active = false;
                         state.recovery_pending = false;
                     } else {
-                        // 读失败或已开始写入都保守保留恢复责任，绝不把部分事务当成成功。
+                        // Read failures or writes already started both conservatively keep the
+                        // restore responsibility, never treating a partial transaction as success.
                         state.recovery_pending = true;
                         if status.write_started {
                             state.active = muted || previous_active;
@@ -101,24 +111,27 @@ impl MacHostMute {
             let _ = muted;
             Err(AppError::from(InfraError::Unsupported {
                 feature: "host_audio_mute",
-                reason: "当前非 macOS 平台，无法调用 CoreAudio 默认输出静音".to_owned(),
+                reason: "This is not macOS, so the CoreAudio default output mute cannot be used"
+                    .to_owned(),
             }))
         }
     }
 
-    /// 断开会话时按保存的设备 UID 与通道基线恢复原始静音态（未接管时幂等成功）；
-    /// 恢复失败保留基线供重试，绝不谎报成功。
+    /// On disconnect, restores the original mute state by the saved device UID and channel baseline
+    /// (succeeding idempotently when not taken over);
+    /// a restore failure keeps the baseline for retries, never falsely reporting success.
     pub(super) fn restore(&self) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         {
-            // 与 set_muted/discard 共用状态锁，恢复期间的并发切换不能覆盖基线。
+            // Shares the state lock with set_muted/discard, so a concurrent toggle during restore
+            // cannot overwrite the baseline.
             let mut state = self.state.lock().map_err(|_| poisoned_error())?;
             let previous_active = state.active;
             let Some(baseline) = state.baseline.clone() else {
                 if state.recovery_pending {
                     return Err(AppError::from(InfraError::SystemControl {
                         action: "host_audio_mute",
-                        reason: "macOS 音频恢复基线缺失，无法完成挂起恢复".to_owned(),
+                        reason: "The macOS audio restore baseline is missing, so the suspend restore cannot finish".to_owned(),
                     }));
                 }
                 return Ok(());
@@ -150,7 +163,8 @@ impl MacHostMute {
         }
     }
 
-    /// 用户选择「断开后不恢复远端声音设置」时释放基线快照，确保 `Drop` 不会反向取消刻意保留的静音。
+    /// When the user chooses "do not restore remote sound settings after disconnect" the baseline
+    /// snapshot is released, making sure `Drop` does not reverse-unmute a deliberately kept mute.
     pub(super) fn discard_saved_audio_state(&self) -> Result<(), AppError> {
         #[cfg(target_os = "macos")]
         {
@@ -168,7 +182,8 @@ impl MacHostMute {
 }
 
 impl Drop for MacHostMute {
-    /// 销毁时按保存的设备 UID 与完整通道基线恢复静音态，防止宿主机永久静音或误改另一台默认设备。
+    /// On destruction restores the mute state by the saved device UID and full channel baseline, so
+    /// the host is not muted forever and another default device is not changed by mistake.
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         {
@@ -186,7 +201,8 @@ impl Drop for MacHostMute {
     }
 }
 
-/// 只读探测当前默认输出设备是否支持原生静音或音量标量回退（不产生任何写副作用）。
+/// Probes read-only whether the current default output device supports native mute or a volume
+/// scalar fallback (with no write side effects).
 pub fn probe_default_output_mute_support() -> HostMuteProbe {
     #[cfg(target_os = "macos")]
     {
@@ -199,26 +215,28 @@ pub fn probe_default_output_mute_support() -> HostMuteProbe {
             device_name: String::new(),
             channel_count: 0,
             mode: HostMuteSupportMode::Unsupported,
-            detail: Some("当前平台非 macOS，无法探测 CoreAudio 输出设备".to_owned()),
+            detail: Some(
+                "This is not macOS, so CoreAudio output devices cannot be probed".to_owned(),
+            ),
         }
     }
 }
 
-/// 构造静音状态锁中毒错误。
+/// Builds the mute state lock poisoning error.
 #[cfg(target_os = "macos")]
 fn poisoned_error() -> AppError {
     AppError::from(InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: "macOS 静音状态锁已中毒".to_owned(),
+        reason: "The macOS mute state lock is poisoned".to_owned(),
     })
 }
 
-/// 检测当前运行 macOS 系统版本是否支持 CoreAudio Process Tap（macOS 14.2+）。
+/// Detects whether the running macOS version supports CoreAudio Process Tap (macOS 14.2+).
 #[cfg(target_os = "macos")]
 pub(super) fn supports_process_tap_runtime() -> bool {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
-    // SAFETY: `sysctlbyname("kern.osproductversion")` 为只读系统版本查询。
+    // SAFETY: `sysctlbyname("kern.osproductversion")` is a read-only system version query.
     let rc = unsafe {
         libc::sysctlbyname(
             c"kern.osproductversion".as_ptr(),

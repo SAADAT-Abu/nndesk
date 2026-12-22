@@ -1,4 +1,5 @@
-//! 被控端按 `peer_id` 异步握手互斥锁防双活跃视频会话竞态，以及 v3 扩展控制路由与端口默认方法回归测试。
+//! Regression tests for the host's per-`peer_id` async handshake mutex preventing the dual active
+//! video session race, plus v3 extended control routing and port default methods.
 //!
 //! @author kongweiguang
 
@@ -52,7 +53,7 @@ impl InputInjector for NoopInjector {
     }
 }
 
-/// 单次预配对客户端拨号端点。
+/// Single-use pre-paired client dialing endpoint.
 struct OneShotEndpoint {
     local_id: EndpointIdentity,
     slot: Mutex<Option<Box<dyn PeerTransport>>>,
@@ -94,7 +95,9 @@ impl TransportEndpoint for OneShotEndpoint {
     }
 }
 
-/// 在发送 `HostInfo` 时刻意停顿 `delay` 的被控端传输包装器，精准复现「鉴权通过后、写入 `sessions` 前」并发重连窗口。
+/// Host transport wrapper that deliberately pauses for `delay` when sending `HostInfo`, precisely
+/// reproducing the concurrent reconnect window "after authentication, before writing to
+/// `sessions`".
 struct DelayedHostInfoTransport {
     inner: MemoryPeerTransport,
     delay: Duration,
@@ -149,7 +152,8 @@ impl PeerTransport for DelayedHostInfoTransport {
     }
 }
 
-/// 同设备第二个视频会话不能抢占，其他设备的免视频工具无需等交互槽位。
+/// A second video session from the same device cannot take over, while video-free tools from other
+/// devices need not wait for the interactive slot.
 #[tokio::test]
 async fn per_peer_handshake_mutex_prevents_concurrent_reconnect_dual_active_video_sessions() {
     let host = Arc::new(
@@ -233,8 +237,9 @@ async fn per_peer_handshake_mutex_prevents_concurrent_reconnect_dual_active_vide
         })
     };
 
-    // 25ms 后 C1 正停留在 `HostInfo` 发送延迟窗口内（已鉴权但尚未插入 `sessions`）：
-    // 此时同 peer 并发发起 C2，不同 peer 并发发起 C3。
+    // After 25ms C1 is inside the `HostInfo` send delay window (authenticated but not yet inserted
+    // into `sessions`):
+    // now the same peer concurrently starts C2 and a different peer concurrently starts C3.
     tokio::time::sleep(Duration::from_millis(25)).await;
     let c3_started = Instant::now();
     let c2 = spawn_client(v2_trans, same_peer.clone(), pin.code().to_owned(), false);

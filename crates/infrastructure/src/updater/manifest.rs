@@ -39,7 +39,7 @@ impl UpdateArchiveFormat {
             "tar.gz" => Self::TarGz,
             other => {
                 return Err(InfraError::Update {
-                    reason: format!("不支持的更新包格式：{other}"),
+                    reason: format!("Unsupported update package format: {other}"),
                 });
             }
         };
@@ -54,7 +54,9 @@ impl UpdateArchiveFormat {
         };
         if !allowed {
             return Err(InfraError::Update {
-                reason: format!("平台 {platform_key} 的更新包格式不匹配：{raw}"),
+                reason: format!(
+                    "The update package format for platform {platform_key} does not match: {raw}"
+                ),
             });
         }
         Ok(parsed)
@@ -155,30 +157,39 @@ pub fn parse_and_validate_manifest(
 ) -> Result<Option<VerifiedUpdateRelease>, InfraError> {
     let manifest: UpdateManifestV1 =
         serde_json::from_slice(payload_bytes).map_err(|error| InfraError::Update {
-            reason: format!("更新清单 JSON 结构无效：{error}"),
+            reason: format!("Invalid update manifest JSON structure: {error}"),
         })?;
     if manifest.schema_version != 1 {
         return Err(InfraError::Update {
-            reason: format!("不支持的更新清单版本：v{}", manifest.schema_version),
+            reason: format!(
+                "Unsupported update manifest version: v{}",
+                manifest.schema_version
+            ),
         });
     }
     if manifest.app != "nndesk" {
         return Err(InfraError::Update {
-            reason: format!("更新清单应用标识不匹配：{}", manifest.app),
+            reason: format!(
+                "The update manifest app identifier does not match: {}",
+                manifest.app
+            ),
         });
     }
 
     let current = Version::parse(current_version.trim()).map_err(|error| InfraError::Update {
-        reason: format!("当前版本号格式无效（{current_version}）：{error}"),
+        reason: format!("Invalid current version number format ({current_version}): {error}"),
     })?;
     let remote = Version::parse(manifest.version.trim()).map_err(|error| InfraError::Update {
-        reason: format!("远端版本号格式无效（{}）：{error}", manifest.version),
+        reason: format!(
+            "Invalid remote version number format ({}): {error}",
+            manifest.version
+        ),
     })?;
     let expected_tag = format!("v{}", manifest.version.trim());
     if manifest.release_tag != expected_tag {
         return Err(InfraError::Update {
             reason: format!(
-                "更新清单 release_tag（{}）与版本号（{}）不一致",
+                "The update manifest release_tag ({}) does not match the version number ({})",
                 manifest.release_tag, manifest.version
             ),
         });
@@ -192,7 +203,7 @@ pub fn parse_and_validate_manifest(
         .platforms
         .get(platform_key)
         .ok_or_else(|| InfraError::Update {
-            reason: format!("发布清单缺少当前平台（{platform_key}）的构建产物"),
+            reason: format!("The release manifest has no build artifact for the current platform ({platform_key})"),
         })?;
 
     let archive_format =
@@ -202,7 +213,7 @@ pub fn parse_and_validate_manifest(
     if asset.size == 0 || asset.size > MAX_ARCHIVE_BYTES {
         return Err(InfraError::Update {
             reason: format!(
-                "更新包大小超出允许范围（{} 字节，上限 {MAX_ARCHIVE_BYTES} 字节）",
+                "The update package size is out of the allowed range ({} bytes, limit {MAX_ARCHIVE_BYTES} bytes)",
                 asset.size
             ),
         });
@@ -234,7 +245,9 @@ fn validate_asset_url(
     );
     if !url.starts_with(&normalized_prefix) {
         return Err(InfraError::Update {
-            reason: format!("更新包下载地址不在受信任发布路径下：{url}"),
+            reason: format!(
+                "The update package download URL is not under a trusted release path: {url}"
+            ),
         });
     }
     let tail = &url[normalized_prefix.len()..];
@@ -246,7 +259,7 @@ fn validate_asset_url(
         || tail.contains('#')
     {
         return Err(InfraError::Update {
-            reason: format!("更新包文件名包含非法路径字符：{url}"),
+            reason: format!("The update package file name contains illegal path characters: {url}"),
         });
     }
     Ok(())
@@ -256,7 +269,7 @@ fn validate_asset_url(
 fn validate_sha256_hex(hex: &str) -> Result<(), InfraError> {
     if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(InfraError::Update {
-            reason: format!("更新包 SHA-256 摘要格式无效：{hex}"),
+            reason: format!("Invalid update package SHA-256 digest format: {hex}"),
         });
     }
     Ok(())

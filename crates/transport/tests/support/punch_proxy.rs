@@ -1,4 +1,5 @@
-//! 仅环回使用的 UDP 转发器，保持 socket 打开以模拟没有 ICMP 或 CONNECTION_CLOSE 的双向黑洞。@author kongweiguang
+//! A loopback-only UDP forwarder that keeps the socket open to simulate a two-way black hole with
+//! no ICMP or CONNECTION_CLOSE. @author kongweiguang
 
 use nndesk_protocol::P2pUpgradeMessage;
 use std::{
@@ -18,7 +19,8 @@ pub struct PunchProxy {
 }
 
 impl PunchProxy {
-    /// 两个端点共用同一可达公网映射模型，TLS 与打洞包完全透传。
+    /// Both endpoints share the same reachable public mapping model, with TLS and hole punching
+    /// packets passed through fully.
     pub async fn start() -> Arc<Self> {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -52,7 +54,8 @@ impl PunchProxy {
         })
     }
 
-    /// 仅替换信令中的网络候选，保留原轮次及双方真实证书指纹。
+    /// Replaces only the network candidates in the signalling, keeping the original round and both
+    /// sides' real certificate fingerprints.
     pub fn redirect(&self, signal: &mut P2pUpgradeMessage) {
         let (slot, addrs) = match signal {
             P2pUpgradeMessage::Offer {
@@ -76,24 +79,24 @@ impl PunchProxy {
         *addrs = vec![self.addr.to_string()];
     }
 
-    /// 丢弃后续全部包，不向任一端发送关闭通知。
+    /// Drops every later packet without sending a close notification to either side.
     pub fn blackhole(&self) {
         self.blocked.store(true, Ordering::Release);
     }
 
-    /// 恢复转发以验证短暂接收间隙后的链路。
+    /// Resumes forwarding to verify the link after a brief receive gap.
     pub fn resume(&self) {
         self.blocked.store(false, Ordering::Release);
     }
 
-    /// 记录实际打洞源端口，供关闭后立即重绑验证。
+    /// Records the actual hole punching source port, for verifying an immediate rebind after close.
     pub fn viewer_addr(&self) -> SocketAddr {
         self.endpoints.lock().unwrap()[0].unwrap()
     }
 }
 
 impl Drop for PunchProxy {
-    /// 测试完成即回收只属于该轮的 UDP 绑定。
+    /// Reclaims the UDP bindings belonging only to this round as soon as the test finishes.
     fn drop(&mut self) {
         self.task.abort();
     }

@@ -1,17 +1,21 @@
-//! ScreenCaptureKit 光标配置的跨平台纯 Rust 状态机，供原生适配器与回归测试共享。
+//! Cross-platform pure Rust state machine for ScreenCaptureKit cursor configuration, shared by the
+//! native adapter and regression tests.
 //!
 //! @author kongweiguang
 
 use nndesk_domain::CursorCaptureMode;
 
-/// SCK 光标配置的已提交形态、句柄代次、不确定隔离状态与恢复确认 epoch。
+/// The committed mode, handle generation, indeterminate isolation state and recovery confirmation
+/// epoch of the SCK cursor config.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SckCursorConfigState {
     committed_mode: CursorCaptureMode,
     indeterminate: bool,
-    /// 最近分配的 Objective-C 句柄代次；创建后即使启动失败也不会回退。
+    /// The most recently allocated Objective-C handle generation; it never rolls back after
+    /// creation, even if starting fails.
     handle_generation: u64,
-    /// `epoch` 所属的已确认句柄代次，避免把新句柄的 epoch 与旧句柄比较。
+    /// The confirmed handle generation `epoch` belongs to, so a new handle's epoch is never
+    /// compared with an old handle's.
     confirmed_handle_generation: u64,
     handle_created: bool,
     handle_allocation_pending: bool,
@@ -20,7 +24,8 @@ pub struct SckCursorConfigState {
 }
 
 impl SckCursorConfigState {
-    /// 以已确认形态、初始句柄代次 1 和原生初始 epoch 1 构造状态。
+    /// Builds the state with the confirmed mode, initial handle generation 1 and native initial
+    /// epoch 1.
     pub const fn new(mode: CursorCaptureMode) -> Self {
         Self {
             committed_mode: mode,
@@ -34,23 +39,26 @@ impl SckCursorConfigState {
         }
     }
 
-    /// 返回最后确认的光标形态。
+    /// Returns the last confirmed cursor mode.
     pub const fn committed_mode(&self) -> CursorCaptureMode {
         self.committed_mode
     }
 
-    /// 返回最近分配的 Objective-C 句柄代次。
+    /// Returns the most recently allocated Objective-C handle generation.
     pub const fn handle_generation(&self) -> u64 {
         self.handle_generation
     }
 
-    /// 返回最近确认的原生配置 epoch；其比较范围仅限 `confirmed_handle_generation`。
+    /// Returns the most recently confirmed native config epoch; it is only comparable within
+    /// `confirmed_handle_generation`.
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// 登记一次新 Objective-C 句柄分配；首次使用代次 1，后续分配严格递增。
-    /// 启动失败也消耗代次，防止下次启动复用尚未确认的 epoch 空间。
+    /// Registers a new Objective-C handle allocation; the first use takes generation 1, and later
+    /// allocations increase strictly.
+    /// A failed start also consumes a generation, so the next start cannot reuse an epoch space not
+    /// yet confirmed.
     pub fn allocate_handle_generation(&mut self) -> u64 {
         if self.handle_created {
             self.handle_generation = self.handle_generation.saturating_add(1);
@@ -61,18 +69,20 @@ impl SckCursorConfigState {
         self.handle_generation
     }
 
-    /// 启动失败时结束待确认分配，保留已消耗代次并继续隔离旧状态。
+    /// On a failed start the pending allocation is ended, keeping the consumed generation and
+    /// continuing to isolate the old state.
     pub fn cancel_handle_allocation(&mut self) {
         self.handle_allocation_pending = false;
         self.recovery_confirmed = false;
     }
 
-    /// 查询当前是否处于不确定隔离状态。
+    /// Queries whether it is currently in the indeterminate isolation state.
     pub const fn is_indeterminate(&self) -> bool {
         self.indeterminate
     }
 
-    /// 兼容入口：只同步当前已确认句柄，待分配或代次不匹配时拒绝确认。
+    /// Compatibility entry: only syncs the currently confirmed handle, refusing confirmation for
+    /// pending allocations or generation mismatches.
     pub fn sync_native(
         &mut self,
         mode: CursorCaptureMode,
@@ -87,8 +97,9 @@ impl SckCursorConfigState {
         )
     }
 
-    /// 同步指定句柄的原生查询结果；陈旧或尚未确认的句柄代次不得修改当前状态。
-    /// 同一句柄内恢复仍要求 `native_epoch > self.epoch`。
+    /// Syncs the native query result of a given handle; a stale or not yet confirmed handle
+    /// generation must not modify the current state.
+    /// Recovery within the same handle still requires `native_epoch > self.epoch`.
     pub fn sync_native_for_handle(
         &mut self,
         handle_generation: u64,
@@ -105,10 +116,13 @@ impl SckCursorConfigState {
         self.sync_native_current(mode, indeterminate, native_epoch)
     }
 
-    /// 确认新 Objective-C 句柄已启动并显式应用 `committed_mode`。
-    /// 新句柄的原生 epoch 允许从 1 重新开始；首次启动不产生迁移，真实替换会设置一次性
-    /// 恢复确认，供 media runner 推进全新 capture epoch 并发布 fresh boundary。
-    /// 返回是否接受本次句柄转换；重复、陈旧或同句柄冒充替换均返回 `false`。
+    /// Confirms that a new Objective-C handle has started and explicitly applied `committed_mode`.
+    /// A new handle's native epoch may restart from 1; the first start produces no migration, while
+    /// a real replacement sets a one-time
+    /// recovery confirmation, for the media runner to advance a brand-new capture epoch and publish
+    /// a fresh boundary.
+    /// Returns whether this handle transition is accepted; repeated, stale or same-handle
+    /// impersonated replacements all return `false`.
     pub fn on_handle_replaced(
         &mut self,
         new_handle_generation: u64,
@@ -139,7 +153,8 @@ impl SckCursorConfigState {
         true
     }
 
-    /// 当前已确认句柄内的原生状态转换；隔离解除仍必须严格推进 epoch。
+    /// Native state transition within the currently confirmed handle; lifting isolation must still
+    /// strictly advance the epoch.
     fn sync_native_current(
         &mut self,
         mode: CursorCaptureMode,
@@ -152,7 +167,8 @@ impl SckCursorConfigState {
         }
         let recovering = self.indeterminate;
         if recovering && native_epoch <= self.epoch {
-            // 同句柄尚未提供新 epoch，不能把仍可能混模的采样重新放行。
+            // The same handle has not provided a new epoch yet, so samples that may still be
+            // mixed-mode cannot be let through again.
             return false;
         }
         self.committed_mode = mode;
@@ -164,30 +180,33 @@ impl SckCursorConfigState {
         recovering
     }
 
-    /// 提交超时后进入隔离，并清除可能残留的旧恢复确认。
+    /// After a commit timeout it enters isolation and clears any leftover old recovery
+    /// confirmation.
     pub fn mark_indeterminate(&mut self) {
         self.indeterminate = true;
         self.recovery_confirmed = false;
     }
 
-    /// 无活动原生句柄时只更新后续建流使用的形态，不伪装原生配置已经确认。
+    /// With no active native handle only the mode used by later stream setup is updated, without
+    /// pretending the native config was confirmed.
     pub fn confirm_detached(&mut self, mode: CursorCaptureMode) {
         debug_assert!(!self.indeterminate);
         self.committed_mode = mode;
         self.recovery_confirmed = false;
     }
 
-    /// 原子取出并清除恢复或替换确认，确保 runner 只为每次确认推进一次 media epoch。
+    /// Atomically takes and clears the recovery or replacement confirmation, so the runner advances
+    /// the media epoch only once per confirmation.
     pub fn take_recovery_confirmation(&mut self) -> bool {
         std::mem::take(&mut self.recovery_confirmed)
     }
 
-    /// 隔离期间禁止接受任何视频采样。
+    /// No video samples may be accepted during isolation.
     pub const fn should_accept_sample(&self) -> bool {
         !self.indeterminate
     }
 
-    /// 只有已确认且目标与当前形态相同时才允许无操作短路。
+    /// A no-op short circuit is allowed only when confirmed and the target equals the current mode.
     pub fn should_short_circuit(&self, target: CursorCaptureMode) -> bool {
         !self.indeterminate && self.committed_mode == target
     }

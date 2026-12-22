@@ -97,7 +97,7 @@ fn hud_reports_actual_h264_after_hevc_fallback() {
     );
     let model = popover_model(&actual_sw_sw, Some(&stale));
     assert_eq!(model.codec_mode_label, "H.264");
-    assert_eq!(model.codec_accel_label, "软编 / 软解");
+    assert_eq!(model.codec_accel_label, "SW encode / SW decode");
     assert!(!model.codec_mode_label.contains("HDR10"));
     assert!(!model.codec_mode_label.contains("4:4:4"));
     let summary = model.format_copy_summary();
@@ -111,10 +111,10 @@ fn hud_reports_actual_h264_after_hevc_fallback() {
 #[test]
 fn hud_reports_mixed_host_and_viewer_acceleration() {
     let cases = [
-        (true, true, "H.264 HW", "硬编 / 硬解"),
-        (true, false, "H.264 SW/HW", "软编 / 硬解"),
-        (false, true, "H.264 HW/SW", "硬编 / 软解"),
-        (false, false, "H.264 SW", "软编 / 软解"),
+        (true, true, "H.264 HW", "HW encode / HW decode"),
+        (true, false, "H.264 SW/HW", "SW encode / HW decode"),
+        (false, true, "H.264 HW/SW", "HW encode / SW decode"),
+        (false, false, "H.264 SW", "SW encode / SW decode"),
     ];
     for (viewer_hw, host_hw, hud_suffix, accel) in cases {
         let snap = telemetry(
@@ -156,7 +156,7 @@ fn network_diagnostics_clear_stale_hdr_and_444() {
     );
     let model = popover_model(&baseline_hevc, Some(&stale));
     assert_eq!(model.codec_mode_label, "H.265 (HEVC)");
-    assert_eq!(model.codec_accel_label, "硬编 / 硬解");
+    assert_eq!(model.codec_accel_label, "HW encode / HW decode");
     let summary = model.format_copy_summary();
     assert!(!summary.contains("HDR10"));
     assert!(!summary.contains("4:4:4"));

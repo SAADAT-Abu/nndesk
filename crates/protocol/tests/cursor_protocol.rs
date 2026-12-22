@@ -1,4 +1,5 @@
-//! 光标线缆契约测试：冻结新增判别子、能力位、载荷边界与容错解码。
+//! Cursor wire contract tests: freeze the new discriminants, capability bit, payload bounds and
+//! tolerant decoding.
 //!
 //! @author kongweiguang
 
@@ -10,7 +11,8 @@ use nndesk_protocol::{
     decode_control_frame, encode_control_frame, try_decode_control_frame_tolerant,
 };
 
-/// 构造显示器流上的完整呈现迁移，供判别子与往返测试复用。
+/// Builds a complete presentation migration on a display stream, reused by the discriminant and
+/// round-trip tests.
 fn presentation_update() -> CursorPresentationUpdate {
     CursorPresentationUpdate {
         stream: CursorStreamScope::Display {
@@ -26,7 +28,7 @@ fn presentation_update() -> CursorPresentationUpdate {
     }
 }
 
-/// 构造最小合法位图，避免测试夹杂大块像素初始化逻辑。
+/// Builds the smallest legal bitmap, so tests are not cluttered with large pixel initialization.
 fn bitmap() -> CursorBitmap {
     CursorBitmap {
         width: 2,
@@ -37,7 +39,8 @@ fn bitmap() -> CursorBitmap {
     }
 }
 
-/// 新变体只能追加为 74/75，特性位保持独立且未提前写入组合根能力集。
+/// New variants may only be appended as 74/75; the feature bit stays independent and is not yet in
+/// the composition root's capability set.
 #[test]
 fn cursor_variants_are_appended_with_independent_feature_bit() {
     assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 75);
@@ -81,7 +84,8 @@ fn cursor_variants_are_appended_with_independent_feature_bit() {
     );
 }
 
-/// 新位图校验覆盖零尺寸、超限边长、越界热点和像素长度。
+/// New bitmap validation covers zero size, oversized side length, out-of-bounds hotspot and pixel
+/// length.
 #[test]
 fn cursor_bitmap_validation_rejects_malformed_payloads() {
     assert_eq!(bitmap().validate(), Ok(()));
@@ -121,7 +125,8 @@ fn cursor_bitmap_validation_rejects_malformed_payloads() {
     }
 }
 
-/// 旧版形状校验在收紧边界时保留合法空隐藏更新及隐藏态形状缓存。
+/// Legacy shape validation keeps legal empty hide updates and the hidden-state shape cache while
+/// tightening bounds.
 #[test]
 fn legacy_cursor_validation_tightens_bounds_without_breaking_empty_hide() {
     let empty_hide = CursorShapeUpdate {
@@ -171,7 +176,8 @@ fn legacy_cursor_validation_tightens_bounds_without_breaking_empty_hide() {
     }
 }
 
-/// 容错解码器继续跳过未来标签，但不会把已知 75 号消息的坏载荷静默吞掉。
+/// The tolerant decoder keeps skipping future tags but never silently swallows a bad payload in the
+/// known message 75.
 #[test]
 fn tolerant_decoder_distinguishes_future_tag_from_corrupt_cursor_state() {
     let unknown = [0, 0, 0, 2, 76, 0];

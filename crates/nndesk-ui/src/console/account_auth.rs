@@ -124,7 +124,7 @@ pub(crate) fn submit_account_auth(
                 view.account_policy_probe_generation =
                     view.account_policy_probe_generation.wrapping_add(1);
                 view.account_busy = AccountBusyState::Idle;
-                view.account_error = Some("表单已更改，请重新提交".to_owned());
+                view.account_error = Some("The form has changed. Please submit again".to_owned());
                 cx.notify();
                 return;
             }
@@ -149,9 +149,9 @@ pub(crate) fn submit_account_auth(
                     view.show_notice(
                         NoticeKind::Success,
                         if register_mode {
-                            "账号注册并登录成功"
+                            "Account registered and signed in"
                         } else {
-                            "已登录自建服务器账号"
+                            "Signed in to the self-hosted server account"
                         },
                         cx,
                     );

@@ -611,10 +611,10 @@ impl DesktopSessionBridge {
         remote_host: String,
         remote_port: u16,
     ) -> Result<PortForwardRuleView, String> {
-        let ui = self
-            .ui_bridge
-            .as_ref()
-            .ok_or_else(|| "当前会话尚未接入内嵌端口映射管理服务".to_owned())?;
+        let ui = self.ui_bridge.as_ref().ok_or_else(|| {
+            "This session does not have the embedded port forwarding management service yet"
+                .to_owned()
+        })?;
         ui.add_port_forward_rule_named(
             self.session.effective_device_id(),
             name,
@@ -630,10 +630,10 @@ impl DesktopSessionBridge {
         rule_id: Uuid,
         enabled: bool,
     ) -> Result<PortForwardRuleView, String> {
-        let ui = self
-            .ui_bridge
-            .as_ref()
-            .ok_or_else(|| "当前会话尚未接入内嵌端口映射管理服务".to_owned())?;
+        let ui = self.ui_bridge.as_ref().ok_or_else(|| {
+            "This session does not have the embedded port forwarding management service yet"
+                .to_owned()
+        })?;
         ui.toggle_port_forward_rule(self.session.effective_device_id(), rule_id, enabled)
     }
 
@@ -642,10 +642,10 @@ impl DesktopSessionBridge {
         &self,
         rule_id: Uuid,
     ) -> Result<(), String> {
-        let ui = self
-            .ui_bridge
-            .as_ref()
-            .ok_or_else(|| "当前会话尚未接入内嵌端口映射管理服务".to_owned())?;
+        let ui = self.ui_bridge.as_ref().ok_or_else(|| {
+            "This session does not have the embedded port forwarding management service yet"
+                .to_owned()
+        })?;
         ui.remove_port_forward_rule(rule_id)
     }
 

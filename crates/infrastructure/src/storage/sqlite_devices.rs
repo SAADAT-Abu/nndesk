@@ -64,11 +64,13 @@ impl SqliteDeviceRepository {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)
-                .map_err(|err| InfraError::storage_io("创建设备数据库父目录", err))?;
+            fs::create_dir_all(parent).map_err(|err| {
+                InfraError::storage_io("Creating the device database parent directory", err)
+            })?;
         }
-        let mut conn = Connection::open(&db_path)
-            .map_err(|err| InfraError::database("打开 SQLite 连接", err.to_string()))?;
+        let mut conn = Connection::open(&db_path).map_err(|err| {
+            InfraError::database("Opening the SQLite connection", err.to_string())
+        })?;
         migrate_schema(&mut conn, &db_path)?;
         Ok(Self {
             db_path,
@@ -84,7 +86,7 @@ impl SqliteDeviceRepository {
     /// 读取当前数据库记录的 schema 版本号。
     pub async fn schema_version(&self) -> Result<u32, AppError> {
         let repo = self.clone();
-        run_blocking("读取设备库 schema 版本", move || {
+        run_blocking("Reading the device database schema version", move || {
             let conn = repo.lock_conn()?;
             read_schema_version(&conn)
         })
@@ -98,20 +100,25 @@ impl SqliteDeviceRepository {
         group_name: Option<String>,
     ) -> Result<bool, AppError> {
         let repo = self.clone();
-        run_blocking("更新设备分组", move || {
+        run_blocking("Updating the device group", move || {
             let normalized = normalize_group_name(group_name)?;
             let mut conn = repo.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| InfraError::database("开启设备分组事务", err.to_string()))?;
+                .map_err(|err| {
+                    InfraError::database("Starting the device group transaction", err.to_string())
+                })?;
             let affected = tx
                 .execute(
                     "UPDATE devices SET group_name = ?1, updated_at = ?2 WHERE id = ?3",
                     params![normalized, Utc::now().to_rfc3339(), id.to_string()],
                 )
-                .map_err(|err| InfraError::database("更新设备分组列", err.to_string()))?;
-            tx.commit()
-                .map_err(|err| InfraError::database("提交设备分组事务", err.to_string()))?;
+                .map_err(|err| {
+                    InfraError::database("Updating the device group column", err.to_string())
+                })?;
+            tx.commit().map_err(|err| {
+                InfraError::database("Committing the device group transaction", err.to_string())
+            })?;
             Ok(affected > 0)
         })
         .await
@@ -120,7 +127,7 @@ impl SqliteDeviceRepository {
     /// 查询指定设备的逻辑分组名称；设备不存在或未分组时返回 `Ok(None)`。
     pub async fn get_device_group(&self, id: DeviceId) -> Result<Option<String>, AppError> {
         let repo = self.clone();
-        run_blocking("查询设备分组", move || {
+        run_blocking("Querying the device group", move || {
             let conn = repo.lock_conn()?;
             let group: Option<Option<String>> = conn
                 .query_row(
@@ -129,7 +136,9 @@ impl SqliteDeviceRepository {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|err| InfraError::database("读取设备分组列", err.to_string()))?;
+                .map_err(|err| {
+                    InfraError::database("Reading the device group column", err.to_string())
+                })?;
             Ok(group.flatten())
         })
         .await
@@ -141,7 +150,7 @@ impl SqliteDeviceRepository {
         group_name: Option<String>,
     ) -> Result<Vec<Device>, AppError> {
         let repo = self.clone();
-        run_blocking("按分组查询设备列表", move || {
+        run_blocking("Querying the device list by group", move || {
             let normalized = normalize_group_name(group_name)?;
             let conn = repo.lock_conn()?;
             let rows = match normalized {
@@ -160,7 +169,7 @@ impl SqliteDeviceRepository {
     /// 返回全部已使用的非空分组名称（字典序去重），供侧栏分组筛选展示。
     pub async fn list_groups(&self) -> Result<Vec<String>, AppError> {
         let repo = self.clone();
-        run_blocking("列出设备分组", move || {
+        run_blocking("Listing device groups", move || {
             let conn = repo.lock_conn()?;
             let mut stmt = conn
                 .prepare(
@@ -168,12 +177,16 @@ impl SqliteDeviceRepository {
                      WHERE group_name IS NOT NULL
                      ORDER BY group_name COLLATE NOCASE ASC",
                 )
-                .map_err(|err| InfraError::database("预编译分组查询", err.to_string()))?;
+                .map_err(|err| {
+                    InfraError::database("Preparing the group query", err.to_string())
+                })?;
             let groups = stmt
                 .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|err| InfraError::database("执行分组查询", err.to_string()))?
+                .map_err(|err| InfraError::database("Running the group query", err.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| InfraError::database("解析分组结果", err.to_string()))?;
+                .map_err(|err| {
+                    InfraError::database("Parsing the group results", err.to_string())
+                })?;
             Ok(groups)
         })
         .await
@@ -181,9 +194,12 @@ impl SqliteDeviceRepository {
 
     /// 获取底层 SQLite 连接互斥锁，锁中毒时显式报错而不是继续读脏状态。
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, InfraError> {
-        self.conn
-            .lock()
-            .map_err(|_| InfraError::database("锁定 SQLite 连接", "连接互斥锁已中毒"))
+        self.conn.lock().map_err(|_| {
+            InfraError::database(
+                "Locking the SQLite connection",
+                "The connection mutex is poisoned",
+            )
+        })
     }
 }
 
@@ -192,7 +208,7 @@ impl DeviceRepository for SqliteDeviceRepository {
     /// 列出全部已持久化设备及其快速启动预设，按收藏、在线优先与名称排序。
     async fn list_devices(&self) -> Result<Vec<Device>, AppError> {
         let repo = self.clone();
-        run_blocking("列出全部设备", move || {
+        run_blocking("Listing all devices", move || {
             let conn = repo.lock_conn()?;
             let rows = load_device_rows_with_filter(&conn, "", None)?;
             hydrate_devices(&conn, rows)
@@ -203,7 +219,7 @@ impl DeviceRepository for SqliteDeviceRepository {
     /// 按主键查询单个设备及其全部快速启动预设。
     async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError> {
         let repo = self.clone();
-        run_blocking("按主键读取设备", move || {
+        run_blocking("Reading the device by primary key", move || {
             let conn = repo.lock_conn()?;
             let id_str = id.to_string();
             let rows = load_device_rows_with_filter(&conn, "WHERE id = ?1", Some(&id_str))?;
@@ -219,7 +235,7 @@ impl DeviceRepository for SqliteDeviceRepository {
     ) -> Result<Option<Device>, AppError> {
         let repo = self.clone();
         let endpoint = endpoint_id.as_str().to_owned();
-        run_blocking("按节点标识查询设备", move || {
+        run_blocking("Querying the device by node identifier", move || {
             let conn = repo.lock_conn()?;
             let rows =
                 load_device_rows_with_filter(&conn, "WHERE endpoint_id = ?1", Some(&endpoint))?;
@@ -286,11 +302,13 @@ impl DeviceRepository for SqliteDeviceRepository {
     /// 在事务中删除设备（通过外键 `ON DELETE CASCADE` 自动级联删除关联预设）。
     async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
         let repo = self.clone();
-        run_blocking("删除设备", move || {
+        run_blocking("Deleting the device", move || {
             let conn = repo.lock_conn()?;
             let affected = conn
                 .execute("DELETE FROM devices WHERE id = ?1", params![id.to_string()])
-                .map_err(|err| InfraError::database("删除设备记录", err.to_string()))?;
+                .map_err(|err| {
+                    InfraError::database("Deleting the device record", err.to_string())
+                })?;
             Ok(affected > 0)
         })
         .await
@@ -303,11 +321,11 @@ impl SqliteDeviceRepository {
         validate_device_for_persistence(device)?;
         let repo = self.clone();
         let device = device.clone();
-        run_blocking("保存设备聚合", move || {
+        run_blocking("Saving the device aggregate", move || {
             let lan_addresses_json = serde_json::to_string(&device.lan_addresses)
-                .map_err(|err| InfraError::database("序列化局域网地址列表", err.to_string()))?;
+                .map_err(|err| InfraError::database("Serializing the LAN address list", err.to_string()))?;
             let default_profile_json = serde_json::to_string(&device.default_profile)
-                .map_err(|err| InfraError::database("序列化默认画质配置", err.to_string()))?;
+                .map_err(|err| InfraError::database("Serializing the default quality config", err.to_string()))?;
             let (wol_mac, wol_broadcast, wol_port) = match &device.wol {
                 Some(wol) => (
                     Some(wol.mac_address.to_string()),
@@ -320,12 +338,12 @@ impl SqliteDeviceRepository {
             let mut conn = repo.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| InfraError::database("开启保存设备事务", err.to_string()))?;
+                .map_err(|err| InfraError::database("Starting the save device transaction", err.to_string()))?;
 
             if scope == SaveScope::Ensure {
-                let saved: Option<String> = tx.query_row("SELECT id FROM devices WHERE endpoint_id=?1", [device.endpoint_id.as_str()], |row| row.get(0)).optional().map_err(|err| InfraError::database("查找已有节点", err.to_string()))?;
+                let saved: Option<String> = tx.query_row("SELECT id FROM devices WHERE endpoint_id=?1", [device.endpoint_id.as_str()], |row| row.get(0)).optional().map_err(|err| InfraError::database("Looking up the existing node", err.to_string()))?;
                 if let Some(saved) = saved {
-                    return Uuid::parse_str(&saved).map(DeviceId).map_err(|err| InfraError::database("解析节点主键", err.to_string()));
+                    return Uuid::parse_str(&saved).map(DeviceId).map_err(|err| InfraError::database("Parsing the node primary key", err.to_string()));
                 }
             }
             let upsert_result = tx.execute(
@@ -377,7 +395,7 @@ impl SqliteDeviceRepository {
                 ],
             );
             if let Err(err) = upsert_result {
-                return Err(map_sqlite_write_error("写入设备记录", err));
+                return Err(map_sqlite_write_error("Writing the device record", err));
             }
 
             let device_id_str = device.id.to_string();
@@ -385,7 +403,7 @@ impl SqliteDeviceRepository {
                 "DELETE FROM quick_launch_presets WHERE device_id = ?1",
                 params![device_id_str],
             )
-            .map_err(|err| InfraError::database("清理旧快速启动预设", err.to_string()))?;
+            .map_err(|err| InfraError::database("Cleaning up old quick launch presets", err.to_string()))?;
 
             {
                 let mut stmt = tx
@@ -395,13 +413,13 @@ impl SqliteDeviceRepository {
                             profile_json, preferred_display_id, access_mode
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     )
-                    .map_err(|err| InfraError::database("预编译预设插入语句", err.to_string()))?;
+                    .map_err(|err| InfraError::database("Preparing the preset insert statement", err.to_string()))?;
                 for (index, preset) in device.presets.iter().enumerate() {
                     let profile_json = serde_json::to_string(&preset.profile).map_err(|err| {
-                        InfraError::database("序列化预设画质配置", err.to_string())
+                        InfraError::database("Serializing the preset quality config", err.to_string())
                     })?;
                     let sort_order = i64::try_from(index)
-                        .map_err(|_| InfraError::invalid_input("presets", "预设序号溢出"))?;
+                        .map_err(|_| InfraError::invalid_input("presets", "The preset sequence number overflowed"))?;
                     stmt.execute(params![
                         preset.id.to_string(),
                         device_id_str,
@@ -412,20 +430,20 @@ impl SqliteDeviceRepository {
                         preset.preferred_display_id.map(i64::from),
                         encode_access_mode(preset.access_mode),
                     ])
-                    .map_err(|err| map_sqlite_write_error("写入快速启动预设", err))?;
+                    .map_err(|err| map_sqlite_write_error("Writing the quick launch preset", err))?;
                 }
             }
 
             if scope != SaveScope::Details {
                 tx.execute("DELETE FROM device_quick_apps WHERE device_id = ?1", [&device_id_str])
-                    .map_err(|err| InfraError::database("清理旧快速启动应用", err.to_string()))?;
+                    .map_err(|err| InfraError::database("Cleaning up old quick launch apps", err.to_string()))?;
                 for app in &device.quick_apps {
                     apps::write_app(&tx, &device_id_str, app)?;
                 }
             }
 
             tx.commit()
-                .map_err(|err| InfraError::database("提交保存设备事务", err.to_string()))?;
+                .map_err(|err| InfraError::database("Committing the save device transaction", err.to_string()))?;
             Ok(device.id)
         })
         .await
@@ -441,7 +459,7 @@ where
     task::spawn_blocking(work)
         .await
         .map_err(|err| InfraError::TaskJoin {
-            reason: format!("{task_name}：{err}"),
+            reason: format!("{task_name}: {err}"),
         })?
         .map_err(AppError::from)
 }

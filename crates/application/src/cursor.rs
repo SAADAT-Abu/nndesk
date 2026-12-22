@@ -1,4 +1,5 @@
-//! 宿主/查看方光标协调器：统一协商 epoch、帧门限、旧端降级与单光标渲染状态。
+//! Host/viewer cursor coordinator: unifies epoch negotiation, frame gating, legacy peer fallback
+//! and single-cursor rendering state.
 //!
 //! @author kongweiguang
 
@@ -19,7 +20,8 @@ use nndesk_protocol::{
 
 use crate::ports::media::CursorObservation;
 
-/// 已准备但尚未确认入队的光标更新；其中仅携带消息和提交回执，不修改协调器游标。
+/// A cursor update that is prepared but not yet confirmed as queued; it only carries the message
+/// and commit receipt and does not move the coordinator's cursor.
 #[derive(Clone, Debug)]
 pub struct PreparedCursorUpdate {
     modern: Option<CursorStateUpdate>,
@@ -36,23 +38,26 @@ pub struct PreparedCursorUpdate {
 }
 
 impl PreparedCursorUpdate {
-    /// 返回准备中的现代消息，供发布前检查而不推进发送状态。
+    /// Returns the modern message being prepared, for inspection before publishing without
+    /// advancing send state.
     pub fn modern(&self) -> Option<&CursorStateUpdate> {
         self.modern.as_ref()
     }
 
-    /// 返回准备中的旧版消息，供发布前检查而不推进发送状态。
+    /// Returns the legacy message being prepared, for inspection before publishing without
+    /// advancing send state.
     pub fn legacy(&self) -> Option<&CursorShapeUpdate> {
         self.legacy.as_ref()
     }
 
-    /// 取出待入队消息；回执元数据保留，发送成功后仍须调用 `commit_state_update`。
+    /// Takes the message to queue; the receipt metadata stays, and `commit_state_update` must still
+    /// be called after a successful send.
     pub fn take_messages(&mut self) -> (Option<CursorStateUpdate>, Option<CursorShapeUpdate>) {
         (self.modern.take(), self.legacy.take())
     }
 }
 
-/// 单条宿主流的光标协商与发送去重状态。
+/// Cursor negotiation and send dedup state for a single host stream.
 #[derive(Debug)]
 pub struct HostCursorCoordinator {
     stream: CursorStreamScope,
@@ -76,7 +81,8 @@ pub struct HostCursorCoordinator {
 }
 
 impl Clone for HostCursorCoordinator {
-    /// 克隆时复制协商与发送状态，但回执计数器独立，避免两个协调器互相消耗 ID。
+    /// Cloning copies the negotiation and send state but keeps an independent receipt counter, so
+    /// two coordinators never consume each other's IDs.
     fn clone(&self) -> Self {
         Self {
             stream: self.stream.clone(),
@@ -102,7 +108,8 @@ impl Clone for HostCursorCoordinator {
 }
 
 impl HostCursorCoordinator {
-    /// 为一条媒体流创建协调器，初始呈现由后端能力纯函数推导。
+    /// Creates a coordinator for one media stream; the initial presentation is derived by a pure
+    /// function of backend capabilities.
     pub fn new(
         stream: CursorStreamScope,
         requested_mode: CursorMode,
@@ -132,7 +139,8 @@ impl HostCursorCoordinator {
         }
     }
 
-    /// 清空“已发送”标记而不回退序列号，能力或模式变化后首帧重新全量同步。
+    /// Clears the "sent" markers without rolling back sequence numbers, so the first frame after a
+    /// capability or mode change resyncs fully.
     fn reset_delivery_history(&mut self) {
         self.delivery_generation = self.delivery_generation.wrapping_add(1);
         self.last_sent_shape_id = None;
@@ -140,7 +148,8 @@ impl HostCursorCoordinator {
         self.last_sent_position = None;
     }
 
-    /// 设置对端现代光标协议能力；切换能力时保留单调序列但强制下一帧快照。
+    /// Sets the peer's modern cursor protocol capability; switching keeps the monotonic sequence
+    /// but forces a snapshot on the next frame.
     pub fn set_peer_supports_cursor_presentation(&mut self, supported: bool) {
         if self.peer_supports_cursor_presentation != supported {
             self.peer_supports_cursor_presentation = supported;
@@ -148,7 +157,7 @@ impl HostCursorCoordinator {
         }
     }
 
-    /// 热更新观看权限，并在下次提交前强制重新同步光标状态。
+    /// Hot-updates the view permission and forces a cursor state resync before the next commit.
     pub fn set_view_only(&mut self, view_only: bool) {
         if self.view_only != view_only {
             self.view_only = view_only;
@@ -156,7 +165,7 @@ impl HostCursorCoordinator {
         }
     }
 
-    /// 按当前后端能力规划采集形态，不修改已提交状态。
+    /// Plans the capture mode from current backend capabilities without changing committed state.
     pub fn plan_capture_mode(
         &self,
         requested: CursorMode,
@@ -166,7 +175,8 @@ impl HostCursorCoordinator {
     }
 }
 
-/// 只保留实际采集形态对应的能力，确保提交结果描述真实后端而非计划后端。
+/// Keeps only the capabilities matching the actual capture mode, so the committed result describes
+/// the real backend rather than the planned one.
 fn capabilities_for_actual(mode: CursorCaptureMode) -> CursorBackendCapabilities {
     CursorBackendCapabilities {
         supports_embedded: mode == CursorCaptureMode::Embedded,
@@ -176,7 +186,8 @@ fn capabilities_for_actual(mode: CursorCaptureMode) -> CursorBackendCapabilities
 }
 
 impl HostCursorCoordinator {
-    /// 提交采集器真实形态并推进 epoch；仅现代对端返回呈现迁移消息。
+    /// Commits the capturer's real mode and advances the epoch; only modern peers get a
+    /// presentation migration message.
     pub fn commit_capture_mode(
         &mut self,
         requested: CursorMode,
@@ -217,7 +228,8 @@ impl HostCursorCoordinator {
             })
     }
 
-    /// 将旧版可见性更新编码为空隐藏消息，或将缓存位图编码为完整形状。
+    /// Encodes a legacy visibility update as an empty hide message, or the cached bitmap as a full
+    /// shape.
     fn legacy_shape(
         shape_id: u64,
         visible: bool,
@@ -245,9 +257,11 @@ impl HostCursorCoordinator {
         })
     }
 
-    /// 非破坏性准备状态更新；只有 Separate 采集具备可发布的可靠光标元数据。
+    /// Non-destructively prepares a state update; only Separate capture has reliable cursor
+    /// metadata to publish.
     ///
-    /// 重复调用会得到相同 sequence，未确认入队时不会推进任何 `last_sent_*` 或状态序列。
+    /// Repeated calls return the same sequence; nothing in `last_sent_*` or the state sequence
+    /// advances until queueing is confirmed.
     pub fn prepare_state_update(
         &self,
         obs: &CursorObservation,
@@ -312,7 +326,8 @@ impl HostCursorCoordinator {
         Some(receipt(None, Some(legacy), None))
     }
 
-    /// 在出站入队成功后按回执 ID 单调提交；过期 epoch/能力/代次及乱序旧回执都会被拒绝。
+    /// Commits monotonically by receipt ID after the outbound queue succeeds; stale
+    /// epochs/capabilities/generations and out-of-order old receipts are rejected.
     pub fn commit_state_update(&mut self, receipt: &PreparedCursorUpdate) -> bool {
         if receipt.epoch != self.epoch
             || receipt.delivery_generation != self.delivery_generation
@@ -338,7 +353,8 @@ impl HostCursorCoordinator {
         true
     }
 
-    /// 兼容旧调用方：立即执行“准备 + 提交”；新发布器应改为成功入队后再提交回执。
+    /// Compatibility for older callers: performs "prepare + commit" immediately; new publishers
+    /// should commit the receipt only after queueing succeeds.
     pub fn build_state_update(
         &mut self,
         obs: &CursorObservation,
@@ -353,7 +369,8 @@ impl HostCursorCoordinator {
     }
 }
 
-/// 查看方本地窗口与原生隐藏能力上下文；远端状态由协调器按显示器填充。
+/// Viewer local window and native-hide capability context; remote state is filled in per display by
+/// the coordinator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ViewerDecisionContext {
     pub is_streaming: bool,
@@ -367,7 +384,8 @@ pub struct ViewerDecisionContext {
     pub pointer_lock_active: bool,
 }
 
-/// 尚未到帧边界的未来 epoch 光标状态，序列号独立于当前 confirmed 状态。
+/// Cursor state for a future epoch not yet at its frame boundary; its sequence numbers are
+/// independent of the current confirmed state.
 #[derive(Clone, Debug)]
 struct PendingEpochCursorState {
     sequence: u64,
@@ -376,7 +394,8 @@ struct PendingEpochCursorState {
     shape_id: u64,
 }
 
-/// 单个显示器或应用流的已确认呈现、confirmed 光标状态及有界未来状态缓存。
+/// Confirmed presentation, confirmed cursor state and a bounded future-state cache for a single
+/// display or app stream.
 #[derive(Clone, Debug)]
 struct ViewerDisplayState {
     scope: CursorStreamScope,
@@ -398,7 +417,8 @@ struct ViewerDisplayState {
     shape_cache: BTreeMap<u64, Arc<CursorBitmap>>,
 }
 
-/// 返回流Scope对应的查看方槽位与绑定代次；独立应用使用其唯一 `stream_slot`。
+/// Returns the viewer slot and binding generation for the stream scope; standalone apps use their
+/// unique `stream_slot`.
 fn scope_identity(scope: &CursorStreamScope) -> (u16, u64) {
     match scope {
         CursorStreamScope::Display {
@@ -414,7 +434,8 @@ fn scope_identity(scope: &CursorStreamScope) -> (u16, u64) {
 }
 
 impl ViewerDisplayState {
-    /// 创建空白流状态，任何旧 epoch、序列和形状都不得跨绑定继承。
+    /// Creates a blank stream state; no old epoch, sequence or shape may carry over across
+    /// bindings.
     fn new(scope: CursorStreamScope) -> Self {
         let (_, binding_generation) = scope_identity(&scope);
         Self {
@@ -440,10 +461,13 @@ impl ViewerDisplayState {
 }
 
 impl ViewerDisplayState {
-    /// 同代次能力刷新只作废旧 Ownership、形状与待提升证据，保留帧水位和旧 epoch 围栏。
+    /// A same-generation capability refresh only invalidates old Ownership, shapes and pending
+    /// promotion evidence, keeping the frame watermark and old epoch fence.
     ///
-    /// 保留 `confirmed_epoch` 可继续拒绝能力刷新前的迟到旧 epoch；保留帧水位则允许
-    /// 已呈现帧之后到达的 presentation 在同一代次内立即提升，不会等待重复帧。
+    /// Keeping `confirmed_epoch` still rejects late old epochs from before the capability refresh;
+    /// keeping the frame watermark lets
+    /// a presentation that arrives after its frame was already presented be promoted immediately
+    /// within the same generation, without waiting for a repeat frame.
     fn invalidate_for_capability_refresh(&mut self) {
         self.confirmed_presentation_epoch = None;
         self.confirmed_capture_mode = CursorCaptureMode::Excluded;
@@ -461,7 +485,7 @@ impl ViewerDisplayState {
     }
 }
 
-/// 查看方跨连接、跨显示器的光标状态协调器。
+/// Viewer cursor state coordinator across connections and displays.
 #[derive(Clone, Debug, Default)]
 pub struct ViewerCursorCoordinator {
     connection_generation: u64,
@@ -470,11 +494,13 @@ pub struct ViewerCursorCoordinator {
     displays: BTreeMap<u16, ViewerDisplayState>,
 }
 
-/// 某次 presentation 真正提升为 confirmed 状态时返回的精确迁移，不等价于消息受理结果。
+/// The exact migration returned when a presentation is really promoted to confirmed state; not the
+/// same as the message acceptance result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommittedCursorPresentation {
     pub display_id: u16,
-    /// 与本次 promotion 原子绑定的连接代次和流绑定代次，供锁外回调拒绝迟到 reconcile。
+    /// Connection and stream binding generations bound atomically to this promotion, so callbacks
+    /// outside the lock can reject a late reconcile.
     pub connection_generation: u64,
     pub stream_binding_generation: u64,
     pub epoch: u64,
@@ -483,7 +509,8 @@ pub struct CommittedCursorPresentation {
     pub presentation: CursorPresentation,
 }
 
-/// 从同一份已确认显示状态原子读取的呈现身份，避免回调锁外混用旧缓存绑定代次。
+/// Presentation identity read atomically from the same confirmed display state, so callbacks
+/// outside the lock never mix in a stale cached binding generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConfirmedCursorPresentationIdentity {
     pub connection_generation: u64,
@@ -492,12 +519,14 @@ pub struct ConfirmedCursorPresentationIdentity {
     pub epoch: u64,
 }
 
-/// 查看方形状缓存上限；超过时优先淘汰非当前形状，防止长期会话内存无界增长。
+/// Viewer shape cache cap; when exceeded, non-current shapes are evicted first so long sessions
+/// cannot grow memory without bound.
 const MAX_CACHED_CURSOR_SHAPES: usize = 64;
-/// 每个流保留的未来 epoch 数上限，避免异常对端强制无界缓存。
+/// Cap on future epochs kept per stream, so an abnormal peer cannot force unbounded caching.
 const MAX_PENDING_CURSOR_EPOCHS: usize = 16;
 
-/// 将位图放入有界缓存，保护 confirmed 及各未来 epoch 最新形状，避免提升时缺纹理。
+/// Puts a bitmap into the bounded cache, protecting the latest shapes of the confirmed and each
+/// future epoch so promotion never lacks a texture.
 fn cache_shape(state: &mut ViewerDisplayState, shape_id: u64, shape: CursorBitmap) {
     if !state.shape_cache.contains_key(&shape_id)
         && state.shape_cache.len() >= MAX_CACHED_CURSOR_SHAPES
@@ -520,7 +549,8 @@ fn cache_shape(state: &mut ViewerDisplayState, shape_id: u64, shape: CursorBitma
     state.shape_cache.insert(shape_id, Arc::new(shape));
 }
 
-/// 原子提交呈现及同 epoch 光标状态；没有对应未来状态时清空旧 epoch，绝不沿用到新画面。
+/// Atomically commits the presentation and the same-epoch cursor state; with no matching future
+/// state the old epoch is cleared and never reused on the new picture.
 fn commit_presentation(state: &mut ViewerDisplayState, update: &CursorPresentationUpdate) {
     let previous_epoch = state.confirmed_epoch;
     let new_epoch = update.epoch;
@@ -530,7 +560,8 @@ fn commit_presentation(state: &mut ViewerDisplayState, update: &CursorPresentati
     state.confirmed_presentation = update.effective_mode;
     state.fallback_reason = update.fallback_reason;
 
-    // 同 epoch 的重复呈现通知只更新呈现元数据，不能清掉已经确认的光标状态。
+    // A repeated presentation notice for the same epoch only updates presentation metadata and must
+    // not clear already confirmed cursor state.
     if new_epoch == previous_epoch {
         state
             .pending_epoch_states
@@ -556,7 +587,8 @@ fn commit_presentation(state: &mut ViewerDisplayState, update: &CursorPresentati
         .retain(|epoch, _| *epoch > new_epoch);
 }
 
-/// 合并调用方观察到的帧号与协调器内部水位，并把较新的 Some 值持久化到同一 display 锁内。
+/// Merges the frame number seen by the caller with the coordinator's internal watermark, persisting
+/// the newer Some value under the same display lock.
 fn merge_presented_frame(state: &mut ViewerDisplayState, presented: Option<u64>) -> u64 {
     if let Some(sequence) = presented {
         state.last_presented_frame_seq = Some(
@@ -568,7 +600,8 @@ fn merge_presented_frame(state: &mut ViewerDisplayState, presented: Option<u64>)
     state.last_presented_frame_seq.unwrap_or(0)
 }
 
-/// 在当前权威帧水位下提交到期迁移中 epoch 最高者，并返回这次真实提交的精确内容。
+/// Commits the highest due epoch migration under the current authoritative frame watermark and
+/// returns exactly what was committed.
 fn promote_eligible_transitions(
     state: &mut ViewerDisplayState,
     presented_frame_seq: u64,
@@ -602,17 +635,19 @@ fn promote_eligible_transitions(
 }
 
 impl ViewerCursorCoordinator {
-    /// 创建空查看方协调器，等价于 `Default`。
+    /// Creates an empty viewer coordinator, equivalent to `Default`.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 返回当前连接代次，供调用方核对异步回调归属。
+    /// Returns the current connection generation, so callers can check which connection an async
+    /// callback belongs to.
     pub fn connection_generation(&self) -> u64 {
         self.connection_generation
     }
 
-    /// 重连时原子清空能力、后端标签、全部流状态、未来 epoch 与形状缓存，等待全新握手。
+    /// On reconnect, atomically clears capabilities, backend labels, all stream state, future
+    /// epochs and the shape cache, waiting for a brand-new handshake.
     pub fn reset_for_connection(&mut self, connection_generation: u64) {
         self.connection_generation = connection_generation;
         self.peer_supports_cursor_presentation = false;
@@ -620,9 +655,11 @@ impl ViewerCursorCoordinator {
         self.displays.clear();
     }
 
-    /// 同代次刷新能力时作废旧 Ownership/形状/pending 证据，但逐显示器保留已呈现帧水位。
+    /// A same-generation capability refresh invalidates old Ownership/shape/pending evidence but
+    /// keeps each display's presented-frame watermark.
     ///
-    /// 只有 `reset_for_connection` 才清空整个 map；能力消息晚于首帧到达不得让到期迁移永久待提升。
+    /// Only `reset_for_connection` clears the whole map; a capability message arriving after the
+    /// first frame must not leave a due migration pending forever.
     pub fn set_peer_capabilities(
         &mut self,
         supports_cursor_presentation: bool,
@@ -640,7 +677,7 @@ impl ViewerCursorCoordinator {
         }
     }
 
-    /// 推断旧端采集形态，未知标签保守返回 `Excluded`。
+    /// Infers a legacy peer's capture mode; unknown labels conservatively return `Excluded`.
     fn legacy_capture_mode(&self) -> CursorCaptureMode {
         self.legacy_backend_label
             .as_deref()
@@ -648,7 +685,8 @@ impl ViewerCursorCoordinator {
             .unwrap_or(CursorCaptureMode::Excluded)
     }
 
-    /// 校验并准备流状态；低代次或相同代次的不同 Scope 一律拒绝。
+    /// Validates and prepares stream state; a lower generation, or a different scope at the same
+    /// generation, is always rejected.
     fn prepare_display(&mut self, scope: &CursorStreamScope) -> Option<&mut ViewerDisplayState> {
         let (display_id, generation) = scope_identity(scope);
         let replace = match self.displays.get(&display_id) {
@@ -659,7 +697,8 @@ impl ViewerCursorCoordinator {
             Some(_) => false,
         };
         if replace {
-            // 同连接内重绑不得丢失 UI 已呈现的帧水位；只有显式清理或重连才清零。
+            // A rebind within the same connection must not lose the frame watermark the UI already
+            // presented; only an explicit clear or reconnect resets it.
             let last_presented_frame_seq = self
                 .displays
                 .get(&display_id)
@@ -671,10 +710,12 @@ impl ViewerCursorCoordinator {
         self.displays.get_mut(&display_id)
     }
 
-    /// 受理 presentation，并仅在当前调用真实提交迁移时返回该迁移的精确内容。
+    /// Accepts a presentation, returning the exact migration only when this call really commits it.
     ///
-    /// 返回 `(accepted, committed_transition)`；仅排队等待未来帧时为 `(true, None)`。
-    /// 调用方传 `None` 时完全依赖协调器内帧水位，消除跨 mutex 的 presented-frame lost wakeup。
+    /// Returns `(accepted, committed_transition)`; `(true, None)` when it is only queued for a
+    /// future frame.
+    /// When the caller passes `None` it relies entirely on the coordinator's frame watermark,
+    /// removing a presented-frame lost wakeup across mutexes.
     pub fn on_presentation_changed_committed(
         &mut self,
         update: CursorPresentationUpdate,
@@ -698,7 +739,8 @@ impl ViewerCursorCoordinator {
         (true, committed)
     }
 
-    /// 兼容旧调用方的受理结果包装；需要区分排队与提交的调用方应使用 `.._committed`。
+    /// Acceptance result wrapper for older callers; callers that need to tell queued from committed
+    /// should use `.._committed`.
     pub fn on_presentation_changed(
         &mut self,
         update: CursorPresentationUpdate,
@@ -708,7 +750,8 @@ impl ViewerCursorCoordinator {
             .0
     }
 
-    /// 兼容旧调用方：显式帧号仍会与内部最大值合并后走同一条无竞态路径。
+    /// Compatibility for older callers: an explicit frame number is still merged with the internal
+    /// maximum and takes the same race-free path.
     pub fn on_presentation_update(
         &mut self,
         update: CursorPresentationUpdate,
@@ -717,7 +760,8 @@ impl ViewerCursorCoordinator {
         self.on_presentation_changed(update, Some(current_presented_frame_seq))
     }
 
-    /// 单调推进帧水位，仅在本次帧呈现真实提升了 pending migration 时返回精确迁移。
+    /// Advances the frame watermark monotonically, returning the exact migration only when this
+    /// frame presentation really promoted a pending migration.
     pub fn on_frame_presented_committed(
         &mut self,
         display_id: u16,
@@ -734,13 +778,15 @@ impl ViewerCursorCoordinator {
         promote_eligible_transitions(state, effective_presented, connection_generation)
     }
 
-    /// 兼容旧调用方的布尔包装；帧号即使没有迁移可提升也会照常持久化。
+    /// Boolean wrapper for older callers; the frame number is persisted even when there is no
+    /// migration to promote.
     pub fn on_frame_presented(&mut self, display_id: u16, presented_frame_seq: u64) -> bool {
         self.on_frame_presented_committed(display_id, presented_frame_seq)
             .is_some()
     }
 
-    /// 当前 epoch 直接更新 confirmed 状态；未来 epoch 只进入有界待提升表，绝不覆盖当前画面。
+    /// The current epoch updates confirmed state directly; future epochs only enter the bounded
+    /// pending table and never overwrite the current picture.
     pub fn on_cursor_state(&mut self, update: CursorStateUpdate) -> bool {
         if update.validate().is_err() {
             return false;
@@ -777,7 +823,8 @@ impl ViewerCursorCoordinator {
         if !state.pending_epoch_states.contains_key(&update.epoch)
             && state.pending_epoch_states.len() >= MAX_PENDING_CURSOR_EPOCHS
         {
-            // 保留最接近当前 epoch 的 16 个未来状态，拒绝更远的溢出 epoch。
+            // Keeps the 16 future states closest to the current epoch and rejects further
+            // overflowing epochs.
             let Some((&farthest_epoch, _)) = state.pending_epoch_states.iter().next_back() else {
                 return false;
             };
@@ -801,7 +848,8 @@ impl ViewerCursorCoordinator {
         true
     }
 
-    /// 处理旧端形状消息；现代协议已协商时拒绝混入，避免双 Ownership。
+    /// Handles legacy shape messages; once the modern protocol is negotiated they are rejected,
+    /// avoiding dual Ownership.
     pub fn on_legacy_cursor_shape(&mut self, display_id: u16, shape: CursorShapeUpdate) -> bool {
         if self.peer_supports_cursor_presentation || shape.validate().is_err() {
             return false;
@@ -855,12 +903,13 @@ impl ViewerCursorCoordinator {
         true
     }
 
-    /// 移除指定显示器的全部迁移、位置、可见性与形状缓存。
+    /// Removes all migrations, positions, visibility and shape cache for the given display.
     pub fn clear_display(&mut self, display_id: u16) {
         self.displays.remove(&display_id);
     }
 
-    /// 返回已确认采集形态；尚无现代呈现提交或旧版证据时始终使用协商后的旧后端推断。
+    /// Returns the confirmed capture mode; before any modern presentation commit or legacy evidence
+    /// it always uses the negotiated legacy backend inference.
     pub fn effective_capture_mode(&self, display_id: u16) -> CursorCaptureMode {
         self.displays.get(&display_id).map_or_else(
             || self.legacy_capture_mode(),
@@ -875,17 +924,21 @@ impl ViewerCursorCoordinator {
         )
     }
 
-    /// 返回首个及后续现代 CursorPresentationUpdate 的实际提交 epoch，默认占位状态为 `None`。
+    /// Returns the actual committed epoch of the first and later modern CursorPresentationUpdate;
+    /// the default placeholder state is `None`.
     pub fn confirmed_presentation_epoch(&self, display_id: u16) -> Option<u64> {
         self.displays
             .get(&display_id)
             .and_then(|state| state.confirmed_presentation_epoch)
     }
 
-    /// 同一锁内从单个 display state 原子读取已确认呈现身份；未确认或不存在时返回 `None`。
+    /// Atomically reads the confirmed presentation identity from a single display state under one
+    /// lock; returns `None` if unconfirmed or absent.
     ///
-    /// 约束：调用方不得把 `confirmed_presentation_epoch()` 与独立缓存的绑定代次拼成下限，
-    /// 因为新绑定提交早于协调器回调时会导致 epoch 与旧 binding_generation 错配。
+    /// Constraint: callers must not combine `confirmed_presentation_epoch()` with a separately
+    /// cached binding generation to form a lower bound,
+    /// because when a new binding commits before the coordinator callback, the epoch and the old
+    /// binding_generation would mismatch.
     pub fn confirmed_presentation_identity(
         &self,
         display_id: u16,
@@ -900,7 +953,7 @@ impl ViewerCursorCoordinator {
         })
     }
 
-    /// 返回已确认呈现方式，供 UI 展示真实降级状态。
+    /// Returns the confirmed presentation, for the UI to show the real fallback state.
     pub fn confirmed_presentation(&self, display_id: u16) -> CursorPresentation {
         self.displays
             .get(&display_id)
@@ -909,7 +962,8 @@ impl ViewerCursorCoordinator {
             })
     }
 
-    /// 仅返回 confirmed epoch 的形状，未来或旧 epoch 状态不得提前渲染。
+    /// Only returns the shape of the confirmed epoch; future or old epoch state must not be
+    /// rendered early.
     pub fn current_shape(&self, display_id: u16) -> Option<Arc<CursorBitmap>> {
         self.displays.get(&display_id).and_then(|state| {
             if state.confirmed_state_epoch != Some(state.confirmed_epoch) {
@@ -920,7 +974,8 @@ impl ViewerCursorCoordinator {
         })
     }
 
-    /// 仅在 confirmed bitmap 真实存在时返回配对 shape_id，避免移动端缓存出现像素/ID错配。
+    /// Only returns the paired shape_id when the confirmed bitmap really exists, so the mobile
+    /// cache never mismatches pixels and IDs.
     pub fn confirmed_shape_id(&self, display_id: u16) -> Option<u64> {
         self.displays.get(&display_id).and_then(|state| {
             if state.confirmed_state_epoch != Some(state.confirmed_epoch) {
@@ -934,7 +989,7 @@ impl ViewerCursorCoordinator {
         })
     }
 
-    /// 返回 confirmed epoch 的远端可见性；未知或未确认时为 `None`。
+    /// Returns the remote visibility of the confirmed epoch; `None` when unknown or unconfirmed.
     pub fn remote_visibility(&self, display_id: u16) -> Option<bool> {
         self.displays.get(&display_id).and_then(|state| {
             (state.confirmed_state_epoch == Some(state.confirmed_epoch))
@@ -943,7 +998,7 @@ impl ViewerCursorCoordinator {
         })
     }
 
-    /// 返回 confirmed epoch 的远端归一化坐标。
+    /// Returns the remote normalized coordinates of the confirmed epoch.
     pub fn remote_position_norm(&self, display_id: u16) -> Option<(u16, u16)> {
         self.displays.get(&display_id).and_then(|state| {
             (state.confirmed_state_epoch == Some(state.confirmed_epoch))
@@ -952,14 +1007,15 @@ impl ViewerCursorCoordinator {
         })
     }
 
-    /// 返回当前呈现降级原因。
+    /// Returns the current presentation fallback reason.
     pub fn fallback_reason(&self, display_id: u16) -> Option<CursorFallbackReason> {
         self.displays
             .get(&display_id)
             .and_then(|state| state.fallback_reason)
     }
 
-    /// 合并本地上下文与 confirmed 远端状态；已确认 Hidden/RemoteOverlay 不被乐观 requested_mode 覆盖。
+    /// Merges local context with the confirmed remote state; a confirmed Hidden/RemoteOverlay is
+    /// not overridden by an optimistic requested_mode.
     pub fn decide(&self, display_id: u16, input: ViewerDecisionContext) -> CursorRenderDecision {
         let capture_mode = self.effective_capture_mode(display_id);
         let confirmed_presentation = self.confirmed_presentation(display_id);
@@ -1011,7 +1067,8 @@ impl ViewerCursorCoordinator {
                 };
             }
             CursorPresentation::RemoteOverlay if capture_mode == CursorCaptureMode::Separate => {
-                // view-only 的观察叠加由领域层统一裁决，原生导航指针始终保留。
+                // The view-only observation overlay is decided uniformly by the domain layer, and
+                // the native navigation pointer always stays.
                 if input.view_only {
                     return resolve_viewer_cursor_decision(decision_input);
                 }

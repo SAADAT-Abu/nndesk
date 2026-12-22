@@ -36,7 +36,7 @@ pub(super) fn init_port_forward_inputs(
     window: &mut Window,
     cx: &mut Context<MainConsoleView>,
 ) -> ConsolePortForwardInputs {
-    let rule_name = cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 MySQL"));
+    let rule_name = cx.new(|cx| InputState::new(window, cx).placeholder("Optional, such as MySQL"));
     let local_port = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
     let remote_host = cx.new(|cx| {
         InputState::new(window, cx)
@@ -189,7 +189,11 @@ impl MainConsoleView {
     pub(crate) fn copy_console_proxy_rules(&mut self, cx: &mut Context<Self>) {
         let endpoints = self.collect_console_diag_endpoints(cx);
         let text = build_proxy_rules_clipboard_text(&endpoints);
-        if self.copy_text(&text, "已复制代理软件 DIRECT + fake-ip-filter 直连规则", cx) {
+        if self.copy_text(
+            &text,
+            "Copied the proxy software DIRECT + fake-ip-filter direct rules",
+            cx,
+        ) {
             self.record_console_diag_copy_feedback(DiagCopyTarget::ProxyRules, cx);
         }
     }
@@ -206,8 +210,11 @@ impl MainConsoleView {
                 build_local_ai_prompt_clipboard_text(&probe, &endpoints, &os_label)
             }
         };
-        if self.copy_text(&prompt, "已复制 AI 排障提示词，可直接粘贴至 AI 助手", cx)
-        {
+        if self.copy_text(
+            &prompt,
+            "Copied the AI troubleshooting prompt; paste it into an AI assistant",
+            cx,
+        ) {
             self.record_console_diag_copy_feedback(DiagCopyTarget::AiPrompt, cx);
         }
     }

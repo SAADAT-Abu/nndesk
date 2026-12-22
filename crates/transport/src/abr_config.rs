@@ -1,4 +1,4 @@
-//! ABR 调优参数配置、路径码率上限与帧率阶梯辅助计算模块。
+//! ABR tuning parameter config, path bitrate caps and frame rate ladder helper module.
 //!
 //! @author kongweiguang
 
@@ -6,17 +6,20 @@ use std::time::Duration;
 
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
-/// Relay / Connecting 极端高延迟（>= 500ms）下的紧急保活码率下限（kbps），
-/// 允许在慢速海外中继上突破常规 `min_bitrate_kbps`（如 2 Mbps）排空数秒级缓冲膨胀并避免饿死 QNT 打洞信令。
+/// Emergency keepalive bitrate floor (kbps) under extreme Relay / Connecting latency (>= 500ms),
+/// allowing slow overseas relays to go below the regular `min_bitrate_kbps` (e.g. 2 Mbps) to drain
+/// seconds of bufferbloat and avoid starving QNT hole punching signalling.
 pub(crate) const RELAY_EMERGENCY_MIN_BITRATE_KBPS: u32 = 350;
-/// Relay 极端高延迟下的紧急保活帧率下限（fps）。
+/// Emergency keepalive frame rate floor (fps) under extreme Relay latency.
 pub(crate) const RELAY_EMERGENCY_MIN_FPS: u16 = 15;
-/// 局域网直连（基线 RTT 通常 0~2ms）抗 Wi-Fi 信标微抖动保护门限，避免偶发 20~45ms 抖动触发降码率糊屏。
+/// Wi-Fi beacon micro-jitter protection threshold for direct LAN (baseline RTT usually 0~2ms), so
+/// occasional 20~45ms jitter does not trigger a bitrate drop and blurry picture.
 pub(crate) const LAN_MIN_MILD_QUEUE_DELAY_MS: f32 = 50.0;
 pub(crate) const LAN_MIN_SEVERE_QUEUE_DELAY_MS: f32 = 100.0;
 pub(crate) const LAN_MIN_INSTANT_SEVERE_QUEUE_DELAY_MS: f32 = 160.0;
 
-/// ABR 控制器调优参数，严格约束码率、帧率区间、非对称滤波系数与滞回节奏。
+/// ABR controller tuning parameters, strictly bounding the bitrate and frame rate ranges,
+/// asymmetric filter coefficients and hysteresis pacing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbrConfig {
     pub min_bitrate_kbps: u32,
@@ -48,7 +51,8 @@ pub struct AbrConfig {
 }
 
 impl Default for AbrConfig {
-    /// 返回适配 1080p/4K 实时远控的默认 ABR 配置（快降止血、慢升防震荡）。
+    /// Returns the default ABR config for 1080p/4K real-time remote control (drop fast to stop the
+    /// bleeding, rise slowly to avoid oscillation).
     fn default() -> Self {
         Self {
             min_bitrate_kbps: 1_500,
@@ -82,7 +86,7 @@ impl Default for AbrConfig {
 }
 
 impl AbrConfig {
-    /// 根据领域层 `StreamProfile` 生成受其上下限严格钳位的 ABR 配置。
+    /// Produces an ABR config strictly clamped to the bounds of the domain layer `StreamProfile`.
     pub fn from_profile(profile: &StreamProfile) -> Self {
         let mut config = Self::default();
         let min_kbps = profile.min_bitrate_kbps.max(256);
@@ -97,11 +101,15 @@ impl AbrConfig {
         config
     }
 
-    /// 计算给定传输路径的标称码率上限（仅受 `max_bitrate_kbps` 封顶，不按 `min_bitrate_kbps` 抬升）。
+    /// Computes the nominal bitrate cap of a transport path (capped only by `max_bitrate_kbps`, not
+    /// raised by `min_bitrate_kbps`).
     ///
-    /// 设计原因：Relay/Connecting 在高码率画质档位（如 4K/游戏档 `min_bitrate_kbps = 8~10 Mbps`）下
-    /// 仍必须遵守中继 4 Mbps / 2.5 Mbps 的标称上限；真正的码率下限由 `effective_path_bitrate_bounds`
-    /// 结合路径与 RTT 统一给出，避免两个方法各自钳位造成下限反向抬高上限。
+    /// Design: under high bitrate quality tiers (e.g. 4K/gaming tier `min_bitrate_kbps = 8~10
+    /// Mbps`), Relay/Connecting
+    /// must still respect the relay's nominal 4 Mbps / 2.5 Mbps caps; the real bitrate floor is
+    /// given uniformly by `effective_path_bitrate_bounds`
+    /// from the path and RTT, so two methods clamping separately cannot let the floor raise the
+    /// cap.
     pub fn path_bitrate_cap(&self, path: TransportPathKind) -> u32 {
         let raw_cap = match path {
             TransportPathKind::DirectLan => self.lan_cap_bitrate_kbps,
@@ -112,14 +120,20 @@ impl AbrConfig {
         raw_cap.min(self.max_bitrate_kbps)
     }
 
-    /// 统一计算指定路径与 RTT 下的有效码率边界 `(floor_kbps, cap_kbps)`。
+    /// Computes the effective bitrate bounds `(floor_kbps, cap_kbps)` for the given path and RTT
+    /// uniformly.
     ///
-    /// 设计取舍：
-    /// - Relay / Connecting 全 RTT 区间统一使用 350 kbps 紧急保活下限，使 4K/游戏档也能在慢速中继上
-    ///   突破 `min_bitrate_kbps` 排空缓冲；上限严格按标称 RTT 阶梯封顶并按 `[floor, max]` 钳位，
-    ///   绝不被 `min_bitrate_kbps` 反向抬高（修复高画质档位中继上限被抬到 8~10 Mbps 的根因）；
-    /// - DirectLan / DirectWan 保留 `min_bitrate_kbps` 下限与既有上限策略（DirectWan >= 250ms 封顶 8 Mbps）。
-    /// - 始终保证 `floor <= cap <= max_bitrate_kbps`，调用方可直接用于初始码率、ABR 输出与热重配钳位。
+    /// Trade-offs:
+    /// - Relay / Connecting use the 350 kbps emergency keepalive floor across the whole RTT range,
+    ///   so 4K/gaming tiers can also go below
+    ///   `min_bitrate_kbps` on slow relays to drain buffers; the cap follows the nominal RTT ladder
+    ///   strictly and is clamped to `[floor, max]`,
+    ///   never raised by `min_bitrate_kbps` (fixing the root cause of relay caps being raised to
+    ///   8~10 Mbps on high quality tiers);
+    /// - DirectLan / DirectWan keep the `min_bitrate_kbps` floor and the existing cap policy
+    ///   (DirectWan >= 250ms capped at 8 Mbps).
+    /// - `floor <= cap <= max_bitrate_kbps` always holds, so callers can use it directly for the
+    ///   initial bitrate, ABR output and hot reconfiguration clamping.
     pub fn effective_path_bitrate_bounds(
         &self,
         path: TransportPathKind,
@@ -177,17 +191,23 @@ impl AbrConfig {
         }
     }
 
-    /// 结合传输路径与绝对 RTT 计算有效码率上限：解决 Relay 稳态高 RTT 时 `queue_delay == 0` 盲目拉高码率，
-    /// 以及海外慢速中继 RTT >= 500ms/1000ms 时被 `min_bitrate_kbps = 2000` 锁死引发数秒缓冲膨胀的问题。
+    /// Computes the effective bitrate cap from the transport path and absolute RTT: fixes blindly
+    /// raising the bitrate on Relay with steady high RTT when `queue_delay == 0`,
+    /// and slow overseas relays with RTT >= 500ms/1000ms being locked by `min_bitrate_kbps = 2000`,
+    /// causing seconds of bufferbloat.
     pub fn effective_path_bitrate_cap(&self, path: TransportPathKind, rtt_ms: u32) -> u32 {
         self.effective_path_bitrate_bounds(path, rtt_ms).1
     }
 
-    /// 统一计算指定路径与 RTT 下的有效帧率边界 `(min_fps, max_fps)`。
+    /// Computes the effective frame rate bounds `(min_fps, max_fps)` for the given path and RTT
+    /// uniformly.
     ///
-    /// 设计原因：普通 ABR 采样、Profile 热重配与活跃媒体路径切换必须共用同一阶梯，
-    /// 避免评估时限制为 20fps 而热重配仍保留 60/144fps；Relay >=500ms 使用 15fps 紧急下限，
-    /// >=500ms／>=1000ms 分别封顶 20/15fps，且始终保证 `min_fps <= max_fps`。
+    /// Design: ordinary ABR samples, Profile hot reconfiguration and active media path switches
+    /// must share the same ladder,
+    /// so evaluation cannot limit to 20fps while hot reconfiguration keeps 60/144fps; Relay >=500ms
+    /// uses a 15fps emergency floor,
+    /// RTTs of at least 500ms / 1000ms are capped at 20/15fps respectively, and
+    /// `min_fps <= max_fps` always holds.
     pub fn effective_path_fps_bounds(&self, path: TransportPathKind, rtt_ms: u32) -> (u16, u16) {
         let min_fps = if matches!(
             path,
@@ -218,8 +238,10 @@ impl AbrConfig {
         (min_fps, max_fps)
     }
 
-    /// 计算长时间静止后恢复运动时的 QUIC BBRv3 安全软启动上限（kbps），
-    /// 防止画面静置导致拥塞窗口空闲衰减（Idle Restart）后首拍 45~120 Mbps 洪峰冲爆发送队列。
+    /// Computes the QUIC BBRv3 safe slow-start cap (kbps) when motion resumes after a long still
+    /// period,
+    /// so the first 45~120 Mbps burst after the congestion window decays while idle (Idle Restart)
+    /// does not overflow the send queue.
     pub(crate) fn idle_wakeup_safe_cap(&self, path: TransportPathKind, rtt_ms: u32) -> f32 {
         let (floor_kbps, cap_kbps) = self.effective_path_bitrate_bounds(path, rtt_ms);
         let path_cap = cap_kbps as f32;
@@ -234,10 +256,13 @@ impl AbrConfig {
     }
 }
 
-/// 根据画质档位、初始连接路径与实时 RTT 计算宿主首帧编码初始码率（kbps）。
+/// Computes the host's initial first-frame encoding bitrate (kbps) from the quality tier, initial
+/// connection path and live RTT.
 ///
-/// 在 Relay / Connecting 路径下主动收敛初始码率至 `2_500–3_000 kbps` 区间（高 RTT 进一步收窄至 `2_000 kbps`）
-/// 并严格受 `profile` 上下限钳位，防止跨网首帧 IDR 过大撑爆中继缓冲区。
+/// On Relay / Connecting paths, the initial bitrate converges to the `2_500–3_000 kbps` range
+/// (narrowed further to `2_000 kbps` at high RTT)
+/// and is strictly clamped to the `profile` bounds, so an oversized cross-network first IDR frame
+/// cannot overflow the relay buffer.
 pub fn initial_bitrate_for_path(
     profile: &StreamProfile,
     path: TransportPathKind,
@@ -259,7 +284,8 @@ pub fn initial_bitrate_for_path(
     preferred.clamp(floor, cap)
 }
 
-/// 映射传输路径带宽等级，用于区分路径升级（如 Connecting/Relay -> DirectLan）与路径降级。
+/// Maps transport path bandwidth tiers, to tell a path upgrade (e.g. Connecting/Relay -> DirectLan)
+/// from a downgrade.
 pub(crate) fn path_tier(path: TransportPathKind) -> u8 {
     match path {
         TransportPathKind::Connecting => 0,
@@ -269,7 +295,8 @@ pub(crate) fn path_tier(path: TransportPathKind) -> u8 {
     }
 }
 
-/// 将帧率按标准刷新档位平滑下调一级，避免细碎帧率导致编码器频繁重建 GOP。
+/// Smoothly lowers the frame rate by one standard refresh step, so odd frame rates do not make the
+/// encoder rebuild GOPs often.
 pub(crate) fn step_down_fps(current: u16, min_fps: u16) -> u16 {
     let next = if current > 120 {
         120
@@ -285,7 +312,8 @@ pub(crate) fn step_down_fps(current: u16, min_fps: u16) -> u16 {
     next.max(min_fps)
 }
 
-/// 将帧率按标准刷新档位平滑上调一级，确保恢复过程肉眼无突兀跳变。
+/// Smoothly raises the frame rate by one standard refresh step, so recovery has no visible abrupt
+/// jumps.
 pub(crate) fn step_up_fps(current: u16, max_fps: u16) -> u16 {
     let next = if current < 45 {
         45

@@ -110,7 +110,7 @@ pub(super) fn spawn_subscribe_display_op(
         {
             Ok(()) => cursor_registration.commit(),
             Err(err) => {
-                warn!(session_id = %ctx.session_id, display_id, "启动从属副屏编码管线失败：{err}");
+                warn!(session_id = %ctx.session_id, display_id, "Failed to start the secondary display encoding pipeline: {err}");
             }
         }
     });
@@ -139,7 +139,7 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
             warn!(
                 session_id = %ctx.session_id,
                 reason = %block_reason,
-                "被控端当前硬件编解码受全局护盾拦截，诚实拒绝远端开启硬件编解码请求"
+                "The host's hardware encoding is blocked by the global shield, so the remote request to enable hardware encoding is honestly refused"
             );
             send_system_control_ack(
                 &ctx.peer_ctrl,
@@ -281,7 +281,7 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
                 .await;
             }
             Err(err) => {
-                warn!(session_id = %ctx.session_id, enabled, "热切换硬软编码偏好失败：{err}");
+                warn!(session_id = %ctx.session_id, enabled, "Failed to hot switch the hardware/software encoding preference: {err}");
                 ctx.prefer_hardware_codec
                     .store(prev_prefer_hw, Ordering::SeqCst);
                 *ctx.saved_hw_format
@@ -385,7 +385,7 @@ pub(super) fn spawn_hot_profile_update_op(
         .find(|record| record.session_id == ctx.session_id)
         .map(|record| record.session_generation)
     else {
-        warn!(session_id = %ctx.session_id, "Profile 候选对应的会话已退出");
+        warn!(session_id = %ctx.session_id, "The session for the Profile candidate has exited");
         return;
     };
     let update = HostProfileUpdate::new(generation, tx);
@@ -497,7 +497,7 @@ pub(super) fn spawn_hot_profile_update_op(
                         session_id = %ctx.session_id,
                         from = ?prev_codec,
                         to = ?effective_neg.selected_codec,
-                        "被控端热切编码器完成，回发最新 NegotiateStream"
+                        "The host finished hot switching the encoder; sending back the latest NegotiateStream"
                     );
                     let _ = ctx
                         .webrtc_slot
@@ -508,7 +508,7 @@ pub(super) fn spawn_hot_profile_update_op(
                         .await;
                 }
                 Err(err) => {
-                    warn!(session_id = %ctx.session_id, "热切编码器失败，保留原运行器且回滚未提交配置：{err}");
+                    warn!(session_id = %ctx.session_id, "Failed to hot switch the encoder; keeping the original runner and rolling back the uncommitted config: {err}");
                     rollback_failed_profile_update(&ctx, &update).await;
                 }
             }
@@ -523,7 +523,7 @@ pub(super) fn spawn_hot_profile_update_op(
         ) {
             Ok(committed) => committed,
             Err(err) => {
-                warn!(session_id = %ctx.session_id, "桌面被控端同编码热更新提交失败：{err}");
+                warn!(session_id = %ctx.session_id, "Failed to commit the desktop host same-codec hot update: {err}");
                 rollback_failed_profile_update(&ctx, &update).await;
                 return;
             }
@@ -621,7 +621,7 @@ async fn rebuild_desktop_media_runner_with_request(
         .map_or(1, nndesk_media::HostMediaRunner::next_frame_seq);
     if ctx.cancel_ctrl.is_cancelled() {
         return Err(AppError::Cancelled(
-            "会话已断开，取消媒体管线热重建".to_owned(),
+            "The session disconnected; cancelling the media pipeline hot rebuild".to_owned(),
         ));
     }
 
@@ -655,13 +655,13 @@ async fn rebuild_desktop_media_runner_with_request(
         .active_sessions()
         .into_iter()
         .find(|r| r.session_id == ctx.session_id)
-        .ok_or_else(|| AppError::NotFound(format!("未找到会话 {}", ctx.session_id)))?;
+        .ok_or_else(|| AppError::NotFound(format!("Session {} not found", ctx.session_id)))?;
     // 硬件切换与运行期恢复必须在启动前固定已提交 Profile，pending B 不得被提升。
     let expected_committed_profile = ctx
         .orchestrator
         .committed_host_media_profile(ctx.session_id)
         .map(|snapshot| snapshot.profile)
-        .ok_or_else(|| AppError::NotFound(format!("未找到会话 {}", ctx.session_id)))?;
+        .ok_or_else(|| AppError::NotFound(format!("Session {} not found", ctx.session_id)))?;
     let expected_session_generation = fallback_record.session_generation;
     let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
     let mut started =
@@ -674,7 +674,7 @@ async fn rebuild_desktop_media_runner_with_request(
         })
         .await;
         return Err(AppError::Cancelled(
-            "会话已断开，回收刚创建的媒体管线".to_owned(),
+            "The session disconnected; reclaiming the newly created media pipeline".to_owned(),
         ));
     }
     // 在任何共享 runner、Profile 或 cursor 状态变化前提交权威流配置；失败只回收候选。
@@ -694,7 +694,9 @@ async fn rebuild_desktop_media_runner_with_request(
             let _ = started.runner.shutdown(stop_deadline);
         })
         .await;
-        return Err(AppError::Conflict("重建期间会话代次已变化".to_owned()));
+        return Err(AppError::Conflict(
+            "The session generation changed during the rebuild".to_owned(),
+        ));
     }
     if !ctx
         .subordinate_runners
@@ -706,7 +708,7 @@ async fn rebuild_desktop_media_runner_with_request(
         })
         .await;
         return Err(AppError::Conflict(
-            "主屏光标初始呈现槽仍被上一替换占用，拒绝提前提交替换配置".to_owned(),
+            "The primary display cursor initial presentation slot is still used by the previous replacement; refusing to commit the replacement config early".to_owned(),
         ));
     }
     let effective = started.effective;
@@ -747,7 +749,9 @@ async fn rebuild_desktop_media_runner_with_request(
     let primary_generation = ctx
         .subordinate_runners
         .attach_primary_runner(&started.runner, display_id)
-        .ok_or_else(|| AppError::Conflict("主屏 runner 在提交时已过期".to_owned()))?;
+        .ok_or_else(|| {
+            AppError::Conflict("The primary display runner expired at commit".to_owned())
+        })?;
     drop(crate::host_pumps::spawn_host_media_fatal_watcher(
         started.runner.fatal_exit_receiver(),
         Arc::clone(&ctx.peer_ctrl),
@@ -879,7 +883,7 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
                 session_id = %ctx.session_id,
                 codec = ?failure.codec,
                 kind = failure.kind.as_str(),
-                "主屏编码器持续失败，按候选链尝试下一编码器恢复会话"
+                "The primary display encoder keeps failing; trying the next encoder in the candidate chain to recover the session"
             );
             let mut last_err = None;
             let mut recovered = None;
@@ -904,7 +908,7 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
                         break;
                     }
                     Err(err) => {
-                        warn!(session_id = %ctx.session_id, attempt, "运行期编码器恢复失败：{err}");
+                        warn!(session_id = %ctx.session_id, attempt, "Runtime encoder recovery failed: {err}");
                         last_err = Some(err);
                         if attempt + 1 < 3 {
                             tokio::select! {
@@ -926,7 +930,7 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
             } else if last_err.is_some() {
                 ctx.primary_recovery_exhausted
                     .store(true, Ordering::Release);
-                warn!(session_id = %ctx.session_id, "主屏恢复候选重试耗尽，恢复任务干净终止");
+                warn!(session_id = %ctx.session_id, "Primary display recovery candidate retries exhausted; the recovery task ended cleanly");
             }
             break;
         }

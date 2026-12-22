@@ -1,10 +1,15 @@
-//! QUIC 连接路径观测与滑动窗口链路统计采样（DirectLan / DirectWan / Relay / 微秒浮点 RTT / 丢包 / 码率）。
+//! QUIC connection path observation and sliding window link statistics sampling (DirectLan /
+//! DirectWan / Relay / microsecond float RTT / loss / bitrate).
 //!
-//! 设计要点：
-//! - 将路径 RTT 从 `as_millis()` 整数截断升级为微秒级浮点计算（`rtt_ms_f32`）与非零向上取整毫秒，
-//!   彻底根治局域网 `<1ms` RTT 被截断为 `0` 导致视频发送预算退化为 120ms 的缺陷；
-//! - 优先基于当前活跃路径的 `PathStats` 扣除 PLPMTUD MTU 探针包计算真实业务丢包率，
-//!   并在路径切换时自动重置滑动基线，避免历史旧路径丢包污染新打通路径的 ABR 决策。
+//! Design points:
+//! - path RTT is upgraded from integer `as_millis()` truncation to microsecond float computation
+//!   (`rtt_ms_f32`) and non-zero ceiling milliseconds,
+//!   fully fixing the defect where LAN `<1ms` RTT truncated to `0` degraded the video send budget
+//!   to 120ms;
+//! - the real business loss rate is computed from the current active path's `PathStats` with
+//!   PLPMTUD MTU probe packets subtracted,
+//!   and the sliding baseline is reset automatically on path switches, so historical loss on an old
+//!   path cannot pollute ABR decisions on a newly punched path.
 //!
 //! @author kongweiguang
 
@@ -22,11 +27,17 @@ use nndesk_domain::TransportPathKind;
 
 const MIN_STATS_WINDOW_SECS: f64 = 0.05;
 const MIN_RELIABLE_LOSS_SAMPLE_PACKETS: u64 = 5;
-/// 滑动丢包统计窗长（1.5 秒）：参考 iroh-live 2s 窗口实践并略作收紧，消除 50ms 微窗单包丢包制造的 20% 伪尖刺。
+/// Sliding loss statistics window length (1.5 seconds): following iroh-live's 2s window practice,
+/// slightly tightened, removing the 20% false spikes a single lost packet creates in a 50ms micro
+/// window.
 const LOSS_SLIDING_WINDOW: Duration = Duration::from_millis(1_500);
-/// 滑动窗内达到可靠直报的最小总发包数；低于此阈值时按样本占比平滑衰减，避免低频心跳/静态画面单包丢失误杀码率。
+/// Minimum total packets sent in the sliding window for reliable direct reporting; below this
+/// threshold it decays smoothly by sample share, so a single lost packet of low-frequency
+/// heartbeats/static pictures does not kill the bitrate.
 const MIN_SLIDING_LOSS_PACKETS: u64 = 20;
-/// 单次突发丢包快速直通阈值：同一采样间隔内发出 >= 20 包且丢包 >= 3 包时跳过长窗惯性，立即反映真实网络恶化。
+/// Fast pass-through threshold for a single loss burst: when >= 20 packets are sent and >= 3 lost
+/// in the same sample interval, the long-window inertia is skipped to reflect real network
+/// deterioration immediately.
 const FAST_BURST_MIN_SENT: u64 = 20;
 const FAST_BURST_MIN_LOST: u64 = 3;
 
@@ -34,26 +45,32 @@ pub use crate::stats_rtt_window::{
     BASELINE_MIN_RTT_WINDOW, SHORT_MIN_RTT_WINDOW, SlidingMinRttTracker,
 };
 
-/// 活跃连接路径实时快照（保留原始微秒级 `Duration`、浮点毫秒 RTT 与对端可读地址）。
+/// Live snapshot of the active connection path (keeping the raw microsecond `Duration`, float
+/// millisecond RTT and the peer's readable address).
 #[derive(Clone, Debug)]
 pub struct ConnectionPathSnapshot {
     pub path_id: Option<PathId>,
     pub path_kind: TransportPathKind,
-    /// 原始路径往返时延（微秒精度，直接来自 QUIC `PathStats::rtt`）。
+    /// Raw path round-trip time (microsecond precision, directly from QUIC `PathStats::rtt`).
     pub rtt: Duration,
-    /// 微秒级浮点毫秒 RTT（如 `350µs -> 0.35ms`），供 GCC-Lite 排队梯度精密追踪。
+    /// Microsecond-resolution float millisecond RTT (e.g. `350µs -> 0.35ms`), for precise GCC-Lite
+    /// queueing gradient tracking.
     pub rtt_ms_f32: f32,
-    /// 非零向上取整的整数毫秒 RTT（亚毫秒 `<1ms` 真实链路记为 `1`，未采样 `ZERO` 记为 `0`）。
+    /// Non-zero ceiling integer millisecond RTT (a real sub-millisecond `<1ms` link counts as `1`,
+    /// an unsampled `ZERO` as `0`).
     pub rtt_ms: u32,
-    /// 当前活跃路径的对端纯 IP（已去 IPv4-mapped IPv6 前缀）或中继主机名。
+    /// The peer's plain IP on the current active path (IPv4-mapped IPv6 prefix removed) or the
+    /// relay hostname.
     pub remote_addr: Option<String>,
     pub path_stats: Option<PathStats>,
 }
 
-/// 将 `Duration` 精确换算为微秒级浮点毫秒（`f32`），保留局域网亚毫秒分辨率。
+/// Converts a `Duration` exactly to microsecond-resolution float milliseconds (`f32`), keeping LAN
+/// sub-millisecond resolution.
 ///
-/// 设计原因：过去使用 `Duration::as_millis()` 会把局域网 `0.2~0.9ms` 直接截断成 `0`，
-/// 导致队列超时预算误判链路未初始化并锁死在 120ms 窄预算，同时造成 ABR RTT 梯度阶跃伪抖动。
+/// Design: `Duration::as_millis()` used to truncate LAN `0.2~0.9ms` straight to `0`,
+/// making the queue timeout budget think the link was uninitialized and lock into the narrow 120ms
+/// budget, while also causing step-like false jitter in the ABR RTT gradient.
 pub fn duration_to_millis_f32(rtt: Duration) -> f32 {
     if rtt.is_zero() {
         return 0.0;
@@ -66,8 +83,9 @@ pub fn duration_to_millis_f32(rtt: Duration) -> f32 {
     }
 }
 
-/// 将 `Duration` 转换为对外展示与整数上限计算用的毫秒值：
-/// 仅当 `rtt.is_zero()` 时返回 `0`；任何非零亚毫秒微秒值（如 `300µs`）至少计为 `1ms`。
+/// Converts a `Duration` to milliseconds for display and integer cap computations:
+/// returns `0` only when `rtt.is_zero()`; any non-zero sub-millisecond value (e.g. `300µs`) counts
+/// as at least `1ms`.
 pub fn duration_to_ceil_millis_u32(rtt: Duration) -> u32 {
     if rtt.is_zero() {
         return 0;
@@ -83,22 +101,28 @@ pub use crate::path_addr::{
     select_local_display_ip_for_remote,
 };
 
-/// 返回当前已选活跃路径的操作快照；若尚无 `is_selected()` 路径则返回 `Connecting` 空快照。
+/// Returns the operational snapshot of the currently selected active path; returns an empty
+/// `Connecting` snapshot if no path is `is_selected()` yet.
 ///
-/// 设计原因：未选中候选路径不得驱动 ABR、视频发送预算或升级状态机，
-/// 因此这里只暴露已选路径的 RTT / 丢包 / 地址信息，避免连接初期被候选直连误判为局域网。
+/// Design: unselected candidate paths must not drive ABR, the video send budget or the upgrade
+/// state machine,
+/// so only the selected path's RTT / loss / address are exposed here, avoiding candidate direct
+/// paths being mistaken for LAN early in the connection.
 pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
     inspect_iroh_path(conn).0
 }
 
-/// 返回当前真正选中的活跃路径类型；若有候选路径但尚无 `is_selected()` 路径则返回 `Connecting`。
+/// Returns the type of the path actually selected; returns `Connecting` if there are candidate
+/// paths but none is `is_selected()` yet.
 ///
-/// 设计原因：P2P 升级状态机不得把尚未接管的候选直连误判为原生直连，否则会提前取消/接管升级轮次。
+/// Design: the P2P upgrade state machine must not mistake a candidate direct path that has not
+/// taken over for native direct, or it would cancel/take over upgrade rounds early.
 pub fn inspect_active_path_kind(conn: &Connection) -> TransportPathKind {
     inspect_iroh_path(conn).1
 }
 
-/// 按“是否已有选中路径”归约活跃路径类型，供同一次路径读取与单元测试复用。
+/// Reduces the active path type by "is there a selected path", reused by the same path read and by
+/// unit tests.
 pub(crate) fn active_path_kind_for_selection(
     has_selected: bool,
     candidate_kind: TransportPathKind,
@@ -110,7 +134,8 @@ pub(crate) fn active_path_kind_for_selection(
     }
 }
 
-/// 构造未选中任何路径时的保守 `Connecting` 空快照（零 RTT、无统计、无远端地址）。
+/// Builds the conservative empty `Connecting` snapshot for when no path is selected (zero RTT, no
+/// statistics, no remote address).
 fn connecting_snapshot() -> ConnectionPathSnapshot {
     ConnectionPathSnapshot {
         path_id: None,
@@ -123,10 +148,12 @@ fn connecting_snapshot() -> ConnectionPathSnapshot {
     }
 }
 
-/// 按选中状态投影路径快照：未选中时丢弃候选的 LAN/直连/RTT 详情，只保留 `Connecting` 空快照。
+/// Projects the path snapshot by selection state: when unselected, the candidate's LAN/direct/RTT
+/// details are discarded, leaving only an empty `Connecting` snapshot.
 ///
-/// `inspect_route`、`sample_route` 与 `inspect_connection_path` 共用该投影，
-/// 确保候选路径无法通过任何操作入口影响 ABR 或视频节流预算。
+/// `inspect_route`, `sample_route` and `inspect_connection_path` share this projection,
+/// so candidate paths cannot affect ABR or the video throttle budget through any operational entry
+/// point.
 pub(crate) fn snapshot_for_path_selection(
     candidate: ConnectionPathSnapshot,
     has_selected: bool,
@@ -138,7 +165,8 @@ pub(crate) fn snapshot_for_path_selection(
     }
 }
 
-/// 同一次读取中仅提取 `is_selected()` 路径，绝不用未选中候选路径兜底驱动运营统计。
+/// Only the `is_selected()` path is extracted in the same read, never falling back to unselected
+/// candidate paths to drive operational statistics.
 fn inspect_iroh_path(conn: &Connection) -> (ConnectionPathSnapshot, TransportPathKind) {
     let paths = conn.paths();
     let Some(path) = paths.iter().find(|path| path.is_selected()) else {
@@ -175,20 +203,25 @@ fn inspect_iroh_path(conn: &Connection) -> (ConnectionPathSnapshot, TransportPat
     (snapshot_for_path_selection(candidate, true), active)
 }
 
-/// 提取当前活跃路径扣除 PLPMTUD MTU 探针后的有效已发包与真实丢包计数。
+/// Extracts the effective sent and real lost packet counts of the current active path with PLPMTUD
+/// MTU probes subtracted.
 ///
-/// MTU 探针故意发送超长包检测黑洞，其丢失属于正常探测而非网络拥塞，必须剔除以防 ABR 误降码率。
+/// MTU probes deliberately send oversized packets to detect black holes; their loss is normal
+/// probing, not network congestion, and must be excluded so ABR does not lower the bitrate wrongly.
 pub fn effective_path_packet_counters(stats: &PathStats) -> (u64, u64) {
     let sent = stats.sent_packets.saturating_sub(stats.sent_plpmtud_probes);
     let lost = stats.lost_packets.saturating_sub(stats.lost_plpmtud_probes);
     (sent, lost.min(sent))
 }
 
-/// 根据单个采样窗口的增量发送/丢包计数计算实时丢包率（百分比 `[0.0, 100.0]`）。
+/// Computes the live loss rate (percentage `[0.0, 100.0]`) from the incremental sent/lost counts of
+/// a single sample window.
 ///
-/// - 无新发包时按 0.75 平滑衰减并在 `< 0.05%` 时归零，防止静态画面锁死历史丢包；
-/// - 极小包样本（`< 5` 包，如低频心跳）采用保守加权避免单包丢失制造 100% 伪尖刺；
-/// - 正常流媒体包量（`>= 5` 包）直接反映真实实时丢包比例。
+/// - with no new packets sent it decays smoothly by 0.75 and resets to zero below `0.05%`, so
+///   static pictures do not lock in historical loss;
+/// - very small samples (`< 5` packets, such as low-frequency heartbeats) use conservative
+///   weighting so a single lost packet does not create a false 100% spike;
+/// - normal streaming packet volumes (`>= 5` packets) directly reflect the real live loss ratio.
 pub fn compute_window_loss_pct(delta_sent: u64, delta_lost: u64, prev_loss_pct: f32) -> f32 {
     let prev = prev_loss_pct.clamp(0.0, 100.0);
     if delta_sent == 0 {
@@ -205,7 +238,8 @@ pub fn compute_window_loss_pct(delta_sent: u64, delta_lost: u64, prev_loss_pct: 
     }
 }
 
-/// 滑动丢包统计桶：记录单次采样周期的增量发包与丢包计数。
+/// Sliding loss statistics bucket: records the incremental sent and lost packet counts of a single
+/// sample period.
 #[derive(Clone, Copy, Debug)]
 struct LossWindowBucket {
     sampled_at: Instant,
@@ -213,13 +247,19 @@ struct LossWindowBucket {
     delta_lost: u64,
 }
 
-/// 聚合滑动窗口内的累计发包/丢包桶并计算稳健实时丢包率（百分比 `[0.0, 100.0]`）。
+/// Aggregates the cumulative sent/lost buckets within the sliding window and computes a robust live
+/// loss rate (percentage `[0.0, 100.0]`).
 ///
-/// 设计原因与取舍：
-/// - 传统 50ms~250ms 单帧微窗在静态桌面或轻度操作期间仅有 5~10 个 UDP 包，1 个乱序/Wi-Fi 重传包就会制造 10%~20%
-///   虚假丢包尖刺，诱发 ABR 频繁暴降码率导致画面忽糊忽清；
-/// - 改为 1.5 秒滑动窗口汇总（可靠门槛 `>= 20` 包），同时对单周期 `>= 20` 包且丢 `>= 3` 包的真实重度丢包保留即时快通道，
-///   在抗误报与真拥塞止血之间取得平衡。
+/// Design and trade-offs:
+/// - the traditional 50ms~250ms single-frame micro window only has 5~10 UDP packets on a static
+///   desktop or during light activity, so a single out-of-order/Wi-Fi retransmitted packet creates
+///   a 10%~20%
+///   false loss spike, making ABR drop the bitrate sharply and often so the picture flickers
+///   between blurry and sharp;
+/// - it now aggregates over a 1.5-second sliding window (reliability threshold `>= 20` packets),
+///   while keeping an immediate fast path for real severe loss of `>= 3` lost out of `>= 20`
+///   packets in a single period,
+///   balancing false alarm resistance against stopping the bleeding on real congestion.
 pub fn aggregate_sliding_loss_pct(
     window_sent: u64,
     window_lost: u64,
@@ -252,7 +292,8 @@ pub fn aggregate_sliding_loss_pct(
     }
 }
 
-/// 基于连接与活跃路径累计计数器计算实时窗口丢包率、微秒浮点 RTT 与上下行码率的滑动采样器。
+/// Sliding sampler computing the live window loss rate, microsecond float RTT and up/down bitrates
+/// from connection and active path cumulative counters.
 #[derive(Debug)]
 pub struct ConnectionStatsTracker {
     last_epoch: u64,
@@ -274,7 +315,8 @@ pub struct ConnectionStatsTracker {
     rtt_min_tracker: SlidingMinRttTracker,
 }
 
-/// RFC 3550 风格 RTT 抖动平滑更新：`J += (|ΔRTT| - J) / 16`；任一 RTT 尚未采样（为 0）时保持原值。
+/// RFC 3550-style smoothed RTT jitter update: `J += (|ΔRTT| - J) / 16`; the value is kept when
+/// either RTT is not yet sampled (0).
 pub fn smooth_rtt_jitter_ms(prev_jitter_ms: f32, prev_rtt_ms: f32, cur_rtt_ms: f32) -> f32 {
     if prev_rtt_ms <= 0.0 || cur_rtt_ms <= 0.0 {
         return prev_jitter_ms.max(0.0);
@@ -285,7 +327,7 @@ pub fn smooth_rtt_jitter_ms(prev_jitter_ms: f32, prev_rtt_ms: f32, cur_rtt_ms: f
 }
 
 impl ConnectionStatsTracker {
-    /// 以连接建立时刻的初始路径与计数器构造统计采样器。
+    /// Builds the statistics sampler from the initial path and counters at connection setup.
     pub fn new(conn: &Connection) -> Self {
         let path = inspect_connection_path(conn);
         let raw = conn.stats();
@@ -318,52 +360,58 @@ impl ConnectionStatsTracker {
         }
     }
 
-    /// 返回最近一次采样平滑后的 RTT 抖动（毫秒）。
+    /// Returns the smoothed RTT jitter of the latest sample (milliseconds).
     pub fn last_jitter_ms(&self) -> f32 {
         self.last_jitter_ms
     }
 
-    /// 返回最近一次采样的上行码率（kbps），供诊断与 HUD 展示。
+    /// Returns the upload bitrate of the latest sample (kbps), for diagnostics and HUD display.
     pub fn last_tx_bitrate_kbps(&self) -> u32 {
         self.last_tx_kbps
     }
 
-    /// 返回最近一次采样到的微秒级浮点 RTT（毫秒）。
+    /// Returns the microsecond float RTT of the latest sample (milliseconds).
     pub fn last_rtt_ms_f32(&self) -> f32 {
         self.last_rtt_ms_f32
     }
 
-    /// 返回 1.5 秒滑动窗口内的累计有效发包数（供 ABR 感知静默窗口）。
+    /// Returns the cumulative effective packets sent within the 1.5-second sliding window (for ABR
+    /// to detect silent windows).
     pub fn last_window_sent_packets(&self) -> u64 {
         self.last_window_sent_packets
     }
 
-    /// 返回最近单个采样间隔内的新增发包数（`window_sent == 0` 判定依据）。
+    /// Returns the number of new packets sent in the latest single sample interval (the basis for
+    /// judging `window_sent == 0`).
     pub fn last_delta_sent_packets(&self) -> u64 {
         self.last_delta_sent_packets
     }
 
-    /// 返回当前选中活跃 QUIC 路径的 `PathId`（供 ABR 感知同 `DirectLan` 下有线切 Wi-Fi 的物理接口切换）。
+    /// Returns the `PathId` of the currently selected active QUIC path (for ABR to detect a
+    /// physical interface switch from wired to Wi-Fi under the same `DirectLan`).
     pub fn active_path_id(&self) -> Option<PathId> {
         self.last_path_id
     }
 
-    /// 返回最近 `1s` 短滑动窗口内的最小 RTT（毫秒）。
+    /// Returns the minimum RTT within the latest `1s` short sliding window (milliseconds).
     pub fn window_min_rtt_ms(&self) -> Option<f32> {
         self.rtt_min_tracker.window_min_rtt_ms()
     }
 
-    /// 返回最近 `20s` 基线滑动窗口内的最小 RTT（毫秒）。
+    /// Returns the minimum RTT within the latest `20s` baseline sliding window (milliseconds).
     pub fn baseline_min_rtt_ms(&self) -> Option<f32> {
         self.rtt_min_tracker.baseline_min_rtt_ms()
     }
 
-    /// 采样当前连接最新路径、微秒级 RTT、1.5 秒滑动窗口丢包率与实时上下行码率。
+    /// Samples the connection's latest path, microsecond RTT, 1.5-second sliding window loss rate
+    /// and live up/down bitrates.
     pub fn sample(&mut self, conn: &Connection) -> PeerConnectionStats {
         self.sample_route(&crate::quic_adapter::QuicConn::Iroh(conn.clone()), 0)
     }
 
-    /// 仅按实际承载业务的连接判断升级是否已切换，探测和冷却等动态阶段仍由会话单独采样。
+    /// Whether the upgrade has switched is judged only from the connection actually carrying
+    /// traffic; dynamic stages like probing and cooldown are still sampled separately by the
+    /// session.
     pub(crate) fn sample_route(
         &mut self,
         conn: &crate::quic_adapter::QuicConn,
@@ -390,8 +438,10 @@ impl ConnectionStatsTracker {
             .map(effective_path_packet_counters)
             .unwrap_or((raw.sent_packets, raw.lost_packets));
 
-        // 活跃路径切换（含同为 DirectLan 的有线切 Wi-Fi path_id 变更）时立即重置滑动丢包桶与 RTT 基线，
-        // 避免旧路径历史丢包或旧有线亚毫秒基线污染新路径。
+        // On an active path switch (including a path_id change from wired to Wi-Fi under the same
+        // DirectLan), the sliding loss buckets and RTT baselines are reset immediately,
+        // so historical loss on the old path or the old wired sub-millisecond baseline cannot
+        // pollute the new path.
         if epoch != self.last_epoch
             || path.path_id != self.last_path_id
             || path.path_kind != self.last_path_kind
@@ -419,7 +469,8 @@ impl ConnectionStatsTracker {
             .saturating_duration_since(self.last_sample_at)
             .as_secs_f64();
 
-        // 采样间隔至少 50ms 再刷新速率与丢包窗口，避免高频轮询产生除零尖刺。
+        // Rates and the loss window are refreshed only when the sample interval is at least 50ms,
+        // avoiding division-by-zero spikes from high-frequency polling.
         if elapsed_secs >= MIN_STATS_WINDOW_SECS {
             let delta_tx = raw.udp_tx.bytes.saturating_sub(self.last_tx_bytes);
             let delta_rx = raw.udp_rx.bytes.saturating_sub(self.last_rx_bytes);
@@ -481,20 +532,21 @@ impl ConnectionStatsTracker {
     }
 }
 
-/// 仅从已观测的路径和切换结果选择固定文案，未取得路径时不根据连接对象推断承载状态。
+/// Fixed text is chosen only from observed paths and cutover results; when no path is available,
+/// the carrying state is not inferred from the connection object.
 fn p2p_diagnostics(path: TransportPathKind, upgraded: bool) -> String {
     match (path, upgraded) {
-        (TransportPathKind::Connecting, _) => "连接中",
-        (TransportPathKind::Relay, _) => "中继 · 原生路径",
-        (TransportPathKind::DirectLan, false) => "局域网直连 · 原生路径",
-        (TransportPathKind::DirectWan, false) => "广域网直连 · 原生路径",
-        (TransportPathKind::DirectLan, true) => "局域网直连 · P2P 升级路径",
-        (TransportPathKind::DirectWan, true) => "广域网直连 · P2P 升级路径",
+        (TransportPathKind::Connecting, _) => "Connecting",
+        (TransportPathKind::Relay, _) => "Relay · native path",
+        (TransportPathKind::DirectLan, false) => "LAN direct · native path",
+        (TransportPathKind::DirectWan, false) => "WAN direct · native path",
+        (TransportPathKind::DirectLan, true) => "LAN direct · P2P upgrade path",
+        (TransportPathKind::DirectWan, true) => "WAN direct · P2P upgrade path",
     }
     .to_owned()
 }
 
-/// 使用高位代次隔离 sidecar 与 Iroh 的路径编号空间。
+/// High generation bits isolate the path ID spaces of the sidecar and Iroh.
 pub(crate) fn inspect_route(
     conn: &crate::quic_adapter::QuicConn,
     epoch: u64,
@@ -527,7 +579,8 @@ pub(crate) fn inspect_route(
     }
 }
 
-/// 将统计窗口内传输字节数换算为 kbps，并安全饱和到 `u32::MAX`。
+/// Converts the bytes transmitted in the statistics window to kbps, saturating safely at
+/// `u32::MAX`.
 fn bytes_to_kbps(bytes: u64, elapsed_secs: f64) -> u32 {
     if elapsed_secs <= 0.0 || bytes == 0 {
         return 0;

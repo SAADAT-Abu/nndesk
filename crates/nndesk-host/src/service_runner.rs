@@ -64,12 +64,12 @@ impl VirtualDisplayRestoreGuard {
 impl Drop for VirtualDisplayRestoreGuard {
     fn drop(&mut self) {
         if let Err(err) = self.virtual_display.restore_all() {
-            warn!("退出守卫还原虚拟显示器拓扑失败：{err}");
+            warn!("The exit guard failed to restore the virtual display topology: {err}");
         }
         if let Some(ref ep) = self.audio_endpoint
             && let Err(err) = ep.restore_original_default_mic()
         {
-            warn!("退出守卫还原系统默认麦克风失败：{err}");
+            warn!("The exit guard failed to restore the system default microphone: {err}");
         }
     }
 }
@@ -98,14 +98,14 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             info!(
                 service = %config.service_name,
                 config_root = ?config.config_root,
-                "Windows 宿主服务已安装并启动"
+                "The Windows host service was installed and started"
             );
             Ok(())
         }
         HostRunMode::UninstallService => {
             uninstall_windows_service(&options.service_name)?;
             cleanup_service_state_on_uninstall(&options);
-            info!(service = %options.service_name, "Windows 宿主服务已卸载");
+            info!(service = %options.service_name, "The Windows host service was uninstalled");
             Ok(())
         }
         HostRunMode::SetupVdd { driver_dir } => {
@@ -114,24 +114,24 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
                 None => find_bundled_vdd_dir().ok_or_else(|| {
                     AppError::from(InfraError::InvalidInput {
                         field: "driver_dir",
-                        reason: "未在安装目录同级 drivers\\vdd 下找到随包虚拟显示器驱动".to_owned(),
+                        reason: "The bundled virtual display driver was not found under drivers\\vdd next to the install directory".to_owned(),
                     })
                 })?,
             };
             let summary = setup_bundled_vdd_driver(&resolved_dir)?;
-            info!(driver_dir = %resolved_dir.display(), %summary, "虚拟显示器驱动安装/修复完成");
+            info!(driver_dir = %resolved_dir.display(), %summary, "Virtual display driver install/repair finished");
             println!("{summary}");
             Ok(())
         }
         HostRunMode::UninstallVdd => {
             let summary = uninstall_managed_vdd_driver()?;
-            info!(%summary, "托管虚拟显示器驱动卸载流程完成");
+            info!(%summary, "The managed virtual display driver uninstall finished");
             println!("{summary}");
             Ok(())
         }
         HostRunMode::SetupSteamAudio => {
             let summary = setup_steam_virtual_audio()?;
-            info!(%summary, "Steam 虚拟音频驱动启用流程完成");
+            info!(%summary, "The Steam virtual audio driver enable flow finished");
             println!("{summary}");
             Ok(())
         }
@@ -159,7 +159,7 @@ pub async fn cleanup_service_state_for_layout(layout: &DataDirLayout) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
-            warn!(path = %marker_path.display(), "卸载服务时清理身份移交标记失败：{err}");
+            warn!(path = %marker_path.display(), "Failed to clear the identity handover marker while uninstalling the service: {err}");
         }
     }
     if HostRuntimePrefs::file_path(layout.root()).is_file() {
@@ -167,7 +167,9 @@ pub async fn cleanup_service_state_for_layout(layout: &DataDirLayout) {
         if prefs.config_revision != 0 {
             prefs.config_revision = 0;
             if let Err(err) = prefs.save_atomic(layout.root()) {
-                warn!("卸载服务时重置服务配置修订号失败：{err}");
+                warn!(
+                    "Failed to reset the service config revision while uninstalling the service: {err}"
+                );
             }
         }
     }
@@ -181,10 +183,12 @@ pub async fn cleanup_service_state_for_layout(layout: &DataDirLayout) {
         .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
         .await
     {
-        warn!("卸载服务时清理 Vault 无人值守密钥失败：{err}");
+        warn!("Failed to clear the Vault unattended key while uninstalling the service: {err}");
     }
     if let Err(err) = vault.delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await {
-        warn!("卸载服务时清理 Vault 云端账号会话失败：{err}");
+        warn!(
+            "Failed to clear the Vault cloud account session while uninstalling the service: {err}"
+        );
     }
 }
 
@@ -193,7 +197,9 @@ fn cleanup_service_state_on_uninstall(options: &HostCliOptions) {
     let layout = match resolve_layout(options) {
         Ok(layout) => layout,
         Err(err) => {
-            warn!("卸载服务时解析服务目录失败，跳过状态清理：{err}");
+            warn!(
+                "Failed to resolve the service directory while uninstalling the service; skipping state cleanup: {err}"
+            );
             return;
         }
     };
@@ -203,7 +209,9 @@ fn cleanup_service_state_on_uninstall(options: &HostCliOptions) {
     {
         Ok(rt) => rt,
         Err(err) => {
-            warn!("卸载服务时初始化异步运行时清理状态失败：{err}");
+            warn!(
+                "Failed to initialize the async runtime to clean up state while uninstalling the service: {err}"
+            );
             return;
         }
     };
@@ -247,7 +255,7 @@ fn run_terminal_helper_until_signal(
         let port_for_srv = Arc::clone(&port);
         let pipe = pipe_name.to_owned();
         let sid_str = verified_sid.clone();
-        info!(session_id, %pipe, "持久化 --terminal-helper 已通过非 SYSTEM 令牌核验并就绪");
+        info!(session_id, %pipe, "The persistent --terminal-helper passed the non-SYSTEM token check and is ready");
 
         let srv_task = tokio::spawn(async move {
             run_terminal_helper_pipe_server(&pipe, &sid_str, port_for_srv, server_cancel).await
@@ -278,7 +286,9 @@ fn run_headless_until_signal(
             sys_vdisp.startup_self_heal()
         };
         if let Err(err) = recovery {
-            warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+            warn!(
+                "The headless host failed to restore the previous virtual display state in the startup self-check: {err}"
+            );
         }
     }
     let virtual_display: Arc<dyn VirtualDisplayPort> =
@@ -301,14 +311,14 @@ fn run_headless_until_signal(
                 session_id: sid,
             },
             None => RemoteTerminalBackend::Disabled {
-                reason: "Worker 缺少目标会话 ID，已拒绝远程终端请求".to_owned(),
+                reason: "The Worker is missing the target session ID; the remote terminal request was rejected".to_owned(),
             },
         }
     } else if ensure_current_process_non_system_user(None).is_ok() {
         RemoteTerminalBackend::Local(create_persistent_terminal_port())
     } else {
         RemoteTerminalBackend::Disabled {
-            reason: "当前宿主运行于系统特权账户，严禁直接创建本地终端".to_owned(),
+            reason: "This host runs under a privileged system account; creating a local terminal directly is strictly forbidden".to_owned(),
         }
     };
 
@@ -317,7 +327,7 @@ fn run_headless_until_signal(
             info!(
                 session_id = sid,
                 desktop = worker_desktop.as_deref().unwrap_or("winsta0\\default"),
-                "交互式用户会话 Worker 进程启动"
+                "Interactive user session Worker process started"
             );
         }
         let mut cfg = HeadlessHostConfig::production(layout.clone(), options.loopback_only);
@@ -355,7 +365,7 @@ fn run_headless_until_signal(
                 )
                 .await
                 {
-                    warn!("系统服务控制面命名管道退出异常：{err}");
+                    warn!("The system service control plane named pipe exited abnormally: {err}");
                 }
             }))
         } else {
@@ -364,10 +374,10 @@ fn run_headless_until_signal(
 
         tokio::select! {
             _ = wait_for_shutdown_signal() => {
-                info!("收到停机信号，开始按 ShutdownDeadline 优雅回收无头被控端");
+                info!("Received a shutdown signal; gracefully reclaiming the headless host within the ShutdownDeadline");
             }
             _ = restart_trigger.cancelled() => {
-                info!("控制面请求身份切换重启，开始优雅退出等待 Session 0 监管器无缝拉起新实例");
+                info!("The control plane requested an identity switch restart; exiting gracefully and waiting for the Session 0 supervisor to start a new instance seamlessly");
             }
         }
         control_cancel.cancel();
@@ -384,8 +394,12 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     if !options.loopback_only {
         let _ = ensure_service_data_dir_acl(layout.root());
     }
-    let exe_path = std::env::current_exe()
-        .map_err(|err| AppError::from(InfraError::storage_io("获取服务可执行路径", err)))?;
+    let exe_path = std::env::current_exe().map_err(|err| {
+        AppError::from(InfraError::storage_io(
+            "Get the service executable path",
+            err,
+        ))
+    })?;
     let mut base_worker_args = vec![
         "--config-root".to_owned(),
         layout.root().to_string_lossy().into_owned(),
@@ -406,7 +420,9 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     if !options.loopback_only
         && let Err(err) = sys_vdisp.startup_self_heal()
     {
-        warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+        warn!(
+            "The headless host failed to restore the previous virtual display state in the startup self-check: {err}"
+        );
     }
     let virtual_display: Arc<dyn VirtualDisplayPort> =
         Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;
@@ -440,7 +456,7 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
         on_session_change: Arc::new(move |event_type| {
             info!(
                 event_type,
-                "SCM 上报控制台会话变更，立即唤醒 Session 0 监管器"
+                "SCM reported a console session change; waking the Session 0 supervisor immediately"
             );
             wake_handle.notify_one();
         }),
@@ -460,7 +476,7 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     };
 
     run_windows_service_dispatcher(&options.service_name, hooks).map_err(|err| {
-        error!("Windows SCM 服务运行异常：{err}");
+        error!("The Windows SCM service failed: {err}");
         AppError::from(err)
     })
 }
@@ -470,7 +486,7 @@ fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, AppError> {
         .enable_all()
         .thread_name("nndesk-host")
         .build()
-        .map_err(|err| AppError::Internal(format!("初始化 Tokio 运行时失败：{err}")))
+        .map_err(|err| AppError::Internal(format!("Failed to initialize the Tokio runtime: {err}")))
 }
 
 async fn wait_for_shutdown_signal() {

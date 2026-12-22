@@ -26,7 +26,12 @@ use crate::{
 };
 
 /// 设备详情 2×2 快捷工具网格固定标题集合，供测试与审查校验工作台工具入口契约。
-pub const HERO_ACTION_LABELS: [&str; 4] = ["文件传输", "远程终端", "端口映射", "电源与运维"];
+pub const HERO_ACTION_LABELS: [&str; 4] = [
+    "File transfer",
+    "Remote terminal",
+    "Port forwarding",
+    "Power & maintenance",
+];
 
 /// 渲染 Apple HIG 风格柔和语义状态胶囊：在线采用浅翠绿底+绿点+清晰翠绿字，离线采用柔和中性灰底。
 pub(super) fn render_command_status_pill(
@@ -76,7 +81,8 @@ pub(super) fn render_command_status_pill(
 }
 
 /// 离线且无活跃连接时点击远端实时工具卡的统一提示文案。
-pub const OFFLINE_HERO_ACTION_NOTE: &str = "设备当前离线，请待设备上线后再执行该操作";
+pub const OFFLINE_HERO_ACTION_NOTE: &str =
+    "The device is offline. Please wait until it is online before doing this";
 
 /// 渲染设备详情上半部工作台：顶部设备指挥卡 + 独立留白的 2×2「快捷工具」网格。
 pub fn render_hero_card(
@@ -136,11 +142,11 @@ fn render_quick_tools_grid(
         ToolCardSpec {
             id: "hero-act-files",
             icon: IconName::FolderOpen,
-            title: "文件传输",
-            subtitle: "双栏文件管理与高速断点续传",
+            title: "File transfer",
+            subtitle: "Dual-pane file manager with fast resumable transfers",
             active: files_opening,
             dimmed: !reachable,
-            busy_label: files_opening.then_some("打开中…"),
+            busy_label: files_opening.then_some("Opening…"),
         },
         theme,
         cx.listener(move |view, _, _, cx| {
@@ -156,11 +162,11 @@ fn render_quick_tools_grid(
         ToolCardSpec {
             id: "hero-act-terminal",
             icon: IconName::SquareTerminal,
-            title: "远程终端",
-            subtitle: "多标签原生命令行会话",
+            title: "Remote terminal",
+            subtitle: "Multi-tab native command line sessions",
             active: reachable && terminal_opening,
             dimmed: !reachable,
-            busy_label: terminal_opening.then_some("打开中…"),
+            busy_label: terminal_opening.then_some("Opening…"),
         },
         theme,
         cx.listener(move |view, _, _, cx| {
@@ -176,11 +182,11 @@ fn render_quick_tools_grid(
         ToolCardSpec {
             id: "hero-act-port-forward",
             icon: IconName::Network,
-            title: "端口映射",
+            title: "Port forwarding",
             subtitle: if reachable {
-                "安全转发远端内网服务到本地"
+                "Securely forward remote internal services to local ports"
             } else {
-                "支持离线预配远端转发规则"
+                "Supports preconfiguring remote forwarding rules while offline"
             },
             active: pf_modal_active,
             dimmed: false,
@@ -200,8 +206,8 @@ fn render_quick_tools_grid(
             ToolCardSpec {
                 id: "hero-act-more",
                 icon: IconName::Power,
-                title: "电源与运维",
-                subtitle: "唤醒、重启或关闭远端设备",
+                title: "Power & maintenance",
+                subtitle: "Wake, restart or shut down the remote device",
                 active: view.more_actions_open,
                 dimmed: false,
                 busy_label: None,
@@ -246,7 +252,7 @@ fn render_quick_tools_grid(
                 .text_size(theme.text_sm)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
-                .child("快捷工具"),
+                .child("Quick tools"),
         )
         .child(
             div()

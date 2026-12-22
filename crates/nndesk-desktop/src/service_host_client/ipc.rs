@@ -40,7 +40,9 @@ pub(super) async fn get_snapshot(
 ) -> Result<HostServiceSnapshot, String> {
     match send_request(pipe_name, &HostServiceRequest::GetSnapshot, timeout).await? {
         HostServiceResponse::Snapshot(snapshot) => Ok(*snapshot),
-        other => Err(format!("系统服务返回异常快照响应：{other:?}")),
+        other => Err(format!(
+            "The system service returned an abnormal snapshot response: {other:?}"
+        )),
     }
 }
 

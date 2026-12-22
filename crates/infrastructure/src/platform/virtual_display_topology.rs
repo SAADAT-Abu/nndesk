@@ -459,7 +459,7 @@ pub(crate) fn validate_virtual_display_spec(
         return Err(crate::error::InfraError::invalid_input(
             "virtual_display.resolution",
             format!(
-                "虚拟显示器分辨率 {}x{} 超出支持范围",
+                "Virtual display resolution {}x{} is out of the supported range",
                 spec.width, spec.height
             ),
         ));
@@ -467,7 +467,10 @@ pub(crate) fn validate_virtual_display_spec(
     if !(MIN_VIRTUAL_REFRESH_HZ..=MAX_VIRTUAL_REFRESH_HZ).contains(&spec.refresh_hz) {
         return Err(crate::error::InfraError::invalid_input(
             "virtual_display.refresh_hz",
-            format!("虚拟显示器刷新率 {}Hz 超出支持范围", spec.refresh_hz),
+            format!(
+                "Virtual display refresh rate {}Hz is out of the supported range",
+                spec.refresh_hz
+            ),
         ));
     }
     Ok(())

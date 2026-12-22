@@ -187,7 +187,11 @@ pub(crate) async fn start_host_media_runner_with_request(
         })
     })
     .await
-    .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))?
+    .map_err(|err| {
+        AppError::Internal(format!(
+            "Starting the headless host media pipeline in the background failed: {err}"
+        ))
+    })?
 }
 
 /// 为单个 `HostMediaRunner` 挂载零拷贝直连视频入队任务；光标由共享邮箱泵驱动。
@@ -210,7 +214,7 @@ pub(crate) fn spawn_runner_bridges(
                         frame.payload,
                         runner_generation,
                     ) {
-                        debug!("无头被控端视频发送流结束：{err}");
+                        debug!("The headless host video send stream ended: {err}");
                         break;
                     }
                 }
@@ -440,7 +444,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                                         display_id = target_display,
                                         actual_display_id = runner.active_display_id(),
                                         max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                        "无头被控端切屏重试耗尽仍未确认，保留实际主屏并停止重发"
+                                        "The headless host display switch retries are exhausted and still unconfirmed; keeping the actual primary display and stopping resends"
                                     );
                                 }
                                 DisplaySwitchAction::Send => {
@@ -489,7 +493,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                                 display_id = target_display,
                                 attempt = display_switch_retries,
                                 max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                "无头被控端确认切屏失败，保留待确认状态：{err}"
+                                "The headless host failed to confirm the display switch; keeping the pending state: {err}"
                             ),
                         }
                     }
@@ -695,7 +699,9 @@ pub(super) fn spawn_audio_tx_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if !has_audio_capture_endpoint() {
-            debug!("当前平台无可用系统环回音频采集端点，跳过无头宿主音频发送泵");
+            debug!(
+                "This platform has no usable system loopback audio capture endpoint; skipping the headless host audio send pump"
+            );
             return;
         }
         loop {
@@ -817,7 +823,7 @@ pub(super) fn spawn_audio_tx_task(
                 debug!(
                     dropped_audio_frames = dropped,
                     audio_send_errors = errors,
-                    "无头被控端音频发送泵统计（队列满丢弃旧帧 / 瞬时发送错误计数）"
+                    "Headless host audio send pump stats (old frames dropped when the queue is full / transient send error count)"
                 );
             }
         }

@@ -1,7 +1,10 @@
-//! 代理软件（Clash / Mihomo / Surge / sing-box）`DIRECT` + `fake-ip-filter` 直连规则生成器，
-//! 以及双角色（Agent 自动备份改配 / Chat 对话向导）AI 排障提示词生成器。
+//! Direct-rule generator for proxy software (Clash / Mihomo / Surge / sing-box) using `DIRECT` +
+//! `fake-ip-filter`,
+//! plus the dual-role (Agent backs up and edits config automatically / Chat guides step by step) AI
+//! troubleshooting prompt generator.
 //!
-//! 全部为纯字符串拼装函数：输入服务器/中继 URL、主机名或 IP，输出可直接复制粘贴的配置片段。
+//! All pure string-assembly functions: take server/relay URLs, hostnames or IPs and output config
+//! snippets ready to copy and paste.
 //!
 //! @author kongweiguang
 
@@ -12,7 +15,7 @@ use crate::{
     diagnostics_eval::{LinkDiagnosis, LinkRootCause},
 };
 
-/// NNDesk 需要直连放行的进程名（Windows 带 `.exe`，macOS/Linux 不带）。
+/// Process names NNDesk needs allowed direct (Windows with `.exe`, macOS/Linux without).
 pub const NNDESK_DIRECT_PROCESS_NAMES: [&str; 4] = [
     "nndesk-desktop.exe",
     "nndesk-host.exe",
@@ -20,44 +23,49 @@ pub const NNDESK_DIRECT_PROCESS_NAMES: [&str; 4] = [
     "nndesk-host",
 ];
 
-/// 国内可用的公共 STUN 服务器，必须直连，否则 NAT 类型探测会被代理污染。
+/// Public STUN servers reachable in mainland China; they must go direct, otherwise the proxy
+/// pollutes NAT type detection.
 pub const DOMESTIC_STUN_HOSTS: [&str; 2] = ["stun.miwifi.com", "stun.chat.bilibili.com"];
 
-/// 直连规则目标集合（已去重、已规范化为小写）。
+/// Set of direct-rule targets (deduplicated and normalized to lowercase).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProxyDirectTargets {
-    /// 精确域名（含国内 STUN）。
+    /// Exact domains (including domestic STUN).
     pub domains: Vec<String>,
-    /// IPv4 CIDR（字面 IP 自动补 `/32`）。
+    /// IPv4 CIDRs (literal IPs get `/32` automatically).
     pub ipv4_cidrs: Vec<String>,
-    /// IPv6 CIDR（字面 IP 自动补 `/128`）。
+    /// IPv6 CIDRs (literal IPs get `/128` automatically).
     pub ipv6_cidrs: Vec<String>,
 }
 
-/// 目标代理软件规则方言。
+/// Rule dialect of the target proxy software.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum ProxyRuleFlavor {
-    /// Clash Premium / Clash Verge / Mihomo（Clash.Meta）YAML。
+    /// Clash Premium / Clash Verge / Mihomo (Clash.Meta) YAML.
     ClashMihomo,
-    /// Surge / Loon 风格 conf。
+    /// Surge / Loon style conf.
     Surge,
-    /// sing-box JSON。
+    /// sing-box JSON.
     SingBox,
 }
 
-/// AI 排障提示词角色。
+/// AI troubleshooting prompt role.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum AiPromptRole {
-    /// 交给具备终端/文件权限的 AI Agent：先备份再自动改配并验证。
+    /// For an AI agent with terminal/file access: back up first, then edit the config automatically
+    /// and verify.
     Agent,
-    /// 交给 ChatGPT 类对话助手：一步步问答式引导用户手动修改。
+    /// For a ChatGPT-style chat assistant: guide the user through manual edits step by step.
     Chat,
 }
 
-/// 从服务器/中继 URL、主机名、IP 或 CIDR 列表收集直连目标，并附加国内 STUN 域名。
+/// Collects direct targets from server/relay URLs, hostnames, IPs or CIDR lists, and appends the
+/// domestic STUN domains.
 ///
-/// 设计原因：用户填写的服务器地址格式五花八门（带协议、端口、路径、`[v6]`），统一在领域层解析，
-/// 保证桌面/移动/Web 三端生成完全一致的规则；约束：非法字符的条目直接丢弃，绝不拼进配置。
+/// Design: user-entered server addresses come in every format (with scheme, port, path, `[v6]`), so
+/// they are parsed once in the domain layer
+/// to guarantee identical rules on desktop/mobile/web; constraint: entries with illegal characters
+/// are dropped and never written into the config.
 pub fn collect_direct_targets(endpoints: &[String]) -> ProxyDirectTargets {
     let mut targets = ProxyDirectTargets::default();
     for raw in endpoints {
@@ -71,9 +79,11 @@ pub fn collect_direct_targets(endpoints: &[String]) -> ProxyDirectTargets {
     targets
 }
 
-/// 生成指定方言的 `DIRECT` 直连规则片段（含 Clash `fake-ip-filter` / Surge `always-real-ip` / sing-box DNS 规则）。
+/// Generates a `DIRECT` rule snippet for the given dialect (including Clash `fake-ip-filter` /
+/// Surge `always-real-ip` / sing-box DNS rules).
 ///
-/// 约束：规则需放在用户规则列表最顶部；仅新增条目，绝不覆盖用户原有规则。
+/// Constraint: the rules must go at the very top of the user's rule list; only add entries, never
+/// overwrite the user's existing rules.
 pub fn build_proxy_direct_rules(flavor: ProxyRuleFlavor, endpoints: &[String]) -> String {
     let targets = collect_direct_targets(endpoints);
     match flavor {
@@ -83,7 +93,8 @@ pub fn build_proxy_direct_rules(flavor: ProxyRuleFlavor, endpoints: &[String]) -
     }
 }
 
-/// 生成 Clash/Mihomo `dns.fake-ip-filter` 列表条目（每行 `- 'domain'`），防止 Fake-IP 污染打洞地址。
+/// Generates Clash/Mihomo `dns.fake-ip-filter` list entries (one `- 'domain'` per line), so Fake-IP
+/// does not pollute hole-punching addresses.
 pub fn build_fake_ip_filter(endpoints: &[String]) -> String {
     let targets = collect_direct_targets(endpoints);
     targets
@@ -94,10 +105,13 @@ pub fn build_fake_ip_filter(endpoints: &[String]) -> String {
         .join("\n")
 }
 
-/// 生成双角色 AI 排障提示词：附带诊断结论、双端网络环境与需要放行的进程/域名/IP。
+/// Generates the dual-role AI troubleshooting prompt: includes the diagnosis, both ends' network
+/// environment, and the processes/domains/IPs to allow.
 ///
-/// 设计原因：让用户把整段提示词直接粘贴给 AI，即可获得针对其代理软件或光猫的精确操作；
-/// `Agent` 角色强制「先备份、只追加、改后验证、失败回滚」，防止 AI 破坏用户既有配置。
+/// Design: lets users paste the whole prompt into an AI to get exact steps for their proxy software
+/// or modem;
+/// the `Agent` role enforces "back up first, append only, verify after editing, roll back on
+/// failure" so the AI cannot break the user's existing config.
 pub fn build_ai_troubleshoot_prompt(
     role: AiPromptRole,
     report: &LinkDiagReport,
@@ -110,21 +124,21 @@ pub fn build_ai_troubleshoot_prompt(
     domain_items.extend(targets.ipv4_cidrs.iter().cloned());
     domain_items.extend(targets.ipv6_cidrs.iter().cloned());
     let os = if host_os.trim().is_empty() {
-        "桌面系统"
+        "desktop system"
     } else {
         host_os.trim()
     };
     let facts = format!(
-        "【诊断结论】{}：{}\n【本机网络】{}，公网 IPv6：{}，TUN：{}，系统代理：{}\n【对端网络】{}，公网 IPv6：{}，TUN：{}\n【链路】路径 {:?}，RTT {}/{}/{} ms（均/最小/最大），抖动 {} ms，丢包 {:.1}%\n【需直连进程】{}\n【需直连域名/IP】{}\n如使用自建服务器，请检查服务器防火墙及安全组是否放行 UDP 7842 / 3478 / 3479。",
+        "[Diagnosis conclusion] {}: {}\n[Local network] {}, public IPv6: {}, TUN: {}, system proxy: {}\n[Peer network] {}, public IPv6: {}, TUN: {}\n[Link] path {:?}, RTT {}/{}/{} ms (avg/min/max), jitter {} ms, loss {:.1}%\n[Processes needing direct] {}\n[Domains/IPs needing direct] {}\nIf you use a self-hosted server, check that the server firewall and security groups allow UDP 7842 / 3478 / 3479.",
         diagnosis.headline,
         diagnosis.detail,
         report.local_env.nat_kind.label_zh(),
         yes_no(report.local_env.has_global_ipv6),
-        report.local_env.tun_interface.as_deref().unwrap_or("无"),
+        report.local_env.tun_interface.as_deref().unwrap_or("None"),
         yes_no(report.local_env.proxy_detected),
         report.remote_env.nat_kind.label_zh(),
         yes_no(report.remote_env.has_global_ipv6),
-        report.remote_env.tun_interface.as_deref().unwrap_or("无"),
+        report.remote_env.tun_interface.as_deref().unwrap_or("None"),
         report.path_mode,
         report.rtt_avg_ms,
         report.rtt_min_ms,
@@ -137,43 +151,47 @@ pub fn build_ai_troubleshoot_prompt(
     let focus = prompt_focus(diagnosis.cause);
     match role {
         AiPromptRole::Agent => format!(
-            "你是一名具备本机终端与文件读写权限的网络排障 Agent，运行环境为 {os}。远程桌面软件 NNDesk 无法 P2P 直连，诊断数据如下：\n{facts}\n\n请按以下步骤自动处理：\n1. {focus}\n2. 定位正在运行的代理客户端（Clash Verge / Mihomo / Surge / sing-box 等）及其当前生效的配置文件路径。\n3. 修改前必须先把原配置完整备份为「原文件名.nndesk-bak-时间戳」，并告诉我备份路径。\n4. 只在规则列表最顶部追加上述进程名、域名、IP 的 DIRECT 规则；Clash/Mihomo 还要把域名追加进 dns.fake-ip-filter；绝不删除或改写我已有的任何规则。\n5. 重载代理配置后，验证上述 STUN 域名解析出真实 IP（非 198.18.x.x）且 NNDesk 进程流量走 DIRECT。\n6. 任一步失败立即用备份回滚，并输出失败原因与人工处理建议。"
+            "You are a network troubleshooting agent with local terminal and file read/write access, running on {os}. The remote desktop software NNDesk cannot connect P2P directly; the diagnostic data is:\n{facts}\n\nPlease handle it automatically with these steps:\n1. {focus}\n2. Locate the running proxy client (Clash Verge / Mihomo / Surge / sing-box, etc.) and the path of its config file currently in effect.\n3. Before changing anything, back up the original config completely as “original-file-name.nndesk-bak-timestamp” and tell me the backup path.\n4. Only append DIRECT rules for the process names, domains and IPs above at the very top of the rule list; for Clash/Mihomo also append the domains to dns.fake-ip-filter; never delete or rewrite any of my existing rules.\n5. After reloading the proxy config, verify that the STUN domains above resolve to real IPs (not 198.18.x.x) and that NNDesk process traffic goes DIRECT.\n6. If any step fails, roll back with the backup immediately and output the failure reason and manual handling suggestions."
         ),
         AiPromptRole::Chat => format!(
-            "我在用远程桌面软件 NNDesk（系统：{os}），它没能 P2P 直连，只能走中继。诊断数据如下：\n{facts}\n\n请你像耐心的网络工程师一样一步步指导我：\n1. {focus}\n2. 先问我用的是哪款代理软件或路由器/光猫型号，再给出对应界面的具体操作路径。\n3. 每次只给我一个步骤，等我回复结果后再继续。\n4. 修改配置前提醒我先备份；只新增 DIRECT 直连规则，不要让我删除已有规则。\n5. 最后告诉我如何确认修改已生效（例如重新运行 NNDesk 无感诊断显示为直连）。"
+            "I am using the remote desktop software NNDesk (system: {os}). It could not connect P2P directly and can only use a relay. The diagnostic data is:\n{facts}\n\nPlease guide me step by step like a patient network engineer:\n1. {focus}\n2. First ask which proxy software or router/modem model I use, then give the exact steps for that interface.\n3. Give me only one step at a time and wait for my result before continuing.\n4. Remind me to back up before changing config; only add DIRECT rules and do not ask me to delete existing rules.\n5. Finally tell me how to confirm the change took effect (for example NNDesk seamless diagnostics showing direct after running it again)."
         ),
     }
 }
 
-/// 让 AI 按面板所用证据指导排查，涉及修改防火墙时先核实实际拦截记录。
+/// Has the AI troubleshoot from the same evidence the panel uses, and verify actual block records
+/// before changing a firewall.
 fn prompt_focus(cause: LinkRootCause) -> &'static str {
     match cause {
         LinkRootCause::SameLanMissed => {
-            "重点检查路由器 AP 隔离/访客网络与代理 TUN 是否接管了局域网网段（需放行 192.168.0.0/16、10.0.0.0/8、172.16.0.0/12）。"
+            "Focus on checking whether router AP isolation/a guest network or a proxy TUN took over the LAN subnet (192.168.0.0/16, 10.0.0.0/8 and 172.16.0.0/12 need to be allowed)."
         }
         LinkRootCause::LocalTunHijack | LinkRootCause::RemoteTunHijack => {
-            "重点为 NNDesk 进程与服务器域名在代理 TUN 模式下添加 DIRECT 规则，并加入 fake-ip-filter。"
+            "Focus on adding DIRECT rules for the NNDesk processes and server domain in proxy TUN mode, and adding them to fake-ip-filter."
         }
         LinkRootCause::Ipv6FirewallBlocked => {
-            "先验证两端的 IPv6 连通性，再检查防火墙日志。若确认拦截，只放行 NNDesk 所需的 UDP 流量。"
+            "First verify IPv6 connectivity on both sides, then check the firewall log. If blocking is confirmed, only allow the UDP traffic NNDesk needs."
         }
         LinkRootCause::UdpBlocked => {
-            "重点确认当前网络是否封禁 UDP，并给出切换网络或申请放行 UDP 的建议。"
+            "Focus on confirming whether the current network blocks UDP, and suggest switching networks or requesting that UDP be allowed."
         }
         LinkRootCause::BothSymmetricNat | LinkRootCause::SingleSymmetricNat => {
-            "重点指导在路由器开启 UPnP/NAT-PMP、改为桥接拨号或启用 IPv6，以摆脱对称 NAT4。"
+            "Focus on guiding me to enable UPnP/NAT-PMP on the router, switch to bridge dialing or enable IPv6 to get out of symmetric NAT4."
         }
         LinkRootCause::CgnatWithoutIpv6 => {
-            "重点指导向运营商申请公网 IPv4，或在光猫与路由器开启 IPv6（SLAAC/DHCPv6-PD）。"
+            "Focus on guiding me to request a public IPv4 from the carrier, or enable IPv6 on the modem and router (SLAAC/DHCPv6-PD)."
         }
-        LinkRootCause::DirectHealthy => "当前已直连，仅需确认代理规则不会在后续劫持 NNDesk 流量。",
+        LinkRootCause::DirectHealthy => {
+            "Already connected directly; only confirm that proxy rules will not hijack NNDesk traffic later."
+        }
     }
 }
 
-/// 生成 Clash/Mihomo YAML 片段：`rules` 顶部 DIRECT 规则 + `dns.fake-ip-filter`。
+/// Generates a Clash/Mihomo YAML snippet: DIRECT rules at the top of `rules` +
+/// `dns.fake-ip-filter`.
 fn build_clash_rules(targets: &ProxyDirectTargets) -> String {
     let mut lines = vec![
-        "# NNDesk 直连规则（Clash / Clash Verge / Mihomo）：追加到 rules: 列表最顶部".to_owned(),
+        "# NNDesk direct rules (Clash / Clash Verge / Mihomo): append to the very top of the rules: list".to_owned(),
         "rules:".to_owned(),
     ];
     for process in NNDESK_DIRECT_PROCESS_NAMES {
@@ -188,7 +206,7 @@ fn build_clash_rules(targets: &ProxyDirectTargets) -> String {
     for cidr in &targets.ipv6_cidrs {
         lines.push(format!("  - IP-CIDR6,{cidr},DIRECT,no-resolve"));
     }
-    lines.push("# 追加到 dns.fake-ip-filter，避免 Fake-IP（198.18.0.0/15）污染打洞地址".to_owned());
+    lines.push("# Append to dns.fake-ip-filter so Fake-IP (198.18.0.0/15) does not pollute hole punching addresses".to_owned());
     lines.push("dns:".to_owned());
     lines.push("  fake-ip-filter:".to_owned());
     for domain in &targets.domains {
@@ -197,10 +215,10 @@ fn build_clash_rules(targets: &ProxyDirectTargets) -> String {
     lines.join("\n")
 }
 
-/// 生成 Surge conf 片段：`[Rule]` DIRECT 规则 + `[General] always-real-ip`。
+/// Generates a Surge conf snippet: `[Rule]` DIRECT rules + `[General] always-real-ip`.
 fn build_surge_rules(targets: &ProxyDirectTargets) -> String {
     let mut lines = vec![
-        "# NNDesk 直连规则（Surge）：追加到 [Rule] 段最顶部".to_owned(),
+        "# NNDesk direct rules (Surge): append to the very top of the [Rule] section".to_owned(),
         "[Rule]".to_owned(),
     ];
     for process in NNDESK_DIRECT_PROCESS_NAMES {
@@ -215,13 +233,15 @@ fn build_surge_rules(targets: &ProxyDirectTargets) -> String {
     for cidr in &targets.ipv6_cidrs {
         lines.push(format!("IP-CIDR6,{cidr},DIRECT,no-resolve"));
     }
-    lines.push("# 合并到 [General] always-real-ip，等价于 Clash fake-ip-filter".to_owned());
+    lines.push(
+        "# Merge into [General] always-real-ip, equivalent to Clash fake-ip-filter".to_owned(),
+    );
     lines.push("[General]".to_owned());
     lines.push(format!("always-real-ip = {}", targets.domains.join(", ")));
     lines.join("\n")
 }
 
-/// 生成 sing-box JSON 片段：`route.rules` 与 `dns.rules` 各一条 direct 规则。
+/// Generates a sing-box JSON snippet: one direct rule each in `route.rules` and `dns.rules`.
 fn build_sing_box_rules(targets: &ProxyDirectTargets) -> String {
     let mut cidrs: Vec<String> = targets.ipv4_cidrs.clone();
     cidrs.extend(targets.ipv6_cidrs.iter().cloned());
@@ -238,13 +258,13 @@ fn build_sing_box_rules(targets: &ProxyDirectTargets) -> String {
     }
     route_fields.push("\"outbound\": \"direct\"".to_owned());
     format!(
-        "// NNDesk 直连规则（sing-box）：分别插入 route.rules 与 dns.rules 数组最前面\n{{\n  \"route\": {{ \"rules\": [ {{ {} }} ] }},\n  \"dns\": {{ \"rules\": [ {{ \"domain\": {}, \"server\": \"local\" }} ] }}\n}}",
+        "// NNDesk direct rules (sing-box): insert at the front of the route.rules and dns.rules arrays respectively\n{{\n  \"route\": {{ \"rules\": [ {{ {} }} ] }},\n  \"dns\": {{ \"rules\": [ {{ \"domain\": {}, \"server\": \"local\" }} ] }}\n}}",
         route_fields.join(", "),
         json_string_array(&targets.domains),
     )
 }
 
-/// 解析单个端点条目并按域名 / IPv4 / IPv6 / CIDR 归类。
+/// Parses a single endpoint entry and classifies it as domain / IPv4 / IPv6 / CIDR.
 fn classify_endpoint(raw: &str, targets: &mut ProxyDirectTargets) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -273,7 +293,8 @@ fn classify_endpoint(raw: &str, targets: &mut ProxyDirectTargets) {
     }
 }
 
-/// 从 URL 或 `host:port` 中提取小写主机名（剥离协议、用户信息、端口、路径与 IPv6 方括号）。
+/// Extracts the lowercase hostname from a URL or `host:port` (stripping scheme, user info, port,
+/// path and IPv6 brackets).
 fn extract_host(raw: &str) -> Option<String> {
     let without_scheme = raw.split_once("://").map_or(raw, |(_, rest)| rest);
     let authority = without_scheme
@@ -292,7 +313,7 @@ fn extract_host(raw: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
-/// 判断字符串是否为合法 IPv4 字面量（四段 0~255 十进制）。
+/// Returns whether the string is a valid IPv4 literal (four decimal parts 0-255).
 fn is_ipv4_literal(host: &str) -> bool {
     let parts: Vec<&str> = host.split('.').collect();
     parts.len() == 4
@@ -301,7 +322,8 @@ fn is_ipv4_literal(host: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
 }
 
-/// 判断字符串是否为 IPv6 字面量（宽松校验：仅十六进制、冒号与可选点分尾段）。
+/// Returns whether the string is an IPv6 literal (loose check: only hex digits, colons and an
+/// optional dotted tail).
 fn is_ipv6_literal(host: &str) -> bool {
     host.contains(':')
         && host.len() <= 45
@@ -310,7 +332,8 @@ fn is_ipv6_literal(host: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
 }
 
-/// 判断字符串是否为可安全拼入配置的域名（仅 `a-z0-9.-`，至少含一个点）。
+/// Returns whether the string is a domain safe to put in a config (only `a-z0-9.-`, at least one
+/// dot).
 fn is_valid_domain(host: &str) -> bool {
     host.len() <= 253
         && host.contains('.')
@@ -322,14 +345,15 @@ fn is_valid_domain(host: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
 }
 
-/// 保序去重追加。
+/// Order-preserving deduplicating append.
 fn push_unique(list: &mut Vec<String>, value: String) {
     if !list.contains(&value) {
         list.push(value);
     }
 }
 
-/// 将字符串数组序列化为 JSON 数组字面量（输入已校验为安全字符，仍转义引号与反斜杠兜底）。
+/// Serializes a string array as a JSON array literal (inputs are already validated as safe, but
+/// quotes and backslashes are still escaped as a fallback).
 fn json_string_array(items: &[String]) -> String {
     let quoted: Vec<String> = items
         .iter()
@@ -338,7 +362,7 @@ fn json_string_array(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-/// 布尔值转中文“有/无”。
+/// Converts a boolean to "yes/no".
 pub(crate) fn yes_no(value: bool) -> &'static str {
-    if value { "有" } else { "无" }
+    if value { "Yes" } else { "None" }
 }

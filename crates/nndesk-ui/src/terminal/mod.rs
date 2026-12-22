@@ -119,7 +119,7 @@ impl TerminalView {
     ) -> Self {
         let focus_handle = cx.focus_handle().tab_stop(true);
         window.focus(&focus_handle, cx);
-        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("会话名称"));
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Session name"));
         let rename_sub = cx.subscribe_in(
             &rename_input,
             window,
@@ -219,7 +219,9 @@ impl TerminalView {
         {
             tab.info.alive = false;
             let suffix = reason.map(|r| format!(" ({r})")).unwrap_or_default();
-            let msg = format!("\r\n\x1b[33m[进程已退出，状态码 {exit_code}{suffix}]\x1b[0m\r\n");
+            let msg = format!(
+                "\r\n\x1b[33m[Process exited with status code {exit_code}{suffix}]\x1b[0m\r\n"
+            );
             tab.grid.feed_bytes(msg.as_bytes());
             cx.notify();
         }

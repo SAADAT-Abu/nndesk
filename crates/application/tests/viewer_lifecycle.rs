@@ -1,4 +1,5 @@
-//! 主控端与被控端端到端会话生命周期测试：握手鉴权、4:4:4 回退协商、热切画质、观看模式门禁、重连与有界断开。
+//! Viewer-host end-to-end session lifecycle tests: handshake authentication, 4:4:4 fallback
+//! negotiation, quality hot switching, view mode gate, reconnect and bounded disconnect.
 //!
 //! @author kongweiguang
 
@@ -67,7 +68,8 @@ async fn viewer_and_host_complete_handshake_fallback_hot_profile_reconnect_and_d
         host_os: DeviceOs::Windows,
         capabilities: CodecCapabilities {
             supported_codecs: vec![VideoCodecKind::Hevc, VideoCodecKind::H264],
-            // 模拟被控端暂不支持 4:4:4 与 HDR10，验证优雅降级
+            // Simulates a host that does not yet support 4:4:4 and HDR10, verifying graceful
+            // downgrade
             supports_yuv444: false,
             supports_hdr10: false,
             max_width: 2560,
@@ -98,7 +100,7 @@ async fn viewer_and_host_complete_handshake_fallback_hot_profile_reconnect_and_d
     let host_for_accept = Arc::clone(&host);
     let host_ep_for_accept = Arc::clone(&host_ep);
     let accept_task = tokio::spawn(async move {
-        // 连续接收两次连接：首次建链 + 重连
+        // Accepts two connections in a row: the initial connection + a reconnect
         for _ in 0..2 {
             let incoming = host_ep_for_accept.accept().await.expect("accept peer");
             host_for_accept
@@ -152,13 +154,14 @@ async fn viewer_and_host_complete_handshake_fallback_hot_profile_reconnect_and_d
     assert_eq!(connected.displays.len(), 2);
     let negotiated = connected.negotiated.expect("negotiated present");
     assert_eq!(negotiated.selected_codec, VideoCodecKind::Hevc);
-    // 主控端请求 4:4:4 但被控端不支持时，必须优雅回退至 4:2:0
+    // When the viewer requests 4:4:4 but the host does not support it, it must fall back gracefully
+    // to 4:2:0
     assert_eq!(negotiated.chroma, ChromaSubsampling::Yuv420);
     assert_eq!(negotiated.color_depth, ColorDepth::Bit8);
     assert_eq!(negotiated.width, 2560);
     assert_eq!(negotiated.height, 1440);
 
-    // 推流中热切画质与可靠/不可靠输入均正常放行
+    // While streaming, quality hot switching and reliable/unreliable input all go through normally
     viewer
         .update_profile_hot(StreamProfile::high_refresh_game())
         .await
@@ -179,7 +182,7 @@ async fn viewer_and_host_complete_handshake_fallback_hot_profile_reconnect_and_d
     viewer.switch_display(1).await.expect("switch display");
     assert_eq!(viewer.snapshot().active_display_id, Some(1));
 
-    // 重连应递增代次并恢复 Streaming
+    // Reconnect should increment the generation and return to Streaming
     let gen_before = viewer.snapshot().generation;
     let reconnected = viewer
         .reconnect(
@@ -192,7 +195,7 @@ async fn viewer_and_host_complete_handshake_fallback_hot_profile_reconnect_and_d
     assert_eq!(reconnected.phase, SessionPhase::Streaming);
     assert!(reconnected.generation > gen_before);
 
-    // 有界断开应推进代次并进入 Closed
+    // Bounded disconnect should advance the generation and enter Closed
     let gen_before_close = viewer.snapshot().generation;
     let closed = viewer
         .disconnect(
@@ -281,7 +284,8 @@ async fn view_only_mode_blocks_input_on_viewer_side() {
         .await
         .expect("connected");
 
-    // 即使客户端申请 FullControl，被控端策略限制 ViewOnly 时必须降级并屏蔽所有输入
+    // Even if the client requests FullControl, when host policy limits it to ViewOnly it must
+    // downgrade and block all input
     assert_eq!(snapshot.access_mode, AccessMode::ViewOnly);
     let err = viewer
         .send_reliable_input(ReliableInputEvent::ReleaseAllModifiers)
@@ -325,7 +329,8 @@ async fn viewer_can_reconnect_after_failed_and_closed_and_disconnect_is_idempote
     let host_clone = Arc::clone(&host);
     let host_ep_clone = Arc::clone(&host_ep);
     let accept_task = tokio::spawn(async move {
-        // 第 1 次：错误 PIN 导致 Failed；第 2 次：从 Failed 恢复成功；第 3 次：从 Closed 重连成功
+        // 1st: a wrong PIN leads to Failed; 2nd: recovers from Failed successfully; 3rd: reconnects
+        // successfully from Closed
         for index in 0..3 {
             let incoming = host_ep_clone.accept().await.expect("accept");
             let res = host_clone
@@ -364,7 +369,7 @@ async fn viewer_can_reconnect_after_failed_and_closed_and_disconnect_is_idempote
         client_os: DeviceOs::Windows,
     };
 
-    // 1. 鉴权失败进入 Failed
+    // 1. Authentication failure enters Failed
     let err = viewer
         .connect(
             req.clone(),
@@ -376,7 +381,8 @@ async fn viewer_can_reconnect_after_failed_and_closed_and_disconnect_is_idempote
     let failed_snap = viewer.snapshot();
     assert_eq!(failed_snap.phase, SessionPhase::Failed);
 
-    // 2. 从 Failed 重新 connect() 并切换到新档位必须成功且代次严格递增
+    // 2. Calling connect() again from Failed and switching to a new tier must succeed with a
+    //    strictly increasing generation
     req.credential = pin.code().as_bytes().to_vec();
     req.profile = StreamProfile::high_refresh_game();
     let recovered = viewer
@@ -390,7 +396,7 @@ async fn viewer_can_reconnect_after_failed_and_closed_and_disconnect_is_idempote
     assert!(recovered.generation > failed_snap.generation);
     assert_eq!(recovered.profile, StreamProfile::high_refresh_game());
 
-    // 3. 连续调用 disconnect() 保持幂等
+    // 3. Calling disconnect() repeatedly stays idempotent
     let closed_once = viewer
         .disconnect(
             "done",
@@ -408,7 +414,7 @@ async fn viewer_can_reconnect_after_failed_and_closed_and_disconnect_is_idempote
         .expect("second disconnect idempotent");
     assert_eq!(closed_twice.phase, SessionPhase::Closed);
 
-    // 4. 从 Closed 再次 connect() 必须成功且代次继续递增
+    // 4. Calling connect() again from Closed must succeed and the generation keeps increasing
     let reopened = viewer
         .connect(req, ShutdownDeadline::from_timeout(Duration::from_secs(5)))
         .await

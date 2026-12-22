@@ -231,7 +231,7 @@ async fn wire_vault_delete_failure_returns_error_and_preserves_old_credential() 
         other => panic!("Vault 删除失败不得吞错或误报成功：{other:?}"),
     };
     assert!(
-        message.contains("清除服务 Vault 无人值守密钥失败"),
+        message.contains("Failed to clear the unattended key from the service Vault"),
         "{message}"
     );
     let (peer, nonce, proof) = old_proof(secret);
@@ -304,7 +304,7 @@ async fn wire_host_prefs_replace_failure_preserves_original_file_byte_for_byte()
         HostServiceResponse::Error { message } => message,
         other => panic!("原子替换失败必须返回 Error：{other:?}"),
     };
-    assert!(message.contains("原文件已保留"), "{message}");
+    assert!(message.contains("the original file was kept"), "{message}");
     drop(lock);
     assert_eq!(
         std::fs::read(&path).expect("read preserved prefs"),
@@ -344,7 +344,7 @@ async fn versioned_partial_patch_cannot_claim_or_advance_config_revision() {
         HostServiceResponse::Error { message } => message,
         other => panic!("局部版本化补丁必须被拒绝：{other:?}"),
     };
-    assert!(message.contains("完整配置快照"), "{message}");
+    assert!(message.contains("full config snapshot"), "{message}");
     let (after, _) = execute_wire(&host, HostServiceRequest::GetSnapshot).await;
     let HostServiceResponse::Snapshot(after) = after else {
         panic!("expected snapshot");

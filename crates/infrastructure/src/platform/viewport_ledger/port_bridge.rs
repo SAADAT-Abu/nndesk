@@ -157,7 +157,7 @@ impl HostViewportFitController {
         let ledger = guard.as_mut().ok_or_else(|| {
             AppError::from(InfraError::SystemControl {
                 action: "mobile_viewport_fit",
-                reason: "视口自适应账本未初始化".to_owned(),
+                reason: "The viewport fitting ledger is not initialized".to_owned(),
             })
         })?;
 
@@ -166,7 +166,7 @@ impl HostViewportFitController {
                 return Ok(MobileViewportFitOutcome {
                     active: false,
                     user_overridden: false,
-                    detail: Some("视口账本正移交至高权限服务，已跳过闪回还原".to_owned()),
+                    detail: Some("The viewport ledger is being handed over to the elevated service; the flash-back restore was skipped".to_owned()),
                 });
             }
             let report = ledger
@@ -180,9 +180,9 @@ impl HostViewportFitController {
                 self.poller.stop(&self.shared);
             }
             let detail = if failed == 0 {
-                Some(format!("已还原 {restored} 个自适应窗口"))
+                Some(format!("Restored {restored} fitted windows"))
             } else {
-                Some(format!("部分窗口还原失败（{failed} 个）"))
+                Some(format!("Some windows failed to restore ({failed})"))
             };
             return Ok(MobileViewportFitOutcome {
                 active: false,
@@ -200,7 +200,7 @@ impl HostViewportFitController {
             return Ok(MobileViewportFitOutcome {
                 active: false,
                 user_overridden: false,
-                detail: Some("当前无活动前景窗口可供自适应".to_owned()),
+                detail: Some("There is no active foreground window to fit".to_owned()),
             });
         };
         let (origin_x, origin_y) = self
@@ -245,19 +245,19 @@ impl HostViewportFitController {
                 active: true,
                 user_overridden: false,
                 detail: Some(format!(
-                    "已就地适配前台窗口至 {}x{}",
+                    "Fitted the foreground window in place to {}x{}",
                     settled.width, settled.height
                 )),
             },
             FitOutcome::YieldedToUser => MobileViewportFitOutcome {
                 active: false,
                 user_overridden: true,
-                detail: Some("检测到宿主机手动调整窗口尺寸，已自动让出几何控制权".to_owned()),
+                detail: Some("The host manually resized the window; geometry control was released automatically".to_owned()),
             },
             FitOutcome::WindowGone => MobileViewportFitOutcome {
                 active: false,
                 user_overridden: false,
-                detail: Some("目标前景窗口已关闭".to_owned()),
+                detail: Some("The target foreground window is closed".to_owned()),
             },
         })
     }
@@ -331,8 +331,9 @@ impl HostViewportFitController {
         ledger.begin_handoff(to, now_ms, ttl_ms.unwrap_or(DEFAULT_HANDOFF_TTL_MS))?;
         let primary_path = ledger.path().to_path_buf();
         if let Some(mirror_path) = self.resolve_handoff_mirror_path(&primary_path) {
-            let bytes = std::fs::read(&primary_path)
-                .map_err(|err| InfraError::storage_io("读取待镜像交接的视口账本", err))?;
+            let bytes = std::fs::read(&primary_path).map_err(|err| {
+                InfraError::storage_io("Reading the viewport ledger pending mirror handover", err)
+            })?;
             atomic_write_file(&mirror_path, &bytes)?;
             if let Ok(mut slot) = self.mirrored_handoff.lock() {
                 *slot = Some(mirror_path.clone());
@@ -401,7 +402,7 @@ impl HostViewportFitController {
             .lock()
             .map_err(|_| InfraError::SystemControl {
                 action,
-                reason: "视口自适应账本锁已中毒".to_owned(),
+                reason: "The viewport fitting ledger lock is poisoned".to_owned(),
             })
     }
 

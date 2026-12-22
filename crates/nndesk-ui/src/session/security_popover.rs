@@ -73,36 +73,36 @@ pub const fn resolve_security_status_detailed(input: SecurityStatusInput) -> Sec
         SecurityStatusSummary {
             level: SecurityStatusLevel::Attention,
             icon: IconName::ShieldAlert,
-            badge_label: "恢复未完成",
-            tooltip: "安全状态：远端防护恢复未完成，请点击尝试关闭或确认恢复",
+            badge_label: "Recovery not finished",
+            tooltip: "Security status: remote protection recovery did not finish. Click to try turning it off or confirm the recovery",
         }
     } else if input.privacy_reconcile_required || input.input_lock_reconcile_required {
         SecurityStatusSummary {
             level: SecurityStatusLevel::Attention,
             icon: IconName::ShieldAlert,
-            badge_label: "状态待确认",
-            tooltip: "安全状态：上一操作确认超时，状态待确认（点击尝试关闭恢复）",
+            badge_label: "State unconfirmed",
+            tooltip: "Security status: the previous operation confirmation timed out and the state is unconfirmed (click to try turning it off to recover)",
         }
     } else if input.privacy_enabled || input.lock_on_disconnect || input.remote_input_locked {
         SecurityStatusSummary {
             level: SecurityStatusLevel::Protected,
             icon: IconName::ShieldCheck,
-            badge_label: "已防护",
-            tooltip: "安全状态：已防护（点击管理）",
+            badge_label: "Protected",
+            tooltip: "Security status: protected (click to manage)",
         }
     } else if input.privacy_supported {
         SecurityStatusSummary {
             level: SecurityStatusLevel::Attention,
             icon: IconName::ShieldAlert,
-            badge_label: "建议防护",
-            tooltip: "安全状态：未开启防窥或自动锁屏（点击设置）",
+            badge_label: "Protection recommended",
+            tooltip: "Security status: privacy mode or auto lock is off (click to set up)",
         }
     } else {
         SecurityStatusSummary {
             level: SecurityStatusLevel::Standard,
             icon: IconName::ShieldKeyhole,
-            badge_label: "加密连接",
-            tooltip: "安全状态：端到端加密（点击管理）",
+            badge_label: "Encrypted connection",
+            tooltip: "Security status: end-to-end encrypted (click to manage)",
         }
     }
 }
@@ -193,31 +193,31 @@ pub fn format_privacy_popover_subtitle(input: PrivacyPopoverSubtitleInput<'_>) -
             .disabled_reason
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("远端暂不支持防窥黑屏")
+            .unwrap_or("The remote does not support the privacy black screen")
             .to_owned();
     }
     if input.privacy_pending {
-        return "正在等待被控端确认…".to_owned();
+        return "Waiting for the host to confirm…".to_owned();
     }
     if input.recovery_pending {
-        return "恢复未完成，点击重新关闭".to_owned();
+        return "Recovery not finished, click to turn off again".to_owned();
     }
     if input.reconcile_required {
-        return "状态待确认，点击尝试关闭恢复".to_owned();
+        return "State unconfirmed, click to try turning off to recover".to_owned();
     }
     match (input.privacy_mode, input.remote_os) {
-        (PrivacyScreenMode::BlackoutCurtain, _) => "已开启隐私黑屏".to_owned(),
+        (PrivacyScreenMode::BlackoutCurtain, _) => "Privacy black screen on".to_owned(),
         (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) if input.vd_supported => {
-            "已关闭物理屏（虚拟屏接管真熄屏）".to_owned()
+            "Physical screen off (real screen-off via virtual display)".to_owned()
         }
         (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) => {
-            "已开启纯黑幕布（无虚拟屏驱动回退）".to_owned()
+            "Plain black curtain on (fallback without a virtual display driver)".to_owned()
         }
         (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::MacOs)) => {
-            "已开启全黑 Gamma 真熄屏".to_owned()
+            "All-black Gamma real screen-off on".to_owned()
         }
-        (PrivacyScreenMode::MonitorPowerOff, _) => "已关闭物理屏".to_owned(),
-        (PrivacyScreenMode::Off, _) => "未开启，旁人可见远端屏幕".to_owned(),
+        (PrivacyScreenMode::MonitorPowerOff, _) => "Physical screen off".to_owned(),
+        (PrivacyScreenMode::Off, _) => "Off; onlookers can see the remote screen".to_owned(),
     }
 }
 
@@ -234,19 +234,19 @@ pub fn format_input_lock_popover_subtitle(
         return disabled_reason
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("远端暂不支持锁定本地键鼠")
+            .unwrap_or("The remote does not support locking its local keyboard & mouse")
             .to_owned();
     }
     if pending {
-        "正在等待被控端确认…".to_owned()
+        "Waiting for the host to confirm…".to_owned()
     } else if recovery_pending {
-        "恢复未完成，点击重新解锁".to_owned()
+        "Recovery not finished, click to unlock again".to_owned()
     } else if reconcile_required {
-        "状态待确认，点击尝试解锁恢复".to_owned()
+        "State unconfirmed, click to try unlocking to recover".to_owned()
     } else if remote_input_locked {
-        "已锁定被控端物理键鼠输入".to_owned()
+        "The host's physical keyboard and mouse input is locked".to_owned()
     } else {
-        "未锁定，被控端可同时操作".to_owned()
+        "Not locked; the host can operate at the same time".to_owned()
     }
 }
 
@@ -377,7 +377,7 @@ pub fn render_security_status_trigger(
         .when(disabled, |btn| btn.opacity(0.45).cursor_not_allowed())
         .when(!open, |btn| {
             let tip = if disabled {
-                "会话已结束，重连后可查看安全状态"
+                "The session has ended; reconnect to view the security status"
             } else {
                 status.tooltip
             };
@@ -424,7 +424,7 @@ pub fn render_security_popover(
     let privacy_reason = privacy_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端暂不支持防窥黑屏".to_owned());
+        .unwrap_or_else(|| "The remote does not support the privacy black screen".to_owned());
     let privacy_subtitle = format_privacy_popover_subtitle(PrivacyPopoverSubtitleInput {
         privacy_supported: privacy_cap.enabled,
         privacy_pending,
@@ -436,10 +436,9 @@ pub fn render_security_popover(
         disabled_reason: privacy_cap.disabled_reason.as_deref(),
     });
 
-    let lock_input_reason = lock_input_cap
-        .disabled_reason
-        .clone()
-        .unwrap_or_else(|| "远端暂不支持锁定本地键鼠".to_owned());
+    let lock_input_reason = lock_input_cap.disabled_reason.clone().unwrap_or_else(|| {
+        "The remote does not support locking its local keyboard & mouse".to_owned()
+    });
     let lock_input_subtitle = format_input_lock_popover_subtitle(
         lock_input_cap.enabled,
         lock_input_pending,
@@ -452,7 +451,7 @@ pub fn render_security_popover(
     let mute_reason = mute_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端暂不支持远程静音".to_owned());
+        .unwrap_or_else(|| "The remote does not support remote mute".to_owned());
     let mute_gate = evaluate_host_audio_switch_gates(
         view.is_streaming(),
         view.effective_access_mode() == AccessMode::FullControl,
@@ -461,38 +460,39 @@ pub fn render_security_popover(
         mute_pending,
     );
     let mute_subtitle = if mute_pending {
-        "正在等待被控端确认…".to_owned()
+        "Waiting for the host to confirm…".to_owned()
     } else if !mute_cap.enabled {
         mute_reason.clone()
     } else if let Some(reason) = mute_gate.disabled_reason.clone() {
         reason
     } else if host_muted {
-        "已静默远端外放（主控端仍可收听）".to_owned()
+        "Remote speakers silenced (the controller can still hear)".to_owned()
     } else {
-        "静默远端本机外放，不影响主控端收听声音".to_owned()
+        "Silences the remote computer's own speakers without affecting audio on the controller"
+            .to_owned()
     };
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
     let lock_input_disabled = !lock_input_cap.enabled || lock_input_pending;
     let mute_disabled = !mute_gate.mute_enabled;
     let priv_toast = if privacy_pending {
-        "正在等待被控端确认防窥切换…".to_owned()
+        "Waiting for the host to confirm the privacy switch…".to_owned()
     } else {
         privacy_reason
     };
     let lock_input_toast = if lock_input_pending {
-        "正在等待被控端确认键鼠锁定状态…".to_owned()
+        "Waiting for the host to confirm the keyboard & mouse lock state…".to_owned()
     } else {
         lock_input_reason
     };
     let mute_toast = if mute_pending {
-        "正在等待被控端确认静音切换…".to_owned()
+        "Waiting for the host to confirm the mute switch…".to_owned()
     } else {
         mute_gate
             .disabled_reason
             .clone()
             .or_else(|| mute_cap.disabled_reason.clone())
-            .unwrap_or_else(|| "远端暂不支持远程静音".to_owned())
+            .unwrap_or_else(|| "The remote does not support remote mute".to_owned())
     };
     let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
 
@@ -523,7 +523,7 @@ pub fn render_security_popover(
                                 .text_size(theme.text_sm)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("安全状态"),
+                                .child("Security status"),
                         ),
                 )
                 .child(
@@ -543,7 +543,7 @@ pub fn render_security_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sec-pop-privacy",
-                label: SharedString::from("防窥黑屏"),
+                label: SharedString::from("Privacy black screen"),
                 subtitle: Some(SharedString::from(privacy_subtitle)),
                 checked: privacy_enabled,
                 disabled: privacy_disabled,
@@ -566,7 +566,7 @@ pub fn render_security_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sec-pop-lock-input",
-                label: SharedString::from("锁定键鼠"),
+                label: SharedString::from("Lock keyboard & mouse"),
                 subtitle: Some(SharedString::from(lock_input_subtitle)),
                 checked: remote_input_locked,
                 disabled: lock_input_disabled,
@@ -583,7 +583,7 @@ pub fn render_security_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sec-pop-mute",
-                label: SharedString::from("静音远端扬声器"),
+                label: SharedString::from("Mute remote speakers"),
                 subtitle: Some(SharedString::from(mute_subtitle)),
                 checked: host_muted,
                 disabled: mute_disabled,
@@ -600,11 +600,11 @@ pub fn render_security_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sec-pop-autolock",
-                label: SharedString::from("断开后自动锁屏"),
+                label: SharedString::from("Lock screen after disconnect"),
                 subtitle: Some(SharedString::from(if view.lock_on_disconnect {
-                    "结束远控后自动锁定远端桌面"
+                    "Locks the remote desktop automatically when remote control ends"
                 } else {
-                    "未开启"
+                    "Off"
                 })),
                 checked: view.lock_on_disconnect,
                 disabled: false,
@@ -630,7 +630,7 @@ pub fn render_security_popover(
                 .text_size(px(11.0))
                 .text_color(theme.subtle)
                 .child(Icon::new(IconName::Lock).size(px(11.0)))
-                .child("TLS 1.3 端到端加密通道保护中"),
+                .child("Protected by a TLS 1.3 end-to-end encrypted channel"),
         );
 
     div()

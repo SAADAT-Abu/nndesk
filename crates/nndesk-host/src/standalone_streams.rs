@@ -88,7 +88,7 @@ impl Session {
             return;
         };
         if let Err(error) = runner.shutdown() {
-            tracing::error!(%error, "退休窗口流失败");
+            tracing::error!(%error, "Failed to retire the window stream");
         }
         self.start.peer.release_display(slot);
     }
@@ -97,7 +97,7 @@ impl Session {
     pub(super) fn retire_all_runners(&mut self) {
         for (slot, mut runner) in std::mem::take(&mut self.runners) {
             if let Err(error) = runner.shutdown() {
-                tracing::error!(%error, "桌面阻断回收窗口流失败");
+                tracing::error!(%error, "The desktop block failed to reclaim the window stream");
             }
             self.start.peer.release_display(slot);
         }
@@ -126,7 +126,7 @@ impl Session {
                 window_id,
                 attempts = next,
                 max_retries = MAX_WINDOW_MEDIA_RETRIES,
-                "窗口捕获重建重试已达上限，进入稳定阻塞等待显式恢复"
+                "Window capture rebuild retries reached the limit; entering a stable blocked state waiting for explicit recovery"
             );
         }
     }
@@ -181,7 +181,7 @@ impl Session {
                 return true;
             }
             if let Err(error) = runner.shutdown() {
-                tracing::error!(%error,"回收窗口流失败");
+                tracing::error!(%error,"Failed to reclaim the window stream");
             }
             self.start.peer.release_display(*slot);
             false
@@ -262,7 +262,7 @@ impl Session {
                     self.runners.insert(slot, runner);
                 }
                 Err(error) => {
-                    tracing::warn!(%error,"启动窗口流失败");
+                    tracing::warn!(%error,"Failed to start the window stream");
                     let _ = self
                         .events
                         .send(Event::Media(id, slot, generation, Status::Failed));

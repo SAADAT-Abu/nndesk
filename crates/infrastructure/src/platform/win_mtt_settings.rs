@@ -45,14 +45,21 @@ fn validate_mtt_parent_and_target(
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| InfraError::invalid_input("path", "MttVDD 配置路径缺少父目录"))?;
+        .ok_or_else(|| {
+            InfraError::invalid_input("path", "The MttVDD config path has no parent directory")
+        })?;
     match fs::symlink_metadata(parent) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("检查 MttVDD 配置目录", err)),
+        Err(err) => {
+            return Err(InfraError::storage_io(
+                "Checking the MttVDD config directory",
+                err,
+            ));
+        }
         Ok(meta) if !meta.is_dir() || is_mtt_path_reparse_point(&meta) => {
             return Err(InfraError::invalid_input(
                 "path",
-                "MttVDD 配置目录是符号链接或重解析点，已拒绝访问",
+                "The MttVDD config directory is a symbolic link or reparse point; access refused",
             ));
         }
         Ok(_) => {}
@@ -60,16 +67,22 @@ fn validate_mtt_parent_and_target(
     ensure_regular_or_missing(path)?;
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(InfraError::storage_io("检查 MttVDD 配置文件", err)),
+        Err(err) => Err(InfraError::storage_io(
+            "Checking the MttVDD config file",
+            err,
+        )),
         Ok(meta) if is_mtt_path_reparse_point(&meta) || !meta.is_file() => {
             Err(InfraError::invalid_input(
                 "path",
-                "MttVDD 配置文件是符号链接、重解析点或非常规文件，已拒绝访问",
+                "The MttVDD config file is a symbolic link, reparse point or irregular file; access refused",
             ))
         }
         Ok(meta) if meta.len() > max_bytes => Err(InfraError::invalid_input(
             "path",
-            format!("MttVDD 配置文件超过大小上限（{} 字节）", max_bytes),
+            format!(
+                "The MttVDD config file exceeds the size limit ({} bytes)",
+                max_bytes
+            ),
         )),
         Ok(meta) => Ok(Some(meta)),
     }
@@ -93,19 +106,19 @@ pub fn read_mtt_vdd_settings_xml(path: &Path) -> Result<Option<String>, InfraErr
     if meta.is_none() {
         return Ok(None);
     }
-    let bytes =
-        fs::read(path).map_err(|err| InfraError::storage_io("读取 MttVDD 配置文件", err))?;
+    let bytes = fs::read(path)
+        .map_err(|err| InfraError::storage_io("Reading the MttVDD config file", err))?;
     if bytes.len() as u64 > MTT_VDD_MAX_XML_BYTES {
         return Err(InfraError::invalid_input(
             "path",
-            "MttVDD 配置文件超过 1 MiB 上限",
+            "The MttVDD config file exceeds the 1 MiB limit",
         ));
     }
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|err| InfraError::CorruptConfiguration {
             path: path.display().to_string(),
-            reason: format!("MttVDD 配置文件不是合法 UTF-8：{err}"),
+            reason: format!("The MttVDD config file is not valid UTF-8: {err}"),
         })
 }
 
@@ -115,13 +128,13 @@ pub fn read_mtt_recovery_json(path: &Path) -> Result<Option<String>, InfraError>
     if meta.is_none() {
         return Ok(None);
     }
-    let bytes =
-        fs::read(path).map_err(|err| InfraError::storage_io("读取 MttVDD 恢复日志", err))?;
+    let bytes = fs::read(path)
+        .map_err(|err| InfraError::storage_io("Reading the MttVDD recovery journal", err))?;
     if bytes.len() as u64 > MTT_VDD_RECOVERY_MAX_BYTES {
         return Err(InfraError::invalid_input(
             "path",
             format!(
-                "MttVDD 恢复日志超过 {} 字节上限",
+                "The MttVDD recovery journal exceeds the {}-byte limit",
                 MTT_VDD_RECOVERY_MAX_BYTES
             ),
         ));
@@ -130,7 +143,7 @@ pub fn read_mtt_recovery_json(path: &Path) -> Result<Option<String>, InfraError>
         .map(Some)
         .map_err(|err| InfraError::CorruptConfiguration {
             path: path.display().to_string(),
-            reason: format!("MttVDD 恢复日志不是合法 UTF-8：{err}"),
+            reason: format!("The MttVDD recovery journal is not valid UTF-8: {err}"),
         })
 }
 
@@ -141,8 +154,9 @@ pub fn atomic_write_mtt_vdd_settings_xml(path: &Path, xml: &str) -> Result<(), M
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
             && !parent.exists()
         {
-            fs::create_dir_all(parent)
-                .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
+            fs::create_dir_all(parent).map_err(|err| {
+                InfraError::storage_io("Creating the MttVDD config directory", err)
+            })?;
         }
         validate_mtt_parent_and_target(path, MTT_VDD_MAX_XML_BYTES)?;
         atomic_write_file(path, xml.as_bytes())
@@ -157,12 +171,12 @@ pub fn map_mtt_settings_io_error(path: &Path, err: InfraError) -> MttVddOpError 
             if source.kind() == ErrorKind::PermissionDenied || source.raw_os_error() == Some(5) =>
         {
             MttVddOpError::ElevationRequired(format!(
-                "写入 MttVDD 配置文件 {} 被拒绝访问（ERROR_ACCESS_DENIED）：请以管理员权限运行或启动 NNDesk 系统服务",
+                "Writing MttVDD config file {} was denied access (ERROR_ACCESS_DENIED). Run as administrator or start the NNDesk system service",
                 path.display()
             ))
         }
         other => MttVddOpError::IoFailure(format!(
-            "MttVDD 配置文件 {} 读取或写入失败：{other}",
+            "Reading or writing MttVDD config file {} failed: {other}",
             path.display()
         )),
     }

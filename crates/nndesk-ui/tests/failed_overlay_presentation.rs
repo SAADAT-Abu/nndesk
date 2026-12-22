@@ -14,13 +14,17 @@ fn failed_card_presentation_refines_issue2_d3d11_unsupported_error() {
     let raw = "被控端媒体管线启动失败：媒体管线错误：D3D11CreateDevice 失败：The specified device interface or feature level is not supported on this system. (0x887A0004)";
     let model = build_failed_card_presentation(raw);
 
-    assert!(model.summary.contains("不支持硬件桌面采集"));
+    assert!(
+        model
+            .summary
+            .contains("does not support hardware desktop capture")
+    );
     assert!(model.summary.contains("0x887A0004"));
     assert!(!model.summary.contains("媒体管线错误："));
     assert!(!model.summary.contains("The specified device"));
 
     let guidance = model.guidance.expect("必须提供针对 0x887A0004 的排查建议");
-    assert!(guidance.contains("自动降级"));
+    assert!(guidance.contains("automatic capture downgrade"));
 
     let detail = model
         .technical_detail
@@ -45,9 +49,12 @@ fn failed_card_guidance_covers_lock_screen_headless_uipi_and_auth() {
     let lock = build_failed_card_presentation(
         "被控端媒体管线启动失败：媒体管线错误：DuplicateOutput 失败 (0x80070005)",
     );
-    assert!(lock.summary.contains("拒绝访问"));
+    assert!(lock.summary.contains("denied by the system"));
     assert!(lock.summary.contains("0x80070005"));
-    assert!(lock.guidance.is_some_and(|g| g.contains("后台系统服务")));
+    assert!(
+        lock.guidance
+            .is_some_and(|g| g.contains("Background system service"))
+    );
     assert!(
         lock.technical_detail
             .as_deref()
@@ -64,15 +71,15 @@ fn failed_card_guidance_covers_lock_screen_headless_uipi_and_auth() {
 
     assert!(
         classify_failed_card_guidance("被控端当前未检测到可用显示输出")
-            .is_some_and(|g| g.contains("虚拟显示器"))
+            .is_some_and(|g| g.contains("virtual display"))
     );
     assert!(
         classify_failed_card_guidance("SendInput 被管理员高权限窗口 UIPI 拦截")
-            .is_some_and(|g| g.contains("后台系统服务"))
+            .is_some_and(|g| g.contains("Background system service"))
     );
     assert!(
         classify_failed_card_guidance("鉴权失败：临时 PIN 验证码错误")
-            .is_some_and(|g| g.contains("主控台重新发起连接"))
+            .is_some_and(|g| g.contains("start the connection again from the console"))
     );
 }
 
@@ -82,9 +89,9 @@ fn unavailable_auth_method_guidance_is_actionable_and_localized() {
     let trusted = build_failed_card_presentation("被控端未启用所选鉴权方式：受信任设备免密接入");
     assert!(
         trusted.guidance.is_some_and(|guidance| {
-            guidance.contains("尚未将本机列入受信任设备")
-                && guidance.contains("退出返回主控台")
-                && guidance.contains("临时验证码或无人值守密码")
+            guidance.contains("has not added this computer as a trusted device")
+                && guidance.contains("Exit to the console")
+                && guidance.contains("temporary PIN or unattended password")
         }),
         "受信任设备分支必须告诉用户如何改用外部凭据：{trusted:?}"
     );
@@ -95,20 +102,24 @@ fn unavailable_auth_method_guidance_is_actionable_and_localized() {
     assert!(!legacy.summary.contains("TrustedPeerKey"));
     assert!(!legacy.summary.contains("TemporaryPin"));
     assert!(!legacy.summary.contains("UnattendedPassword"));
-    assert!(legacy.summary.contains("受信任设备免密接入"));
-    assert!(legacy.summary.contains("临时验证码"));
-    assert!(legacy.summary.contains("无人值守密码"));
+    assert!(
+        legacy
+            .summary
+            .contains("Trusted device passwordless access")
+    );
+    assert!(legacy.summary.contains("Temporary PIN"));
+    assert!(legacy.summary.contains("Unattended password"));
     assert!(
         legacy
             .guidance
-            .is_some_and(|guidance| guidance.contains("受信任设备")),
+            .is_some_and(|guidance| guidance.contains("trusted device")),
         "旧版枚举文本也必须进入受信任设备专属引导：{legacy:?}"
     );
 
-    for marker_only in ["受信任设备免密接入", "TrustedPeerKey"] {
+    for marker_only in ["Trusted device passwordless access", "TrustedPeerKey"] {
         assert!(
             classify_failed_card_guidance(marker_only)
-                .is_some_and(|guidance| guidance.contains("退出返回主控台")),
+                .is_some_and(|guidance| guidance.contains("Exit to the console")),
             "即使旧版只保留标记也必须给出可操作引导：{marker_only}"
         );
     }
@@ -116,8 +127,9 @@ fn unavailable_auth_method_guidance_is_actionable_and_localized() {
     let other = build_failed_card_presentation("被控端未启用所选鉴权方式：临时验证码");
     assert!(
         other.guidance.is_some_and(|guidance| {
-            guidance.contains("确认对端启用的是临时验证码还是无人值守密码")
-                && !guidance.contains("尚未将本机列入受信任设备")
+            guidance.contains(
+                "confirm whether the peer enabled the temporary PIN or the unattended password",
+            ) && !guidance.contains("has not added this computer as a trusted device")
         }),
         "其他未启用方式不得误报为信任关系问题：{other:?}"
     );
@@ -127,12 +139,46 @@ fn unavailable_auth_method_guidance_is_actionable_and_localized() {
 #[test]
 fn failed_card_copy_text_is_structured_and_clean() {
     let copied = build_failed_card_copy_text(
-        "连接失败",
+        "Connection failed",
         "OFFICE-PC",
         "被控端媒体管线启动失败：媒体管线错误：D3D11CreateDevice 失败 (0x887A0004)",
     );
-    assert!(copied.contains("状态：连接失败"));
-    assert!(copied.contains("目标主机：OFFICE-PC"));
-    assert!(copied.contains("详情：D3D11CreateDevice 失败 (0x887A0004)"));
+    assert!(copied.contains("Status: Connection failed"), "{}", copied);
+    assert!(copied.contains("Target host: OFFICE-PC"));
+    assert!(copied.contains("Details: D3D11CreateDevice 失败 (0x887A0004)"));
     assert!(!copied.contains("媒体管线错误："));
+    assert!(!copied.contains("Media pipeline error"));
+}
+
+/// Regression test: hosts running the English build send English failure reasons, and the
+/// guidance classifier must map them to the same advice as the legacy Chinese reasons.
+#[test]
+fn english_host_failure_reasons_map_to_the_same_guidance_as_chinese_ones() {
+    let pairs = [
+        (
+            "The host has not enabled the selected authentication method: Temporary PIN",
+            "被控端未启用所选鉴权方式：临时验证码",
+        ),
+        (
+            "The host detected no usable display output (it may be screen-off or have no display). Light up the remote screen or enable a virtual display on the host and retry",
+            "被控端当前未检测到可用显示输出",
+        ),
+        (
+            "No active DXGI display output available",
+            "无可用活跃 DXGI 显示输出",
+        ),
+        (
+            "The host has not enabled the selected authentication method: Trusted device passwordless access",
+            "被控端未启用所选鉴权方式：受信任设备免密接入",
+        ),
+    ];
+    for (english, chinese) in pairs {
+        let english_guidance = classify_failed_card_guidance(english);
+        assert!(english_guidance.is_some(), "no guidance for {english:?}");
+        assert_eq!(
+            english_guidance,
+            classify_failed_card_guidance(chinese),
+            "English and Chinese reasons must share guidance: {english:?}"
+        );
+    }
 }

@@ -1,4 +1,5 @@
-//! `vte::Perform` 终端转义序列状态执行器：处理字符落格、滚屏、CSI 光标/擦除、SGR 颜色属性与备用屏幕切换。
+//! `vte::Perform` terminal escape sequence executor: handles character placement, scrolling, CSI
+//! cursor/erase, SGR color attributes and alternate screen switching.
 //!
 //! @author kongweiguang
 
@@ -13,7 +14,8 @@ pub(crate) struct GridPerformer<'a> {
 }
 
 impl GridPerformer<'_> {
-    /// 将指定滚动区间向上滚动 `count` 行；当处于主屏幕全屏滚动区时把顶出内容压入 `scrollback`。
+    /// Scrolls the given scroll region up by `count` lines; in the main screen's full-screen scroll
+    /// region the scrolled-off content is pushed into `scrollback`.
     fn scroll_up(&mut self, count: usize) {
         let record_scrollback = !self.state.using_alt && self.state.primary.scroll_top == 0;
         let bg = self.state.pen_bg;
@@ -41,7 +43,7 @@ impl GridPerformer<'_> {
         }
     }
 
-    /// 将指定滚动区间向下滚动 `count` 行，顶部插入空白行。
+    /// Scrolls the given scroll region down by `count` lines, inserting blank lines at the top.
     fn scroll_down(&mut self, count: usize) {
         let bg = self.state.pen_bg;
         let buf = self.state.active_buf_mut();
@@ -56,7 +58,8 @@ impl GridPerformer<'_> {
         }
     }
 
-    /// 执行换行（LF/VT/FF），到达滚动区底边时自动上滚一行。
+    /// Performs a line feed (LF/VT/FF), scrolling up one line automatically at the bottom of the
+    /// scroll region.
     fn line_feed(&mut self) {
         let (at_bottom, rows) = {
             let buf = self.state.active_buf_mut();
@@ -71,7 +74,8 @@ impl GridPerformer<'_> {
         }
     }
 
-    /// 在覆盖某个单元格前清理可能被腰斩的宽字符左右半格，防止残留半边乱码。
+    /// Before overwriting a cell, clears the left/right halves of a wide character that might be
+    /// cut in half, so no half-character garbage remains.
     fn clear_split_wide_char(row: &mut [TerminalCell], col: usize, bg: TerminalColor) {
         if col >= row.len() {
             return;
@@ -83,7 +87,8 @@ impl GridPerformer<'_> {
         }
     }
 
-    /// 处理 DEC 私有模式开关（如 `?25h`/`?25l` 光标显隐与 `?1049h`/`?1049l` 备用屏幕切换）。
+    /// Handles DEC private mode switches (such as `?25h`/`?25l` cursor visibility and
+    /// `?1049h`/`?1049l` alternate screen switching).
     fn handle_dec_private_mode(&mut self, params: &Params, enable: bool) {
         for sub in params.iter() {
             let mode = sub.first().copied().unwrap_or(0);

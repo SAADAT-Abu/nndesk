@@ -1,4 +1,5 @@
-//! 应用层集成测试共享内存模拟传输与端点对，用于零网络依赖验证四平面编排与有界关闭。
+//! Shared in-memory simulated transport and endpoint pair for application-layer integration tests,
+//! verifying four-plane orchestration and bounded shutdown with zero network dependency.
 //!
 //! @author kongweiguang
 
@@ -21,7 +22,8 @@ use nndesk_domain::{EndpointIdentity, TransportPathKind};
 use nndesk_protocol::{DatagramPacket, VideoFrameHeader};
 use tokio::sync::{Mutex, mpsc};
 
-/// 内存成对模拟 `BulkStream`，用于文件传输与端口映射双向端到端测试。
+/// In-memory paired `BulkStream` simulation, for two-way end-to-end file transfer and port mapping
+/// tests.
 pub struct MemoryBulkStream {
     tx: mpsc::UnboundedSender<BulkFrame>,
     rx: Mutex<mpsc::UnboundedReceiver<BulkFrame>>,
@@ -29,7 +31,7 @@ pub struct MemoryBulkStream {
 }
 
 impl MemoryBulkStream {
-    /// 创建一对互相连通的内存批量流句柄。
+    /// Creates a pair of interconnected in-memory bulk stream handles.
     pub fn pair() -> (Self, Self) {
         let (a_tx, b_rx) = mpsc::unbounded_channel();
         let (b_tx, a_rx) = mpsc::unbounded_channel();
@@ -70,7 +72,8 @@ impl BulkStream for MemoryBulkStream {
     }
 }
 
-/// 内存成对模拟 `PeerTransport`，完整覆盖控制流、Datagram、视频帧与批量流四平面。
+/// In-memory paired `PeerTransport` simulation, fully covering the control stream, datagram, video
+/// frame and bulk stream planes.
 pub struct MemoryPeerTransport {
     pub purpose: nndesk_application::ports::transport::ConnectionPurpose,
     pub configured_bits: Arc<std::sync::atomic::AtomicU64>,
@@ -88,7 +91,7 @@ pub struct MemoryPeerTransport {
 }
 
 impl MemoryPeerTransport {
-    /// 构造一对分别扮演 Viewer 与 Host 的内存四平面连接。
+    /// Builds a pair of in-memory four-plane connections acting as Viewer and Host.
     pub fn pair(viewer_id: EndpointIdentity, host_id: EndpointIdentity) -> (Self, Self) {
         let (c_a_tx, c_b_rx) = mpsc::unbounded_channel();
         let (c_b_tx, c_a_rx) = mpsc::unbounded_channel();
@@ -135,12 +138,14 @@ impl MemoryPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for MemoryPeerTransport {
-    /// 模拟 TLS 已固定的连接用途，不以客户端 Hello 推断。
+    /// Simulates the connection purpose fixed by TLS, rather than inferring it from the client
+    /// Hello.
     fn connection_purpose(&self) -> nndesk_application::ports::transport::ConnectionPurpose {
         self.purpose
     }
 
-    /// 观察握手是否把能力传到当前连接，避免仅检查会话记录。
+    /// Observes whether the handshake passed capabilities to the current connection, rather than
+    /// only checking the session record.
     fn configure_p2p_upgrade(&self, bits: u64) {
         self.configured_bits.store(bits, Ordering::Release);
     }
@@ -148,7 +153,8 @@ impl PeerTransport for MemoryPeerTransport {
         self.remote_id.clone()
     }
 
-    /// 固定链路状态，以便用例只受显式注入的传输事件影响。
+    /// Fixes the link state, so test cases are only affected by explicitly injected transport
+    /// events.
     fn stats(&self) -> PeerConnectionStats {
         PeerConnectionStats {
             path_kind: TransportPathKind::DirectLan,
@@ -239,7 +245,7 @@ impl PeerTransport for MemoryPeerTransport {
     }
 }
 
-/// 内存直连测试端点：将 Viewer 的 `connect()` 实时配对到 Host 的 `accept()`。
+/// In-memory direct test endpoint: pairs the Viewer's `connect()` live with the Host's `accept()`.
 pub struct MemoryEndpoint {
     local_id: EndpointIdentity,
     pub sent_control_messages: Arc<std::sync::Mutex<Vec<ControlMessage>>>,
@@ -249,7 +255,7 @@ pub struct MemoryEndpoint {
 }
 
 impl MemoryEndpoint {
-    /// 创建一对互相可达的 `(viewer_endpoint, host_endpoint)`。
+    /// Creates a mutually reachable `(viewer_endpoint, host_endpoint)` pair.
     pub fn pair(viewer_id: EndpointIdentity, host_id: EndpointIdentity) -> (Arc<Self>, Arc<Self>) {
         let (v_tx, v_rx) = mpsc::unbounded_channel();
         let (h_tx, h_rx) = mpsc::unbounded_channel();

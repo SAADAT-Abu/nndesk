@@ -114,7 +114,7 @@ impl AudioEndpointBackend for WindowsPolicyConfigBackend {
             let _ = (endpoint_id, set_console, set_communications, set_multimedia);
             Err(InfraError::Unsupported {
                 feature: "virtual_mic_default_switch",
-                reason: "当前非 Windows 平台，不支持 IPolicyConfig 默认录音设备切换".to_owned(),
+                reason: "This is not Windows, so switching the default recording device through IPolicyConfig is not supported".to_owned(),
             })
         }
     }
@@ -203,7 +203,7 @@ impl WindowsAudioEndpointManager {
                 .cloned()
                 .ok_or_else(|| InfraError::Unsupported {
                     feature: "virtual_mic_missing",
-                    reason: "未检测到可用虚拟麦克风录音端点（如 VB-Cable `CABLE Output` 或 `Steam Streaming Microphone`）".to_owned(),
+                    reason: "No usable virtual microphone recording endpoint detected (such as VB-Cable `CABLE Output` or `Steam Streaming Microphone`)".to_owned(),
                 })?;
 
         // 先合并磁盘或内存中尚未还原的原始物理麦记录，绝不允许用虚拟声卡 ID 覆盖真实物理麦备份！
@@ -347,21 +347,21 @@ impl WindowsAudioEndpointManager {
                 self.backend
                     .set_default_capture_endpoint(&console_target, true, false, false)
         {
-            failures.push(format!("还原 eConsole 失败：{err}"));
+            failures.push(format!("Restoring eConsole failed: {err}"));
         }
         if let Some(comm_target) = resolve_target(saved.original_communications_id.as_deref())
             && let Err(err) =
                 self.backend
                     .set_default_capture_endpoint(&comm_target, false, true, false)
         {
-            failures.push(format!("还原 eCommunications 失败：{err}"));
+            failures.push(format!("Restoring eCommunications failed: {err}"));
         }
         if let Some(mm_target) = resolve_target(saved.original_multimedia_id.as_deref())
             && let Err(err) = self
                 .backend
                 .set_default_capture_endpoint(&mm_target, false, false, true)
         {
-            failures.push(format!("还原 eMultimedia 失败：{err}"));
+            failures.push(format!("Restoring eMultimedia failed: {err}"));
         }
 
         if failures.is_empty() {
@@ -369,7 +369,7 @@ impl WindowsAudioEndpointManager {
         } else {
             Err(InfraError::SystemControl {
                 action: "restore_audio_endpoint",
-                reason: failures.join("；"),
+                reason: failures.join("; "),
             })
         }
     }
@@ -381,7 +381,7 @@ impl WindowsAudioEndpointManager {
             .lock()
             .map_err(|_| InfraError::SystemControl {
                 action: "audio_endpoint_lock",
-                reason: "虚拟麦克风状态锁已中毒".to_owned(),
+                reason: "The virtual microphone state lock is poisoned".to_owned(),
             })
     }
 }

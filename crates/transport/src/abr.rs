@@ -1,10 +1,15 @@
-//! AIMD / GCC-Lite 自适应码率（ABR）与抗 Wi-Fi AWDL 抖动拥塞反馈控制器。
+//! AIMD / GCC-Lite adaptive bitrate (ABR) and congestion feedback controller resistant to Wi-Fi
+//! AWDL jitter.
 //!
-//! 核心机制：
-//! - **抗 AWDL 短窗最小 RTT 排队延迟**：基于 `1s window_min_rtt_ms - 20s baseline_min_rtt_ms` 衡量真实持续排队延迟，
-//!   免疫 macOS Wi-Fi 每 `524ms` 离信道 `~90ms` 的周期脉冲，同时精准捕捉持续 `> 1s` 的真实 Bufferbloat；
-//! - **QUIC `path_id` 切换即时重置基线**：解决同为 `DirectLan`（有线切 Wi-Fi）时旧亚毫秒基线残留导致的虚假拥塞锁死；
-//! - **`IdleHold` 空闲冻结与唤醒预热**：无常规运动帧或仅发送 `1~2fps` 静态保活脉冲帧时严禁盲目爬升码率。
+//! Core mechanisms:
+//! - **AWDL-resistant short-window minimum RTT queueing delay**: real standing queueing delay is
+//!   measured as `1s window_min_rtt_ms - 20s baseline_min_rtt_ms`,
+//!   immune to the periodic ~90ms off-channel pulse macOS Wi-Fi makes every `524ms`, while still
+//!   catching real Bufferbloat lasting `> 1s`;
+//! - **Baseline reset on QUIC `path_id` switch**: fixes false congestion lock-in from a leftover
+//!   sub-millisecond baseline when staying on `DirectLan` (wired to Wi-Fi);
+//! - **`IdleHold` idle freeze and wakeup warm-up**: blindly ramping the bitrate is forbidden when
+//!   there are no regular motion frames or only `1~2fps` static keepalive pulse frames.
 //!
 //! @author kongweiguang
 
@@ -17,7 +22,7 @@ use nndesk_domain::{StreamProfile, TransportPathKind};
 pub use crate::abr_config::{AbrConfig, initial_bitrate_for_path};
 use crate::{abr_config::path_tier, stats::SlidingMinRttTracker};
 
-/// 采样到的实时链路拥塞等级。
+/// Sampled live link congestion level.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CongestionLevel {
     Healthy,
@@ -25,7 +30,8 @@ pub enum CongestionLevel {
     Severe,
 }
 
-/// 单次 ABR 决策的主要原因，便于遥测日志与性能面板归因。
+/// Main reason for a single ABR decision, for attribution in telemetry logs and the performance
+/// panel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AbrAdjustmentReason {
     Initial,
@@ -35,12 +41,13 @@ pub enum AbrAdjustmentReason {
     MildCongestion,
     QueueBackpressure,
     AdditiveRecovery,
-    /// 桌面静止或仅发送 1~2fps 静态保活脉冲帧时冻结加性探测，防止静置期间盲目推满码率。
+    /// Freezes additive probing when the desktop is still or only 1~2fps static keepalive pulse
+    /// frames are sent, so the bitrate is not blindly pushed to the max while idle.
     IdleHold,
     Steady,
 }
 
-/// 喂给 ABR 控制器的单次实时网络与队列观测样本。
+/// A single live network and queue observation sample fed to the ABR controller.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbrSample {
     pub stats: PeerConnectionStats,
@@ -48,13 +55,15 @@ pub struct AbrSample {
     pub sampled_at: Instant,
 }
 
-/// 喂给 ABR 控制器的高精度微秒浮点 RTT、滑动最小 RTT 窗口、QUIC `PathId` 与媒体发送活跃度上下文。
+/// High-precision microsecond float RTT, sliding minimum RTT window, QUIC `PathId` and media send
+/// activity context fed to the ABR controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AbrLinkActivity {
     pub rtt_ms_f32: Option<f32>,
     pub window_min_rtt_ms: Option<f32>,
     pub baseline_min_rtt_ms: Option<f32>,
-    /// 产生 `window_min_rtt_ms` / `baseline_min_rtt_ms` 时的原始采样 RTT（用于识别 WebRTC P2P 外部覆写 `rtt_ms_f32`）。
+    /// Raw sampled RTT at the time `window_min_rtt_ms` / `baseline_min_rtt_ms` were produced (used
+    /// to detect WebRTC P2P externally overriding `rtt_ms_f32`).
     pub windows_source_rtt_ms: Option<f32>,
     pub quic_path_id: Option<PathId>,
     pub window_sent_packets: Option<u64>,
@@ -64,7 +73,7 @@ pub struct AbrLinkActivity {
 }
 
 impl AbrLinkActivity {
-    /// 构造常规活跃运动窗口的采样上下文。
+    /// Builds the sample context of a regular active motion window.
     pub const fn active_motion(
         rtt_ms_f32: f32,
         window_sent_packets: u64,
@@ -83,7 +92,8 @@ impl AbrLinkActivity {
         }
     }
 
-    /// 构造完全静默或仅含 1~2fps 静态保活脉冲帧的空闲窗口上下文。
+    /// Builds the context of an idle window that is completely silent or contains only 1~2fps
+    /// static keepalive pulse frames.
     pub const fn idle_or_keepalive(
         rtt_ms_f32: f32,
         window_sent_packets: u64,
@@ -102,13 +112,15 @@ impl AbrLinkActivity {
         }
     }
 
-    /// 链式附加当前活跃 QUIC 路径标识（用于在同 `TransportPathKind` 物理网卡切换时立即重置 RTT 基线）。
+    /// Chains the current active QUIC path identifier (used to reset the RTT baseline immediately
+    /// on a physical NIC switch with the same `TransportPathKind`).
     pub const fn with_quic_path_id(mut self, path_id: PathId) -> Self {
         self.quic_path_id = Some(path_id);
         self
     }
 
-    /// 链式附加高频采样器计算的 `1s` 短窗最小 RTT 与 `20s` 基线最小 RTT，并锚定采样源 RTT。
+    /// Chains the `1s` short-window minimum RTT and `20s` baseline minimum RTT computed by the
+    /// high-frequency sampler, anchoring the source RTT.
     pub const fn with_rtt_windows(
         mut self,
         window_min_rtt_ms: f32,
@@ -121,7 +133,7 @@ impl AbrLinkActivity {
     }
 }
 
-/// ABR 控制器输出的平滑码率与帧率建议。
+/// Smoothed bitrate and frame rate recommendation output by the ABR controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AbrDecision {
     pub recommended_bitrate_kbps: u32,
@@ -149,14 +161,17 @@ pub(crate) struct BitrateEvalCtx<'a> {
     pub(crate) effective_rtt_u32: u32,
 }
 
-/// 基于短窗最小 RTT 排队延迟、空闲冻结（`IdleHold`）、唤醒预热与指数震荡退避的自适应码率控制器。
+/// Adaptive bitrate controller based on short-window minimum RTT queueing delay, idle freeze
+/// (`IdleHold`), wakeup warm-up and exponential oscillation backoff.
 #[derive(Clone, Debug)]
 pub struct AbrController {
     pub(crate) config: AbrConfig,
     pub(crate) current_bitrate_kbps: f32,
     pub(crate) current_fps: u16,
     pub(crate) last_path: TransportPathKind,
-    /// 是否已绑定真实启动路径或收到过真实链路采样；未绑定时热重配仅按安全下限钳位，避免推断路径造成中继抬升。
+    /// Whether a real startup path is bound or a real link sample has been received; when unbound,
+    /// hot reconfiguration only clamps to the safe floor, so an inferred path cannot raise the
+    /// relay bitrate.
     pub(crate) has_known_path: bool,
     pub(crate) last_quic_path_id: Option<PathId>,
     pub(crate) rtt_window: SlidingMinRttTracker,
@@ -180,11 +195,15 @@ pub struct AbrController {
 }
 
 impl AbrController {
-    /// 使用指定调优参数创建 ABR 控制器，并钳位初始码率与帧率。
+    /// Creates an ABR controller with the given tuning parameters, clamping the initial bitrate and
+    /// frame rate.
     ///
-    /// 初始码率仅按 `Connecting` 路径的紧急安全下限（350 kbps 或配置最小值）与全局上限钳位，
-    /// 不强制抬升至 `min_bitrate_kbps`：宿主可在启动瞬间根据真实 Relay/Connecting 路径写入
-    /// 2.5~3 Mbps 的低初始码率，避免高画质档位一开机就被抬回 8~10 Mbps 撑爆中继首帧缓冲。
+    /// The initial bitrate is only clamped to the emergency safe floor of the `Connecting` path
+    /// (350 kbps or the configured minimum) and the global cap,
+    /// without forcing it up to `min_bitrate_kbps`: the host can write a low initial bitrate of
+    /// 2.5~3 Mbps at startup
+    /// based on the real Relay/Connecting path, so high quality tiers are not pushed back to 8~10
+    /// Mbps at startup and overflow the relay's first-frame buffer.
     pub fn new(config: AbrConfig) -> Self {
         let (safe_floor, _) =
             config.effective_path_bitrate_bounds(TransportPathKind::Connecting, 0);
@@ -220,15 +239,18 @@ impl AbrController {
         }
     }
 
-    /// 基于领域 `StreamProfile` 快速构造 ABR 控制器。
+    /// Quickly builds an ABR controller from a domain `StreamProfile`.
     pub fn from_profile(profile: &StreamProfile) -> Self {
         Self::new(AbrConfig::from_profile(profile))
     }
 
-    /// 以真实启动路径与 RTT 构造 ABR 控制器，并立即按该路径有效边界钳位首帧码率与帧率。
+    /// Builds an ABR controller with the real startup path and RTT, clamping the first frame's
+    /// bitrate and frame rate to that path's effective bounds immediately.
     ///
-    /// 设计原因：宿主在首拍采样前就可能收到画质热切换，必须在构造时保留启动路径与 RTT，
-    /// 避免 `reconfigure_from_profile` 退回裸区间而把慢速中继码率抬升至 `min_bitrate_kbps`。
+    /// Design: the host may receive a quality hot switch before the first sample, so the startup
+    /// path and RTT must be kept at construction,
+    /// so `reconfigure_from_profile` does not fall back to the bare range and raise a slow relay's
+    /// bitrate to `min_bitrate_kbps`.
     pub fn new_for_path(config: AbrConfig, path: TransportPathKind, rtt_ms: u32) -> Self {
         let mut controller = Self::new(config);
         controller.last_path = path;
@@ -245,10 +267,13 @@ impl AbrController {
         controller
     }
 
-    /// 清理路径或 QUIC `PathId` 切换前的全部时序与拥塞基线，避免旧链路污染新路径首拍。
+    /// Clears all timing and congestion baselines from before a path or QUIC `PathId` switch, so
+    /// the old link cannot pollute the new path's first sample.
     ///
-    /// 约束：不清除当前码率/帧率及路径标识，由调用方随后按新路径边界钳位；清空 `last_update_at`
-    /// 可保证热切换后的下一条真实观察不会被旧路径的 250ms 节流窗口错误丢弃。
+    /// Constraint: the current bitrate/frame rate and path identifier are not cleared; the caller
+    /// clamps them to the new path's bounds afterwards. Clearing `last_update_at`
+    /// ensures the next real observation after a hot switch is not wrongly dropped by the old
+    /// path's 250ms throttle window.
     pub(crate) fn reset_path_state(&mut self) {
         self.rtt_window.reset();
         self.baseline_rtt_ms = None;
@@ -269,10 +294,13 @@ impl AbrController {
         self.last_update_at = None;
     }
 
-    /// 热更新目标 `StreamProfile` 上下限（如控制中心切换画质档位或帧率），不断开连接即刻生效。
+    /// Hot-updates the target `StreamProfile` bounds (e.g. switching quality tier or frame rate in
+    /// the control center), taking effect immediately without disconnecting.
     ///
-    /// 码率与帧率上下限始终按 `last_path` 与最近 RTT 的共享路径边界钳位（无采样时
-    /// 以保守的 `Connecting`/启动路径边界处理），绝不在首拍前退回裸区间跳升中继码率或把 600ms Relay 留在 60fps。
+    /// Bitrate and frame rate bounds are always clamped to the shared path bounds of `last_path`
+    /// and the latest RTT (with no sample,
+    /// the conservative `Connecting`/startup path bounds are used), never falling back to the bare
+    /// range before the first sample to jump the relay bitrate or keep a 600ms Relay at 60fps.
     pub fn reconfigure_from_profile(&mut self, profile: &StreamProfile) {
         let new_config = AbrConfig::from_profile(profile);
         let max_increased = new_config.max_bitrate_kbps > self.config.max_bitrate_kbps;
@@ -289,7 +317,8 @@ impl AbrController {
             }
             self.current_bitrate_kbps = self.current_bitrate_kbps.clamp(path_floor, path_cap_f32);
         } else {
-            // 尚未绑定路径的控制器不得凭空推断路径：不执行扩容 boost，仅按保守安全下限与档位上限钳位。
+            // A controller not yet bound to a path must not invent one: no capacity boost is
+            // applied, only the conservative safe floor and tier cap.
             let (safe_floor, _) =
                 new_config.effective_path_bitrate_bounds(TransportPathKind::Connecting, 0);
             self.current_bitrate_kbps = self
@@ -316,12 +345,17 @@ impl AbrController {
         self.current_fps = self.current_fps.clamp(min_fps, max_fps);
     }
 
-    /// 绑定真实活跃媒体路径与 RTT 后热更新 Profile，统一驱动码率/帧率与路径拥塞基线。
+    /// Hot-updates the Profile after binding the real active media path and RTT, driving
+    /// bitrate/frame rate and the path congestion baseline together.
     ///
-    /// 设计原因：宿主热切画质时必须复用 ABR 泵采样的真实 WebRTC/Iroh 媒体路径，而不是分别读取
-    /// 连接 stats 与 ABR 内部旧路径造成状态分叉；当路径变化时清理旧路径的 RTT/抖动/拥塞基线，
-    /// 避免 LAN 亚毫秒基线污染 600ms Relay（或反向继承慢中继基线），随后由同一
-    /// `effective_path_bitrate_bounds` 与 `effective_path_fps_bounds` 计算本次码率和帧率。
+    /// Design: when the host hot-switches quality it must reuse the real WebRTC/Iroh media path
+    /// sampled by the ABR pump, rather than reading
+    /// connection stats and the ABR's old internal path separately and letting state diverge; when
+    /// the path changes the old path's RTT/jitter/congestion baselines are cleared,
+    /// so a LAN sub-millisecond baseline cannot pollute a 600ms Relay (or the reverse, inheriting a
+    /// slow relay baseline), after which the same
+    /// `effective_path_bitrate_bounds` and `effective_path_fps_bounds` compute this bitrate and
+    /// frame rate.
     pub fn reconfigure_for_path(
         &mut self,
         profile: &StreamProfile,
@@ -338,47 +372,49 @@ impl AbrController {
         self.reconfigure_from_profile(profile);
     }
 
-    /// 返回当前生效的平滑推荐码率（kbps）。
+    /// Returns the current effective smoothed recommended bitrate (kbps).
     pub fn current_bitrate_kbps(&self) -> u32 {
         self.current_bitrate_kbps.round() as u32
     }
 
-    /// 返回当前生效的推荐帧率（fps）。
+    /// Returns the current effective recommended frame rate (fps).
     pub fn current_fps(&self) -> u16 {
         self.current_fps
     }
 
-    /// 返回当前是否处于静态桌面空闲冻结态（`IdleHold`）。
+    /// Returns whether the static desktop idle freeze (`IdleHold`) is currently active.
     pub fn is_in_idle_hold(&self) -> bool {
         self.in_idle_hold
     }
 
-    /// 返回当前 `1s` 短滑动窗口内追踪到的最小 RTT（毫秒）。
+    /// Returns the minimum RTT tracked within the current `1s` short sliding window (milliseconds).
     pub fn window_min_rtt_ms(&self) -> Option<f32> {
         self.rtt_window.window_min_rtt_ms()
     }
 
-    /// 返回当前 `20s` 滑动基线最小 RTT（毫秒）。
+    /// Returns the current `20s` sliding baseline minimum RTT (milliseconds).
     pub fn baseline_rtt_ms(&self) -> Option<f32> {
         self.baseline_rtt_ms
     }
 
-    /// 返回当前平滑估算的 RTT 抖动（毫秒）。
+    /// Returns the current smoothed RTT jitter estimate (milliseconds).
     pub fn smoothed_jitter_ms(&self) -> f32 {
         self.smoothed_jitter_ms
     }
 
-    /// 返回当前平滑后的丢包率百分比。
+    /// Returns the current smoothed packet loss percentage.
     pub fn smoothed_loss_pct(&self) -> f32 {
         self.smoothed_loss_pct
     }
 
-    /// 输入一条基础链路采样（默认假定窗口内存在活跃常规帧，向后兼容既有调用方）。
+    /// Feeds a basic link sample (assuming active regular frames in the window by default, backward
+    /// compatible with existing callers).
     pub fn observe(&mut self, sample: &AbrSample) -> AbrDecision {
         self.observe_internal(sample, None)
     }
 
-    /// 输入携带微秒浮点 RTT、滑动最小 RTT、QUIC `PathId` 与保活帧区分信息的完整采样。
+    /// Feeds a full sample carrying microsecond float RTT, sliding minimum RTT, QUIC `PathId` and
+    /// keepalive frame distinction.
     pub fn observe_with_activity(
         &mut self,
         sample: &AbrSample,
@@ -387,17 +423,21 @@ impl AbrController {
         self.observe_internal(sample, Some(activity))
     }
 
-    /// 统一处理单次 ABR 采样更新：执行节流门禁、路径切换基线重置、拥塞判定与平滑限幅。
+    /// Handles a single ABR sample update uniformly: throttle gating, path switch baseline reset,
+    /// congestion decision and smoothed limiting.
     ///
-    /// 约束：`IdleHold` 只冻结主动帧率爬升，最新路径的 FPS 硬边界仍在每次采样后无条件钳制，
-    /// 避免静帧期间 RTT 恶化却继续沿用旧高帧率。
+    /// Constraint: `IdleHold` only freezes active frame rate ramp-up; the latest path's FPS hard
+    /// bounds are still clamped unconditionally after every sample,
+    /// so a worsening RTT during static frames does not keep the old high frame rate.
     fn observe_internal(
         &mut self,
         sample: &AbrSample,
         activity: Option<AbrLinkActivity>,
     ) -> AbrDecision {
-        // 构造时已绑定启动路径（new_for_path）也视为“已有前序路径”，
-        // 使首拍即切换路径时仍触发基线重置与直连跃迁，不继承旧中继 RTT 造成人工抖动。
+        // A startup path bound at construction (new_for_path) also counts as "having a previous
+        // path",
+        // so a path switch on the very first sample still triggers the baseline reset and direct
+        // transition without inheriting the old relay RTT as artificial jitter.
         let had_prior_path = self.has_known_path || self.last_update_at.is_some();
         let path_changed = had_prior_path && sample.stats.path_kind != self.last_path;
         let incoming_path_id = activity.and_then(|act| act.quic_path_id);
@@ -514,7 +554,9 @@ impl AbrController {
                 path_upgraded,
             );
         }
-        // IdleHold 只冻结主动升降帧率，不冻结路径硬边界；RTT 恶化时必须立即收敛，避免静帧继续按旧高帧率发送。
+        // IdleHold only freezes active frame rate up/down changes, not the path hard bounds; when
+        // RTT worsens it must converge immediately, so static frames are not sent at the old high
+        // frame rate.
         let (min_fps, max_fps) = self
             .config
             .effective_path_fps_bounds(sample.stats.path_kind, effective_rtt_u32);

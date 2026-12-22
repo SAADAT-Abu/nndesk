@@ -1,5 +1,7 @@
-//! 基于 `yuvutils-rs` 的高性能 SIMD 色彩空间转换（BGRA ↔ NV12 / I420 / YUV444），
-//! 严格校验步长（stride）与 BT.709 矩阵/范围，避免远控桌面偏色与小字发虚。
+//! High-performance SIMD color space conversion based on `yuvutils-rs` (BGRA <-> NV12 / I420 /
+//! YUV444),
+//! strictly checking strides and the BT.709 matrix/range to avoid color casts and blurry small text
+//! on the remote desktop.
 //!
 //! @author kongweiguang
 
@@ -17,8 +19,10 @@ pub use high_fidelity::{AyuvLayout, P010Layout, ayuv_to_bgra_into, p010_to_bgra_
 pub use layout::{ColorSpace, I420Layout, Nv12Layout, Yuv444Layout};
 use layout::{validate_bgra_slice, validate_bgra_stride};
 
-/// 将 BGRA8 画面通过 SIMD 转换为连续存储的 NV12（Y + 交错 UV）缓冲区，复用目标 `dst_nv12` 零额外分配。
-/// 兼容任意对齐行步长（当 `uv_stride > width` 时自动规避 `yuvutils-rs 0.8.3` 的交错色度长度强校验限制）。
+/// Converts a BGRA8 picture through SIMD into a contiguously stored NV12 (Y + interleaved UV)
+/// buffer, reusing the target `dst_nv12` with zero extra allocation.
+/// Handles any aligned row stride (when `uv_stride > width` it automatically avoids the strict
+/// interleaved chroma length check in `yuvutils-rs 0.8.3`).
 pub fn bgra_to_nv12_into(
     bgra: &[u8],
     bgra_stride: u32,
@@ -48,7 +52,7 @@ pub fn bgra_to_nv12_into(
             matrix,
             YuvConversionMode::Balanced,
         )
-        .map_err(|err| AppError::Media(format!("BGRA -> NV12 色彩转换失败：{err}")))
+        .map_err(|err| AppError::Media(format!("BGRA -> NV12 color conversion failed: {err}")))
     } else {
         let chroma_h = (layout.height / 2) as usize;
         let width_usize = layout.width as usize;
@@ -69,7 +73,7 @@ pub fn bgra_to_nv12_into(
             matrix,
             YuvConversionMode::Balanced,
         )
-        .map_err(|err| AppError::Media(format!("BGRA -> NV12 色彩转换失败：{err}")))?;
+        .map_err(|err| AppError::Media(format!("BGRA -> NV12 color conversion failed: {err}")))?;
         let dst_stride = layout.uv_stride as usize;
         for row in 0..chroma_h {
             uv_plane[row * dst_stride..row * dst_stride + width_usize]
@@ -79,13 +83,19 @@ pub fn bgra_to_nv12_into(
     }
 }
 
-/// 将 NV12（独立或连续 Y / UV 平面）通过 SIMD 转换为 BGRA8 缓冲区，支持任意对齐行步长，
-/// 并复用调用方传入的 `uv_scratch` 与 `dst_bgra` 容量消除每帧对齐 UV 重排堆分配与重复清零开销。
+/// Converts NV12 (separate or contiguous Y / UV planes) through SIMD into a BGRA8 buffer,
+/// supporting any aligned row stride,
+/// and reuses the capacity of the caller's `uv_scratch` and `dst_bgra` to remove per-frame aligned
+/// UV rearrangement heap allocation and repeated zeroing.
 ///
-/// 设计说明与权衡：
-/// - 当 `layout.uv_stride != layout.width`（如 macOS IOSurface 64B 对齐或 D3D11 256B 对齐步长）时，
-///   使用调用方复用的 `uv_scratch` 暂存紧凑 UV 平面，稳态下实现零堆分配；
-/// - 若 `dst_bgra.len() == dst_len`（如缓冲池保留已初始化长度复用），跳过整帧 `resize` 填零写穿，零 `unsafe` 实现最高吞吐。
+/// Design notes and trade-offs:
+/// - when `layout.uv_stride != layout.width` (such as macOS IOSurface 64B aligned or D3D11 256B
+///   aligned strides),
+///   the caller's reused `uv_scratch` stages the compact UV plane, achieving zero heap allocation
+///   in steady state;
+/// - if `dst_bgra.len() == dst_len` (such as a buffer pool reusing an already initialized length),
+///   the whole-frame `resize` zero fill write-through is skipped, reaching maximum throughput with
+///   zero `unsafe`.
 pub fn nv12_planes_to_bgra_into_with_scratch(
     y_plane: &[u8],
     uv_plane: &[u8],
@@ -97,7 +107,7 @@ pub fn nv12_planes_to_bgra_into_with_scratch(
 ) -> Result<(), AppError> {
     if y_plane.len() < layout.y_len || uv_plane.len() < layout.uv_len {
         return Err(AppError::Media(format!(
-            "NV12 平面长度不足：y={} (期望>={}), uv={} (期望>={})",
+            "NV12 plane length is insufficient: y={} (expected>={}), uv={} (expected>={})",
             y_plane.len(),
             layout.y_len,
             uv_plane.len(),
@@ -127,7 +137,7 @@ pub fn nv12_planes_to_bgra_into_with_scratch(
             matrix,
             YuvConversionMode::Balanced,
         )
-        .map_err(|err| AppError::Media(format!("NV12 -> BGRA 色彩转换失败：{err}")))
+        .map_err(|err| AppError::Media(format!("NV12 -> BGRA color conversion failed: {err}")))
     } else {
         let chroma_h = (layout.height / 2) as usize;
         let width_usize = layout.width as usize;
@@ -156,11 +166,12 @@ pub fn nv12_planes_to_bgra_into_with_scratch(
             matrix,
             YuvConversionMode::Balanced,
         )
-        .map_err(|err| AppError::Media(format!("NV12 -> BGRA 色彩转换失败：{err}")))
+        .map_err(|err| AppError::Media(format!("NV12 -> BGRA color conversion failed: {err}")))
     }
 }
 
-/// 将 NV12（独立或连续 Y / UV 平面）通过 SIMD 转换为 BGRA8 缓冲区，支持任意对齐行步长。
+/// Converts NV12 (separate or contiguous Y / UV planes) through SIMD into a BGRA8 buffer,
+/// supporting any aligned row stride.
 pub fn nv12_planes_to_bgra_into(
     y_plane: &[u8],
     uv_plane: &[u8],
@@ -181,7 +192,7 @@ pub fn nv12_planes_to_bgra_into(
     )
 }
 
-/// 将连续存储的 NV12 缓冲区转换为 BGRA8。
+/// Converts a contiguously stored NV12 buffer into BGRA8.
 pub fn nv12_to_bgra_into(
     nv12: &[u8],
     layout: Nv12Layout,
@@ -191,7 +202,7 @@ pub fn nv12_to_bgra_into(
 ) -> Result<(), AppError> {
     if nv12.len() < layout.total_len {
         return Err(AppError::Media(format!(
-            "NV12 缓冲区长度不足：实际 {}，期望至少 {}",
+            "The NV12 buffer is too short: actual {}, expected at least {}",
             nv12.len(),
             layout.total_len
         )));
@@ -207,7 +218,8 @@ pub fn nv12_to_bgra_into(
     )
 }
 
-/// 将 BGRA8 通过 SIMD 转换为连续存储的 I420（Y + U + V），供 OpenH264 软编码直接消费。
+/// Converts BGRA8 through SIMD into contiguously stored I420 (Y + U + V), for OpenH264 software
+/// encoding to consume directly.
 pub fn bgra_to_i420_into(
     bgra: &[u8],
     bgra_stride: u32,
@@ -238,10 +250,11 @@ pub fn bgra_to_i420_into(
         matrix,
         YuvConversionMode::Balanced,
     )
-    .map_err(|err| AppError::Media(format!("BGRA -> I420 色彩转换失败：{err}")))
+    .map_err(|err| AppError::Media(format!("BGRA -> I420 color conversion failed: {err}")))
 }
 
-/// 将三平面 I420（允许任意独立步长，如 OpenH264 解码输出）通过 SIMD 转换为 BGRA8。
+/// Converts three-plane I420 (allowing any separate strides, such as OpenH264 decode output)
+/// through SIMD into BGRA8.
 pub fn i420_planes_to_bgra_into(
     y_plane: &[u8],
     u_plane: &[u8],
@@ -254,7 +267,7 @@ pub fn i420_planes_to_bgra_into(
     if y_plane.len() < layout.y_len || u_plane.len() < layout.u_len || v_plane.len() < layout.v_len
     {
         return Err(AppError::Media(format!(
-            "I420 平面长度不足：y={}/{}, u={}/{}, v={}/{}",
+            "I420 plane length is insufficient: y={}/{}, u={}/{}, v={}/{}",
             y_plane.len(),
             layout.y_len,
             u_plane.len(),
@@ -277,10 +290,10 @@ pub fn i420_planes_to_bgra_into(
         height: layout.height,
     };
     yuv420_to_bgra(&image, dst_bgra, bgra_stride, range, matrix)
-        .map_err(|err| AppError::Media(format!("I420 -> BGRA 色彩转换失败：{err}")))
+        .map_err(|err| AppError::Media(format!("I420 -> BGRA color conversion failed: {err}")))
 }
 
-/// 将连续存储的 I420 缓冲区转换为 BGRA8。
+/// Converts a contiguously stored I420 buffer into BGRA8.
 pub fn i420_to_bgra_into(
     i420: &[u8],
     layout: I420Layout,
@@ -290,7 +303,7 @@ pub fn i420_to_bgra_into(
 ) -> Result<(), AppError> {
     if i420.len() < layout.total_len {
         return Err(AppError::Media(format!(
-            "I420 缓冲区长度不足：实际 {}，期望至少 {}",
+            "The I420 buffer is too short: actual {}, expected at least {}",
             i420.len(),
             layout.total_len
         )));
@@ -308,7 +321,8 @@ pub fn i420_to_bgra_into(
     )
 }
 
-/// 将 BGRA8 通过 SIMD 转换为全色度 YUV444（Y + U + V），杜绝代码与文档红蓝文字发糊。
+/// Converts BGRA8 through SIMD into full chroma YUV444 (Y + U + V), preventing blurry red/blue text
+/// in code and documents.
 pub fn bgra_to_yuv444_into(
     bgra: &[u8],
     bgra_stride: u32,
@@ -339,10 +353,10 @@ pub fn bgra_to_yuv444_into(
         matrix,
         YuvConversionMode::Balanced,
     )
-    .map_err(|err| AppError::Media(format!("BGRA -> YUV444 色彩转换失败：{err}")))
+    .map_err(|err| AppError::Media(format!("BGRA -> YUV444 color conversion failed: {err}")))
 }
 
-/// 将连续存储的 YUV444 三平面通过 SIMD 转换为 BGRA8。
+/// Converts contiguously stored YUV444 three planes through SIMD into BGRA8.
 pub fn yuv444_to_bgra_into(
     yuv444: &[u8],
     layout: Yuv444Layout,
@@ -352,7 +366,7 @@ pub fn yuv444_to_bgra_into(
 ) -> Result<(), AppError> {
     if yuv444.len() < layout.total_len {
         return Err(AppError::Media(format!(
-            "YUV444 缓冲区长度不足：实际 {}，期望至少 {}",
+            "The YUV444 buffer is too short: actual {}, expected at least {}",
             yuv444.len(),
             layout.total_len
         )));
@@ -373,10 +387,11 @@ pub fn yuv444_to_bgra_into(
         height: layout.height,
     };
     yuv444_to_bgra(&image, dst_bgra, bgra_stride, range, matrix)
-        .map_err(|err| AppError::Media(format!("YUV444 -> BGRA 色彩转换失败：{err}")))
+        .map_err(|err| AppError::Media(format!("YUV444 -> BGRA color conversion failed: {err}")))
 }
 
-/// 将连续存储的 NV12 拆分为连续存储的 I420（无色度重采样损失），用于 NV12 采集源送入 OpenH264。
+/// Splits contiguously stored NV12 into contiguously stored I420 (with no chroma resampling loss),
+/// for feeding NV12 capture sources into OpenH264.
 pub fn nv12_to_i420_into(
     nv12: &[u8],
     src_layout: Nv12Layout,
@@ -384,10 +399,14 @@ pub fn nv12_to_i420_into(
     dst_i420: &mut Vec<u8>,
 ) -> Result<(), AppError> {
     if src_layout.width != dst_layout.width || src_layout.height != dst_layout.height {
-        return Err(AppError::Media("NV12 与 I420 尺寸不一致".to_owned()));
+        return Err(AppError::Media(
+            "NV12 and I420 sizes do not match".to_owned(),
+        ));
     }
     if nv12.len() < src_layout.total_len {
-        return Err(AppError::Media("NV12 源缓冲长度不足".to_owned()));
+        return Err(AppError::Media(
+            "The NV12 source buffer is too short".to_owned(),
+        ));
     }
     dst_i420.resize(dst_layout.total_len, 0);
     let (src_y, src_uv) = nv12.split_at(src_layout.y_len);
@@ -415,7 +434,8 @@ pub fn nv12_to_i420_into(
     Ok(())
 }
 
-/// 将连续存储的 I420 交错打包为 NV12，用于将 I420 帧零色偏送入 Windows MF 硬件编码器。
+/// Interleaves and packs contiguously stored I420 into NV12, for feeding I420 frames into Windows
+/// MF hardware encoders with zero color shift.
 pub fn i420_to_nv12_into(
     i420: &[u8],
     src_layout: I420Layout,
@@ -423,10 +443,14 @@ pub fn i420_to_nv12_into(
     dst_nv12: &mut Vec<u8>,
 ) -> Result<(), AppError> {
     if src_layout.width != dst_layout.width || src_layout.height != dst_layout.height {
-        return Err(AppError::Media("I420 与 NV12 尺寸不一致".to_owned()));
+        return Err(AppError::Media(
+            "I420 and NV12 sizes do not match".to_owned(),
+        ));
     }
     if i420.len() < src_layout.total_len {
-        return Err(AppError::Media("I420 源缓冲长度不足".to_owned()));
+        return Err(AppError::Media(
+            "The I420 source buffer is too short".to_owned(),
+        ));
     }
     dst_nv12.resize(dst_layout.total_len, 0);
     let (src_y, src_rest) = i420.split_at(src_layout.y_len);

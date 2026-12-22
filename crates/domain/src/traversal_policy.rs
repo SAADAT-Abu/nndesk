@@ -1,4 +1,5 @@
-//! NAT 对策略与预算规划：在双方交换最新观测后纯确定性推导角色与对称/生日参数。
+//! NAT traversal strategy and budget planning: deterministically derives roles and
+//! symmetric/birthday parameters after both sides exchange their latest observations.
 //!
 //! @author kongweiguang
 
@@ -6,18 +7,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::nat_profile::{NatProfile, PortAllocation};
 
-/// 单侧在一轮协同打洞中的角色。
+/// One side's role in a round of coordinated hole punching.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PunchRole {
-    /// 稳定端：保持一个持久 IPv4 套接字，向困难端观测公网 IP 做有界端口猜测/预测。
+    /// Stable side: keeps one persistent IPv4 socket and makes bounded port guesses/predictions
+    /// toward the public IP observed for the hard side.
     #[default]
     Stable,
-    /// 困难端：多套接字池全部瞄准同一稳定对端端点，保留命中的套接字交接 QUIC。
+    /// Hard side: a multi-socket pool all aimed at the same stable peer endpoint, keeping the
+    /// socket that hits to hand over to QUIC.
     Difficult,
 }
 
 impl PunchRole {
-    /// 返回互斥的相反角色，用于稳定/困难配对。
+    /// Returns the mutually exclusive opposite role, for stable/hard pairing.
     pub const fn opposite(self) -> Self {
         match self {
             Self::Stable => Self::Difficult,
@@ -26,23 +29,28 @@ impl PunchRole {
     }
 }
 
-/// 双方观测配对后选择的打洞算法。
+/// Hole-punching algorithm chosen after pairing both sides' observations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum TraversalStrategy {
-    /// 直接候选快速竞速（LAN / 公网 IPv6 / 普通锥形或单映射直探），绝不扩张端口。
+    /// Fast race of direct candidates (LAN / public IPv6 / ordinary cone or single-mapping direct
+    /// probe); never expands ports.
     #[default]
     DirectCandidates,
-    /// 一侧可预测对称端口：稳定侧向预测窗口发送，困难侧少量套接字创建映射。
+    /// One side has predictable symmetric ports: the stable side sends to the prediction window
+    /// while the hard side opens a few sockets to create mappings.
     PredictableStride,
-    /// 双侧均可预测对称端口：双方按预测窗口同步探测。
+    /// Both sides have predictable symmetric ports: both probe their prediction windows in sync.
     DualPredictable,
-    /// 稳定端 vs 随机对称端：困难端多套接字建立映射，稳定端有界互素步长猜端口。
+    /// Stable side vs random symmetric side: the hard side opens many sockets to create mappings
+    /// while the stable side guesses ports with a bounded coprime stride.
     AsymmetricBirthday,
-    /// 双随机对称等极难配对：只做有界直探并维持中继低频复查。
+    /// Very hard pairings such as double random symmetric: only bounded direct probes, with
+    /// low-frequency rechecks while on the relay.
     RelayMaintenance,
 }
 
-/// 对称端口的每轮预算档位，随失败轮次递增但始终受到硬上限约束。
+/// Per-round budget tier for symmetric ports; grows with failed rounds but is always bounded by a
+/// hard cap.
 #[derive(Clone, Copy, Debug)]
 struct BirthdayBudget {
     stable_guesses: u16,
@@ -56,7 +64,8 @@ const MIN_DIFFICULT_SOCKETS: u16 = 16;
 const MAX_GUESSES: u16 = 320;
 const MAX_ROUND_MS: u16 = 5_000;
 
-/// 随连续失败轮次升级预算；保守起始 64 套接字 / 192 猜测 / 60pps / 4s，最高 96 / 320 / 80pps / 5s。
+/// Raises the budget with consecutive failed rounds; starts conservatively at 64 sockets / 192
+/// guesses / 60pps / 4s, up to 96 / 320 / 80pps / 5s.
 fn birthday_budget(attempt: u32) -> BirthdayBudget {
     match attempt {
         0 => BirthdayBudget {
@@ -80,7 +89,8 @@ fn birthday_budget(attempt: u32) -> BirthdayBudget {
     }
 }
 
-/// 双方观测配对后的明确打洞计划；通过已认证控制流发送并由对端独立校验。
+/// Explicit hole-punching plan after pairing both sides' observations; sent over the authenticated
+/// control stream and independently validated by the peer.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct TraversalPlan {
     pub strategy: TraversalStrategy,
@@ -94,22 +104,23 @@ pub struct TraversalPlan {
 }
 
 impl TraversalPlan {
-    /// 校验对端下发的计划不突破资源与速率上限，防止恶意对端放大本机探测预算。
+    /// Validates that a plan sent by the peer stays within resource and rate limits, so a malicious
+    /// peer cannot inflate the local probe budget.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.max_packets_per_sec == 0 || self.max_packets_per_sec > 80 {
-            return Err("打洞速率预算超出范围");
+            return Err("The hole punching rate budget is out of range");
         }
         if self.duration_ms == 0 || self.duration_ms > MAX_ROUND_MS {
-            return Err("打洞时长预算超出范围");
+            return Err("The hole punching duration budget is out of range");
         }
         if self.difficult_socket_count == 0 || self.difficult_socket_count > MAX_DIFFICULT_SOCKETS {
-            return Err("困难端套接字池数量超出范围");
+            return Err("The hard-side socket pool count is out of range");
         }
         if self.stable_guess_count > MAX_GUESSES {
-            return Err("稳定端端口猜测数量超出范围");
+            return Err("The stable-side port guess count is out of range");
         }
         if self.max_predicted_targets > 64 {
-            return Err("预测目标数量超出范围");
+            return Err("The prediction target count is out of range");
         }
         match self.strategy {
             TraversalStrategy::DirectCandidates | TraversalStrategy::RelayMaintenance => {
@@ -117,22 +128,28 @@ impl TraversalPlan {
                     || self.responder_role != PunchRole::Stable
                     || self.stable_guess_count != 0
                 {
-                    return Err("直探策略不允许端口猜测或困难端角色");
+                    return Err(
+                        "The direct probe strategy does not allow port guessing or a hard-side role",
+                    );
                 }
             }
             TraversalStrategy::AsymmetricBirthday => {
                 if self.initiator_role == self.responder_role {
-                    return Err("非对称生日策略必须区分稳定端与困难端");
+                    return Err(
+                        "The asymmetric birthday strategy must distinguish the stable side from the hard side",
+                    );
                 }
                 if self.stable_guess_count == 0
                     || self.difficult_socket_count < MIN_DIFFICULT_SOCKETS
                 {
-                    return Err("非对称生日策略预算不足");
+                    return Err("The asymmetric birthday strategy budget is insufficient");
                 }
             }
             TraversalStrategy::PredictableStride => {
                 if self.initiator_role == self.responder_role || self.difficult_socket_count == 0 {
-                    return Err("可预测对称策略必须区分稳定端与困难端");
+                    return Err(
+                        "The predictable symmetric strategy must distinguish the stable side from the hard side",
+                    );
                 }
             }
             TraversalStrategy::DualPredictable => {
@@ -140,14 +157,16 @@ impl TraversalPlan {
                     || self.responder_role != PunchRole::Stable
                     || self.max_predicted_targets == 0
                 {
-                    return Err("双侧可预测策略需要稳定端预测预算");
+                    return Err(
+                        "The two-sided predictable strategy needs a stable-side prediction budget",
+                    );
                 }
             }
         }
         Ok(())
     }
 
-    /// 按本端是否为发起方返回本地角色。
+    /// Returns the local role depending on whether this side is the initiator.
     pub const fn role_for(&self, initiator: bool) -> PunchRole {
         if initiator {
             self.initiator_role
@@ -156,7 +175,7 @@ impl TraversalPlan {
         }
     }
 
-    /// 供遥测和诊断使用的稳定策略标识。
+    /// Stable strategy identifier for telemetry and diagnostics.
     pub const fn strategy_code(&self) -> &'static str {
         match self.strategy {
             TraversalStrategy::DirectCandidates => "direct",
@@ -168,10 +187,12 @@ impl TraversalPlan {
     }
 }
 
-/// 根据双方最新观测选择和角色一致的打洞计划。
+/// Chooses a hole-punching plan consistent with roles from both sides' latest observations.
 ///
-/// 设计原因：角色必须在双方都提交当前套接字观测后确定；发起/应答顺序只用于固定角色映射，
-/// 同一对 `(initiator, responder)` 观测在双方得到完全相同的计划，便于对端独立校验。
+/// Design: roles must be decided after both sides submit their current socket observations;
+/// initiator/responder order only fixes the role mapping,
+/// so the same `(initiator, responder)` observations yield exactly the same plan on both sides,
+/// which lets the peer validate it independently.
 pub fn plan_traversal(
     initiator: &NatProfile,
     responder: &NatProfile,
@@ -215,7 +236,8 @@ pub fn plan_traversal(
         };
     }
 
-    // 双方都不是已确认 EIM。先处理可预测对称组合，再对双随机对称保持低频直探。
+    // Neither side is confirmed EIM. Handle predictable symmetric combinations first, then keep
+    // low-frequency direct probes for double random symmetric.
     let initiator_predictable = initiator.has_predictable_allocation();
     let responder_predictable = responder.has_predictable_allocation();
     if initiator_predictable && responder_predictable {
@@ -231,7 +253,8 @@ pub fn plan_traversal(
         };
     }
     if initiator_predictable || responder_predictable {
-        // 单侧可预测时仍让其作为困难端让另一侧预测窗口，但预算保持保守。
+        // When only one side is predictable it still acts as the hard side so the other side can
+        // predict its window, but the budget stays conservative.
         let initiator_role = if initiator_predictable {
             PunchRole::Difficult
         } else {
@@ -249,13 +272,15 @@ pub fn plan_traversal(
         };
     }
     if initiator.is_difficult() || responder.is_difficult() {
-        // 双方都没有已证实的稳定端或可预测步长；只做有界直探，等待后台维护复查或网络变化。
+        // Neither side has a proven stable end or predictable stride; only bounded direct probes,
+        // waiting for background maintenance rechecks or a network change.
         return relay_maintenance_plan();
     }
     direct_plan(1200)
 }
 
-/// 双方都缺少可预测/稳定证据时的保守计划：零端口扩张、零猜测，仅保留直连候选探测。
+/// Conservative plan when both sides lack predictable/stable evidence: zero port expansion, zero
+/// guesses, only direct candidate probes.
 fn relay_maintenance_plan() -> TraversalPlan {
     TraversalPlan {
         strategy: TraversalStrategy::RelayMaintenance,
@@ -269,7 +294,7 @@ fn relay_maintenance_plan() -> TraversalPlan {
     }
 }
 
-/// 构造普通快速直探计划。
+/// Builds an ordinary fast direct-probe plan.
 fn direct_plan(duration_ms: u16) -> TraversalPlan {
     TraversalPlan {
         strategy: TraversalStrategy::DirectCandidates,
@@ -283,7 +308,8 @@ fn direct_plan(duration_ms: u16) -> TraversalPlan {
     }
 }
 
-/// 从 NatProfile 推导本次要探测的预测端口列表；只取 `Sequential` 且带置信阈值的模型。
+/// Derives this round's predicted port list from the NatProfile; only `Sequential` models above the
+/// confidence threshold are used.
 pub fn predicted_ports_for_peer(
     profile: &NatProfile,
     max_targets: usize,

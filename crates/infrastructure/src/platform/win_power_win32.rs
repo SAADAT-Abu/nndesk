@@ -150,7 +150,7 @@ pub(crate) fn lock_workstation() -> Result<(), InfraError> {
     let code = unsafe { GetLastError().0 };
     Err(InfraError::SystemControl {
         action: "lock_screen",
-        reason: format!("Win32 LockWorkStation 执行失败（OS 错误码 {code}）"),
+        reason: format!("Win32 LockWorkStation failed (OS error code {code})"),
     })
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn sign_out_session() -> Result<(), InfraError> {
     let code = unsafe { GetLastError().0 };
     Err(InfraError::SystemControl {
         action: "sign_out",
-        reason: format!("Win32 ExitWindowsEx(EWX_LOGOFF) 执行失败（OS 错误码 {code}）"),
+        reason: format!("Win32 ExitWindowsEx(EWX_LOGOFF) failed (OS error code {code})"),
     })
 }
 
@@ -230,7 +230,7 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
             return Err(InfraError::PermissionDenied {
                 action: "send_ctrl_alt_del",
                 reason: format!(
-                    "读取 Windows 软件安全注意序列策略 HKLM\\{WINDOWS_POLICIES_SYSTEM_SUBKEY}\\{SOFTWARE_SAS_GENERATION_VALUE} 失败（Win32 错误码 {rc}）"
+                    "Failed to read the Windows software secure attention sequence policy HKLM\\{WINDOWS_POLICIES_SYSTEM_SUBKEY}\\{SOFTWARE_SAS_GENERATION_VALUE} (Win32 error code {rc})"
                 ),
             });
         }
@@ -260,7 +260,7 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
         return Err(InfraError::PermissionDenied {
             action: "send_ctrl_alt_del",
             reason: format!(
-                "Windows 未启用 SoftwareSASGeneration 策略（当前值 {current:?}），自动写入 HKLM\\{WINDOWS_POLICIES_SYSTEM_SUBKEY}\\{SOFTWARE_SAS_GENERATION_VALUE}={desired} 失败（Win32 错误码 {create_rc}）；请在被控端组策略启用「软件安全注意序列」或以管理员设置该注册表项为 1/3"
+                "Windows has not enabled the SoftwareSASGeneration policy (current value {current:?}); automatically writing HKLM\\{WINDOWS_POLICIES_SYSTEM_SUBKEY}\\{SOFTWARE_SAS_GENERATION_VALUE}={desired} failed (Win32 error code {create_rc}). Enable “Software Secure Attention Sequence” in the host's group policy, or set this registry value to 1/3 as administrator"
             ),
         });
     }
@@ -280,7 +280,7 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
         return Err(InfraError::PermissionDenied {
             action: "send_ctrl_alt_del",
             reason: format!(
-                "Windows 未启用 SoftwareSASGeneration 策略（当前值 {current:?}），写入 HKLM\\{WINDOWS_POLICIES_SYSTEM_SUBKEY}\\{SOFTWARE_SAS_GENERATION_VALUE}={desired} 失败（Win32 错误码 {set_rc}）；请在被控端组策略启用「软件安全注意序列」或以管理员设置该注册表项为 1/3"
+                "Windows has not enabled the SoftwareSASGeneration policy (current value {current:?}); writing HKLM\\{WINDOWS_POLICIES_SYSTEM_SUBKEY}\\{SOFTWARE_SAS_GENERATION_VALUE}={desired} failed (Win32 error code {set_rc}). Enable “Software Secure Attention Sequence” in the host's group policy, or set this registry value to 1/3 as administrator"
             ),
         });
     }
@@ -292,7 +292,7 @@ pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
     if !is_current_process_elevated()? {
         return Err(InfraError::PermissionDenied {
             action: "send_ctrl_alt_del",
-            reason: "发送 Ctrl+Alt+Del（SendSAS）需要以系统服务或管理员权限运行".to_owned(),
+            reason: "Sending Ctrl+Alt+Del (SendSAS) requires running as the system service or with administrator rights".to_owned(),
         });
     }
     ensure_software_sas_generation_enabled()?;
@@ -303,7 +303,7 @@ pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
         let code = unsafe { GetLastError().0 };
         return Err(InfraError::SystemControl {
             action: "send_ctrl_alt_del",
-            reason: format!("动态加载 sas.dll 失败（OS 错误码 {code}）"),
+            reason: format!("Failed to dynamically load sas.dll (OS error code {code})"),
         });
     }
     let _lib_guard = OwnedLibrary(module);
@@ -312,7 +312,7 @@ pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
         let code = unsafe { GetLastError().0 };
         return Err(InfraError::SystemControl {
             action: "send_ctrl_alt_del",
-            reason: format!("未在 sas.dll 中找到 SendSAS 导出函数（OS 错误码 {code}）"),
+            reason: format!("The SendSAS export was not found in sas.dll (OS error code {code})"),
         });
     }
     // SAFETY: `SendSAS` 签名为 `VOID WINAPI SendSAS(BOOL AsUser)`。
@@ -343,12 +343,13 @@ pub(crate) fn initiate_power_transition(reboot: bool) -> Result<(), InfraError> 
     if code == ERROR_ACCESS_DENIED.0 {
         return Err(InfraError::PermissionDenied {
             action,
-            reason: "当前账户缺少关机/重启权限（ERROR_ACCESS_DENIED）".to_owned(),
+            reason: "The current account lacks shutdown/restart permission (ERROR_ACCESS_DENIED)"
+                .to_owned(),
         });
     }
     Err(InfraError::SystemControl {
         action,
-        reason: format!("Win32 InitiateSystemShutdownExW 执行失败（OS 错误码 {code}）"),
+        reason: format!("Win32 InitiateSystemShutdownExW failed (OS error code {code})"),
     })
 }
 
@@ -376,19 +377,19 @@ pub(crate) fn call_block_input_on_current_thread(locked: bool) -> Result<(), Inf
         }
         return Err(InfraError::SystemControl {
             action: "lock_remote_input",
-            reason: "Win32 BlockInput(FALSE) 返回失败且 GetLastError=0，线程仍持有锁定，保留恢复责任重试"
+            reason: "Win32 BlockInput(FALSE) failed with GetLastError=0; the thread still holds the lock and restore responsibility is kept for retry"
                 .to_owned(),
         });
     }
     if code == ERROR_ACCESS_DENIED.0 {
         return Err(InfraError::PermissionDenied {
             action: "lock_remote_input",
-            reason: "锁定/解锁远端物理键鼠（BlockInput）需要管理员或系统服务权限".to_owned(),
+            reason: "Locking/unlocking the remote physical keyboard and mouse (BlockInput) requires administrator or system service rights".to_owned(),
         });
     }
     Err(InfraError::SystemControl {
         action: "lock_remote_input",
-        reason: format!("Win32 BlockInput({locked}) 执行失败（OS 错误码 {code}）"),
+        reason: format!("Win32 BlockInput({locked}) failed (OS error code {code})"),
     })
 }
 
@@ -398,7 +399,7 @@ pub(crate) fn is_current_process_elevated() -> Result<bool, InfraError> {
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map_err(|err| {
         InfraError::SystemControl {
             action: "token_elevation",
-            reason: format!("打开进程令牌失败：{err}"),
+            reason: format!("Failed to open the process token: {err}"),
         }
     })?;
     let _token_guard = OwnedHandle(token);
@@ -415,7 +416,7 @@ pub(crate) fn is_current_process_elevated() -> Result<bool, InfraError> {
     }
     .map_err(|err| InfraError::SystemControl {
         action: "token_elevation",
-        reason: format!("查询进程提权状态失败：{err}"),
+        reason: format!("Failed to query the process elevation state: {err}"),
     })?;
     Ok(elevation.TokenIsElevated != 0)
 }
@@ -431,7 +432,7 @@ fn enable_shutdown_privilege(action: &'static str) -> Result<(), InfraError> {
     }
     .map_err(|err| InfraError::PermissionDenied {
         action,
-        reason: format!("打开进程令牌失败：{err}"),
+        reason: format!("Failed to open the process token: {err}"),
     })?;
     let _token_guard = OwnedHandle(token);
     let priv_name = to_wide_null("SeShutdownPrivilege");
@@ -439,7 +440,7 @@ fn enable_shutdown_privilege(action: &'static str) -> Result<(), InfraError> {
     unsafe { LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(priv_name.as_ptr()), &mut luid) }
         .map_err(|err| InfraError::SystemControl {
             action,
-            reason: format!("查询 SeShutdownPrivilege LUID 失败：{err}"),
+            reason: format!("Failed to query the SeShutdownPrivilege LUID: {err}"),
         })?;
     let mut tp = TOKEN_PRIVILEGES {
         PrivilegeCount: 1,
@@ -451,13 +452,13 @@ fn enable_shutdown_privilege(action: &'static str) -> Result<(), InfraError> {
     unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) }.map_err(|err| {
         InfraError::PermissionDenied {
             action,
-            reason: format!("启用 SeShutdownPrivilege 失败：{err}"),
+            reason: format!("Failed to enable SeShutdownPrivilege: {err}"),
         }
     })?;
     if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
         return Err(InfraError::PermissionDenied {
             action,
-            reason: "当前令牌未分配 SeShutdownPrivilege，请以管理员或系统服务运行".to_owned(),
+            reason: "The current token has no SeShutdownPrivilege. Run as administrator or as the system service".to_owned(),
         });
     }
     Ok(())
@@ -480,7 +481,7 @@ impl ComInitGuard {
         } else {
             Err(InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: format!("初始化 COM 失败：{hr:?}"),
+                reason: format!("Failed to initialize COM: {hr:?}"),
             })
         }
     }
@@ -517,7 +518,7 @@ pub(crate) fn set_thread_execution_state(inhibit: bool) -> Result<(), InfraError
     if unsafe { SetThreadExecutionState(flags) } == 0 {
         return Err(InfraError::SystemControl {
             action: "windows_sleep_inhibit",
-            reason: format!("Win32 SetThreadExecutionState(0x{flags:08X}) 执行失败"),
+            reason: format!("Win32 SetThreadExecutionState(0x{flags:08X}) failed"),
         });
     }
     Ok(())

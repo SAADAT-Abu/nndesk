@@ -1,16 +1,19 @@
-//! 光标呈现协商与状态同步线缆类型：按流绑定隔离 epoch、形状和归一化位置。
+//! Cursor presentation negotiation and state sync wire types: per-stream binding isolates the
+//! epoch, shape and normalized position.
 //!
 //! @author kongweiguang
 
 use nndesk_domain::{CursorCaptureMode, CursorFallbackReason, CursorMode, CursorPresentation};
 use serde::{Deserialize, Serialize};
 
-/// 单侧光标位图边长上限，防止畸形载荷放大内存与渲染纹理。
+/// Cap on a cursor bitmap's side length, so malformed payloads cannot inflate memory and render
+/// textures.
 pub const MAX_CURSOR_DIMENSION: u16 = 256;
-/// 最大 RGBA32 光标载荷字节数（256 × 256 × 4）。
+/// Maximum RGBA32 cursor payload bytes (256 × 256 × 4).
 pub const MAX_CURSOR_RGBA_BYTES: usize = 256 * 256 * 4;
 
-/// 光标所属媒体流及连续绑定代次，防止切屏、重绑后旧状态污染新流。
+/// Media stream the cursor belongs to plus its continuous binding generation, so old state cannot
+/// pollute a new stream after a display switch or rebind.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CursorStreamScope {
     Display {
@@ -24,7 +27,8 @@ pub enum CursorStreamScope {
     },
 }
 
-/// 宿主光标采集/呈现迁移通知；查看方须等到指定视频帧呈现后再切换。
+/// Host cursor capture/presentation migration notice; the viewer must wait until the given video
+/// frame is presented before switching.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CursorPresentationUpdate {
     pub stream: CursorStreamScope,
@@ -36,7 +40,7 @@ pub struct CursorPresentationUpdate {
     pub fallback_reason: Option<CursorFallbackReason>,
 }
 
-/// 独立传输的 RGBA32 光标形状与热点。
+/// Separately transmitted RGBA32 cursor shape and hotspot.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CursorBitmap {
     pub width: u16,
@@ -47,7 +51,8 @@ pub struct CursorBitmap {
 }
 
 impl CursorBitmap {
-    /// 校验边长、热点和精确 RGBA 字节数，拒绝越界渲染及畸形超大纹理。
+    /// Validates side length, hotspot and exact RGBA byte count, rejecting out-of-bounds rendering
+    /// and malformed oversized textures.
     pub fn validate(&self) -> Result<(), String> {
         if self.width == 0
             || self.height == 0
@@ -55,17 +60,17 @@ impl CursorBitmap {
             || self.height > MAX_CURSOR_DIMENSION
         {
             return Err(format!(
-                "光标边长必须在 1..={MAX_CURSOR_DIMENSION} 内：{}x{}",
+                "The cursor edge must be within 1..={MAX_CURSOR_DIMENSION}: {}x{}",
                 self.width, self.height
             ));
         }
         if self.hotspot_x >= self.width || self.hotspot_y >= self.height {
-            return Err("光标热点越出位图边界".to_owned());
+            return Err("The cursor hotspot is outside the bitmap bounds".to_owned());
         }
         let expected = usize::from(self.width) * usize::from(self.height) * 4;
         if self.rgba_pixels.len() != expected {
             return Err(format!(
-                "光标 RGBA 像素长度不匹配：期望 {expected}，实际 {}",
+                "Cursor RGBA pixel length mismatch: expected {expected}, actual {}",
                 self.rgba_pixels.len()
             ));
         }
@@ -73,7 +78,7 @@ impl CursorBitmap {
     }
 }
 
-/// 某一流、某一 epoch 内的光标位置、可见性与可选形状增量。
+/// Cursor position, visibility and optional shape delta within one stream and one epoch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CursorStateUpdate {
     pub stream: CursorStreamScope,
@@ -87,7 +92,8 @@ pub struct CursorStateUpdate {
 }
 
 impl CursorStateUpdate {
-    /// 仅在携带新位图时校验形状，位置-only 增量不重复传输像素。
+    /// The shape is only validated when a new bitmap is carried; position-only deltas do not resend
+    /// pixels.
     pub fn validate(&self) -> Result<(), String> {
         match &self.shape {
             Some(shape) => shape.validate(),

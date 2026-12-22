@@ -29,7 +29,8 @@ async fn headless_poll_budget_and_timeout_error_are_friendly() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     let message = err.to_string();
     assert!(
-        message.contains("已启动虚拟显示器") && message.contains("请检查虚拟显示器驱动状态后重试"),
+        message.contains("The virtual display was started")
+            && message.contains("check the virtual display driver status and retry"),
         "等待超时文案应清晰可操作: {message}"
     );
     assert!(
@@ -38,7 +39,8 @@ async fn headless_poll_budget_and_timeout_error_are_friendly() {
     );
     let closing = nndesk_application::format_host_media_start_failure(&err);
     assert!(
-        closing.contains("已启动虚拟显示器") && closing.contains("请检查虚拟显示器驱动状态后重试"),
+        closing.contains("The virtual display was started")
+            && closing.contains("check the virtual display driver status and retry"),
         "SessionClosing 必须保留可读的虚拟显示器失败原因: {closing}"
     );
 }

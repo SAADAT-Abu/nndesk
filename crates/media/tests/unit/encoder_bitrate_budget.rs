@@ -1,4 +1,5 @@
-//! 编码器统一码率下限、VBV 缓冲、OpenH264 延期重配与多屏预算一致性回归测试。
+//! Regression tests for the encoder unified bitrate floor, VBV buffer, OpenH264 deferred
+//! reconfiguration and multi-display budget consistency.
 //!
 //! @author kongweiguang
 
@@ -16,7 +17,8 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth};
 use super::{MIN_CANONICAL_ENCODER_VBV_BYTES, encoder_vbv_bytes_for_half_second};
 use super::{clamp_encoder_bitrate_bps, clamp_encoder_bitrate_kbps};
 
-/// 构造固定格式的测试编码配置，供跨平台 OpenH264 与 Windows 码控测试共同使用。
+/// Builds a fixed-format test encode config, shared by the cross-platform OpenH264 and Windows rate
+/// control tests.
 fn encoder_cfg(bitrate_kbps: u32, target_fps: u16) -> EncoderConfig {
     EncoderConfig {
         width: 320,
@@ -29,7 +31,8 @@ fn encoder_cfg(bitrate_kbps: u32, target_fps: u16) -> EncoderConfig {
     }
 }
 
-/// 构造 OpenH264 真实编码所需的偶数尺寸 BGRA 帧，仅用于分辨率合并回归。
+/// Builds an even-size BGRA frame needed for real OpenH264 encoding, used only for the resolution
+/// merge regression.
 fn openh264_test_frame(width: u32, height: u32) -> CapturedFrame {
     let stride = width * 4;
     CapturedFrame {
@@ -45,7 +48,8 @@ fn openh264_test_frame(width: u32, height: u32) -> CapturedFrame {
     }
 }
 
-/// 所有后端共享的生产编码器码率下限必须统一为 64 kbps，不能再由 100/256 kbps 抬高多屏预算。
+/// The production encoder bitrate floor shared by all backends must be unified at 64 kbps, no
+/// longer raising multi-display budgets to 100/256 kbps.
 #[test]
 fn encoder_bitrate_clamp_uses_unified_64_kbps_floor() {
     assert_eq!(clamp_encoder_bitrate_kbps(0), 64);
@@ -63,7 +67,8 @@ fn encoder_bitrate_clamp_uses_unified_64_kbps_floor() {
     assert_eq!(clamp_encoder_bitrate_bps(600_000), 500_000_000);
 }
 
-/// Windows 生产路径的 0.5 秒 VBV 缓冲下限为 16 KiB，兼容接口仍独立保留旧口径。
+/// The 0.5 second VBV buffer floor of the Windows production path is 16 KiB, while the
+/// compatibility interface still keeps the old convention separately.
 #[cfg(windows)]
 #[test]
 fn half_second_vbv_uses_16_kib_floor_and_bounded_ceiling() {
@@ -75,7 +80,8 @@ fn half_second_vbv_uses_16_kib_floor_and_bounded_ceiling() {
     assert_eq!(encoder_vbv_bytes_for_half_second(500_000_000), 16_000_000);
 }
 
-/// 冷却后的任意降码率都必须收敛，而不足 25% 的增码率仍被防抖拒绝。
+/// After the cooldown any bitrate decrease must converge, while increases under 25% are still
+/// rejected by the debounce.
 #[test]
 fn openh264_low_bitrate_reduction_converges_and_increase_is_debounced() {
     use super::sw_openh264::{OPENH264_REBUILD_MIN_INTERVAL, should_rebuild_openh264};
@@ -101,7 +107,8 @@ fn openh264_low_bitrate_reduction_converges_and_increase_is_debounced() {
     ));
 }
 
-/// 冷却内的降码率请求必须保留并在满 2s 后由 flush 生效，不足 25% 的延期增码率也保留待重评。
+/// Bitrate decrease requests within the cooldown must be kept and take effect through flush after
+/// the full 2s, and deferred increases under 25% are also kept for reevaluation.
 #[test]
 fn openh264_pending_reduction_flushes_after_cooldown() -> Result<(), Box<dyn Error>> {
     use super::sw_openh264::OpenH264Encoder;
@@ -134,7 +141,8 @@ fn openh264_pending_reduction_flushes_after_cooldown() -> Result<(), Box<dyn Err
     Ok(())
 }
 
-/// 500→400 kbps 即使仅下降 20%，冷却满后也必须实际重建并清除已完成的 pending。
+/// 500->400 kbps, even though it only drops 20%, must actually rebuild after the cooldown and clear
+/// the completed pending.
 #[test]
 fn openh264_shrink_500_to_400_converges_after_cooldown() -> Result<(), Box<dyn Error>> {
     use super::sw_openh264::{
@@ -158,7 +166,8 @@ fn openh264_shrink_500_to_400_converges_after_cooldown() -> Result<(), Box<dyn E
     Ok(())
 }
 
-/// 70→64 kbps 即使仅下降约 8.6%，冷却满后同样必须收敛，不能再受百分比阈值阻塞。
+/// 70->64 kbps, even though it only drops about 8.6%, must likewise converge after the cooldown, no
+/// longer blocked by the percentage threshold.
 #[test]
 fn openh264_shrink_70_to_64_converges_after_cooldown() -> Result<(), Box<dyn Error>> {
     use super::sw_openh264::{OPENH264_REBUILD_MIN_INTERVAL, OpenH264Encoder};
@@ -177,7 +186,8 @@ fn openh264_shrink_70_to_64_converges_after_cooldown() -> Result<(), Box<dyn Err
     Ok(())
 }
 
-/// 分辨率重建必须合并尚未生效的降码率 pending，成功后同时提交新尺寸、新码率并清空 pending。
+/// A resolution rebuild must merge a pending bitrate decrease not yet in effect, committing the new
+/// size and new bitrate together on success and clearing the pending.
 #[test]
 fn openh264_resolution_change_merges_pending_bitrate_shrink() -> Result<(), Box<dyn Error>> {
     use super::sw_openh264::OpenH264Encoder;
@@ -206,7 +216,8 @@ fn openh264_resolution_change_merges_pending_bitrate_shrink() -> Result<(), Box<
     Ok(())
 }
 
-/// NVENC 实际生产配置必须使用 canonical 64 kbps／16 KiB 真源，公共 wrapper 则保持兼容行为。
+/// The actual NVENC production config must use the canonical 64 kbps / 16 KiB source of truth,
+/// while the public wrapper keeps the compatible behavior.
 #[cfg(windows)]
 #[test]
 fn nvenc_production_budget_uses_canonical_floor_and_multi_display_plan() {
@@ -257,7 +268,8 @@ fn nvenc_production_budget_uses_canonical_floor_and_multi_display_plan() {
     }
 }
 
-/// MF 生产 helper 与旧公共 wrapper 必须明确分离，避免调用方误把 32 kbps／8 KiB 当成实际会话配置。
+/// The MF production helper and the old public wrapper must be clearly separate, so callers do not
+/// mistake 32 kbps / 8 KiB for the actual session config.
 #[cfg(windows)]
 #[test]
 fn mf_production_budget_is_separate_from_compatibility_wrapper() {

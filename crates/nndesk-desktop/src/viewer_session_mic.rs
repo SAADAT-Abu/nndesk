@@ -27,7 +27,8 @@ use super::LiveViewerSession;
 use crate::viewer_pumps::ViewerAudioCommand;
 
 /// 主控端本地麦克风运行期意外断开时推送给 UI 的权威说明文案。
-pub const RUNTIME_MIC_DISCONNECTED_DETAIL: &str = "本地麦克风已断开，已自动关闭并通知被控端还原";
+pub const RUNTIME_MIC_DISCONNECTED_DETAIL: &str =
+    "The local microphone disconnected; turned off automatically and told the host to restore";
 
 /// 纯函数：根据虚拟麦克风与语音对讲的请求/活跃状态，判断主控端是否应保持本地麦克风 Opus 采集推流。
 ///
@@ -161,7 +162,9 @@ impl LiveViewerSession {
 
     /// 列出本机所有可用播放输出设备（首项固定为「跟随系统默认扬声器」）。
     pub fn local_audio_output_devices(&self) -> Vec<AudioDeviceItem> {
-        let mut items = vec![AudioDeviceItem::system_default("系统默认输出设备")];
+        let mut items = vec![AudioDeviceItem::system_default(
+            "System default output device",
+        )];
         for dev in enumerate_audio_output_devices() {
             items.push(AudioDeviceItem {
                 id: dev.id,
@@ -205,7 +208,7 @@ impl LiveViewerSession {
 
     /// 列出本机所有可用麦克风输入设备（首项固定为「系统默认麦克风」）。
     pub fn local_audio_input_devices(&self) -> Vec<AudioDeviceItem> {
-        let mut items = vec![AudioDeviceItem::system_default("系统默认麦克风")];
+        let mut items = vec![AudioDeviceItem::system_default("System default microphone")];
         for dev in enumerate_audio_input_devices() {
             items.push(AudioDeviceItem {
                 id: dev.id,
@@ -264,7 +267,9 @@ impl LiveViewerSession {
             self.push_system_control_ack(SystemControlAck {
                 action,
                 accepted: false,
-                detail: Some(format!("当前会话未连接，无法开启{mode_name}")),
+                detail: Some(format!(
+                    "The current session is not connected, so {mode_name} cannot be turned on"
+                )),
             });
             return;
         };
@@ -297,15 +302,19 @@ impl LiveViewerSession {
         let mut capturer = match open_res {
             Ok(Ok(cap)) => cap,
             Ok(Err(err)) => {
-                self.fail_voice_startup(action, &transport, format!("打开本机麦克风失败：{err}"))
-                    .await;
+                self.fail_voice_startup(
+                    action,
+                    &transport,
+                    format!("Failed to open the local microphone: {err}"),
+                )
+                .await;
                 return;
             }
             Err(err) => {
                 self.fail_voice_startup(
                     action,
                     &transport,
-                    format!("初始化本机麦克风线程异常：{err}"),
+                    format!("The local microphone initialization thread failed: {err}"),
                 )
                 .await;
                 return;
@@ -331,7 +340,7 @@ impl LiveViewerSession {
             while !cap_cancel.is_cancelled() {
                 while let Ok(next_dev) = dev_cmd_rx.try_recv() {
                     if let Err(err) = capturer.select_device(next_dev.as_deref()) {
-                        warn!("热切换本机麦克风输入设备失败：{err}");
+                        warn!("Failed to hot switch the local microphone input device: {err}");
                     }
                 }
                 match capturer.capture_next(20) {
@@ -343,7 +352,7 @@ impl LiveViewerSession {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        warn!("本机麦克风采集循环异常终止：{err}");
+                        warn!("The local microphone capture loop terminated abnormally: {err}");
                         break;
                     }
                 }
@@ -361,7 +370,7 @@ impl LiveViewerSession {
                         Some(frame) => frame,
                         None => {
                             if !send_cancel.is_cancelled() {
-                                failure_detail = Some("本机麦克风采集流意外中断".to_owned());
+                                failure_detail = Some("The local microphone capture stream was interrupted unexpectedly".to_owned());
                             }
                             break;
                         }
@@ -377,9 +386,9 @@ impl LiveViewerSession {
                     })
                     .await
                 {
-                    warn!("发送语音 Datagram 失败，停止本地麦克风采集：{err}");
+                    warn!("Failed to send the voice datagram; stopping local microphone capture: {err}");
                     send_cancel.cancel();
-                    failure_detail = Some(format!("语音音频发送中断：{err}"));
+                    failure_detail = Some(format!("Voice audio sending was interrupted: {err}"));
                     break;
                 }
             }
@@ -388,7 +397,7 @@ impl LiveViewerSession {
                 let was_intercom = session.voice_intercom.swap(false, Ordering::SeqCst);
                 let was_mic = session.mic_passthrough.swap(false, Ordering::SeqCst);
                 if let Some(detail) = failure_detail {
-                    warn!(reason = %detail, was_mic, was_intercom, "本地麦克风运行期中断，自动通知被控端还原并归位 UI");
+                    warn!(reason = %detail, was_mic, was_intercom, "The local microphone was interrupted at runtime; told the host to restore and reset the UI automatically");
                     let was_mic_req = session.mic_requested.swap(false, Ordering::SeqCst);
                     let was_intercom_req = session
                         .voice_intercom_requested
@@ -543,7 +552,7 @@ impl LiveViewerSession {
 
 fn voice_mode_label(action: SystemControlKind) -> &'static str {
     match action {
-        SystemControlKind::VoiceIntercom => "语音对讲",
-        _ => "虚拟麦克风",
+        SystemControlKind::VoiceIntercom => "Voice chat",
+        _ => "Virtual microphone",
     }
 }

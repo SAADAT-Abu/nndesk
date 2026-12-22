@@ -106,21 +106,21 @@ pub(crate) fn enforce_software_codec_clamp(clamped: &mut StreamNegotiation, pref
         clamped.selected_codec = VideoCodecKind::H264;
         push_unique_reason(
             &mut clamped.adjustment_reasons,
-            "当前已关闭硬件编解码，软编模式已自动切换为 H.264",
+            "Hardware encoding is off, so software encoding mode switched to H.264 automatically",
         );
     }
     if clamped.chroma != ChromaSubsampling::Yuv420 {
         clamped.chroma = ChromaSubsampling::Yuv420;
         push_unique_reason(
             &mut clamped.adjustment_reasons,
-            "软编解码模式仅支持 YUV 4:2:0 常规色度，已自动回退",
+            "Software codec mode only supports standard YUV 4:2:0 chroma; fell back automatically",
         );
     }
     if clamped.color_depth != ColorDepth::Bit8 {
         clamped.color_depth = ColorDepth::Bit8;
         push_unique_reason(
             &mut clamped.adjustment_reasons,
-            "软编解码模式仅支持 SDR 8-bit 位深，已自动回退",
+            "Software codec mode only supports SDR 8-bit depth; fell back automatically",
         );
     }
 }
@@ -149,7 +149,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
-                    Some("观看模式会话禁止变更远端显示器拓扑".to_owned()),
+                    Some("View-only sessions cannot change the remote display topology".to_owned()),
                 );
             } else {
                 spawn_virtual_display_op(
@@ -175,7 +175,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
-                    Some("观看模式会话禁止挂载远端虚拟显示器".to_owned()),
+                    Some("View-only sessions cannot mount remote virtual displays".to_owned()),
                 );
             } else {
                 spawn_attach_virtual_display_op(
@@ -196,7 +196,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::DetachVirtualDisplay,
                     false,
-                    Some("观看模式会话禁止卸载远端虚拟显示器".to_owned()),
+                    Some("View-only sessions cannot unmount remote virtual displays".to_owned()),
                 );
             } else {
                 spawn_detach_virtual_display_op(Arc::clone(ctx), *display_id);
@@ -210,7 +210,9 @@ pub(super) fn try_intercept_blocking_display_msg(
                     &ctx.webrtc_slot,
                     SystemControlKind::RestoreDisplays,
                     false,
-                    Some("观看模式会话禁止还原远端显示器拓扑".to_owned()),
+                    Some(
+                        "View-only sessions cannot restore the remote display topology".to_owned(),
+                    ),
                 );
             } else {
                 spawn_restore_displays_op(Arc::clone(ctx));
@@ -298,7 +300,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .is_err()
                                 {
                                     // 瞬时拥塞/超时不得让剪贴板同步永久停摆。
-                                    tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                    tracing::warn!("Sending the host clipboard file offer failed; keep polling and retry on the next tick");
                                 }
                                 last_polled_seq = seq_before;
                                 continue;
@@ -323,7 +325,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     .await
                                     .is_err()
                                 {
-                                    tracing::warn!("发送被控端普通文件供给失败，保留轮询等待下一拍重试");
+                                    tracing::warn!("Sending the host regular file offer failed; keep polling and retry on the next tick");
                                     continue;
                                 }
                                 last_polled_seq = seq_before;
@@ -352,7 +354,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             {
                                 tracing::warn!(
                                     bytes = nndesk_application::clipboard_payload_len(&payload),
-                                    "被控端剪贴板载荷超过单帧预算，本轮跳过同步"
+                                    "The host clipboard payload exceeds the single frame budget; skipping sync this round"
                                 );
                                 last_polled_seq = seq_before;
                                 continue;
@@ -368,7 +370,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                 .await
                                 .is_err()
                             {
-                                tracing::warn!("发送被控端剪贴板更新失败，保留轮询等待下一拍重试");
+                                tracing::warn!("Failed to send the host clipboard update; keeping the poll to retry next tick");
                                 continue;
                             }
                             if let Some(digest) = digest {
@@ -495,14 +497,14 @@ impl HostLatestClipboardWriter {
                 let applied_now = match outcome {
                     Ok(Ok(applied_now)) => applied_now,
                     Ok(Err(error)) => {
-                        warn!(sequence = seq, %error, "写入被控端系统剪贴板失败，粘贴将使用旧内容");
+                        warn!(sequence = seq, %error, "Writing the host system clipboard failed; paste will use the old content");
                         false
                     }
                     Err(_) => {
                         warn!(
                             sequence = seq,
                             timeout_ms = OS_CONTROL_OP_TIMEOUT.as_millis(),
-                            "写入被控端系统剪贴板超时，粘贴将使用旧内容"
+                            "Writing the host system clipboard timed out; paste will use the old content"
                         );
                         false
                     }
@@ -536,14 +538,16 @@ pub(crate) async fn barrier_host_clipboard_before_paste(
         _ = cancel.cancelled() => HostClipboardWriteOutcome::Cancelled,
         outcome = writer.wait_idle(cancel) => outcome,
         _ = tokio::time::sleep(budget) => {
-            warn!(budget_ms = budget.as_millis(), "等待剪贴板写入落盘超时，继续注入粘贴按键");
+            warn!(budget_ms = budget.as_millis(), "Timed out waiting for the clipboard write to land; continuing to inject the paste keys");
             HostClipboardWriteOutcome::Failed
         }
     };
     match outcome {
         HostClipboardWriteOutcome::Applied => !cancel.is_cancelled(),
         HostClipboardWriteOutcome::Failed => {
-            warn!("粘贴前剪贴板写入未成功，目标应用可能粘贴旧内容");
+            warn!(
+                "The clipboard write before paste did not succeed; the target app may paste old content"
+            );
             !cancel.is_cancelled()
         }
         HostClipboardWriteOutcome::Cancelled => false,
@@ -561,7 +565,7 @@ pub(crate) async fn restore_system_control_bounded(
         warn!(
             owner = %state.input_lock_owner,
             revoked,
-            "会话断线已撤销待决隐私屏/物理输入锁命令凭证"
+            "Session disconnect revoked the pending privacy screen/physical input lock command tokens"
         );
     }
     let owner = state.input_lock_owner.clone();
@@ -629,7 +633,9 @@ pub(crate) async fn restore_system_control_bounded(
                 }
                 Err(err) => {
                     state.input_locked_active.store(true, Ordering::SeqCst);
-                    warn!("会话退出释放物理输入锁失败，保留待重试标记：{err}");
+                    warn!(
+                        "Failed to release the physical input lock on session exit; keeping the retry marker: {err}"
+                    );
                 }
             }
         }
@@ -641,7 +647,9 @@ pub(crate) async fn restore_system_control_bounded(
                 }
                 Err(err) => {
                     state.privacy_screen_active.store(true, Ordering::SeqCst);
-                    warn!("会话退出恢复防窥模式失败，保留待重试标记：{err}");
+                    warn!(
+                        "Failed to restore privacy mode on session exit; keeping the retry marker: {err}"
+                    );
                 }
             }
         }
@@ -655,7 +663,9 @@ pub(crate) async fn restore_system_control_bounded(
                 }
                 Err(err) => {
                     state.host_muted_touched.store(true, Ordering::SeqCst);
-                    warn!("会话退出恢复宿主机音频静音状态失败，保留待重试标记：{err}");
+                    warn!(
+                        "Failed to restore the host audio mute state on session exit; keeping the retry marker: {err}"
+                    );
                 }
             }
         }
@@ -666,7 +676,9 @@ pub(crate) async fn restore_system_control_bounded(
                 }
                 Err(err) => {
                     state.host_muted_touched.store(true, Ordering::SeqCst);
-                    warn!("会话退出放弃宿主机音频恢复基线失败，保留待重试标记：{err}");
+                    warn!(
+                        "Failed to discard the host audio restore baseline on session exit; keeping the retry marker: {err}"
+                    );
                 }
             }
         }
@@ -687,7 +699,9 @@ pub(crate) async fn restore_system_control_bounded(
     });
     match tokio::time::timeout(CONTROL_CLEANUP_TIMEOUT, task).await {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!("会话退出恢复系统安全控制任务异常：{err}"),
-        Err(_) => warn!("会话退出恢复系统安全控制超时（3s）"),
+        Ok(Err(err)) => {
+            warn!("The task restoring system security controls on session exit failed: {err}")
+        }
+        Err(_) => warn!("Restoring system security controls on session exit timed out (3s)"),
     }
 }

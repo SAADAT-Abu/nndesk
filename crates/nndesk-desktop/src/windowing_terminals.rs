@@ -67,14 +67,14 @@ pub(super) fn open_or_focus_terminal_window(
                 }
                 Ok(Err(err)) => {
                     rt_async.mark_terminal_window_closed(device_id);
-                    warn!(%device_id, "打开持久化远程终端失败：{err}");
+                    warn!(%device_id, "Failed to open the persistent remote terminal: {err}");
                     if let Some(session) =
                         rt_async.find_viewer_session_for_effective_device(device_id)
                     {
                         session.push_system_control_ack(SystemControlAck {
                             action: SystemControlKind::LaunchApp,
                             accepted: false,
-                            detail: Some(format!("打开远程终端失败：{err}")),
+                            detail: Some(format!("Failed to open the remote terminal: {err}")),
                         });
                     }
                 }
@@ -98,7 +98,7 @@ fn mount_terminal_window(
     let settings = desktop_runtime.cached_settings();
     let preference = settings.theme;
     let reduce_motion = settings.reduce_motion;
-    let title = format!("远程终端 · {device_name}");
+    let title = format!("Remote terminal · {device_name}");
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -180,7 +180,7 @@ fn mount_terminal_window(
         }
         Err(err) => {
             desktop_runtime.mark_terminal_window_closed(device_id);
-            warn!(%device_id, "挂载持久化远程终端窗口失败：{err}");
+            warn!(%device_id, "Failed to mount the persistent remote terminal window: {err}");
         }
     }
 }

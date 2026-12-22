@@ -1,4 +1,5 @@
-//! 带外探测的固定长度报文与确定性候选规划。nonce 必须经已认证的保密控制流每轮重新协商。
+//! Fixed-length out-of-band probe packets and deterministic candidate planning. The nonce must be
+//! renegotiated every round over the authenticated confidential control stream.
 //! @author kongweiguang
 
 use std::net::SocketAddr;
@@ -24,7 +25,8 @@ pub struct PunchPacket {
     pub session_nonce: u64,
 }
 
-/// 按身份排序绑定加密主流交换的临时指纹，公开的端点标识与轮号不足以生成 MAC。
+/// Binds the ephemeral fingerprints exchanged on the encrypted main stream in identity order; the
+/// public endpoint identifiers and round number are not enough to produce a MAC.
 pub fn derive_punch_key(
     session_nonce: u64,
     local_id: &str,
@@ -46,7 +48,8 @@ pub fn derive_punch_key(
     blake3::derive_key("nndesk-oob-punch-v2", &material)
 }
 
-/// 固定零标志和十六位序号使请求与应答等长，完整报头均纳入认证。
+/// Fixed zero flags and a 16-bit sequence make requests and replies equal length, and the full
+/// header is covered by authentication.
 pub fn encode_punch_packet(
     kind: PunchKind,
     seq: u16,
@@ -63,7 +66,8 @@ pub fn encode_punch_packet(
     bytes
 }
 
-/// 拒绝前后缀、保留标志与跨轮重放；补零后复用 BLAKE3 Hash 的常量时间比较。
+/// Rejects prefixes/suffixes, reserved flags and cross-round replays; after zero padding it reuses
+/// BLAKE3 Hash's constant-time comparison.
 pub fn decode_punch_packet(
     bytes: &[u8],
     expected_nonce: u64,
@@ -93,7 +97,8 @@ pub fn decode_punch_packet(
     })
 }
 
-/// 已知直达路径优先；未知或禁用 UDP 的拓扑仅做低成本的候选直探。
+/// Known direct paths come first; unknown topologies or those with UDP disabled only get low-cost
+/// direct candidate probes.
 pub fn select_punch_mode(
     local_nat: NatTopologyKind,
     local_stride: Option<i32>,
@@ -119,7 +124,8 @@ pub fn select_punch_mode(
     }
 }
 
-/// 首轮复用当前套接字的映射；单个 STUN 应答不能阻止失败后的策略升级。
+/// The first round reuses the current socket's mapping; a single STUN reply cannot prevent the
+/// strategy upgrade after a failure.
 pub fn round_punch_mode(
     local: &crate::stun::StunTopologyProbe,
     remote: NatTopologyKind,
@@ -143,7 +149,8 @@ pub fn round_punch_mode(
     }
 }
 
-/// 先保留全部可容纳的预测中心，再用剩余预算覆盖相邻端口；保留 IPv6 scope。
+/// Keeps every prediction center that fits first, then covers neighbouring ports with the remaining
+/// budget; the IPv6 scope is kept.
 pub fn build_stride_targets(base: SocketAddr, stride: i32, window_steps: usize) -> Vec<SocketAddr> {
     let mut targets = Vec::new();
     let mut add = |port: i64| {
@@ -165,9 +172,11 @@ pub fn build_stride_targets(base: SocketAddr, stride: i32, window_steps: usize) 
     targets
 }
 
-/// 由种子导出起点和互素步长，以常数辅助空间遍历全部非特权端口。
+/// Derives the start and a coprime step from the seed, traversing every unprivileged port with
+/// constant auxiliary space.
 pub fn build_birthday_target_ports(seed: u64, count: usize) -> Vec<u16> {
-    // 端口域为 63 × 1024；与其互素的步长生成无重复的全周期排列。
+    // The port domain is 63 x 1024; a step coprime with it produces a full-period permutation
+    // without repeats.
     const RANGE: u64 = 64512;
     let hash = blake3::hash(&seed.to_be_bytes());
     let mut start = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()) % RANGE;

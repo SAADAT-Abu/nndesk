@@ -69,8 +69,14 @@ async fn finalize_elevation_success_flushes_ack_before_relaunch_and_skips_in_iso
     assert!(should_auto_reconnect_for_service_takeover(Some(
         AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL
     )));
+    assert!(should_auto_reconnect_for_service_takeover(Some(
+        "被控端高权限系统服务已就绪，正在自动切换至服务托管并重连…"
+    )));
     assert!(!should_auto_reconnect_for_service_takeover(Some(
         "被控端已运行于系统服务高权限模式"
+    )));
+    assert!(!should_auto_reconnect_for_service_takeover(Some(
+        "The host is already running in elevated system service mode"
     )));
     assert!(!should_auto_reconnect_for_service_takeover(None));
 

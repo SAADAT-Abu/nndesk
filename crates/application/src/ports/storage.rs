@@ -1,4 +1,5 @@
-//! 持久化与密钥保险库端口 Trait：设备簿仓储、乐观 revision 设置存储与加密 SecretVault。
+//! Persistence and secret vault port traits: device book repository, optimistic-revision settings
+//! store and encrypted SecretVault.
 //!
 //! @author kongweiguang
 
@@ -11,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{error::AppError, ports::transport::RelayPolicy};
 
-/// 应用外观主题偏好，对应 `design.md` 浅色/深色/跟随系统三态。
+/// App appearance theme preference, matching the light/dark/follow-system modes in `design.md`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum ThemePreference {
     Light,
@@ -20,7 +21,8 @@ pub enum ThemePreference {
     System,
 }
 
-/// 应用全局可持久化设置模型，携带单调 `revision` 用于并发写门禁与异常保留草稿。
+/// Globally persisted app settings model, carrying a monotonic `revision` for concurrent write
+/// gating and keeping drafts on errors.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub revision: u64,
@@ -50,23 +52,29 @@ impl Default for AppSettings {
     }
 }
 
-/// 根据远端设备操作系统返回人类可读的友好占位展示名（绝不把裸 UUID 或截断公钥哈希当设备名）。
+/// Returns a human-readable friendly placeholder display name from the remote device's OS (never
+/// using a bare UUID or truncated public key hash as the device name).
 ///
-/// 该名称会被 `is_placeholder_device_name` 识别为占位值：一旦设备上线通过云端注册、mDNS
-/// 或 `HostInfo` 握手通告真实计算机名，系统会自动无感自愈替换为真实主机名。
+/// This name is recognized as a placeholder by `is_placeholder_device_name`: once the device comes
+/// online and announces its real computer name via cloud registration, mDNS
+/// or the `HostInfo` handshake, the system self-heals transparently and replaces it with the real
+/// hostname.
 pub const fn default_device_display_name(os: DeviceOs) -> &'static str {
     match os {
-        DeviceOs::Windows => "Windows 设备",
-        DeviceOs::MacOs => "macOS 设备",
-        DeviceOs::Linux => "Linux 设备",
-        DeviceOs::Unknown => "未命名设备",
+        DeviceOs::Windows => "Windows device",
+        DeviceOs::MacOs => "macOS device",
+        DeviceOs::Linux => "Linux device",
+        DeviceOs::Unknown => "Unnamed device",
     }
 }
 
-/// 判断给定设备名称是否为空白、默认未自定义占位值、截断哈希短码、裸长十六进制 ID / UUID
-/// 或按系统生成的友好未命名占位名。
+/// Returns whether a device name is blank, an uncustomized default placeholder, a truncated hash
+/// short code, a bare long hex ID / UUID
+/// or a system-generated friendly unnamed placeholder.
 ///
-/// 用于启动配置自迁移、`HostInfo` 远端真实主机名自愈及云同步防占位名倒退覆盖，绝不误判用户主动设置的真实备注名。
+/// Used for startup config self-migration, self-healing from the remote real hostname in `HostInfo`
+/// and preventing cloud sync from regressing to placeholder names; never misjudges a real name the
+/// user set deliberately.
 pub fn is_placeholder_device_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty()
@@ -74,12 +82,20 @@ pub fn is_placeholder_device_name(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("nnDesk")
         || matches!(
             trimmed,
-            "Windows 设备" | "macOS 设备" | "Linux 设备" | "未命名设备"
+            "Windows 设备"
+                | "macOS 设备"
+                | "Linux 设备"
+                | "未命名设备"
+                | "Windows device"
+                | "macOS device"
+                | "Linux device"
+                | "Unnamed device"
         )
     {
         return true;
     }
-    // 识别 EndpointIdentity::short_label() 生成的形如 `16552b…2ae7` 或 ASCII `16552b...2ae7` 的截断短码占位名。
+    // Recognizes truncated short code placeholders produced by EndpointIdentity::short_label(),
+    // like `16552b…2ae7` or ASCII `16552b...2ae7`.
     let split_short = trimmed
         .split_once('…')
         .or_else(|| trimmed.split_once("..."));
@@ -93,14 +109,16 @@ pub fn is_placeholder_device_name(name: &str) -> bool {
     {
         return true;
     }
-    // 识别裸 36 位标准 UUID（xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）或 >=32 位纯十六进制节点 ID。
+    // Recognizes a bare 36-character standard UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) or a pure
+    // hex node ID of 32+ characters.
     if is_raw_uuid_or_hex_id(trimmed) {
         return true;
     }
     false
 }
 
-/// 判断文本是否为裸 UUID 或长十六进制公钥/节点 ID，防止技术标识误作可读设备名称。
+/// Returns whether text is a bare UUID or long hex public key/node ID, so technical identifiers are
+/// not mistaken for a readable device name.
 fn is_raw_uuid_or_hex_id(trimmed: &str) -> bool {
     if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
@@ -121,8 +139,10 @@ fn is_raw_uuid_or_hex_id(trimmed: &str) -> bool {
     false
 }
 
-/// 按操作系统清洗入站或远端通告的对端展示名称：有效真实主机名裁剪空白并限长 64 字符，
-/// 占位名/UUID/哈希短码统一回退为可读的系统友好占位名，彻底杜绝设备列表出现 UUID 乱码。
+/// Cleans an inbound or remotely announced peer display name per OS: a valid real hostname is
+/// trimmed and limited to 64 characters,
+/// while placeholders/UUIDs/hash short codes fall back to a readable friendly system placeholder,
+/// so UUID garbage never appears in the device list.
 pub fn clean_peer_display_name_for_os(raw: &str, os: DeviceOs) -> String {
     let trimmed = raw.trim();
     if is_placeholder_device_name(trimmed) {
@@ -132,36 +152,40 @@ pub fn clean_peer_display_name_for_os(raw: &str, os: DeviceOs) -> String {
     }
 }
 
-/// 清洗入站或远端通告的对端展示名称（未知操作系统兼容入口）：有效真实主机名限长 64 字符，
-/// 占位名统一回退为可读默认名称（不再回退为截断十六进制短码）。
+/// Cleans an inbound or remotely announced peer display name (compatibility entry for unknown OS):
+/// a valid real hostname is limited to 64 characters,
+/// and placeholders fall back to a readable default name (no longer to a truncated hex short code).
 pub fn clean_peer_display_name(raw: &str, _fallback_endpoint: &EndpointIdentity) -> String {
     clean_peer_display_name_for_os(raw, DeviceOs::Unknown)
 }
 
-/// 设备簿持久化仓储端口（SQLite 实现位于 `nndesk-infrastructure`）。
+/// Device book persistence repository port (the SQLite implementation lives in
+/// `nndesk-infrastructure`).
 #[async_trait::async_trait]
 pub trait DeviceRepository: Send + Sync {
-    /// 列出全部已保存设备。
+    /// Lists every saved device.
     async fn list_devices(&self) -> Result<Vec<Device>, AppError>;
 
-    /// 按主键读取单个设备。
+    /// Reads a single device by primary key.
     async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError>;
 
-    /// 按 `EndpointIdentity` 查找已保存设备，用于 mDNS 去重与信任匹配。
+    /// Finds a saved device by `EndpointIdentity`, for mDNS dedup and trust matching.
     async fn find_by_endpoint(
         &self,
         endpoint_id: &EndpointIdentity,
     ) -> Result<Option<Device>, AppError>;
 
-    /// 新增或覆盖保存设备聚合。
+    /// Adds or overwrites a device aggregate.
     async fn save_device(&self, device: &Device) -> Result<(), AppError>;
 
-    /// 普通资料编辑不得把旧快照中的应用覆盖回库；无独立子表的实现可复用聚合保存。
+    /// Ordinary profile edits must not write apps from an old snapshot back to the store;
+    /// implementations without a separate child table may reuse the aggregate save.
     async fn save_device_details(&self, device: &Device) -> Result<(), AppError> {
         self.save_device(device).await
     }
 
-    /// 按节点幂等认领临时设备，禁止用发现快照覆盖已保存设备。
+    /// Claims a temporary device idempotently per node, never overwriting a saved device with a
+    /// discovery snapshot.
     async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
         if let Some(saved) = self.find_by_endpoint(&device.endpoint_id).await? {
             return Ok(saved.id);
@@ -170,7 +194,7 @@ pub trait DeviceRepository: Send + Sync {
         Ok(device.id)
     }
 
-    /// 单条与批量共用同一事务入口，避免额度校验分叉。
+    /// Single and batch writes share one transaction entry, so quota checks never diverge.
     async fn upsert_quick_app_atomic(
         &self,
         id: DeviceId,
@@ -179,54 +203,65 @@ pub trait DeviceRepository: Send + Sync {
         self.batch_add_quick_apps_atomic(id, vec![app]).await
     }
 
-    /// 未实现事务的仓储明确拒绝写入，不能退回有丢更新风险的读改写。
+    /// Repositories without transactions explicitly refuse the write and must not fall back to a
+    /// read-modify-write that risks lost updates.
     async fn batch_add_quick_apps_atomic(
         &self,
         _id: DeviceId,
         _apps: Vec<QuickLaunchApp>,
     ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持原子添加应用".into()))
+        Err(AppError::InvalidState(
+            "The repository does not support adding apps atomically".into(),
+        ))
     }
 
-    /// 仅删除目标行，并压紧所属模式的序号。
+    /// Deletes only the target row and compacts the sequence numbers of its mode.
     async fn remove_quick_app_atomic(
         &self,
         _id: DeviceId,
         _app_id: Uuid,
     ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持原子删除应用".into()))
+        Err(AppError::InvalidState(
+            "The repository does not support removing apps atomically".into(),
+        ))
     }
 
-    /// 排序需在写锁内核对完整列表，防止过期排序丢失并发新增项。
+    /// Reordering must check the full list under the write lock, so a stale reorder cannot lose
+    /// concurrently added entries.
     async fn reorder_quick_apps_atomic(
         &self,
         _id: DeviceId,
         _mode: QuickAppLaunchMode,
         _ordered_ids: &[Uuid],
     ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持原子排序应用".into()))
+        Err(AppError::InvalidState(
+            "The repository does not support reordering apps atomically".into(),
+        ))
     }
 
-    /// 页签独立于应用列表，不能触发任何应用重写。
+    /// The tab is independent of the app list and must not trigger any app rewrite.
     async fn set_device_last_app_tab_atomic(
         &self,
         _id: DeviceId,
         _tab: QuickAppLaunchMode,
     ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持记忆应用页签".into()))
+        Err(AppError::InvalidState(
+            "The repository does not support remembering app tabs".into(),
+        ))
     }
 
-    /// 按主键删除设备；不存在时返回 `Ok(false)`。
+    /// Deletes a device by primary key; returns `Ok(false)` when it does not exist.
     async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError>;
 }
 
-/// 原子配置存储端口（TOML 原子替换 + revision 并发门禁）。
+/// Atomic config store port (atomic TOML replace + revision concurrency gate).
 #[async_trait::async_trait]
 pub trait SettingsStore: Send + Sync {
-    /// 加载当前已持久化设置，首次运行不存在文件时返回默认值。
+    /// Loads the currently persisted settings, returning defaults when no file exists on first run.
     async fn load(&self) -> Result<AppSettings, AppError>;
 
-    /// 仅当磁盘当前 `revision == expected_revision` 时原子写入并递增 `revision`，否则返回 `AppError::Conflict`。
+    /// Writes atomically and increments `revision` only when the on-disk `revision ==
+    /// expected_revision`, otherwise returns `AppError::Conflict`.
     async fn save_if_revision_matches(
         &self,
         settings: &AppSettings,
@@ -234,15 +269,16 @@ pub trait SettingsStore: Send + Sync {
     ) -> Result<AppSettings, AppError>;
 }
 
-/// 敏感凭据加密保险库端口（用于安全保存节点 Ed25519 私钥与无人值守密码哈希，严禁明文落盘）。
+/// Encrypted vault port for sensitive credentials (used to store the node's Ed25519 private key and
+/// unattended password hash securely; never written to disk in plaintext).
 #[async_trait::async_trait]
 pub trait SecretVault: Send + Sync {
-    /// 安全写入指定键对应的机密字节。
+    /// Securely writes the secret bytes for a key.
     async fn store_secret(&self, key: &str, secret: &[u8]) -> Result<(), AppError>;
 
-    /// 读取指定键对应的机密字节；不存在返回 `Ok(None)`。
+    /// Reads the secret bytes for a key; returns `Ok(None)` when absent.
     async fn load_secret(&self, key: &str) -> Result<Option<Vec<u8>>, AppError>;
 
-    /// 删除指定键对应的机密条目。
+    /// Deletes the secret entry for a key.
     async fn delete_secret(&self, key: &str) -> Result<(), AppError>;
 }

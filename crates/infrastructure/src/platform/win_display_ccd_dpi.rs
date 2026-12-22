@@ -60,7 +60,7 @@ mod win_impl {
             .lock()
             .map_err(|_| InfraError::SystemControl {
                 action,
-                reason: "显示器恢复表锁已中毒".to_owned(),
+                reason: "The display restore table lock is poisoned".to_owned(),
             })
     }
 
@@ -82,7 +82,7 @@ mod win_impl {
             return Err(InfraError::invalid_input(
                 "display_id",
                 format!(
-                    "显示器编号 {display_id} 超出当前活跃显示器数量（共 {} 块）",
+                    "Display number {display_id} exceeds the number of active displays ({} in total)",
                     dxgi_devices.len()
                 ),
             ));
@@ -100,7 +100,7 @@ mod win_impl {
         Err(InfraError::invalid_input(
             "display_id",
             format!(
-                "显示器编号 {display_id} 超出当前活跃显示器数量（共 {} 块）",
+                "Display number {display_id} exceeds the number of active displays ({} in total)",
                 active.len()
             ),
         ))
@@ -139,7 +139,7 @@ mod win_impl {
         if width.max(height) < 640 || width.min(height) < 480 {
             return Err(InfraError::invalid_input(
                 "resolution",
-                format!("目标分辨率 {width}x{height} 过小，拒绝应用"),
+                format!("Target resolution {width}x{height} is too small; refused to apply it"),
             ));
         }
         let (device_name, is_virtual) = resolve_active_device_info(display_id)?;
@@ -153,14 +153,14 @@ mod win_impl {
                 return Err(InfraError::SystemControl {
                     action: "set_display_mode",
                     reason: format!(
-                        "当前虚拟显示器 {device_name} 的驱动模式表不支持 {width}x{height}@{refresh_hz}Hz，请改选该虚拟屏支持的分辨率档位",
+                        "The driver mode table of virtual display {device_name} does not support {width}x{height}@{refresh_hz}Hz. Choose a resolution this virtual display supports",
                     ),
                 });
             }
             return Err(InfraError::Unsupported {
                 feature: PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE,
                 reason: format!(
-                    "物理显示器 {device_name} 的 EDID 不支持目标分辨率 {width}x{height}@{refresh_hz}Hz，请切换至虚拟屏或超级屏模式适配",
+                    "The EDID of physical display {device_name} does not support the target resolution {width}x{height}@{refresh_hz}Hz. Switch to virtual display or super display mode to fit it",
                 ),
             });
         };
@@ -174,7 +174,7 @@ mod win_impl {
                 return Err(InfraError::SystemControl {
                     action: "set_display_mode",
                     reason: format!(
-                        "当前虚拟显示器 {device_name} 仅支持保持当前 {}x{} 而无法切换至 {width}x{height}",
+                        "Virtual display {device_name} can only keep its current {}x{} and cannot switch to {width}x{height}",
                         original.width, original.height
                     ),
                 });
@@ -182,7 +182,7 @@ mod win_impl {
             return Err(InfraError::Unsupported {
                 feature: PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE,
                 reason: format!(
-                    "物理显示器 {device_name} 仅支持保持当前 {}x{} 而无法贴合目标 {width}x{height}，需启用虚拟屏/超级屏适配",
+                    "Physical display {device_name} can only keep its current {}x{} and cannot match the target {width}x{height}; virtual display/super display fitting must be enabled",
                     original.width, original.height
                 ),
             });
@@ -199,7 +199,7 @@ mod win_impl {
             return Err(InfraError::SystemControl {
                 action: "set_display_mode",
                 reason: format!(
-                    "切换显示器 {device_name} 至 {}x{}@{}Hz 失败：{}",
+                    "Switching display {device_name} to {}x{}@{}Hz failed: {}",
                     chosen.width,
                     chosen.height,
                     chosen.refresh_hz,
@@ -368,7 +368,7 @@ mod win_impl {
                 succeeded_resolutions.push(device_name);
             } else {
                 failures.push(format!(
-                    "恢复 {device_name} 分辨率失败：{}",
+                    "Restoring the resolution of {device_name} failed: {}",
                     format_disp_change_error(rc)
                 ));
             }
@@ -406,7 +406,7 @@ mod win_impl {
         } else {
             Err(InfraError::SystemControl {
                 action: "restore_display_settings",
-                reason: failures.join("；"),
+                reason: failures.join("; "),
             })
         }
     }

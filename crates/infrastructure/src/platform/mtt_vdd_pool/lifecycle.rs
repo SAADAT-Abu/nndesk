@@ -1,4 +1,5 @@
-//! MttVDD 统一数量生命周期：独占事务下复用/附加/缩放/归零与遗留事务恢复。
+//! MttVDD unified count lifecycle: reuse/attach/scale/zero under an exclusive transaction and
+//! recovery of leftover transactions.
 //!
 //! @author kongweiguang
 
@@ -18,7 +19,9 @@ use crate::platform::{
 };
 
 impl MttVddPool {
-    /// 在已持有独占事务时完成复用激活；激活成功后若枚举失败必须保留活动租约保护已激活显示。
+    /// Completes reuse activation while already holding the exclusive transaction; if enumeration
+    /// fails after a successful activation the active lease must be kept to protect the activated
+    /// display.
     fn finish_reuse_activation(
         &self,
         tx: ExclusiveTx,
@@ -51,7 +54,7 @@ impl MttVddPool {
             }
             Err(err) => match tx.finish(self, true) {
                 Ok(()) => Err(MttVddOpError::IoFailure(format!(
-                    "MttVDD 输出 {} 已通过 CCD 激活，但激活后枚举输出失败；已保留活动租约保护显示：{err}",
+                    "MttVDD output {} was activated through CCD, but enumerating outputs after activation failed; the active lease is kept to protect the display: {err}",
                     candidate.device_name
                 ))),
                 Err(commit_err) => Err(commit_err),
@@ -59,8 +62,10 @@ impl MttVddPool {
         }
     }
 
-    /// 零闪屏复用：独占事务下探测唯一未使用且精确支持目标模式的输出并直接 CCD 激活，
-    /// 序列化跨进程竞争，避免两个进程同时认领同一输出。
+    /// Zero-flicker reuse: under an exclusive transaction, probes the single unused output that
+    /// exactly supports the target mode and activates it directly through CCD,
+    /// serializing cross-process competition so two processes never claim the same output at the
+    /// same time.
     pub fn reuse_existing_output(
         &self,
         requested_mode: (u32, u32, u16),
@@ -85,10 +90,12 @@ impl MttVddPool {
         }
     }
 
-    /// 附加虚拟屏或数量变更（目标屏数必须 `>= 1`）：
-    /// 独占租约 ->（若有遗留恢复日志先还原）-> 复用快速路径或快照旧 XML/PnP -> 写 XML -> PnP 启用/重启 ->
-    /// 有界等待上线与枚举 -> 重排重绑旧槽位 -> 校验并激活新输出 -> 保持独占活动租约。
-    /// 任一环节失败均回滚快照并恢复原锁状态。
+    /// Attaching a virtual display or changing the count (the target display count must be `>= 1`):
+    /// exclusive lease -> (restoring first if a leftover recovery journal exists) -> the reuse fast
+    /// path or snapshotting the old XML/PnP -> writing XML -> PnP enable/restart ->
+    /// bounded wait for coming online and enumeration -> reordering and rebinding old slots ->
+    /// verifying and activating the new output -> keeping the exclusive active lease.
+    /// Any failed step rolls back the snapshot and restores the original lock state.
     pub fn attach_display(
         &self,
         count: u8,
@@ -99,7 +106,7 @@ impl MttVddPool {
     ) -> Result<MttVddCountOutcome, MttVddOpError> {
         if count == 0 {
             return Err(MttVddOpError::IoFailure(
-                "启用 MttVDD 驱动时目标屏数必须 >= 1（<count>0</count> 仅可作为停用空闲意图）"
+                "When enabling the MttVDD driver the target display count must be >= 1 (<count>0</count> is only valid as an idle disable intent)"
                     .to_owned(),
             ));
         }
@@ -123,11 +130,13 @@ impl MttVddPool {
         };
         if snapshot.previous_pnp == MttVddPnpState::Missing {
             return Err(tx.abort(MttVddOpError::PipeUnavailable(format!(
-                "未找到硬件 ID 为 {} 的 MttVDD 设备节点",
+                "No MttVDD device node with hardware ID {} was found",
                 self.config.hardware_id
             ))));
         }
-        snapshot.reason = format!("附加 MttVDD 虚拟屏至 count={count} 失败，需恢复原配置");
+        snapshot.reason = format!(
+            "Attaching the MttVDD virtual display to count={count} failed; the original config must be restored"
+        );
         if let Err(err) = self.save_recovery_journal(&snapshot) {
             return Err(tx.abort(err));
         }
@@ -181,10 +190,14 @@ impl MttVddPool {
         })
     }
 
-    /// 分离虚拟屏或空闲归零：
-    /// - 先独占租约并在末屏路径先验证防黑屏守卫，再执行 CCD 分离；Busy/黑屏保护时绝不提前分离显示；
-    /// - 存在其它活跃输出时写 `count=0` 并 `DICS_DISABLE`，否则保留 `count=1` 返回 `WouldBlackout`；
-    /// - 非末屏缩放先分离目标，再在独占事务下更新 XML/PnP 并重排重绑。
+    /// Detaching a virtual display or zeroing when idle:
+    /// - takes the exclusive lease first and on the last display path verifies the
+    ///   anti-black-screen guard before running the CCD detach; displays are never detached early
+    ///   on Busy/black screen protection;
+    /// - when other active outputs exist it writes `count=0` and `DICS_DISABLE`, otherwise it keeps
+    ///   `count=1` and returns `WouldBlackout`;
+    /// - scaling that is not on the last display detaches the target first, then updates XML/PnP
+    ///   and reorders/rebinds under the exclusive transaction.
     pub fn detach_display(
         &self,
         remaining_count: u8,
@@ -208,7 +221,7 @@ impl MttVddPool {
         };
 
         if remaining_count == 0 {
-            snapshot.reason = "MttVDD 空闲归零失败，需恢复原配置与启用状态".to_owned();
+            snapshot.reason = "Resetting MttVDD to idle zero failed; the original config and enable state must be restored".to_owned();
             if current_pnp != MttVddPnpState::Enabled {
                 if let Err(err) = self.save_recovery_journal(&snapshot) {
                     return Err(tx.abort(err));
@@ -259,7 +272,9 @@ impl MttVddPool {
                 }
                 Err(err) => return Err(tx.abort(err)),
             }
-            // 恢复日志必须先于任何 CCD 分离落盘：分离中途或后续 PnP 失败时才能据此回滚已拆屏幕。
+            // The recovery journal must be persisted before any CCD detach: only then can already
+            // removed screens be rolled back from it when a detach fails midway or a later PnP
+            // fails.
             if let Err(err) = self.save_recovery_journal(&snapshot) {
                 return Err(tx.abort(err));
             }
@@ -290,7 +305,9 @@ impl MttVddPool {
             });
         }
 
-        snapshot.reason = format!("调整 MttVDD 屏数至 {remaining_count} 失败，需恢复原配置");
+        snapshot.reason = format!(
+            "Adjusting the MttVDD display count to {remaining_count} failed; the original config must be restored"
+        );
         let mut detach_target: Option<&str> = None;
         if let Some(device) = target_device {
             let target_active = current_pnp == MttVddPnpState::Enabled
@@ -307,7 +324,8 @@ impl MttVddPool {
                 detach_target = Some(device);
             }
         }
-        // 与末屏路径一致：先落盘恢复日志，再触碰任何 CCD 分离，失败时据此还原已分离输出。
+        // Same as the last display path: the recovery journal is persisted first, before touching
+        // any CCD detach, so detached outputs can be restored from it on failure.
         if let Err(err) = self.save_recovery_journal(&snapshot) {
             return Err(tx.abort(err));
         }
@@ -350,10 +368,13 @@ impl MttVddPool {
         })
     }
 
-    /// 启动或会话空闲时的托管 MttVDD 回收：
-    /// - 独占锁成功且存在其它活跃物理/非 MttVDD 输出：CCD 分离活跃虚拟输出后写 `count=0` + 停用 PnP；
-    /// - 无头唯一显示：保留 `count>=1` 且保持启用（持有独占活动租约），返回 `KeptAliveHeadless`；
-    /// - 其它进程仍持有活动租约：返回 `Busy`，绝不转为假成功。
+    /// Reclaiming managed MttVDD at startup or when the session is idle:
+    /// - exclusive lock acquired and other active physical/non-MttVDD outputs exist: CCD detaches
+    ///   the active virtual outputs, then writes `count=0` + disables PnP;
+    /// - headless single display: keeps `count>=1` enabled (holding the exclusive active lease),
+    ///   returning `KeptAliveHeadless`;
+    /// - another process still holds the active lease: returns `Busy`, never turning it into a fake
+    ///   success.
     pub fn reclaim_idle(&self) -> Result<MttVddIdleOutcome, MttVddOpError> {
         let _op = self.lock_operation_gate()?;
         if self.lock_inner()?.owner_lease.is_some() {
@@ -396,7 +417,7 @@ impl MttVddPool {
             Ok(snapshot) => snapshot,
             Err(err) => return Err(tx.abort(err)),
         };
-        snapshot.reason = "回收空闲 MttVDD 驱动失败，需恢复原配置与启用状态".to_owned();
+        snapshot.reason = "Reclaiming the idle MttVDD driver failed; the original config and enable state must be restored".to_owned();
         match self.ensure_not_last_display() {
             Ok(()) => {}
             Err(MttVddOpError::WouldBlackout(_)) => {
@@ -416,7 +437,8 @@ impl MttVddPool {
                 .collect(),
             Err(err) => return Err(tx.abort(err)),
         };
-        // 循环分离前先写恢复日志：中途任一 detach 失败都能完整回滚已分离输出的状态。
+        // The recovery journal is written before the detach loop: if any detach fails midway the
+        // state of detached outputs can be fully rolled back.
         if let Err(err) = self.save_recovery_journal(&snapshot) {
             return Err(tx.abort(err));
         }
@@ -441,7 +463,8 @@ impl MttVddPool {
         Ok(MttVddIdleOutcome::Disabled)
     }
 
-    /// 恢复遗留事务：独占租约下还原快照，失败保持恢复日志并返回 `RollbackPending`。
+    /// Recovers a leftover transaction: restores the snapshot under the exclusive lease, keeping
+    /// the recovery journal and returning `RollbackPending` on failure.
     pub fn recover_pending(&self) -> Result<bool, MttVddOpError> {
         let _op = self.lock_operation_gate()?;
         if !self.has_pending_recovery_journal()? {

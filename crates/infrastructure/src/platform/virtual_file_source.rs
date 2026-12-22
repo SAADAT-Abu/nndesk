@@ -43,17 +43,17 @@ pub const DEFAULT_VIRTUAL_FILE_CHUNK_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VirtualFileError {
     /// 文件名非法、为空或包含路径穿越成分。
-    #[error("虚拟文件名无效（{raw}）：{reason}")]
+    #[error("Invalid virtual file name ({raw}): {reason}")]
     InvalidFileName { raw: String, reason: String },
     /// 请求的文件索引超出当前批次范围。
-    #[error("虚拟文件索引越界：{file_index}（总数 {total_files}）")]
+    #[error("Virtual file index out of range: {file_index} (total {total_files})")]
     InvalidFileIndex {
         file_index: usize,
         total_files: usize,
     },
     /// 顺序流不支持非当前位置的随机定位或乱序偏移。
     #[error(
-        "虚拟文件不支持该定位请求（文件 #{file_index}，当前位置 {current_offset}，请求位置 {requested_offset}）"
+        "The virtual file does not support this seek request (file #{file_index}, current position {current_offset}, requested position {requested_offset})"
     )]
     UnsupportedSeek {
         file_index: usize,
@@ -61,20 +61,20 @@ pub enum VirtualFileError {
         requested_offset: i64,
     },
     /// 传输已被本地用户（资源管理器/访达取消）或远端主动中止。
-    #[error("虚拟文件传输已取消（文件 #{file_index}）")]
+    #[error("The virtual file transfer was cancelled (file #{file_index})")]
     Cancelled { file_index: usize },
     /// 等待远端数据分块超时。
-    #[error("虚拟文件拉流超时（文件 #{file_index}）：{reason}")]
+    #[error("Virtual file stream pull timed out (file #{file_index}): {reason}")]
     TimedOut { file_index: usize, reason: String },
     /// 底层拉流通道已断开，无法继续拉取后续分块。
-    #[error("虚拟文件拉流通道断开（文件 #{file_index}）：{reason}")]
+    #[error("Virtual file stream pull channel disconnected (file #{file_index}): {reason}")]
     Disconnected { file_index: usize, reason: String },
     /// 远端文件读取失败或校验异常。
-    #[error("虚拟文件远端读取失败（文件 #{file_index}）：{reason}")]
+    #[error("Virtual file remote read failed (file #{file_index}): {reason}")]
     RemoteIo { file_index: usize, reason: String },
     /// 上游返回字节总量超过元数据声明的文件大小，拒绝无限写入。
     #[error(
-        "虚拟文件数据长度超出声明大小（文件 #{file_index}，声明 {declared} 字节，已达 {actual} 字节）"
+        "Virtual file data exceeds the declared size (file #{file_index}, declared {declared} bytes, reached {actual} bytes)"
     )]
     SizeOverflow {
         file_index: usize,
@@ -82,14 +82,16 @@ pub enum VirtualFileError {
         actual: u64,
     },
     /// 上游在未达到声明大小前提前返回空分块，防止静默产出截断损坏文件。
-    #[error("虚拟文件提前结束（文件 #{file_index}，声明 {declared} 字节，仅收到 {actual} 字节）")]
+    #[error(
+        "Virtual file ended early (file #{file_index}, declared {declared} bytes, only received {actual} bytes)"
+    )]
     UnexpectedEof {
         file_index: usize,
         declared: u64,
         actual: u64,
     },
     /// 本地目录校验、`.part` 写入或原子重命名失败。
-    #[error("虚拟文件本地 I/O 失败（{context}）：{reason}")]
+    #[error("Virtual file local I/O failed ({context}): {reason}")]
     LocalIo {
         context: &'static str,
         reason: String,

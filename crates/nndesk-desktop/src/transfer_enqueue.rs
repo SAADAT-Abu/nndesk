@@ -76,7 +76,7 @@ impl TransferManager {
             for local_path in local_paths {
                 let path = PathBuf::from(&local_path);
                 let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
-                    warn!(path = %local_path, "读取待拖放上传本地路径元数据失败，已跳过");
+                    warn!(path = %local_path, "Failed to read the metadata of a local path to drag-and-drop upload; skipped");
                     continue;
                 };
                 if meta.file_type().is_symlink() {
@@ -180,9 +180,9 @@ impl TransferManager {
                 let meta = match tokio::fs::metadata(&local_path).await {
                     Ok(m) => m,
                     Err(err) => {
-                        warn!(path = %local_path, "读取待上传本地路径元数据失败：{err}");
+                        warn!(path = %local_path, "Failed to read the metadata of the local path to upload: {err}");
                         if let Some((tid, _)) = pre_reg {
-                            mgr.mark_streaming_failed(tid, format!("无法读取本地文件：{err}"));
+                            mgr.mark_streaming_failed(tid, format!("Cannot read the local file: {err}"));
                         }
                         continue;
                     }

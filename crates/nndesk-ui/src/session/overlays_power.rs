@@ -32,38 +32,40 @@ pub fn render_power_confirm_overlay(
     let device_name = view.device_name.clone();
     let (title, body, confirm_label, sent_msg) = match action {
         RemotePowerAction::Restart => (
-            "确认重启远端设备",
+            "Confirm restarting the remote device",
             format!(
-                "即将向「{device_name}」下发系统重启指令，远端未保存的工作可能会丢失并暂时断开本次远控。"
+                "A system restart command will be sent to “{device_name}”. Unsaved work on the remote may be lost and this remote control session will disconnect temporarily."
             ),
-            "确认重启",
-            "已向远端发送重启指令，等待被控端确认…",
+            "Confirm restart",
+            "Restart command sent to the remote, waiting for the host to confirm…",
         ),
         RemotePowerAction::Shutdown => (
-            "确认关闭远端设备",
+            "Confirm shutting down the remote device",
             format!(
-                "即将向「{device_name}」下发关机指令，关机后需物理开机或通过局域网唤醒 (WoL) 重新连接。"
+                "A shutdown command will be sent to “{device_name}”. After shutdown it must be powered on physically or through Wake on LAN (WoL) to reconnect."
             ),
-            "确认关机",
-            "已向远端发送关机指令，等待被控端确认…",
+            "Confirm shutdown",
+            "Shutdown command sent to the remote, waiting for the host to confirm…",
         ),
         RemotePowerAction::LockScreen => (
-            "确认锁定远端屏幕",
-            format!("即将锁定「{device_name}」的操作系统桌面。"),
-            "确认锁屏",
-            "已向远端发送锁屏指令，等待被控端确认…",
+            "Confirm locking the remote screen",
+            format!("The operating system desktop of “{device_name}” will be locked."),
+            "Confirm lock",
+            "Lock command sent to the remote, waiting for the host to confirm…",
         ),
         RemotePowerAction::SignOut => (
-            "确认注销远端会话",
-            format!("即将注销「{device_name}」当前操作系统登录会话，未保存的应用数据可能丢失。"),
-            "确认注销",
-            "已向远端发送注销指令，等待被控端确认…",
+            "Confirm signing out the remote session",
+            format!(
+                "The current operating system login session of “{device_name}” will be signed out. Unsaved app data may be lost."
+            ),
+            "Confirm sign out",
+            "Sign out command sent to the remote, waiting for the host to confirm…",
         ),
         RemotePowerAction::SendCtrlAltDel => (
-            "确认发送 Ctrl+Alt+Del",
-            format!("即将向「{device_name}」发送安全组合键 Ctrl+Alt+Del。"),
-            "确认发送",
-            "已发送 Ctrl+Alt+Del 安全组合键，等待被控端确认…",
+            "Confirm sending Ctrl+Alt+Del",
+            format!("The secure key combination Ctrl+Alt+Del will be sent to “{device_name}”."),
+            "Confirm send",
+            "Sent the Ctrl+Alt+Del secure key combination, waiting for the host to confirm…",
         ),
     };
 
@@ -124,7 +126,7 @@ pub fn render_power_confirm_overlay(
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::X)
-                                .tooltip("关闭 (Esc)")
+                                .tooltip("Close (Esc)")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.pending_power_confirm = None;
                                     view.restore_canvas_capture_state(window, cx);
@@ -148,7 +150,7 @@ pub fn render_power_confirm_overlay(
                         .child(
                             Button::new("session-power-cancel")
                                 .small()
-                                .label("取消")
+                                .label("Cancel")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.pending_power_confirm = None;
                                     view.restore_canvas_capture_state(window, cx);

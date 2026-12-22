@@ -1,4 +1,5 @@
-//! 真实帧软编/硬编 → 解码全链路环回验证及 `HostMediaRunner` / `ViewerMediaRunner` 端到端管线测试。
+//! Full chain loopback verification of real frame software/hardware encode -> decode, and
+//! end-to-end `HostMediaRunner` / `ViewerMediaRunner` pipeline tests.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -20,16 +21,19 @@ use nndesk_media::{
 };
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 
-/// 运行时探测是否存在非软件渲染器的物理 GPU 适配器：
-/// Windows 下通过 DXGI 过滤 `DXGI_ADAPTER_FLAG_SOFTWARE`（如无 GPU CI VM 的 Microsoft Basic Render Driver），
-/// 避免仅注册了软件/虚拟 MFT 时在硬编硬解测试中误报崩溃；非 Windows 平台由 `probe_local_codecs()` 决定。
+/// Probes at runtime whether a physical GPU adapter that is not a software renderer exists:
+/// on Windows, DXGI filters out `DXGI_ADAPTER_FLAG_SOFTWARE` (such as the Microsoft Basic Render
+/// Driver of GPU-less CI VMs),
+/// avoiding false crash reports in hardware encode/decode tests when only software/virtual MFTs are
+/// registered; on non-Windows platforms `probe_local_codecs()` decides.
 #[cfg(windows)]
 fn has_physical_gpu_adapter() -> bool {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
     };
 
-    // SAFETY: 通过 DXGI 只读枚举当前系统显示适配器并检查硬件标志位。
+    // SAFETY: read-only enumeration of the system's display adapters through DXGI, checking the
+    // hardware flag bits.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
             return false;
@@ -52,13 +56,15 @@ fn has_physical_gpu_adapter() -> bool {
     false
 }
 
-/// 非 Windows 平台由 `probe_local_codecs()` 如实反映本机硬件编解码器可用性，无需 DXGI 适配器探测。
+/// On non-Windows platforms `probe_local_codecs()` reflects local hardware codec availability
+/// faithfully, with no DXGI adapter probing needed.
 #[cfg(not(windows))]
 fn has_physical_gpu_adapter() -> bool {
     true
 }
 
-/// 生成带动态位移亮块的 BGRA8 合成测试帧，用于检验真实编解码后色彩与分辨率正确还原。
+/// Generates BGRA8 synthetic test frames with a moving bright block, for checking color and
+/// resolution are restored correctly after real encoding and decoding.
 fn make_synthetic_frame(width: u32, height: u32, frame_idx: u32) -> CapturedFrame {
     let stride = width * 4;
     let mut data = vec![0u8; (stride as usize) * (height as usize)];
@@ -94,7 +100,8 @@ fn make_synthetic_frame(width: u32, height: u32, frame_idx: u32) -> CapturedFram
     }
 }
 
-/// 采样已解码帧左右半区的主色均值，验证色度通道未发生红蓝互换或全黑损坏。
+/// Samples the mean dominant color of the left and right halves of a decoded frame, verifying the
+/// chroma channels have no red/blue swap or all-black corruption.
 fn assert_left_blue_right_red(bgra: &[u8], width: u32, height: u32, stride: u32) {
     let sample_y = (height * 3 / 4) as usize;
     let left_x = (width / 4) as usize;
@@ -114,7 +121,8 @@ fn assert_left_blue_right_red(bgra: &[u8], width: u32, height: u32, stride: u32)
     );
 }
 
-/// 验证 OpenH264 软件编码 → OpenH264 软件解码全帧环回、强制 IDR 与热重配。
+/// Verifies OpenH264 software encode -> OpenH264 software decode full frame loopback, forced IDR
+/// and hot reconfiguration.
 #[test]
 fn openh264_software_encode_decode_loopback() {
     let width = 320u32;
@@ -190,7 +198,8 @@ fn openh264_software_encode_decode_loopback() {
         "应至少成功解码 4 帧，实际 {decoded_count}"
     );
 
-    // 验证热重配码率/帧率与刷新解码器后立即触发重建并输出关键帧（纯码率 2s 内受防抖保护）。
+    // Verifies that hot reconfiguring bitrate/frame rate and flushing the decoder immediately
+    // triggers a rebuild and outputs a keyframe (pure bitrate changes are debounced within 2s).
     let mut updated = cfg;
     updated.bitrate_kbps = 4_000;
     updated.target_fps = 30;
@@ -205,7 +214,8 @@ fn openh264_software_encode_decode_loopback() {
     assert!(meta.is_keyframe, "重配后的首帧应为关键帧");
 }
 
-/// 在具备硬件 MFT 的 Windows 主机上验证真实硬件 H.264 编码 → 硬件/软件解码环回。
+/// Verifies real hardware H.264 encode -> hardware/software decode loopback on Windows hosts with a
+/// hardware MFT.
 #[test]
 fn hardware_h264_encode_decode_loopback_when_available() {
     let report = probe_local_codecs();
@@ -293,7 +303,7 @@ fn hardware_h264_encode_decode_loopback_when_available() {
         "硬件 H.264 环回应至少成功解码出 3 帧，实际 {decoded_frames}"
     );
 
-    // 验证动态码率热更新不崩溃。
+    // Verifies dynamic bitrate hot updates do not crash.
     let mut updated = cfg;
     updated.bitrate_kbps = 8_000;
     encoder
@@ -301,7 +311,8 @@ fn hardware_h264_encode_decode_loopback_when_available() {
         .expect("hardware H.264 dynamic bitrate reconfigure must succeed");
 }
 
-/// 在具备 HEVC 硬件 MFT 的 Windows 主机上验证真实硬件 HEVC 编码 → 硬件 HEVC 解码环回。
+/// Verifies real hardware HEVC encode -> hardware HEVC decode loopback on Windows hosts with an
+/// HEVC hardware MFT.
 #[test]
 fn hardware_hevc_encode_decode_loopback_when_available() {
     let report = probe_local_codecs();
@@ -383,7 +394,8 @@ fn hardware_hevc_encode_decode_loopback_when_available() {
     );
 }
 
-/// 内存合成测试采集器：先产出若干变化帧，随后输出 `Unchanged` 以验证静态画面 0fps 节能。
+/// In-memory synthetic test capturer: first produces several changing frames, then outputs
+/// `Unchanged` to verify 0fps power saving on still pictures.
 struct SyntheticCapturer {
     width: u32,
     height: u32,
@@ -428,7 +440,8 @@ impl ScreenCapturer for SyntheticCapturer {
     }
 }
 
-/// 验证 `HostMediaRunner` 与 `ViewerMediaRunner` 独立高优先级 OS 线程零阻塞协同与有界优雅退出。
+/// Verifies zero-blocking cooperation and bounded graceful exit of the separate high priority OS
+/// threads of `HostMediaRunner` and `ViewerMediaRunner`.
 #[test]
 fn host_and_viewer_media_runners_loopback_and_clean_shutdown() {
     let width = 320u32;
@@ -518,8 +531,10 @@ fn host_and_viewer_media_runners_loopback_and_clean_shutdown() {
     assert!(slot.is_closed());
 }
 
-/// 跨线程硬件回归测试：在主线程创建真实硬件 H.264 编解码器并移交至独立工作 OS 线程运行与析构，
-/// 验证 COM 按线程配对初始化与 `_runtime` 末位析构顺序零崩溃、零泄漏。
+/// Cross-thread hardware regression test: creates real hardware H.264 codecs on the main thread and
+/// hands them to a separate worker OS thread to run and drop,
+/// verifying per-thread paired COM initialization and the last-position drop order of `_runtime`
+/// give zero crashes and zero leaks.
 #[test]
 fn hardware_runners_cross_thread_move_and_shutdown_cleanly() {
     let report = probe_local_codecs();
@@ -624,8 +639,10 @@ fn hardware_runners_cross_thread_move_and_shutdown_cleanly() {
         .expect("HW ViewerMediaRunner must shut down cleanly");
 }
 
-/// 生成模拟真实桌面 IDE/文档界面的 1080p 高对比度 BGRA8 合成帧（含侧边栏、标题栏、真实比例多行代码块与滚动偏移），
-/// 用于真实硬编→硬解画质（PSNR）与动态码率热重配回归测试。
+/// Generates 1080p high contrast BGRA8 synthetic frames simulating a real desktop IDE/document
+/// interface (with a sidebar, title bar, realistic multi-line code blocks and scroll offsets),
+/// for regression tests of real hardware encode -> hardware decode quality (PSNR) and dynamic
+/// bitrate hot reconfiguration.
 fn make_desktop_text_frame(width: u32, height: u32, scroll_y: u32) -> CapturedFrame {
     let stride = width * 4;
     let mut data = vec![0u8; (stride as usize) * (height as usize)];
@@ -633,17 +650,18 @@ fn make_desktop_text_frame(width: u32, height: u32, scroll_y: u32) -> CapturedFr
         let vy = y.wrapping_add(scroll_y);
         let line_idx = vy / 28;
         let row_in_line = vy % 28;
-        // 每行 14px 字符高度，左侧缩进随行号变化，模拟真实代码/文档版面（非全屏 1px 奈奎斯特棋盘格）。
+        // Each line has 14px character height with left indentation varying by line number,
+        // simulating real code/document layout (not a full-screen 1px Nyquist checkerboard).
         let line_indent = 280 + ((line_idx * 37) % 5) * 24;
         let line_end = (line_indent + 320 + ((line_idx * 173) % 700)).min(width - 80);
         let is_text_band = (6..20).contains(&row_in_line) && (line_idx % 5 != 4);
         for x in 0..width {
             let off = (y * stride + x * 4) as usize;
             let (b, g, r) = if y < 44 {
-                // 顶部标题栏
+                // Top title bar
                 (44, 40, 38)
             } else if x < 240 {
-                // 左侧导航栏与 2px 分割线
+                // Left navigation bar and 2px divider
                 if x >= 238 {
                     (66, 62, 60)
                 } else if (vy % 36) >= 10
@@ -656,7 +674,8 @@ fn make_desktop_text_frame(width: u32, height: u32, scroll_y: u32) -> CapturedFr
                     (34, 30, 28)
                 }
             } else if is_text_band && x >= line_indent && x < line_end {
-                // 2px 粗细字形笔画 + 词间距，贴近 1080p 真实清晰文字分布
+                // 2px thick glyph strokes + word spacing, close to the distribution of real crisp
+                // text at 1080p
                 let char_cell = (x - line_indent) % 12;
                 let word_gap = ((x - line_indent) / 12) % 7 == 6;
                 let glyph_stroke = !word_gap
@@ -669,7 +688,7 @@ fn make_desktop_text_frame(width: u32, height: u32, scroll_y: u32) -> CapturedFr
                     (24, 22, 20)
                 }
             } else {
-                // 编辑器深色背景
+                // Dark editor background
                 (24, 22, 20)
             };
             data[off] = b;
@@ -691,7 +710,8 @@ fn make_desktop_text_frame(width: u32, height: u32, scroll_y: u32) -> CapturedFr
     }
 }
 
-/// 计算两帧同尺寸 BGRA8 图像的亮度（BT.709 Y）峰值信噪比 PSNR（dB），量化画面清晰度与细节还原度。
+/// Computes the luma (BT.709 Y) peak signal-to-noise ratio PSNR (dB) of two same-size BGRA8 images,
+/// quantifying picture sharpness and detail restoration.
 fn compute_luma_psnr_db(src: &[u8], dst: &[u8], width: u32, height: u32, dst_stride: u32) -> f64 {
     let mut mse_sum = 0.0f64;
     let total_pixels = f64::from(width) * f64::from(height);
@@ -720,8 +740,10 @@ fn compute_luma_psnr_db(src: &[u8], dst: &[u8], width: u32, height: u32, dst_str
     }
 }
 
-/// 真实硬件回归与清晰度基准：在物理 GPU（RTX 5080 等）上以 1080p 高对比度细文字桌面帧验证
-/// HEVC VBR + Spatial AQ + Two-Pass + AutoProcessingMode(false) 的高 PSNR 锐度与动态码率/帧率热重配生效。
+/// Real hardware regression and sharpness baseline: on a physical GPU (RTX 5080 and so on), uses
+/// 1080p high contrast thin text desktop frames to verify
+/// the high PSNR sharpness of HEVC VBR + Spatial AQ + Two-Pass + AutoProcessingMode(false) and that
+/// dynamic bitrate/frame rate hot reconfiguration takes effect.
 #[test]
 fn hardware_hevc_desktop_clarity_psnr_and_dynamic_reconfigure_when_available() {
     let report = probe_local_codecs();
@@ -760,7 +782,8 @@ fn hardware_hevc_desktop_clarity_psnr_and_dynamic_reconfigure_when_available() {
     let mut idr_psnr = 0.0f64;
     let mut steady_psnr = 0.0f64;
 
-    // 1) 20 Mbps 局域网高对比度细文字滚屏 + 静帧收敛测试：验证 IDR 与 P 帧均保持高 PSNR 锐度。
+    // 1) 20 Mbps LAN high contrast thin text scrolling + still convergence test: verifies both IDR
+    //    and P frames keep high PSNR sharpness.
     for idx in 0..8u32 {
         let scroll = if idx < 4 { idx * 12 } else { 36 };
         let frame = make_desktop_text_frame(width, height, scroll);
@@ -822,9 +845,13 @@ fn hardware_hevc_desktop_clarity_psnr_and_dynamic_reconfigure_when_available() {
         "1080p 20Mbps 桌面细文字收敛后应达到极高锐度（>=45dB）：IDR={idr_psnr:.2}dB, Steady={steady_psnr:.2}dB"
     );
 
-    // 2) 动态热重配码率与帧率（20M/60 -> 4M/30 -> 30M/60）：每次热重配必须成功生效且持续产出可解码码流。
-    //    说明：Apple Silicon VideoToolbox HEVC 对双色合成桌面滚屏在 4Mbps 下即接近无损（>50dB、仅消耗 ~1KB/帧），
-    //    因此仅在非 VideoToolbox 后端断言 `high_bytes > low_bytes`，对全平台统一断言双阶段编解码闭环无丢帧且高清晰度。
+    // 2) Dynamic hot reconfiguration of bitrate and frame rate (20M/60 -> 4M/30 -> 30M/60): every
+    //    hot reconfiguration must take effect and keep producing a decodable bitstream.
+    //    Note: Apple Silicon VideoToolbox HEVC is nearly lossless on two-color synthetic desktop
+    //    scrolling at 4Mbps already (>50dB, using only ~1KB/frame),
+    //    so `high_bytes > low_bytes` is only asserted on non-VideoToolbox backends, while all
+    //    platforms uniformly assert a two-phase encode/decode loop with no dropped frames and high
+    //    sharpness.
     let mut low_bytes = 0usize;
     cfg.bitrate_kbps = 4_000;
     cfg.target_fps = 30;
@@ -924,7 +951,8 @@ fn hardware_hevc_desktop_clarity_psnr_and_dynamic_reconfigure_when_available() {
     }
 }
 
-/// 静态桌面回归采集器：只吐出 1 帧后持续返回 `Unchanged`，并在静止期间通过 `take_pending_cursor` 产生一次光标更新。
+/// Static desktop regression capturer: emits only 1 frame then keeps returning `Unchanged`,
+/// producing one cursor update through `take_pending_cursor` while still.
 struct StaticDesktopCapturer {
     width: u32,
     height: u32,
@@ -976,10 +1004,14 @@ impl ScreenCapturer for StaticDesktopCapturer {
     }
 }
 
-/// 回归测试：
-/// 1) 静态桌面（持续 `CaptureOutcome::Unchanged`）上光标形状变更仍能即时下发；
-/// 2) 静帧收敛进入静止保活态后收到 `request_idr()`，必须立刻复用缓存静帧重编 IDR 关键帧，绝不永久冻结；
-/// 3) 重建 `HostMediaRunner` 时传入旧实例 `next_frame_seq()`，新实例首帧序号严格单调递增不倒退。
+/// Regression test:
+/// 1) on a static desktop (continuous `CaptureOutcome::Unchanged`) cursor shape changes are still
+///    delivered immediately;
+/// 2) after still convergence enters the still keepalive state, receiving `request_idr()` must
+///    immediately reuse the cached still frame to re-encode an IDR keyframe, never freezing
+///    permanently;
+/// 3) when rebuilding `HostMediaRunner` with the old instance's `next_frame_seq()` passed in, the
+///    new instance's first frame sequence increases strictly monotonically without going backwards.
 #[test]
 fn host_runner_reencodes_idr_delivers_cursor_on_static_desktop_and_keeps_seq_monotonic() {
     let width = 320u32;
@@ -1027,14 +1059,16 @@ fn host_runner_reencodes_idr_delivers_cursor_on_static_desktop_and_keeps_seq_mon
     )
     .expect("spawn static HostMediaRunner");
 
-    // 1) 验证静止画面上挂起的光标增量能够经 `Unchanged` 分支即时送达。
+    // 1) Verifies pending cursor deltas on a still picture are delivered immediately through the
+    //    `Unchanged` branch.
     let cursor = host
         .cursor_receiver()
         .recv_timeout(Duration::from_secs(2))
         .expect("静止画面上仅光标变更时必须通过 cursor_receiver 送达");
     assert_eq!((cursor.x, cursor.y), (120, 80));
 
-    // 2) 排空首帧与静帧细化帧，直至管线进入静止细化收敛/静态保活态。
+    // 2) Drains the first frame and still refinement frames until the pipeline enters still
+    //    refinement convergence/the static keepalive state.
     let mut last_seq = 0u64;
     let mut saw_initial_kf = false;
     let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1060,10 +1094,13 @@ fn host_runner_reencodes_idr_delivers_cursor_on_static_desktop_and_keeps_seq_mon
     }
     assert!(saw_initial_kf && last_seq >= 1, "应先产出首帧关键帧");
 
-    // 3) 此时桌面完全静止（采集器永远只返回 Unchanged），下发 request_idr() 必须立即吐出新 IDR！
-    //    注意：高负载 CI（如 macOS Runner）上，下发 request_idr() 前夕可能已有在途的细化 P 帧或
-    //    750ms 静态保活脉冲 P 帧（KeepalivePFrame）落入队列，因此在超时窗口内持续校验序号单调递增，
-    //    直至收到带 KEY_FRAME 标志的补发 IDR 帧。
+    // 3) Now the desktop is completely still (the capturer only ever returns Unchanged), so sending
+    //    request_idr() must emit a new IDR immediately!
+    //    Note: on heavily loaded CI (such as a macOS Runner), in-flight refinement P frames or
+    //    750ms static keepalive pulse P frames (KeepalivePFrame) may already be queued just before
+    //    request_idr() is sent, so monotonically increasing sequences are checked continuously
+    //    within the timeout window
+    //    until the resent IDR frame with the KEY_FRAME flag arrives.
     let seq_before_idr = last_seq;
     host.request_idr();
     let idr_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1106,7 +1143,8 @@ fn host_runner_reencodes_idr_delivers_cursor_on_static_desktop_and_keeps_seq_mon
     host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .expect("first host shutdown");
 
-    // 4) 使用 carry_seq 重建第二代 HostMediaRunner，验证首帧序号无倒退。
+    // 4) Rebuilds a second generation HostMediaRunner with carry_seq, verifying the first frame
+    //    sequence does not go backwards.
     let (_, encoder2) =
         EncoderFactory::create(VideoCodecKind::H264, cfg, false).expect("second OpenH264 encoder");
     let capturer2 = Box::new(StaticDesktopCapturer {

@@ -1,4 +1,5 @@
-//! 光标协商与协调器回归测试：覆盖现代/旧端双路径、帧门限及重绑隔离。
+//! Cursor negotiation and coordinator regression tests: covers the modern/legacy dual paths, frame
+//! gating and rebind isolation.
 //!
 //! @author kongweiguang
 
@@ -45,7 +46,7 @@ type ProfileSession = (
     SharedControlLog,
 );
 
-/// profile 回滚测试使用的零副作用输入端口。
+/// Side-effect-free input port used by the profile rollback tests.
 #[derive(Default)]
 struct NoopInjector;
 
@@ -67,12 +68,13 @@ impl InputInjector for NoopInjector {
     }
 }
 
-/// 构造 profile 回滚测试使用的合法端点标识。
+/// Builds a valid endpoint identity for the profile rollback tests.
 fn endpoint_id(tag: &str) -> EndpointIdentity {
     EndpointIdentity::parse(format!("nndesk_cursor_{tag}_0123456789")).expect("valid endpoint")
 }
 
-/// 统计内存传输中的 `UpdateProfile` 数量，用于证明 reconcile 不产生线缆消息。
+/// Counts `UpdateProfile` messages in the in-memory transport, to prove reconcile produces no wire
+/// messages.
 fn profile_update_count(log: &SharedControlLog) -> usize {
     log.lock()
         .expect("control log mutex poisoned")
@@ -81,7 +83,7 @@ fn profile_update_count(log: &SharedControlLog) -> usize {
         .count()
 }
 
-/// 构造测试用显示器 Scope。
+/// Builds a test display Scope.
 fn scope(generation: u64) -> CursorStreamScope {
     CursorStreamScope::Display {
         display_id: 0,
@@ -89,7 +91,7 @@ fn scope(generation: u64) -> CursorStreamScope {
     }
 }
 
-/// 构造带标识字节的两像素测试位图，用于区分不同 epoch 的形状。
+/// Builds a two-pixel test bitmap with a marker byte, to tell shapes of different epochs apart.
 fn marked_bitmap(marker: u8) -> CursorBitmap {
     CursorBitmap {
         width: 2,
@@ -100,12 +102,12 @@ fn marked_bitmap(marker: u8) -> CursorBitmap {
     }
 }
 
-/// 构造默认测试位图。
+/// Builds the default test bitmap.
 fn bitmap() -> CursorBitmap {
     marked_bitmap(255)
 }
 
-/// 构造完整光标观测，形状可按需省略以验证增量路径。
+/// Builds a full cursor observation; the shape may be omitted to test the incremental path.
 fn observation(shape_id: u64, visible: bool, x: u16, with_shape: bool) -> CursorObservation {
     CursorObservation {
         x_norm: x,
@@ -117,7 +119,7 @@ fn observation(shape_id: u64, visible: bool, x: u16, with_shape: bool) -> Cursor
     }
 }
 
-/// 构造查看方呈现迁移。
+/// Builds a viewer presentation migration.
 fn presentation(
     epoch: u64,
     frame: u64,
@@ -135,7 +137,7 @@ fn presentation(
     }
 }
 
-/// 构造现代光标状态。
+/// Builds a modern cursor state.
 fn state(epoch: u64, sequence: u64, visible: bool, with_shape: bool) -> CursorStateUpdate {
     CursorStateUpdate {
         stream: scope(1),
@@ -149,7 +151,8 @@ fn state(epoch: u64, sequence: u64, visible: bool, with_shape: bool) -> CursorSt
     }
 }
 
-/// 构造具有独立坐标、形状ID和像素标识的状态，供乱序 epoch 回归使用。
+/// Builds a state with its own coordinates, shape ID and pixel marker, for out-of-order epoch
+/// regressions.
 fn marked_state(
     epoch: u64,
     sequence: u64,
@@ -170,7 +173,7 @@ fn marked_state(
     }
 }
 
-/// 构造已进入画布的查看方本地上下文。
+/// Builds a viewer local context that has entered the canvas.
 fn active_context(mode: CursorMode) -> ViewerDecisionContext {
     ViewerDecisionContext {
         is_streaming: true,
@@ -182,7 +185,7 @@ fn active_context(mode: CursorMode) -> ViewerDecisionContext {
     }
 }
 
-/// 构造已提交指定实际采集形态的宿主协调器。
+/// Builds a host coordinator with the given actual capture mode committed.
 fn host_for_capture(capture: CursorCaptureMode, peer_modern: bool) -> HostCursorCoordinator {
     let mut host = HostCursorCoordinator::new(
         scope(1),
@@ -195,7 +198,7 @@ fn host_for_capture(capture: CursorCaptureMode, peer_modern: bool) -> HostCursor
     host
 }
 
-/// 坐标归一化必须与既有输入反向映射一致，并夹紧所有边界。
+/// Coordinate normalization must match the existing reverse input mapping and clamp all bounds.
 #[test]
 fn normalized_coordinate_clamps_and_roundtrips_pixel_extremes() {
     assert_eq!(normalize_cursor_coord(-1, 1920), 0);
@@ -209,7 +212,8 @@ fn normalized_coordinate_clamps_and_roundtrips_pixel_extremes() {
     assert_eq!(normalize_cursor_coord(i32::MAX, i32::MAX as u32), u16::MAX);
 }
 
-/// 旧 `ScreenCapturer` 实现无需增加新方法，默认能力仍保守且可编译。
+/// Old `ScreenCapturer` implementations need no new methods; default capabilities stay conservative
+/// and still compile.
 #[test]
 fn legacy_capturer_defaults_remain_backward_compatible() {
     struct LegacyCapturer;
@@ -237,7 +241,8 @@ fn legacy_capturer_defaults_remain_backward_compatible() {
     );
 }
 
-/// 宿主现代路径按位置/可见性/形状去重，旧端下降时仍能恢复可见性与缓存形状。
+/// The host modern path dedupes by position/visibility/shape, and visibility and cached shapes
+/// still recover when falling back to a legacy peer.
 #[test]
 fn host_coordinator_negotiates_and_downgrades_without_losing_visibility() {
     let caps = CursorBackendCapabilities::for_backend_label("DXGI");
@@ -304,7 +309,8 @@ fn host_coordinator_negotiates_and_downgrades_without_losing_visibility() {
     assert!(visible.visible && visible.width == 2);
 }
 
-/// 查看方在指定视频帧前缓存未来状态但不渲染，到期后才确认并输出远端叠加。
+/// The viewer caches future state before the given video frame without rendering it, confirming and
+/// outputting the remote overlay only when due.
 #[test]
 fn viewer_commits_presentation_and_state_on_the_same_epoch() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -380,7 +386,8 @@ fn viewer_commits_presentation_and_state_on_the_same_epoch() {
     assert!(!local_ui.hide_native);
 }
 
-/// 同一帧到期的多个迁移只提交最高 epoch，后续更高 epoch 仍保留待后续帧提交。
+/// With several migrations due on the same frame only the highest epoch is committed, and later
+/// higher epochs stay pending for later frames.
 #[test]
 fn frame_gate_commits_highest_eligible_epoch_only() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -420,7 +427,8 @@ fn frame_gate_commits_highest_eligible_epoch_only() {
     );
 }
 
-/// 旧端按后端标签推断采集形态，现代能力切换及重连会清除所有旧缓存。
+/// Legacy peers infer the capture mode from the backend label; modern capability switches and
+/// reconnects clear all old caches.
 #[test]
 fn legacy_backend_inference_and_connection_reset_prevent_ghost_state() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -471,7 +479,8 @@ fn legacy_backend_inference_and_connection_reset_prevent_ghost_state() {
     viewer.clear_display(0);
 }
 
-/// 低绑定代次与同代次不同 Scope 都被拒绝，较高代次重绑则从空白 epoch 重新开始。
+/// A lower binding generation and a different Scope at the same generation are both refused, while
+/// a rebind at a higher generation starts again from a blank epoch.
 #[test]
 fn stream_binding_generation_rejects_stale_and_cross_scope_updates() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -526,7 +535,8 @@ fn stream_binding_generation_rejects_stale_and_cross_scope_updates() {
     );
 }
 
-/// 未来 epoch 早到不得覆盖当前画面；当前 epoch 后续更新仍有效，帧边界才原子提升。
+/// An early future epoch must not overwrite the current picture; later updates of the current epoch
+/// stay effective, and promotion is atomic only at the frame boundary.
 #[test]
 fn future_epoch_state_is_buffered_until_atomic_promotion() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -552,7 +562,8 @@ fn future_epoch_state_is_buffered_until_atomic_promotion() {
     ));
     assert!(viewer.on_cursor_state(marked_state(6, 1, true, (600, 600), 60, 60,)));
 
-    // epoch 6 已缓存，但 epoch 5 的 I-beam 及后续更新必须保持当前渲染状态。
+    // Epoch 6 is cached, but epoch 5's I-beam and later updates must keep the current rendering
+    // state.
     assert_eq!(viewer.remote_position_norm(0), Some((100, 100)));
     assert_eq!(
         viewer.current_shape(0).expect("epoch 5 shape").rgba_pixels[0],
@@ -579,7 +590,7 @@ fn future_epoch_state_is_buffered_until_atomic_promotion() {
     );
     assert!(!viewer.on_cursor_state(marked_state(5, 3, true, (999, 999), 99, 99,)));
 
-    // immediate presentation 与 on_frame_presented 共用同一原子提升路径。
+    // Immediate presentation and on_frame_presented share the same atomic promotion path.
     assert!(viewer.on_cursor_state(marked_state(7, 1, true, (700, 700), 70, 70,)));
     assert!(viewer.on_presentation_update(
         presentation(
@@ -597,7 +608,8 @@ fn future_epoch_state_is_buffered_until_atomic_promotion() {
     );
 }
 
-/// 重连不仅清空显示状态，还清空旧连接能力位和后端标签，等待全新握手。
+/// A reconnect clears not only display state but also the old connection's capability bits and
+/// backend label, waiting for a brand-new handshake.
 #[test]
 fn reconnect_clears_peer_capabilities_and_legacy_backend_label() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -609,7 +621,8 @@ fn reconnect_clears_peer_capabilities_and_legacy_backend_label() {
         CursorCaptureMode::Excluded
     );
 
-    // 旧 modern 标志若残留会拒绝旧版消息；旧 DXGI 标签若残留则会错误推断 Separate。
+    // A leftover old modern flag would refuse legacy messages; a leftover old DXGI label would
+    // wrongly infer Separate.
     assert!(viewer.on_legacy_cursor_shape(
         0,
         CursorShapeUpdate {
@@ -628,7 +641,8 @@ fn reconnect_clears_peer_capabilities_and_legacy_backend_label() {
     );
 }
 
-/// Embedded/Excluded 没有可靠分离元数据，现代和旧版发布路径都必须完全抑制。
+/// Embedded/Excluded have no reliable separate metadata, so both modern and legacy publishing paths
+/// must be fully suppressed.
 #[test]
 fn non_separate_capture_suppresses_all_cursor_publication() {
     for peer_modern in [false, true] {
@@ -643,7 +657,8 @@ fn non_separate_capture_suppresses_all_cursor_publication() {
     }
 }
 
-/// prepare 可重复且不推进序列；只有成功回执才提交游标，过期回执不能污染新 epoch。
+/// prepare is repeatable and does not advance the sequence; only a successful receipt commits the
+/// cursor, and an expired receipt cannot pollute a new epoch.
 #[test]
 fn prepared_state_update_commits_only_after_outbound_ack() {
     let mut host = host_for_capture(CursorCaptureMode::Separate, true);
@@ -692,7 +707,8 @@ fn prepared_state_update_commits_only_after_outbound_ack() {
     assert_eq!(modern.sequence, 2, "过期回执不得推进全局序列");
 }
 
-/// 同一 epoch 的多个 prepare 乱序确认时，较旧回执不得回退已提交的新状态。
+/// When several prepares of the same epoch are confirmed out of order, an older receipt must not
+/// roll back the newer committed state.
 #[test]
 fn out_of_order_receipts_cannot_regress_last_sent_state() {
     let mut host = host_for_capture(CursorCaptureMode::Separate, true);
@@ -718,7 +734,8 @@ fn out_of_order_receipts_cannot_regress_last_sent_state() {
     assert_eq!(modern.x_norm, 100);
 }
 
-/// 旧版两阶段发布同样在成功回执前保持可重试，成功后才去重。
+/// The legacy two-phase publish likewise stays retryable before a successful receipt and dedupes
+/// only after success.
 #[test]
 fn prepared_legacy_update_waits_for_outbound_ack() {
     let mut host = host_for_capture(CursorCaptureMode::Separate, false);
@@ -739,7 +756,8 @@ fn prepared_legacy_update_waits_for_outbound_ack() {
     assert!(host.prepare_state_update(&obs, false).is_none());
 }
 
-/// confirmed Hidden/RemoteOverlay 优先于乐观 requested_mode，view-only 则保留原生导航指针。
+/// A confirmed Hidden/RemoteOverlay takes priority over the optimistic requested_mode, while
+/// view-only keeps the native navigation pointer.
 #[test]
 fn confirmed_presentation_overrides_optimistic_requested_mode() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -819,12 +837,13 @@ fn confirmed_presentation_overrides_optimistic_requested_mode() {
     );
 }
 
-/// 通过真实内存握手建立默认光标模式的 profile 测试会话。
+/// Sets up a profile test session with the default cursor mode through a real in-memory handshake.
 async fn establish_profile_session(tag: &str) -> ProfileSession {
     establish_profile_session_with_cursor(tag, CursorMode::DesktopLocal).await
 }
 
-/// 通过真实内存握手建立指定光标模式的会话，并返回 viewer 与出站控制日志。
+/// Sets up a session with the given cursor mode through a real in-memory handshake, returning the
+/// viewer and the outbound control log.
 async fn establish_profile_session_with_cursor(
     tag: &str,
     cursor_mode: CursorMode,
@@ -834,7 +853,8 @@ async fn establish_profile_session_with_cursor(
     establish_profile_session_with_profile(tag, initial_profile).await
 }
 
-/// 通过真实内存握手建立显式初始 profile 的会话，供编解码候选隔离测试使用。
+/// Sets up a session with an explicit initial profile through a real in-memory handshake, for codec
+/// candidate isolation tests.
 async fn establish_profile_session_with_profile(
     tag: &str,
     initial_profile: StreamProfile,
@@ -903,7 +923,8 @@ async fn establish_profile_session_with_profile(
     (host, record, viewer, control_log)
 }
 
-/// profile 回滚仅在 current_profile 仍指向失败配置时生效，并同步恢复订阅与协商。
+/// Profile rollback only takes effect while current_profile still points at the failed config, and
+/// restores subscriptions and negotiation together.
 #[tokio::test]
 async fn profile_rollback_is_conditional_and_restores_subscription() {
     let (host, record, _, _) = establish_profile_session("profile").await;
@@ -959,7 +980,8 @@ async fn profile_rollback_is_conditional_and_restores_subscription() {
     );
 }
 
-/// confirmed shape_id 与 bitmap 必须一起翻转，未来 epoch 早到不得污染移动端缓存。
+/// The confirmed shape_id and bitmap must flip together, and an early future epoch must not pollute
+/// the mobile cache.
 #[test]
 fn confirmed_shape_id_and_bitmap_flip_atomically() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -1014,7 +1036,9 @@ fn confirmed_shape_id_and_bitmap_flip_atomically() {
     assert!(viewer.current_shape(0).is_none());
 }
 
-/// UI 先呈现帧 10、控制消息后到时，None 也能使用协调器内部水位立即提升，且旧帧号不能回退。
+/// When the UI presents frame 10 first and the control message arrives later, None can still use
+/// the coordinator's internal watermark to promote immediately, and older frame numbers cannot roll
+/// it back.
 #[test]
 fn presentation_uses_internal_frame_seq_without_lost_wakeup() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -1060,7 +1084,8 @@ fn presentation_uses_internal_frame_seq_without_lost_wakeup() {
     );
 }
 
-/// 完整媒体回滚恢复既有 fallback，并在 newer UpdateProfile 已推进 revision 时拒绝旧快照。
+/// A full media rollback restores the existing fallback, and refuses the old snapshot when a newer
+/// UpdateProfile has advanced the revision.
 #[tokio::test]
 async fn media_profile_rollback_restores_fallback_and_rejects_newer_revision() {
     let (host, record, _, _) = establish_profile_session("media-rollback").await;
@@ -1129,7 +1154,8 @@ async fn media_profile_rollback_restores_fallback_and_rejects_newer_revision() {
             .any(|reason| reason.contains("pre-existing fallback"))
     );
 
-    // 两个更新的 UpdateProfile 先后到达后，旧快照不得恢复 profile 或 fallback。
+    // After two newer UpdateProfiles arrive in turn, the old snapshot must not restore the profile
+    // or fallback.
     let before_newer = restored.clone();
     let mut second = candidate.clone();
     second.cursor_mode = CursorMode::DesktopLocal;
@@ -1167,7 +1193,8 @@ async fn media_profile_rollback_restores_fallback_and_rejects_newer_revision() {
     );
 }
 
-/// 单纯记录呈现帧不得把 legacy SCK/PipeWire 的 Embedded 推断覆盖成默认 Excluded。
+/// Merely recording a presented frame must not overwrite the legacy SCK/PipeWire Embedded inference
+/// with the default Excluded.
 #[test]
 fn frame_tracking_preserves_legacy_embedded_inference() {
     for backend in ["SCK", "PipeWire"] {
@@ -1185,7 +1212,8 @@ fn frame_tracking_preserves_legacy_embedded_inference() {
     }
 }
 
-/// 首个现代 presentation 即使语义值与默认值相同，也必须留下明确的提交 epoch。
+/// The first modern presentation must leave an explicit committed epoch even if its semantic values
+/// equal the defaults.
 #[test]
 fn first_modern_presentation_commit_exposes_epoch() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -1219,7 +1247,8 @@ fn first_modern_presentation_commit_exposes_epoch() {
     );
 }
 
-/// 能力消息晚于首帧到达时保留水位，epoch=1 的 presentation 无需第二帧即可立即提交。
+/// When the capability message arrives after the first frame the watermark is kept, and the epoch=1
+/// presentation commits immediately without a second frame.
 #[test]
 fn capability_refresh_preserves_watermark_and_commits_without_second_frame() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -1253,7 +1282,8 @@ fn capability_refresh_preserves_watermark_and_commits_without_second_frame() {
     assert_eq!(viewer.confirmed_presentation_epoch(0), Some(1));
 }
 
-/// 已确认呈现身份必须在同一状态读取中携带 connection/display/binding 与 epoch。
+/// The confirmed presentation identity must carry connection/display/binding and epoch in the same
+/// state read.
 #[test]
 fn confirmed_presentation_identity_flips_across_binding_advance() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -1314,7 +1344,8 @@ fn confirmed_presentation_identity_flips_across_binding_advance() {
     );
 }
 
-/// 受理不等于提交：未来帧先返回 None，真正提升的帧返回该次更新的完整精确迁移。
+/// Acceptance is not commitment: a future frame returns None first, and the frame that really
+/// promotes returns the complete exact migration of that update.
 #[test]
 fn committed_transition_is_returned_only_by_actual_frame_gate_promotion() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -1352,7 +1383,8 @@ fn committed_transition_is_returned_only_by_actual_frame_gate_promotion() {
     );
 }
 
-/// reconcile 只修改活会话中的确认光标模式，快照持久更新且不产生线缆 UpdateProfile。
+/// reconcile only changes the confirmed cursor mode in the live session; the snapshot updates
+/// persistently and no wire UpdateProfile is produced.
 #[tokio::test]
 async fn reconcile_confirmed_cursor_mode_updates_live_profile_without_wire_update() {
     let (_host, _record, viewer, control_log) =
@@ -1380,7 +1412,8 @@ async fn reconcile_confirmed_cursor_mode_updates_live_profile_without_wire_updat
     assert_eq!(profile_update_count(&control_log), updates_before);
 }
 
-/// A→B→C 重叠候选必须围栏迟到提交，且 C失败后只能恢复最后成功提交的 A/F，绝不能恢复未提交B。
+/// A->B->C overlapping candidates must fence late commits, and after C fails only the last
+/// successfully committed A/F may be restored, never the uncommitted B.
 #[tokio::test]
 async fn overlapping_media_candidates_fence_late_commit_and_rollback() {
     let (host, record, _, _) = establish_profile_session("overlap").await;
@@ -1439,7 +1472,7 @@ async fn overlapping_media_candidates_fence_late_commit_and_rollback() {
     )
     .expect("apply C");
 
-    // B已经过期：rollback、profile commit 和 effective-stream commit 全部必须拒绝。
+    // B has already expired: rollback, profile commit and effective-stream commit must all refuse.
     assert!(!host.rollback_host_media_profile(session_id, &snapshot_b, &profile_b));
     assert!(!host.commit_host_media_profile(session_id, 1, Some(fallback_a.clone()),));
     let mut late_b_negotiation = record.negotiated.clone();
@@ -1454,7 +1487,8 @@ async fn overlapping_media_candidates_fence_late_commit_and_rollback() {
         .is_err()
     );
 
-    // C是最新候选，失败回滚允许通过，但恢复内容只来自 last-committed A/F。
+    // C is the latest candidate, so its failure rollback is allowed, but the restored content comes
+    // only from last-committed A/F.
     assert!(host.rollback_host_media_profile(session_id, &snapshot_c, &profile_c));
     let restored = host
         .active_sessions()
@@ -1490,7 +1524,8 @@ async fn overlapping_media_candidates_fence_late_commit_and_rollback() {
     assert!(!host.commit_host_media_profile(session_id, 2, None));
 }
 
-/// B回滚后紧跟C时，原子事务必须直接给出revision 3；提交与回滚分支都使用该精确值。
+/// When C follows right after B's rollback, the atomic transaction must give revision 3 directly;
+/// both commit and rollback branches use that exact value.
 #[tokio::test]
 async fn atomic_profile_transaction_survives_interleaved_rollback() {
     for (tag, commit_c) in [
@@ -1569,7 +1604,8 @@ async fn atomic_profile_transaction_survives_interleaved_rollback() {
     }
 }
 
-/// A的H.264恢复不得覆盖B候选的HEVC协商；B失败回滚后才恢复A及其H.264 fallback。
+/// A's H.264 restore must not overwrite B's candidate HEVC negotiation; only after B's failure
+/// rollback are A and its H.264 fallback restored.
 #[tokio::test]
 async fn candidate_negotiation_survives_committed_a_recovery() {
     let mut profile_a = StreamProfile::balanced();
@@ -1662,14 +1698,16 @@ async fn candidate_negotiation_survives_committed_a_recovery() {
     );
 }
 
-/// A的硬件/恢复格式可以在B pending时提交，但绝不能把B提升为已提交profile或清掉B的回滚快照。
+/// A's hardware/restore format may commit while B is pending, but must never promote B to the
+/// committed profile or clear B's rollback snapshot.
 #[tokio::test]
 async fn effective_format_recovery_never_promotes_pending_profile() {
     let (host, record, _, _) = establish_profile_session("effective-recovery").await;
     let session_id = record.session_id;
     let profile_a = record.current_profile.clone();
 
-    // recovery 在B到达前为A准备；故意延迟到B pending后才提交，复现硬件切换/编码器恢复交叠。
+    // The recovery is prepared for A before B arrives and deliberately committed only after B is
+    // pending, reproducing the hardware switch / encoder restore overlap.
     let mut recovery = record.negotiated.clone();
     recovery.selected_codec = VideoCodecKind::H264;
     recovery.chroma = ChromaSubsampling::Yuv420;
@@ -1707,7 +1745,8 @@ async fn effective_format_recovery_never_promotes_pending_profile() {
         Some(VideoCodecKind::H264)
     );
 
-    // 旧 unfenced API 在同一 pending 窗口也不允许提升B、覆盖A的已提交fallback或清掉快照。
+    // The old unfenced API is likewise not allowed, in the same pending window, to promote B,
+    // overwrite A's committed fallback or clear the snapshot.
     let mut legacy = during.negotiated.clone();
     legacy.selected_codec = VideoCodecKind::Av1;
     legacy.chroma = ChromaSubsampling::Yuv444;
@@ -1732,7 +1771,8 @@ async fn effective_format_recovery_never_promotes_pending_profile() {
         Some(VideoCodecKind::H264)
     );
 
-    // 旧回滚依赖rollback_snapshot；成功本身就证明两种 effective 更新都没有清掉B的事务快照。
+    // The old rollback relies on rollback_snapshot; its success alone proves neither kind of
+    // effective update cleared B's transaction snapshot.
     assert!(host.rollback_profile_if_unchanged(session_id, &profile_b, profile_a.clone(),));
     let restored = host
         .active_sessions()

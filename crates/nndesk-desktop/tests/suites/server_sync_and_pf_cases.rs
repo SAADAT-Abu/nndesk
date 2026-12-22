@@ -38,7 +38,7 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
     let probe = bridge_a
         .test_server_connection(&server_url)
         .expect("probe server health");
-    assert!(probe.relay_status.contains("注册模式：open"));
+    assert!(probe.relay_status.contains("registration mode: open"));
 
     // 2. 节点 A 注册账号，节点 B 登录同账号并拉取双端设备清单
     let snap_a = bridge_a
@@ -122,7 +122,7 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
         if snap.phase == SessionPhase::Failed {
             let err = snap.last_error.clone().unwrap_or_default();
             assert!(
-                !err.contains("鉴权") && !err.contains("AuthFailed"),
+                !err.contains("Authentication") && !err.contains("AuthFailed"),
                 "同账号免 PIN 建链不得因鉴权失败被拒绝：{err}"
             );
             break;

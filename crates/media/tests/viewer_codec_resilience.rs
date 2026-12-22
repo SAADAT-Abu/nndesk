@@ -1,4 +1,5 @@
-//! 主控端解码器懒启动、跨编码切换与真实解码状态遥测回归测试。
+//! Regression tests for controller decoder lazy startup, cross-codec switching and real decode
+//! state telemetry.
 #![cfg(feature = "desktop")]
 //!
 //! @author kongweiguang
@@ -19,7 +20,8 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use nndesk_media::{ViewerMediaRunner, ViewerMediaStats};
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 
-/// 可控解码器：记录实际编码标准与硬软属性，可配置为持续解码失败以触发内部重建。
+/// Controllable decoder: records the actual codec standard and hardware/software attribute, and can
+/// be configured to keep failing decodes to trigger an internal rebuild.
 struct FakeDecoder {
     codec: VideoCodecKind,
     hardware: bool,
@@ -118,7 +120,8 @@ fn wait_until(
     }
 }
 
-/// 初始 HEVC 解码器无法启动时，懒启动运行器等待首个 H.264 包并按实际编码创建解码器。
+/// When the initial HEVC decoder cannot start, the lazily started runner waits for the first H.264
+/// packet and creates the decoder by the actual codec.
 #[test]
 fn viewer_accepts_h264_when_initial_hevc_decoder_cannot_start() {
     let created = Arc::new(Mutex::new(Vec::<VideoCodecKind>::new()));
@@ -141,7 +144,8 @@ fn viewer_accepts_h264_when_initial_hevc_decoder_cannot_start() {
         }),
     )
     .expect("lazy runner");
-    // 首包到达前不创建任何解码器，也不因初始 HEVC 失败而中止会话。
+    // No decoder is created before the first packet arrives, and the session is not aborted because
+    // the initial HEVC failed.
     assert!(created.lock().unwrap().is_empty());
     assert!(runner.try_submit_encoded(packet(1, VideoCodecKind::H264, true)));
     let stats = wait_until(
@@ -159,7 +163,8 @@ fn viewer_accepts_h264_when_initial_hevc_decoder_cannot_start() {
         .expect("shutdown");
 }
 
-/// 控制面修正尚未到达时，H.264 关键帧必须先驱动解码器切换并立即产出真实遥测。
+/// When the control plane correction has not arrived yet, an H.264 keyframe must drive the decoder
+/// switch first and produce real telemetry immediately.
 #[test]
 fn viewer_switches_on_h264_idr_before_control_correction() {
     let created = Arc::new(Mutex::new(Vec::<(VideoCodecKind, bool)>::new()));
@@ -197,7 +202,8 @@ fn viewer_switches_on_h264_idr_before_control_correction() {
         .expect("shutdown");
 }
 
-/// 硬件解码器持续报错触发内部同编码重建后，遥测必须更新为软件解码器与真实格式。
+/// After a hardware decoder keeps failing and triggers an internal same-codec rebuild, telemetry
+/// must update to the software decoder and the real format.
 #[test]
 fn viewer_reports_software_decoder_after_internal_rebuild() {
     let created = Arc::new(Mutex::new(Vec::<bool>::new()));

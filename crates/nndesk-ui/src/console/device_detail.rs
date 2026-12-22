@@ -48,9 +48,9 @@ pub fn render_device_detail(
             .child(empty_state(
                 theme,
                 IconName::Monitor,
-                "尚未选择设备",
+                "No device selected",
                 Some(SharedString::from(
-                    "请在左侧选择一台已配对设备，或前往“快速连接”通过 P2P 票据直连",
+                    "Select a paired device on the left, or go to “Quick connect” to connect directly with a P2P ticket",
                 )),
             ))
             .into_any_element();
@@ -135,7 +135,7 @@ pub(crate) fn render_device_context_menu(
                         "dev-menu-refresh",
                         theme,
                         IconName::RefreshCw,
-                        "刷新状态",
+                        "Refresh status",
                         None,
                         false,
                         false,
@@ -143,7 +143,7 @@ pub(crate) fn render_device_context_menu(
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.device_menu_open = false;
                         view.refresh_snapshots(cx);
-                        view.show_notice(NoticeKind::Info, "已刷新设备与局域网状态", cx);
+                        view.show_notice(NoticeKind::Info, "Device and LAN status refreshed", cx);
                     })),
                 )
                 .child(
@@ -151,7 +151,7 @@ pub(crate) fn render_device_context_menu(
                         "dev-menu-rename",
                         theme,
                         IconName::Pencil,
-                        "重命名",
+                        "Rename",
                         None,
                         false,
                         false,
@@ -168,9 +168,9 @@ pub(crate) fn render_device_context_menu(
                         theme,
                         IconName::Trash,
                         if delete_disabled {
-                            "删除设备（远控中）"
+                            "Remove device (under remote control)"
                         } else {
-                            "删除设备"
+                            "Remove device"
                         },
                         None,
                         false,
@@ -182,7 +182,7 @@ pub(crate) fn render_device_context_menu(
                         if delete_disabled {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "该设备正在远控中，请先断开远控后再删除",
+                                "This device is under remote control. Disconnect first, then remove it",
                                 cx,
                             );
                         } else {
@@ -225,7 +225,7 @@ pub(crate) fn render_more_actions_popover(
                         "hero-more-wol",
                         theme,
                         IconName::Wifi,
-                        "局域网唤醒 (WoL)",
+                        "Wake on LAN (WoL)",
                         None,
                         false,
                         false,
@@ -236,15 +236,17 @@ pub(crate) fn render_more_actions_popover(
                         if !has_wol {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "该设备尚未配置 Wake-on-LAN MAC 地址",
+                                "This device has no Wake-on-LAN MAC address configured",
                                 cx,
                             );
                             return;
                         }
                         match view.bridge.wake_device(device_id) {
-                            Ok(()) => {
-                                view.show_notice(NoticeKind::Success, "已发送局域网唤醒魔术包", cx)
-                            }
+                            Ok(()) => view.show_notice(
+                                NoticeKind::Success,
+                                "LAN wake magic packet sent",
+                                cx,
+                            ),
                             Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                         }
                     })),
@@ -255,7 +257,7 @@ pub(crate) fn render_more_actions_popover(
                         "hero-more-restart",
                         theme,
                         IconName::RotateCw,
-                        "重启远端设备…",
+                        "Restart remote device…",
                         None,
                         false,
                         remote_reachable,
@@ -266,7 +268,7 @@ pub(crate) fn render_more_actions_popover(
                         if !remote_reachable {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "设备当前离线，无法下发远程重启指令",
+                                "The device is offline; the remote restart command cannot be sent",
                                 cx,
                             );
                             return;
@@ -287,7 +289,7 @@ pub(crate) fn render_more_actions_popover(
                         "hero-more-shutdown",
                         theme,
                         IconName::Power,
-                        "关闭远端设备…",
+                        "Shut down remote device…",
                         None,
                         false,
                         remote_reachable,
@@ -298,7 +300,7 @@ pub(crate) fn render_more_actions_popover(
                         if !remote_reachable {
                             view.show_notice(
                                 NoticeKind::Info,
-                                "设备当前离线，无法下发远程关机指令",
+                                "The device is offline; the remote shutdown command cannot be sent",
                                 cx,
                             );
                             return;

@@ -1,6 +1,9 @@
-//! 确定性整形链路（shaped-link）Relay 节奏、首帧 IDR 保护与参考链恢复回归测试：
-//! 直接驱动生产 `VideoFrameBacklog`、`SenderRecoveryCoordinator`、`GopStreamEstimator` 与
-//! 发送预算准入/排空状态转换函数，覆盖 500/1000/2000 kbps × 400/600/800 ms RTT。
+//! Deterministic shaped-link regression tests of Relay pacing, first frame IDR protection and
+//! reference chain recovery:
+//! they drive the production `VideoFrameBacklog`, `SenderRecoveryCoordinator`, `GopStreamEstimator`
+//! and
+//! send budget admission/drain state transition functions directly, covering 500/1000/2000 kbps x
+//! 400/600/800 ms RTT.
 //!
 //! @author kongweiguang
 
@@ -28,7 +31,7 @@ use nndesk_transport::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// 构造测试用视频帧头。
+/// Builds a video frame header for tests.
 fn make_header(seq: u64, keyframe: bool, payload_len: usize) -> VideoFrameHeader {
     let flags = if keyframe {
         FrameFlags::empty()
@@ -47,7 +50,7 @@ fn make_header(seq: u64, keyframe: bool, payload_len: usize) -> VideoFrameHeader
     )
 }
 
-/// 构造测试用待发帧。
+/// Builds a pending frame for tests.
 fn make_frame(seq: u64, keyframe: bool, payload_len: usize, at: Instant) -> QueuedVideoFrame {
     QueuedVideoFrame {
         header: make_header(seq, keyframe, payload_len),
@@ -56,7 +59,8 @@ fn make_frame(seq: u64, keyframe: bool, payload_len: usize, at: Instant) -> Queu
     }
 }
 
-/// 构造真实 `IdrNeededCallback` 并返回可原子断言的调用计数器，确保回调计数来自生产状态机触发。
+/// Builds a real `IdrNeededCallback` and returns an atomically assertable call counter, so the
+/// callback count comes from production state machine triggers.
 fn counting_callback() -> (IdrNeededCallback, Arc<AtomicUsize>) {
     let count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&count);
@@ -66,9 +70,12 @@ fn counting_callback() -> (IdrNeededCallback, Arc<AtomicUsize>) {
     (callback, count)
 }
 
-/// 在 500/1000/2000 kbps × 400/600/800 ms RTT 组合下使用生产队列、恢复协调器、估算器与预算状态转换模拟：
-/// 断言首帧 2×80ms 预算 IDR 完整送达、冗余 IDR 在保护期延迟并合并、增量突发期间最老待发年龄 <= 160ms、
-/// 估算未排空字节 <= 80ms 预算、实际队列零丢帧且无 IDR 回调风暴。
+/// Simulates with the production queue, recovery coordinator, estimator and budget state
+/// transitions across 500/1000/2000 kbps x 400/600/800 ms RTT:
+/// asserts the first frame IDR with a 2x80ms budget is fully delivered, redundant IDRs are delayed
+/// and merged during protection, the oldest pending age stays <= 160ms during delta bursts,
+/// estimated undrained bytes stay <= the 80ms budget, the actual queue has zero drops, and there is
+/// no IDR callback storm.
 #[test]
 fn shaped_relay_links_keep_pacing_bounded_with_first_idr_and_real_queue() {
     assert_eq!(RELAY_QUEUE_TARGET, Duration::from_millis(80));
@@ -97,8 +104,10 @@ fn shaped_relay_links_keep_pacing_bounded_with_first_idr_and_real_queue() {
             let mut recovery = SenderRecoveryCoordinator::new();
             let mut estimator = GopStreamEstimator::new(t0);
 
-            // 首帧完整 IDR 设为 2 倍 80ms 预算，真实耦合速率下恰好 160ms 排空；
-            // 出队、选择确认与排空保护启动全部走生产协调器，绝不手工设置抑制状态。
+            // The first complete IDR is set to 2x the 80ms budget, draining in exactly 160ms at the
+            // real coupled rate;
+            // dequeue, selection confirmation and drain protection startup all go through the
+            // production coordinator, never setting the suppression state by hand.
             let first_idr_bytes = (expected_budget * 2) as usize;
             let first_kf = make_frame(1, true, 1_024, t0);
             assert!(
@@ -220,8 +229,10 @@ fn shaped_relay_links_keep_pacing_bounded_with_first_idr_and_real_queue() {
             assert!(backlog.lock().expect("backlog").has_delivered_first_frame());
             assert_eq!(callback_count.load(Ordering::SeqCst), 0);
 
-            // 稳态增量突发：每 300ms 突发 4 帧、每帧为 80ms 预算的 1/2（总 2 倍预算），
-            // 全部走生产 VideoFrameBacklog 出队/剪枝、SenderRecoveryCoordinator 选择恢复与 GopPacingSample 准入裁决。
+            // Steady delta bursts: a burst of 4 frames every 300ms, each half the 80ms budget (2x
+            // the budget in total),
+            // all going through production VideoFrameBacklog dequeue/pruning,
+            // SenderRecoveryCoordinator selection recovery and GopPacingSample admission verdicts.
             let frame_bytes = (expected_budget / 2).max((VIDEO_FRAME_HEADER_SIZE + 64) as u64);
             assert!(frame_bytes <= expected_budget);
             let payload_len = frame_bytes as usize - VIDEO_FRAME_HEADER_SIZE;
@@ -384,9 +395,11 @@ fn shaped_relay_links_keep_pacing_bounded_with_first_idr_and_real_queue() {
     }
 }
 
-/// 多秒级首帧 IDR 排空期间持续拒绝增量帧：验证生产 `SenderRecoveryCoordinator` 只保留一个待触发恢复需求、
-/// 不触发任何回调、不产生 0ms 空转唤醒；排空确认后经生产释放步骤只补发一次回调；
-/// 并验证生产等待循环可被取消令牌迅速中断。
+/// Delta frames keep being refused during a first frame IDR drain lasting several seconds: verifies
+/// the production `SenderRecoveryCoordinator` keeps only one pending recovery demand,
+/// fires no callback and produces no 0ms spin wakeups; after the drain is confirmed only one
+/// callback is sent through the production release step;
+/// and verifies the production wait loop can be interrupted quickly by the cancel token.
 #[tokio::test]
 async fn multi_second_first_idr_suppresses_rejected_deltas_and_cancels_promptly() {
     let t0 = Instant::now();
@@ -515,9 +528,11 @@ async fn multi_second_first_idr_suppresses_rejected_deltas_and_cancels_promptly(
     );
 }
 
-/// 验证参考链断裂需求绑定到丢失帧序号 `broken_after_seq`：
-/// 保留/延迟的旧 IDR（seq <= broken_after）既不能清除队列断链，也不能取消节流中的恢复回调；
-/// 节流回调在完全静止的编码器上仍按正延迟唤醒触发；只有 seq > broken_after 的新 IDR 才能修复链。
+/// Verifies the reference chain break demand is bound to the lost frame number `broken_after_seq`:
+/// a retained/delayed old IDR (seq <= broken_after) can neither clear the queue break nor cancel a
+/// throttled recovery callback;
+/// the throttled callback still fires on a positive delay wakeup with a fully idle encoder; only a
+/// new IDR with seq > broken_after can repair the chain.
 #[test]
 fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_idle_producer() {
     let t0 = Instant::now();
@@ -531,7 +546,8 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
         guard.update_link_state(Duration::from_millis(600), TransportPathKind::Relay);
         assert!(guard.push(old_kf.clone(), t0).is_empty());
         assert!(guard.push(make_frame(2, false, 1_024, t0), t0).is_empty());
-        // 溢出淘汰 delta #2 并连带清理尾帧 #3，断链阈值落在 #3。
+        // Overflow evicts delta #2 and also cleans up tail frame #3, so the break threshold lands
+        // on #3.
         assert_eq!(guard.push(make_frame(3, false, 1_024, t0), t0), vec![2, 3]);
         assert!(guard.is_reference_chain_broken());
         assert_eq!(guard.broken_after_seq(), Some(3));
@@ -556,8 +572,10 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
         assert!(!guard.keyframe_repairs_reference_chain(&old_kf));
     }
 
-    // 断链之后新到达的 P 帧仍依赖丢失帧，必须持续丢弃并抬高修复阈值；
-    // 此时距离上次回调仅 100ms，恢复回调进入节流待触发态。
+    // New P-frames arriving after the break still depend on the lost frame, so they must keep being
+    // dropped and the repair threshold raised;
+    // only 100ms have passed since the last callback, so the recovery callback enters the throttled
+    // pending state.
     let t100 = t0 + Duration::from_millis(100);
     {
         let mut guard = backlog.lock().expect("backlog");
@@ -572,8 +590,10 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
         Some(Duration::from_millis(50))
     );
 
-    // 旧保留 IDR 即使已在节流待触发期间出队，也必须直接拒绝丢弃：不得占用新链路带宽，
-    // 也不得错误武装首帧排空保护；断链状态与后续催促回调必须继续保留。
+    // Even if the old retained IDR is dequeued during the throttled pending period, it must be
+    // refused and dropped directly: it may not use new link bandwidth
+    // or wrongly arm the first frame drain protection; the break state and later nag callbacks must
+    // stay.
     let t110 = t0 + Duration::from_millis(110);
     let outcome = backlog.lock().expect("backlog").dequeue_for_sender(t110);
     assert!(!outcome.chain_broken);
@@ -607,7 +627,8 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
         Some(Duration::from_millis(40))
     );
 
-    // 编码器完全静止时，节流尾沿仍由生产协调器按正延迟唤醒并只触发一次。
+    // With the encoder fully idle, the throttle trailing edge is still woken by the production
+    // coordinator on a positive delay and fires only once.
     assert!(!recovery.poll_scheduled_callback(
         t0 + Duration::from_millis(149),
         &shared_skip_flag,
@@ -621,7 +642,8 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
     ));
     assert_eq!(callback_count.load(Ordering::SeqCst), 2);
 
-    // 只有 seq=5 的新 IDR 在出队确认时才修复链，并恢复其后的 seq=6 增量。
+    // Only the new IDR with seq=5 repairs the chain on dequeue confirmation, resuming the seq=6
+    // delta after it.
     let repair_t = t0 + Duration::from_millis(160);
     let new_kf = make_frame(5, true, 1_024, repair_t);
     {
@@ -667,7 +689,8 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
     assert_eq!(backlog.lock().expect("backlog").broken_after_seq(), None);
     assert_eq!(callback_count.load(Ordering::SeqCst), 2);
 
-    // 超时清理同样发生在保留 IDR 之后：断链需求同样不得被旧 IDR 掩盖。
+    // Timeout cleanup also happens after the retained IDR: the break demand must likewise not be
+    // hidden by the old IDR.
     let mut expired_backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
     expired_backlog.update_link_state(Duration::ZERO, TransportPathKind::DirectLan);
     let retained_old_kf = make_frame(10, true, 1_024, t0);
@@ -685,8 +708,9 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
     assert!(!expired_backlog.keyframe_repairs_reference_chain(&retained_old_kf));
     assert!(!expired_backlog.acknowledge_reference_chain_keyframe(&retained_old_kf));
 
-    // 被延迟（已出队但尚未发送）的旧 IDR 之后，队列内增量过期同样会把断链阈值推到 IDR 之后；
-    // 延迟 IDR 最终确认时仍不能清除该更新断链需求。
+    // After a delayed (dequeued but not yet sent) old IDR, expiry of deltas in the queue likewise
+    // pushes the break threshold past the IDR;
+    // when the delayed IDR is finally confirmed it still cannot clear that newer break demand.
     let mut deferred_backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
     deferred_backlog.update_link_state(Duration::ZERO, TransportPathKind::DirectLan);
     let deferred_kf = make_frame(5, true, 1_024, t0);
@@ -720,10 +744,13 @@ fn reference_chain_break_requires_newer_idr_and_preserves_throttled_callback_on_
     assert!(!deferred_backlog.acknowledge_reference_chain_keyframe(&deferred_kf));
 }
 
-/// 出队时过期清理的回归测试：IDR #1 与 delta #2 同时在队列中，dequeue_for_sender 在出队前
-/// 过期掉 delta #2 并把断链阈值抬到 #2；此时被弹出的旧 IDR #1 不足以修复参考链，
-/// 必须返回 `chain_broken = true` 并经生产协调器立即触发 on_idr_needed；随后处理旧 IDR 与空闲等待
-/// 都不得丢失恢复需求。
+/// Regression test for expiry cleanup at dequeue: IDR #1 and delta #2 are both in the queue,
+/// dequeue_for_sender expires
+/// delta #2 before dequeueing and raises the break threshold to #2; the popped old IDR #1 is then
+/// not enough to repair the reference chain,
+/// so it must return `chain_broken = true` and fire on_idr_needed immediately through the
+/// production coordinator; neither handling the old IDR afterwards nor idle waiting
+/// may lose the recovery demand.
 #[test]
 fn dequeue_time_expiration_behind_old_idr_preserves_recovery_demand_on_idle_producer() {
     let t0 = Instant::now();
@@ -764,7 +791,8 @@ fn dequeue_time_expiration_behind_old_idr_preserves_recovery_demand_on_idle_prod
     assert!(backlog.lock().expect("backlog").is_reference_chain_broken());
     assert_eq!(backlog.lock().expect("backlog").broken_after_seq(), Some(2));
 
-    // 生产中此处会先 park_intact_active_gop 保活在途流，再通过协调器触发恢复回调。
+    // In production this point first keeps the in-flight stream alive with park_intact_active_gop,
+    // then fires the recovery callback through the coordinator.
     assert!(recovery.recover_from_queue_break(
         outcome.chain_broken,
         pop_time,
@@ -775,8 +803,9 @@ fn dequeue_time_expiration_behind_old_idr_preserves_recovery_demand_on_idle_prod
     assert!(recovery.idr_state().is_skipping_deltas());
     assert!(shared_skip_flag.load(Ordering::Acquire));
 
-    // 随后处理旧 IDR 也必须直接拒绝丢弃：不得占用带宽或武装首帧排空保护，
-    // 同时继续保留跳过态、断链标志与后续恢复催促需求。
+    // Handling the old IDR afterwards must also refuse and drop it directly: it may not use
+    // bandwidth or arm the first frame drain protection,
+    // while the skip state, break flag and later recovery nag demand all stay.
     match recovery.handle_dequeued_frame(
         &backlog,
         old_idr,
@@ -800,7 +829,8 @@ fn dequeue_time_expiration_behind_old_idr_preserves_recovery_demand_on_idle_prod
         "被拒绝的旧 IDR 不得武装首帧排空保护"
     );
 
-    // 编码器完全空闲时仍必须按正延迟安排催促回调，而不是丢失恢复需求。
+    // With the encoder fully idle the nag callback must still be scheduled on a positive delay
+    // instead of losing the recovery demand.
     let reminder_delay = recovery
         .next_wakeup_delay(pop_time)
         .expect("空闲时仍须安排恢复催促唤醒");

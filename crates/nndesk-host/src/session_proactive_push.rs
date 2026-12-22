@@ -306,7 +306,7 @@ fn try_send_pending(ctx: &ControlContext, pending: &mut PendingPush) -> PushAtte
                 effective_privacy_mode: snapshot.effective_privacy_mode,
                 input_locked: snapshot.input_locked,
                 recovery_pending: snapshot.privacy_recovery_pending,
-                detail: Some("被控端隐私状态主动同步".to_owned()),
+                detail: Some("Host privacy state pushed proactively".to_owned()),
             },
         );
         if !sent {
@@ -324,7 +324,7 @@ fn try_send_pending(ctx: &ControlContext, pending: &mut PendingPush) -> PushAtte
                 effective_privacy_mode: snapshot.effective_privacy_mode,
                 input_locked: snapshot.input_locked,
                 recovery_pending: snapshot.input_lock_recovery_pending,
-                detail: Some("被控端键鼠锁定状态主动同步".to_owned()),
+                detail: Some("Host keyboard & mouse lock state pushed proactively".to_owned()),
             },
         );
         if !sent {

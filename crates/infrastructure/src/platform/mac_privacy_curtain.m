@@ -311,10 +311,10 @@ static void draw_rounded_rect(NSRect rect, CGFloat radius, NSColor *fill, NSColo
     CGFloat avail_w = MAX(w - 32.0, 1.0);
     CGFloat avail_h = MAX(h - 32.0, 1.0);
     NSString *brand_text = @"nnDesk";
-    NSString *title_text = @"隐私防窥模式已开启";
-    NSString *subtitle_text = @"此屏幕正在受到远程安全保护";
-    NSString *prefix_text = @"本机按";
-    NSString *action_text = @"紧急退出隐私防窥";
+    NSString *title_text = @"Privacy mode is on";
+    NSString *subtitle_text = @"This screen is under remote security protection";
+    NSString *prefix_text = @"Press";
+    NSString *action_text = @"to exit privacy mode";
     NSString *ctrl_text = @"⌃ Control";
     NSString *alt_text = @"⌥ Option";
     NSString *p_text = @"P";

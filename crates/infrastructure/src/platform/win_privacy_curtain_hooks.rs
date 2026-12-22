@@ -139,7 +139,7 @@ pub(super) fn handle_physical_emergency_exit(
                 }
                 Err(err) => emergency_notes
                     .borrow_mut()
-                    .push(format!("解除物理输入锁失败：{err}")),
+                    .push(format!("Releasing the physical input lock failed: {err}")),
             }
         },
         || {
@@ -167,12 +167,12 @@ pub(super) fn handle_physical_emergency_exit(
                     }),
                     Err(err) => emergency_notes
                         .borrow_mut()
-                        .push(format!("解除光标看门狗失败：{err}")),
+                        .push(format!("Releasing the cursor watchdog failed: {err}")),
                 }
             } else {
-                emergency_notes
-                    .borrow_mut()
-                    .push("紧急退出恢复物理光标失败".to_owned());
+                emergency_notes.borrow_mut().push(
+                    "Restoring the physical cursor during the emergency exit failed".to_owned(),
+                );
             }
         },
         || {
@@ -181,17 +181,17 @@ pub(super) fn handle_physical_emergency_exit(
             } else {
                 emergency_notes
                     .borrow_mut()
-                    .push("紧急退出时 LockWorkStation 返回失败".to_owned());
+                    .push("LockWorkStation failed during the emergency exit".to_owned());
                 Err(InfraError::SystemControl {
                     action: "lock_screen",
-                    reason: "紧急退出时 LockWorkStation 返回失败".to_owned(),
+                    reason: "LockWorkStation failed during the emergency exit".to_owned(),
                 })
             }
         },
         || {
             reset_hotkey_tracker();
             let token = with_lifecycle(|c| {
-                c.force_target_off("物理紧急退出防窥", now);
+                c.force_target_off("Physical emergency exit from privacy mode", now);
                 crate::platform::privacy_lifecycle::PrivacyTransitionToken {
                     generation: c.generation(),
                     requested: PrivacyScreenMode::Off,
@@ -213,7 +213,7 @@ pub(super) fn handle_physical_emergency_exit(
         merged_errors.push(reason);
     }
     if !relight_confirmed.get() && relight_failed.borrow().is_none() {
-        merged_errors.push("物理屏尚未确认点亮".to_owned());
+        merged_errors.push("The physical display has not been confirmed as lit yet".to_owned());
     }
     merged_errors.extend(emergency_notes.borrow().iter().cloned());
     if let Err(err) = &sequence_result {
@@ -240,9 +240,9 @@ pub(super) fn handle_physical_emergency_exit(
         return;
     }
     let merged = if merged_errors.is_empty() {
-        "物理紧急退出仍有未确认恢复资源".to_owned()
+        "The physical emergency exit still has unconfirmed restore resources".to_owned()
     } else {
-        merged_errors.join("；")
+        merged_errors.join("; ")
     };
     warn!("物理紧急退出后仍有隐私资源未确认恢复：{merged}");
     with_lifecycle(|c| {

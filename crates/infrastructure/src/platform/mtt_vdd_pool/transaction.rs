@@ -1,4 +1,4 @@
-//! MttVDD XML 目标配置写入、PnP 启停等待与无头保活辅助实现。
+//! MttVDD XML target config writing, PnP enable/disable waits and headless keepalive helpers.
 //!
 //! @author kongweiguang
 
@@ -16,7 +16,8 @@ use crate::platform::{
 };
 
 impl MttVddPool {
-    /// 有界等待 PnP 设备上线并枚举出至少 `expected_outputs` 个 MttVDD 显示输出。
+    /// Waits boundedly for the PnP device to come online and enumerate at least `expected_outputs`
+    /// MttVDD display outputs.
     pub(super) fn wait_for_ready_outputs(
         &self,
         expected_outputs: u8,
@@ -34,7 +35,7 @@ impl MttVddPool {
             }
             if Instant::now() >= deadline {
                 return Err(MttVddOpError::Timeout(format!(
-                    "等待 MttVDD PnP 就绪超时（状态 {state:?}，枚举到 {} 个输出，期望至少 {expected_outputs} 个）",
+                    "Timed out waiting for MttVDD PnP readiness (state {state:?}, {} outputs enumerated, expected at least {expected_outputs})",
                     outputs.len()
                 )));
             }
@@ -42,7 +43,7 @@ impl MttVddPool {
         }
     }
 
-    /// 有界等待设备脱离启用状态（停用完成）。
+    /// Waits boundedly for the device to leave the enabled state (disable completed).
     pub(super) fn wait_for_disabled(&self) -> Result<(), MttVddOpError> {
         let deadline = Instant::now() + self.config.wait_timeout;
         loop {
@@ -52,14 +53,15 @@ impl MttVddPool {
             }
             if Instant::now() >= deadline {
                 return Err(MttVddOpError::Timeout(
-                    "等待 MttVDD PnP 设备停用超时".to_owned(),
+                    "Timed out waiting for the MttVDD PnP device to be disabled".to_owned(),
                 ));
             }
             thread::sleep(self.config.poll_interval);
         }
     }
 
-    /// 无头防黑屏保留分支：确保启用态配置至少保持 `count >= 1`，绝不保留 `<count>0</count>` 启用态。
+    /// Headless anti-black-screen keep branch: makes sure the enabled config keeps at least
+    /// `count >= 1`, never keeping an enabled `<count>0</count>`.
     pub(super) fn ensure_keepalive_count_one(
         &self,
         snapshot: &MttVddRecoveryRecord,
@@ -84,7 +86,9 @@ impl MttVddPool {
         Ok(())
     }
 
-    /// 写入目标屏数对应的 XML：既有模板精确补丁保留内容并按需合并请求模式，缺失时生成新配置。
+    /// Writes the XML for the target display count: an existing template is patched exactly,
+    /// keeping its content and merging the requested mode as needed, and a new config is generated
+    /// when missing.
     pub(super) fn write_target_xml(
         &self,
         count: u8,
@@ -108,10 +112,11 @@ impl MttVddPool {
         Ok(prepared)
     }
 
-    /// 确保设备处于启用/重启后的期望配置：
-    /// - 当前 Disabled/Problem：`DICS_ENABLE` 修复启动；
-    /// - 当前 Enabled 且 XML/屏数变化或原先非启用：`DICS_DISABLE -> DICS_ENABLE` 由 `FinishInit` 重读 XML；
-    /// - 当前 Enabled 且配置未变：仅做就绪等待。
+    /// Makes sure the device is in the expected config after enable/restart:
+    /// - currently Disabled/Problem: `DICS_ENABLE` repairs startup;
+    /// - currently Enabled with an XML/display count change, or previously not enabled:
+    ///   `DICS_DISABLE -> DICS_ENABLE` makes `FinishInit` reread the XML;
+    /// - currently Enabled with an unchanged config: only waits for readiness.
     pub(super) fn ensure_enabled_with_config(
         &self,
         previous_pnp: MttVddPnpState,
@@ -119,14 +124,14 @@ impl MttVddPool {
     ) -> Result<(), MttVddOpError> {
         if previous_pnp == MttVddPnpState::Missing {
             return Err(MttVddOpError::PipeUnavailable(format!(
-                "未找到硬件 ID 为 {} 的 MttVDD 设备节点",
+                "No MttVDD device node with hardware ID {} was found",
                 self.config.hardware_id
             )));
         }
         let current = self.pnp.query_state(&self.config.hardware_id)?;
         match current {
             MttVddPnpState::Missing => Err(MttVddOpError::PipeUnavailable(format!(
-                "未找到硬件 ID 为 {} 的 MttVDD 设备节点",
+                "No MttVDD device node with hardware ID {} was found",
                 self.config.hardware_id
             ))),
             MttVddPnpState::Disabled | MttVddPnpState::Problem => {
@@ -143,7 +148,8 @@ impl MttVddPool {
         }
     }
 
-    /// 新屏输出选择：旧输出重排映射完成后，首个未被旧槽位占用的新名称即本次新增监视器。
+    /// New display output selection: after the old output reorder mapping completes, the first new
+    /// name not taken by an old slot is the newly added monitor.
     pub(super) fn choose_new_output(
         used_current: &HashSet<String>,
         outputs: &[DisplayAdapterInfo],
@@ -156,7 +162,10 @@ impl MttVddPool {
             })
             .map(|adapter| adapter.device_name.clone())
             .ok_or_else(|| {
-                MttVddOpError::PnpFailed("PnP 重启后未找到本次新增的 MttVDD 显示输出".to_owned())
+                MttVddOpError::PnpFailed(
+                    "The newly added MttVDD display output was not found after the PnP restart"
+                        .to_owned(),
+                )
             })
     }
 }

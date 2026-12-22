@@ -1,4 +1,5 @@
-//! 竖屏显示器等比协商、会话重算与显式虚拟屏几何回归测试。
+//! Regression tests for proportional portrait display negotiation, session recomputation and
+//! explicit virtual display geometry.
 //!
 //! @author kongweiguang
 
@@ -33,7 +34,7 @@ fn capabilities() -> CodecCapabilities {
     caps
 }
 
-/// 构造仅包含本测试所需拓扑字段的显示器描述。
+/// Builds a display descriptor with only the topology fields this test needs.
 fn display(id: u16, width: u32, height: u32) -> DisplayDescriptor {
     DisplayDescriptor {
         id,
@@ -51,7 +52,8 @@ fn display(id: u16, width: u32, height: u32) -> DisplayDescriptor {
     }
 }
 
-/// 验证竖屏等比缩放、偶数对齐，以及未超限和零值输入的原样保留。
+/// Verifies proportional portrait scaling, even alignment, and that in-limit and zero inputs are
+/// returned unchanged.
 #[test]
 fn fit_dimensions_preserves_aspect_ratio_and_unchanged_inputs() {
     let cases = [
@@ -95,7 +97,8 @@ fn fit_dimensions_preserves_aspect_ratio_and_unchanged_inputs() {
     assert_eq!(fit_dimensions_within_caps(20, 10, 3, 3), (2, 2));
 }
 
-/// 验证显示器协商使用双端有效能力交集，不再独立钳制宽高导致比例失真。
+/// Verifies display negotiation uses the intersection of both sides' effective capabilities, no
+/// longer clamping width and height independently and distorting the ratio.
 #[test]
 fn display_negotiation_uses_effective_caps_without_independent_axis_clamping() {
     let caps = capabilities();
@@ -183,7 +186,8 @@ impl VirtualDisplayPort for SpyVirtualDisplay {
     }
 }
 
-/// 通过真实握手和 control router 验证会话重算及拓扑尚未回报时的显式几何，而不只测试纯函数。
+/// Verifies session recomputation and explicit geometry before the topology reports back through a
+/// real handshake and the control router, not just the pure function.
 #[tokio::test]
 async fn session_recompute_and_explicit_geometry_keep_portrait_aspect_ratio() {
     let caps = capabilities();

@@ -1,6 +1,7 @@
-//! NNDesk 线缆协议层（v3）：零分配视频帧头、低延迟 Datagram、可靠控制帧与大流量批量流契约。
+//! NNDesk wire protocol layer (v3): zero-allocation video frame header, low-latency datagrams,
+//! reliable control frames and high-throughput bulk stream contracts.
 //!
-//! 严禁包含任何 I/O、异步运行时或 UI 依赖。
+//! Must never contain any I/O, async runtime or UI dependency.
 //!
 //! @author kongweiguang
 

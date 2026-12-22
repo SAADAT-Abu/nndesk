@@ -1,10 +1,14 @@
-//! 单流视频编码器候选策略与权威生效格式状态机。
+//! Single-stream video encoder candidate strategy and authoritative effective format state machine.
 //!
-//! 设计原因：
-//! - 过去 `EncoderFactory::create` 只做同编码标准的后端回退，HEVC/AV1 初始化失败会直接让会话断开；
-//! - 协商配置不等于已成功建立的编码管线，上层必须使用本模块返回的 `EffectiveVideoFormat` 作为
-//!   协商、遥测、帧头与恢复决策的唯一真值；
-//! - 候选链显式区分硬件与 OpenH264 软编，避免工厂内部隐式二次尝试破坏回退顺序、导致重复占用硬件会话。
+//! Design:
+//! - `EncoderFactory::create` used to only fall back between backends of the same codec, so an
+//!   HEVC/AV1 initialization failure disconnected the session directly;
+//! - the negotiated config is not the same as a successfully set up encode pipeline, so the upper
+//!   layer must use the `EffectiveVideoFormat` returned by this module as
+//!   the single source of truth for negotiation, telemetry, frame headers and recovery decisions;
+//! - the candidate chain distinguishes hardware from OpenH264 software encoding explicitly, so an
+//!   implicit second attempt inside the factory cannot break the fallback order or occupy a
+//!   hardware session twice.
 //!
 //! @author kongweiguang
 
@@ -16,21 +20,25 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 
 use crate::codec::{CodecBackendKind, EncoderFactory};
 
-/// 编码器降级/恢复原因分类；必须在产生失败的位置归类，禁止上层解析本地化错误字符串。
+/// Classification of encoder degradation/recovery reasons; it must be classified where the failure
+/// happens, and the upper layer must never parse localized error strings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum EncoderFallbackReason {
-    /// 同一编码标准内高保真格式不可用（如 HEVC 4:4:4 / 10-bit 降级为 4:2:0 8-bit）。
+    /// A high-fidelity format within the same codec is unavailable (such as HEVC 4:4:4 / 10-bit
+    /// degrading to 4:2:0 8-bit).
     FormatUnavailable,
-    /// 请求的编码标准在本地或对端不可用（如 HEVC / AV1 不可用）。
+    /// The requested codec is unavailable locally or on the peer (such as HEVC / AV1 being
+    /// unavailable).
     CodecUnavailable,
-    /// 硬件编码器初始化失败或当前资源不可分配。
+    /// Hardware encoder initialization failed or the resource cannot currently be allocated.
     HardwareUnavailable,
-    /// 运行期编码持续失败触发恢复。
+    /// Persistent runtime encode failures triggered recovery.
     RuntimeFailure,
 }
 
 impl EncoderFallbackReason {
-    /// 返回用于结构化日志的固定英文标签，避免日志解析依赖中文文案。
+    /// Returns a fixed English label for structured logs, so log parsing does not depend on Chinese
+    /// text.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::FormatUnavailable => "format_unavailable",
@@ -41,7 +49,7 @@ impl EncoderFallbackReason {
     }
 }
 
-/// 单条视频流当前实际生效的编码与色彩格式。
+/// The encode and color format currently in effect for a single video stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EffectiveVideoFormat {
     pub codec: VideoCodecKind,
@@ -52,7 +60,8 @@ pub struct EffectiveVideoFormat {
 }
 
 impl EffectiveVideoFormat {
-    /// 由编码标准与配置推导保守的生效格式；H.264 按产品策略强制 4:2:0 8-bit。
+    /// Derives a conservative effective format from the codec and config; H.264 is forced to 4:2:0
+    /// 8-bit by product policy.
     pub fn baseline_for(codec: VideoCodecKind, config: &EncoderConfig) -> Self {
         if codec == VideoCodecKind::H264 {
             Self {
@@ -74,14 +83,16 @@ impl EffectiveVideoFormat {
     }
 }
 
-/// 候选用哪一类后端构造，确保硬件尝试与软编尝试互不混淆。
+/// Which kind of backend constructs the candidate, so hardware and software attempts are never
+/// confused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum EncoderBackendChoice {
     Hardware,
     OpenH264Software,
 }
 
-/// 单个合法编码器候选：已归一化维度/像素格式并携带 H.264 档次提示。
+/// A single legal encoder candidate: dimensions/pixel format already normalized, carrying an H.264
+/// profile hint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncoderCandidate {
     pub codec: VideoCodecKind,
@@ -90,7 +101,7 @@ pub struct EncoderCandidate {
     pub profile_hint: H264ProfileHint,
 }
 
-/// 单流编码器选择请求。
+/// Single-stream encoder selection request.
 #[derive(Clone, Debug)]
 pub struct EncoderSelectionRequest {
     pub codec: VideoCodecKind,
@@ -98,12 +109,13 @@ pub struct EncoderSelectionRequest {
     pub prefer_hardware: bool,
     pub peer_supported_codecs: Vec<VideoCodecKind>,
     pub h264_profile_hint: H264ProfileHint,
-    /// 运行期恢复时跳过当前生效候选及其之前的候选，防止重新选中刚失败的硬件路径。
+    /// During runtime recovery the currently effective candidate and those before it are skipped,
+    /// so the hardware path that just failed is not chosen again.
     pub resume_after: Option<EffectiveVideoFormat>,
 }
 
 impl EncoderSelectionRequest {
-    /// 构造常规启动/热重配请求。
+    /// Builds an ordinary startup/hot reconfiguration request.
     pub fn new(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -121,7 +133,7 @@ impl EncoderSelectionRequest {
         }
     }
 
-    /// 构造运行期持久失败后的下一候选恢复请求。
+    /// Builds the next-candidate recovery request after a persistent runtime failure.
     pub fn for_recovery(
         current: EffectiveVideoFormat,
         config: EncoderConfig,
@@ -140,7 +152,7 @@ impl EncoderSelectionRequest {
     }
 }
 
-/// 成功构造出的编码器及其权威生效配置。
+/// The successfully constructed encoder and its authoritative effective config.
 pub struct SelectedEncoder {
     pub encoder: Box<dyn VideoEncoder>,
     pub effective: EffectiveVideoFormat,
@@ -149,14 +161,16 @@ pub struct SelectedEncoder {
     pub profile_hint: H264ProfileHint,
 }
 
-/// 测试/组合根可注入的候选构造器；生产路径默认使用 `EncoderFactory`。
+/// Candidate constructor injectable by tests/the composition root; the production path uses
+/// `EncoderFactory` by default.
 pub type EncoderSelectionOverride = std::sync::Arc<
     dyn Fn(&EncoderCandidate) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError>
         + Send
         + Sync,
 >;
 
-/// 将配置归一化为安全可编码尺寸与合法色彩：过滤奇数宽高与 0 值，并强制 H.264 使用 4:2:0 8-bit。
+/// Normalizes the config to a safely encodable size and legal color: filters out odd widths/heights
+/// and 0 values, and forces H.264 to use 4:2:0 8-bit.
 fn normalize_candidate_config(
     codec: VideoCodecKind,
     base: &EncoderConfig,
@@ -172,8 +186,9 @@ fn normalize_candidate_config(
     cfg
 }
 
-/// 生成有序且去重的编码器候选链：
-/// 请求格式 → 同编码标准基线硬件（HEVC） → 互认 H.264 硬件 → OpenH264 软件兜底。
+/// Generates an ordered, deduplicated encoder candidate chain:
+/// requested format -> same-codec baseline hardware (HEVC) -> mutually supported H.264 hardware ->
+/// OpenH264 software fallback.
 pub fn plan_encoder_candidates(request: &EncoderSelectionRequest) -> Vec<EncoderCandidate> {
     let mut out: Vec<EncoderCandidate> = Vec::new();
     let peer_allows = |codec: VideoCodecKind| {
@@ -255,7 +270,8 @@ pub fn plan_encoder_candidates(request: &EncoderSelectionRequest) -> Vec<Encoder
             }
         }
         VideoCodecKind::Av1 => {
-            // 当前版本 AV1 无可用编码后端，直接走双端互认的 H.264 回退链，避免会话硬失败。
+            // The current version has no usable AV1 encode backend, so it goes straight to the
+            // H.264 fallback chain both ends support, avoiding a hard session failure.
             if peer_allows(VideoCodecKind::H264) {
                 push_unique(
                     VideoCodecKind::H264,
@@ -273,7 +289,8 @@ pub fn plan_encoder_candidates(request: &EncoderSelectionRequest) -> Vec<Encoder
     out
 }
 
-/// 判断候选项是否匹配当前生效格式，用于运行期恢复时跳过已失败候选。
+/// Returns whether a candidate matches the currently effective format, for skipping failed
+/// candidates during runtime recovery.
 fn candidate_matches_effective(
     candidate: &EncoderCandidate,
     current: &EffectiveVideoFormat,
@@ -284,8 +301,9 @@ fn candidate_matches_effective(
         && (candidate.backend == EncoderBackendChoice::Hardware) == current.hw_accelerated
 }
 
-/// 根据请求与最终生效格式推导唯一的中文降级提示，供 `StreamNegotiation.adjustment_reasons` 使用。
-/// 返回 `None` 表示没有发生需要提示用户的降级。
+/// Derives the single user-facing degradation hint from the request and final effective format, for
+/// `StreamNegotiation.adjustment_reasons`.
+/// Returning `None` means no degradation happened that the user needs to be told about.
 pub fn describe_fallback_reason(
     requested_codec: VideoCodecKind,
     requested_chroma: ChromaSubsampling,
@@ -295,24 +313,24 @@ pub fn describe_fallback_reason(
     if requested_codec != effective.codec {
         return Some(match (requested_codec, effective.codec) {
             (VideoCodecKind::Hevc, VideoCodecKind::H264) if effective.hw_accelerated => {
-                "HEVC 暂不可用，已自动切换至 H.264。".to_owned()
+                "HEVC is temporarily unavailable; switched to H.264 automatically.".to_owned()
             }
             (VideoCodecKind::Hevc, VideoCodecKind::H264) => {
-                "硬件编码暂不可用，已自动切换至 H.264 软件编码。".to_owned()
+                "Hardware encoding is temporarily unavailable; switched to H.264 software encoding automatically.".to_owned()
             }
             (_, VideoCodecKind::H264) if effective.hw_accelerated => {
-                "所选编码暂不可用，已自动切换至 H.264。".to_owned()
+                "The selected encoding is temporarily unavailable; switched to H.264 automatically.".to_owned()
             }
             (_, VideoCodecKind::H264) => {
-                "硬件编码暂不可用，已自动切换至 H.264 软件编码。".to_owned()
+                "Hardware encoding is temporarily unavailable; switched to H.264 software encoding automatically.".to_owned()
             }
             (_, VideoCodecKind::Hevc) if effective.hw_accelerated => {
-                "所选编码暂不可用，已自动切换至 HEVC。".to_owned()
+                "The selected encoding is temporarily unavailable; switched to HEVC automatically.".to_owned()
             }
             (_, VideoCodecKind::Hevc) => {
-                "硬件编码暂不可用，已自动切换至 HEVC 软件编码。".to_owned()
+                "Hardware encoding is temporarily unavailable; switched to HEVC software encoding automatically.".to_owned()
             }
-            _ => "所选编码暂不可用，已自动切换为可用编码。".to_owned(),
+            _ => "The selected encoding is temporarily unavailable; switched to an available encoding automatically.".to_owned(),
         });
     }
     let normalized_chroma = if requested_codec == VideoCodecKind::H264 {
@@ -326,22 +344,23 @@ pub fn describe_fallback_reason(
         requested_color_depth
     };
     if effective.chroma != normalized_chroma || effective.color_depth != normalized_depth {
-        return Some("当前环境暂不支持所选色彩模式，已切换至 4:2:0 8-bit。".to_owned());
+        return Some("The selected color mode is not supported in this environment; switched to 4:2:0 8-bit.".to_owned());
     }
     if effective.fallback_reason == Some(EncoderFallbackReason::HardwareUnavailable)
         || (!effective.hw_accelerated
             && effective.codec == VideoCodecKind::H264
             && effective.fallback_reason == Some(EncoderFallbackReason::HardwareUnavailable))
     {
-        return Some("硬件编码暂不可用，已自动切换至 H.264 软件编码。".to_owned());
+        return Some("Hardware encoding is temporarily unavailable; switched to H.264 software encoding automatically.".to_owned());
     }
     if effective.fallback_reason == Some(EncoderFallbackReason::HardwareUnavailable) {
-        return Some("硬件编码暂不可用，已自动切换至软件编码。".to_owned());
+        return Some("Hardware encoding is temporarily unavailable; switched to software encoding automatically.".to_owned());
     }
     None
 }
 
-/// 将权威生效格式写入协商结果并追加去重原因；保留原有音频/分辨率/显示/既有提示字段。
+/// Writes the authoritative effective format into the negotiation result and appends deduplicated
+/// reasons; keeps the existing audio/resolution/display/hint fields.
 pub fn apply_effective_format_to_negotiation(
     negotiation: &nndesk_protocol::StreamNegotiation,
     requested_codec: VideoCodecKind,
@@ -354,10 +373,11 @@ pub fn apply_effective_format_to_negotiation(
     next.selected_codec = effective.codec;
     next.chroma = effective.chroma;
     next.color_depth = effective.color_depth;
-    // 运行期恢复只保留一条「已自动恢复」提示，不再叠加初始降级原因，避免一次事件弹出两条横幅。
+    // Runtime recovery keeps only one "recovered automatically" hint, without stacking the initial
+    // degradation reason, so one event does not pop up two banners.
     let reason = if runtime_recovered {
         Some(format!(
-            "视频编码已自动恢复，当前使用 {}。",
+            "Video encoding recovered automatically; now using {}.",
             codec_display_name(effective.codec)
         ))
     } else {
@@ -376,7 +396,7 @@ pub fn apply_effective_format_to_negotiation(
     next
 }
 
-/// 返回编码标准的中文简短名称，用于用户可读提示与日志。
+/// Returns the codec's short display name, for user-readable hints and logs.
 pub const fn codec_display_name(codec: VideoCodecKind) -> &'static str {
     match codec {
         VideoCodecKind::H264 => "H.264",
@@ -385,12 +405,15 @@ pub const fn codec_display_name(codec: VideoCodecKind) -> &'static str {
     }
 }
 
-/// 执行候选选择并返回权威生效格式与可用编码器。
+/// Runs candidate selection and returns the authoritative effective format and a usable encoder.
 ///
-/// 约束：
-/// - 每次构造候选前检查取消信号，取消后不再申请任何硬件/软件资源；
-/// - 候选构造失败或返回类型/加速属性与候选不一致时先释放实例再进入下一候选；
-/// - 硬件候选必须同时满足后端声明与实际编码器 `is_hardware()`，杜绝虚报硬件加速。
+/// Constraints:
+/// - the cancellation signal is checked before constructing each candidate, and after cancellation
+///   no hardware/software resources are requested;
+/// - when a candidate fails to construct or returns a type/acceleration attribute inconsistent with
+///   the candidate, the instance is released before moving to the next candidate;
+/// - a hardware candidate must satisfy both the backend declaration and the actual encoder's
+///   `is_hardware()`, preventing falsely reported hardware acceleration.
 pub fn select_encoder(
     request: &EncoderSelectionRequest,
     override_ctor: Option<&EncoderSelectionOverride>,
@@ -407,7 +430,7 @@ pub fn select_encoder(
 
     if candidates.is_empty() {
         return Err(AppError::Media(format!(
-            "当前环境与对端没有共同可用的视频编码器（请求 {:?}，对端支持 {:?}）",
+            "This environment and the peer have no common usable video encoder (requested {:?}, peer supports {:?})",
             request.codec, request.peer_supported_codecs
         )));
     }
@@ -422,7 +445,7 @@ pub fn select_encoder(
     for candidate in &candidates {
         if cancelled.is_some_and(|is_cancelled| is_cancelled()) {
             return Err(AppError::Cancelled(
-                "视频编码器候选选择已取消，不再申请剩余编码资源".to_owned(),
+                "Video encoder candidate selection was cancelled; no more encoding resources will be requested".to_owned(),
             ));
         }
         attempted = attempted.saturating_add(1);
@@ -533,9 +556,9 @@ pub fn select_encoder(
 
     let detail = last_error
         .map(|err| err.to_string())
-        .unwrap_or_else(|| "没有可构造的编码器候选".to_owned());
+        .unwrap_or_else(|| "No encoder candidate can be built".to_owned());
     Err(AppError::Media(format!(
-        "当前环境无可用视频编码器（请求 {:?}，共尝试 {attempted} 个候选）：{detail}",
+        "No usable video encoder in this environment (requested {:?}, tried {attempted} candidates): {detail}",
         request.codec
     )))
 }

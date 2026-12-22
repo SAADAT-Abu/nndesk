@@ -751,7 +751,10 @@ impl ManagedWorkerProcess for SpawnedWorkerHandle {
         unsafe { TerminateProcess(self.process_handle.0, 0) }.map_err(|err| {
             InfraError::InvalidInput {
                 field: "worker_process",
-                reason: format!("终止 Worker 进程（pid={}）失败：{err}", self.pid),
+                reason: format!(
+                    "Failed to terminate the Worker process (pid={}): {err}",
+                    self.pid
+                ),
             }
         })?;
         let wait_ms = u32::try_from(deadline.as_millis())
@@ -817,7 +820,9 @@ pub fn spawn_worker_in_session(
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }.map_err(
         |err| InfraError::InvalidInput {
             field: "session_token",
-            reason: format!("获取会话 {session_id} 所需服务令牌失败：{err}"),
+            reason: format!(
+                "Failed to get the service token needed for session {session_id}: {err}"
+            ),
         },
     )?;
     let base_token = OwnedWinHandle(proc_token);
@@ -836,7 +841,7 @@ pub fn spawn_worker_in_session(
     }
     .map_err(|err| InfraError::InvalidInput {
         field: "primary_token",
-        reason: format!("复制主令牌失败：{err}"),
+        reason: format!("Failed to duplicate the primary token: {err}"),
     })?;
     let primary_token = OwnedWinHandle(primary_raw);
 
@@ -853,7 +858,7 @@ pub fn spawn_worker_in_session(
     }
     .map_err(|err| InfraError::InvalidInput {
         field: "token_session_id",
-        reason: format!("将服务令牌绑定至目标会话 {session_id} 失败：{err}"),
+        reason: format!("Failed to bind the service token to target session {session_id}: {err}"),
     })?;
 
     // 3. 启用 `TokenUIAccess = 1`（需要 LocalSystem 的 `SE_TCB_NAME` 特权），确保对 Windows 10/11
@@ -903,7 +908,9 @@ pub fn spawn_worker_in_session(
     }
     .map_err(|err| InfraError::InvalidInput {
         field: "create_process_as_user",
-        reason: format!("在会话 {session_id}（{target_desktop}）派生 Worker 进程失败：{err}"),
+        reason: format!(
+            "Failed to spawn the Worker process in session {session_id} ({target_desktop}): {err}"
+        ),
     })?;
 
     // 主线程句柄无需保留，立即通过 RAII 守卫关闭；仅保留进程句柄用于存活性检查与优雅终止。
@@ -927,7 +934,7 @@ pub fn spawn_worker_in_session(
     let _ = build_worker_command_line(exe_path, args)?;
     Err(InfraError::invalid_input(
         "platform",
-        "当前平台非 Windows，不支持 Session 0 CreateProcessAsUserW 派生",
+        "This is not Windows, so Session 0 CreateProcessAsUserW spawning is not supported",
     ))
 }
 
@@ -936,7 +943,7 @@ pub fn quote_windows_command_arg(arg: &str, force_quote: bool) -> Result<String,
     if arg.contains('\0') {
         return Err(InfraError::invalid_input(
             "command_arg",
-            "Windows 命令行参数不能包含 NUL 字节",
+            "Windows command line arguments cannot contain NUL bytes",
         ));
     }
     let needs_quotes = force_quote
@@ -982,12 +989,15 @@ pub fn quote_windows_command_arg(arg: &str, force_quote: bool) -> Result<String,
 /// 构造遵循 `CommandLineToArgvW` 规则的 Worker 启动命令行，拒绝含 NUL 字节或空路径。
 pub fn build_worker_command_line(exe_path: &Path, args: &[String]) -> Result<String, InfraError> {
     let exe = exe_path.to_str().ok_or_else(|| {
-        InfraError::invalid_input("exe_path", "Worker 可执行文件路径包含非 UTF-8 字符")
+        InfraError::invalid_input(
+            "exe_path",
+            "The Worker executable path contains non-UTF-8 characters",
+        )
     })?;
     if exe.trim().is_empty() {
         return Err(InfraError::invalid_input(
             "exe_path",
-            "Worker 可执行文件路径不能为空",
+            "The Worker executable path cannot be empty",
         ));
     }
     let mut cmd = quote_windows_command_arg(exe, true)?;

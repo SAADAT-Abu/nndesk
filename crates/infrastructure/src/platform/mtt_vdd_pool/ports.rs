@@ -1,4 +1,4 @@
-//! MttVDD 可注入显示枚举/CCD 端口与真实 Windows 生产实现。
+//! MttVDD injectable display enumeration/CCD ports and the real Windows production implementation.
 //!
 //! @author kongweiguang
 
@@ -10,21 +10,23 @@ use crate::platform::{
     win_idd_mtt::MttVddOpError,
 };
 
-/// MttVDD 主机显示适配器枚举端口（可注入替身）。
+/// MttVDD host display adapter enumeration port (replaceable by a double).
 pub trait MttVddDisplayEnumeratorPort: Send + Sync {
-    /// 枚举当前宿主机全部显示适配器（保持系统枚举顺序，用于稳定的重排映射）。
+    /// Enumerates every display adapter on the current host (keeping the system enumeration order,
+    /// for a stable reorder mapping).
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, MttVddOpError>;
 
-    /// 查询指定显示输出支持的显示模式列表。
+    /// Queries the list of display modes the given display output supports.
     fn supported_modes(
         &self,
         device_name: &str,
     ) -> Result<Vec<DisplayModeCandidate>, MttVddOpError>;
 }
 
-/// MttVDD 桌面路径激活/分离端口（CCD 操作，可注入替身）。
+/// MttVDD desktop path activation/detach port (CCD operations, replaceable by a double).
 pub trait MttVddCcdPort: Send + Sync {
-    /// 激活指定输出到目标分辨率/刷新率并完成模式回读校验；失败必须返回错误供事务回滚。
+    /// Activates the given output at the target resolution/refresh rate and verifies the mode by
+    /// reading it back; failures must return an error for transaction rollback.
     fn activate(
         &self,
         device_name: &str,
@@ -34,20 +36,24 @@ pub trait MttVddCcdPort: Send + Sync {
         mode: VirtualDisplayMountMode,
     ) -> Result<(), MttVddOpError>;
 
-    /// 从当前桌面分离指定虚拟输出路径；仅唯一活跃屏等防黑屏保护场景返回 `WouldBlackout`。
+    /// Detaches the given virtual output path from the current desktop; returns `WouldBlackout`
+    /// only in anti-black-screen cases such as the only active screen.
     fn detach(&self, device_name: &str) -> Result<(), MttVddOpError>;
 }
 
-/// 系统真实显示适配器枚举端口：只读查询，无显示副作用。
+/// Real system display adapter enumeration port: read-only queries with no display side effects.
 pub struct SystemMttVddDisplayEnumerator;
 
 impl MttVddDisplayEnumeratorPort for SystemMttVddDisplayEnumerator {
-    /// 枚举宿主显示适配器并转换为结构化错误。
+    /// Enumerates host display adapters, converting into structured errors.
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, MttVddOpError> {
         #[cfg(windows)]
         {
-            crate::platform::virtual_display_win::enumerate_host_display_adapters()
-                .map_err(|err| MttVddOpError::IoFailure(format!("枚举宿主显示适配器失败：{err}")))
+            crate::platform::virtual_display_win::enumerate_host_display_adapters().map_err(|err| {
+                MttVddOpError::IoFailure(format!(
+                    "Failed to enumerate the host display adapters: {err}"
+                ))
+            })
         }
         #[cfg(not(windows))]
         {
@@ -55,7 +61,7 @@ impl MttVddDisplayEnumeratorPort for SystemMttVddDisplayEnumerator {
         }
     }
 
-    /// 查询指定输出支持模式。
+    /// Queries the modes the given output supports.
     fn supported_modes(
         &self,
         device_name: &str,
@@ -63,34 +69,41 @@ impl MttVddDisplayEnumeratorPort for SystemMttVddDisplayEnumerator {
         #[cfg(windows)]
         {
             crate::platform::virtual_display_win::enumerate_supported_modes(device_name).map_err(
-                |err| MttVddOpError::IoFailure(format!("枚举 {device_name} 支持模式失败：{err}")),
+                |err| {
+                    MttVddOpError::IoFailure(format!(
+                        "Failed to enumerate the modes supported by {device_name}: {err}"
+                    ))
+                },
             )
         }
         #[cfg(not(windows))]
         {
             Err(MttVddOpError::IoFailure(format!(
-                "非 Windows 平台无法枚举 {device_name} 的显示模式"
+                "Cannot enumerate the display modes of {device_name} on non-Windows platforms"
             )))
         }
     }
 }
 
-/// 真实 Windows CCD 桌面路径激活/分离端口。
+/// Real Windows CCD desktop path activation/detach port.
 pub struct SystemMttVddCcdPort;
 
-/// 将基础设施显示错误映射为 MttVdd 结构化错误，保留类型化防黑屏/提权语义；
-/// 仅 Windows 真实 CCD 操作路径调用，避免非 Windows 平台产生未使用死代码。
+/// Maps infrastructure display errors into MttVdd structured errors, keeping the typed
+/// anti-black-screen/elevation semantics;
+/// only called on the real Windows CCD operation path, avoiding unused dead code on non-Windows
+/// platforms.
 #[cfg(windows)]
 fn map_ccd_infra_error(context: &str, err: InfraError) -> MttVddOpError {
     match err {
         InfraError::PermissionDenied { reason, .. } => MttVddOpError::ElevationRequired(reason),
         InfraError::WouldBlackout { reason } => MttVddOpError::WouldBlackout(reason),
-        other => MttVddOpError::IoFailure(format!("{context}失败：{other}")),
+        other => MttVddOpError::IoFailure(format!("{context} failed: {other}")),
     }
 }
 
 impl MttVddCcdPort for SystemMttVddCcdPort {
-    /// 激活真实 Windows 虚拟输出并回读校验分辨率/刷新率，绝不把模式未生效误报为成功。
+    /// Activates a real Windows virtual output and verifies resolution/refresh rate by reading
+    /// back, never misreporting a mode that did not take effect as success.
     fn activate(
         &self,
         device_name: &str,
@@ -107,28 +120,29 @@ impl MttVddCcdPort for SystemMttVddCcdPort {
                 read_current_display_mode,
             };
             let adapters = enumerate_host_display_adapters()
-                .map_err(|err| map_ccd_infra_error("枚举显示适配器", err))?;
+                .map_err(|err| map_ccd_infra_error("Enumerating display adapters", err))?;
             let adapter = adapters
                 .into_iter()
                 .find(|item| item.device_name.eq_ignore_ascii_case(device_name))
                 .ok_or_else(|| {
                     MttVddOpError::PnpFailed(format!(
-                        "激活 MttVDD 输出 {device_name} 失败：实时适配器列表不存在该设备"
+                        "Activating MttVDD output {device_name} failed: the device is not in the live adapter list"
                     ))
                 })?;
-            let snapshot = capture_host_topology_snapshot()
-                .map_err(|err| map_ccd_infra_error("采集显示拓扑快照", err))?;
+            let snapshot = capture_host_topology_snapshot().map_err(|err| {
+                map_ccd_infra_error("Capturing the display topology snapshot", err)
+            })?;
             activate_windows_virtual_adapter(&adapter, &snapshot, width, height, refresh_hz, mode)
-                .map_err(|err| map_ccd_infra_error("激活 MttVDD 显示输出", err))?;
+                .map_err(|err| map_ccd_infra_error("Activating the MttVDD display output", err))?;
             let actual = read_current_display_mode(device_name).ok_or_else(|| {
                 MttVddOpError::PnpFailed(format!(
-                    "激活 MttVDD 输出 {device_name} 后无法回读当前显示模式"
+                    "Cannot read back the current display mode after activating MttVDD output {device_name}"
                 ))
             })?;
             let (_, _, actual_w, actual_h, actual_hz, _) = actual;
             if actual_w != width || actual_h != height || actual_hz.abs_diff(refresh_hz) > 1 {
                 return Err(MttVddOpError::PnpFailed(format!(
-                    "MttVDD 输出 {device_name} 模式校验失败：期望 {width}x{height}@{refresh_hz}Hz，实际 {actual_w}x{actual_h}@{actual_hz}Hz"
+                    "MttVDD output {device_name} mode check failed: expected {width}x{height}@{refresh_hz}Hz, actual {actual_w}x{actual_h}@{actual_hz}Hz"
                 )));
             }
             Ok(())
@@ -137,23 +151,26 @@ impl MttVddCcdPort for SystemMttVddCcdPort {
         {
             let _ = (device_name, width, height, refresh_hz, mode);
             Err(MttVddOpError::PnpFailed(
-                "当前非 Windows 平台不支持 CCD 虚拟显示输出激活".to_owned(),
+                "CCD virtual display output activation is not supported on non-Windows platforms"
+                    .to_owned(),
             ))
         }
     }
 
-    /// 分离真实 Windows 虚拟输出路径，类型化传递唯一显示防黑屏拒绝。
+    /// Detaches a real Windows virtual output path, passing through the only-display
+    /// anti-black-screen refusal as a typed error.
     fn detach(&self, device_name: &str) -> Result<(), MttVddOpError> {
         #[cfg(windows)]
         {
             crate::platform::virtual_display_ccd::detach_windows_virtual_adapter(device_name)
-                .map_err(|err| map_ccd_infra_error("分离 MttVDD 显示输出", err))
+                .map_err(|err| map_ccd_infra_error("Detaching the MttVDD display output", err))
         }
         #[cfg(not(windows))]
         {
             let _ = device_name;
             Err(MttVddOpError::PnpFailed(
-                "当前非 Windows 平台不支持 CCD 虚拟显示输出分离".to_owned(),
+                "CCD virtual display output detaching is not supported on non-Windows platforms"
+                    .to_owned(),
             ))
         }
     }

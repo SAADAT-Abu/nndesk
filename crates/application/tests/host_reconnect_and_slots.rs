@@ -1,12 +1,19 @@
-//! 被控端切网重连顶替（QUIC 20s idle timeout 前）与跨会话虚拟显示器槽位归属保护回归测试。
+//! Regression tests for host network-switch reconnect replacement (before the QUIC 20s idle
+//! timeout) and cross-session virtual display slot ownership protection.
 //!
-//! 覆盖核心不变量：
-//! 1. 同一 `peer_endpoint` 因 Wi-Fi↔5G 切网在旧会话超时前重连时，鉴权通过后立即还原旧会话虚拟屏、
-//!    净化缓存拓扑并以 200ms 有界预算关闭黑洞旧连接，随后旧会话滞后 20s 的 `disconnect_session` 或控制请求
-//!    绝不误拆新会话已挂载的虚拟屏；
-//! 2. 同对端伪造/错误凭据握手失败时，绝不干扰或驱逐既有活跃会话及其虚拟屏；
-//! 3. 同对端并发建立免视频 Plane 0+3 轻量工具连接（`supported_codecs = []`）时，与活跃视频远控会话互不误杀；
-//! 4. 不同对端禁止抢占交互桌面，原会话主动退出后允许安全复用虚拟屏槽位。
+//! Core invariants covered:
+//! 1. When the same `peer_endpoint` reconnects after a Wi-Fi<->5G switch before the old session
+//!    times out, the old session's virtual displays are restored right after authentication,
+//!    the cached topology cleaned and the black-holed old connection closed within a 200ms bounded
+//!    budget; afterwards the old session's `disconnect_session` or control requests arriving 20s
+//!    late
+//!    never tear down virtual displays already attached by the new session;
+//! 2. A failed handshake with forged/wrong credentials from the same peer never disturbs or evicts
+//!    the existing active session and its virtual displays;
+//! 3. A concurrent video-free Plane 0+3 lightweight tool connection (`supported_codecs = []`) from
+//!    the same peer and the active video remote session never kill each other;
+//! 4. Different peers may not take over the interactive desktop, and virtual display slots may be
+//!    reused safely once the original session exits.
 //!
 //! @author kongweiguang
 
@@ -15,7 +22,8 @@ mod reconnect_harness;
 #[path = "support/mod.rs"]
 mod support;
 
-/// 注入器的请求只能消费一次，冷却命中和枚举失败后即使不再移动鼠标也必须继续重试。
+/// The injector's request can only be consumed once; after a cooldown hit or enumeration failure it
+/// must keep retrying even if the mouse no longer moves.
 #[test]
 fn topology_resync_survives_cooldown_and_failed_probe() {
     let mut sync = nndesk_application::SessionTopologySyncState::new(1);
@@ -29,7 +37,8 @@ fn topology_resync_survives_cooldown_and_failed_probe() {
     assert!(sync.should_probe_drift(start + cooldown * 2, cooldown, false, false));
 }
 
-/// 已移除设备的最后一帧不能永久阻止输入重同步，同一设备仍需通过采集尺寸校验。
+/// The last frame of a removed device cannot block input resync forever; the same device must still
+/// pass the capture size check.
 #[test]
 fn pending_input_resync_is_not_vetoed_by_a_removed_displays_last_frame() {
     let mut sync = nndesk_application::SessionTopologySyncState::new(1);
@@ -73,7 +82,8 @@ use crate::{
     support::MemoryPeerTransport,
 };
 
-/// 旧端点未实现独立拨号时，默认方法必须在调用桌面 connect 之前拒绝。
+/// When an old endpoint does not implement separate dialing, the default method must refuse before
+/// calling the desktop connect.
 #[tokio::test]
 async fn legacy_endpoint_does_not_downgrade_app_dials() {
     let target = endpoint_id("legacy_target");
@@ -88,7 +98,8 @@ async fn legacy_endpoint_does_not_downgrade_app_dials() {
     assert!(matches!(result, Err(AppError::Transport(_))));
 }
 
-/// 直接驱动鉴权后窗口，既能模拟不发送声明的旧端点，也能检查真实拓扑发送行为。
+/// Drives the post-authentication window directly, both to simulate old endpoints that send no
+/// declaration and to check real topology sending behaviour.
 async fn handshake(
     host: &HostSessionOrchestrator,
     peer: EndpointIdentity,
@@ -148,7 +159,7 @@ async fn handshake(
                         if reason.contains("SessionConflict") {
                             break Err(AppError::Conflict(reason));
                         }
-                        assert!(reason.contains("撤权"));
+                        assert!(reason.contains("revo"));
                         break Err(AppError::PermissionDenied(reason));
                     }
                     _ => {}
@@ -160,7 +171,8 @@ async fn handshake(
     Ok((record?, client_result?))
 }
 
-/// 换网只有携带显式新代次才可回收黑洞连接，旧泵滞后清理不能误拆新屏。
+/// A network switch may only reclaim the black-holed connection when it carries an explicit new
+/// generation, and late cleanup by the old pump must not tear down the new display.
 #[tokio::test]
 async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields_new_session() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -171,7 +183,8 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     let mobile_id = endpoint_id("mobile_wifi_5g");
     let host_id = endpoint_id("pc_host_main");
 
-    // 1. Wi-Fi 阶段建立旧会话 S1（其底层 close 模拟 1.5s 网络黑洞挂起），并挂载独占自适应超级屏。
+    // 1. During the Wi-Fi stage, set up old session S1 (its underlying close simulates a 1.5s
+    //    network black hole hang) and attach an exclusive adaptive super display.
     let (v_t1, h_t1_raw) = MemoryPeerTransport::pair(mobile_id.clone(), host_id.clone());
     let h_t1_blackhole = Box::new(SlowClosePeerTransport {
         inner: h_t1_raw,
@@ -236,8 +249,9 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     vdd.fail_restore
         .store(false, std::sync::atomic::Ordering::Relaxed);
 
-    // 2. 切 5G 在 QUIC 20s 超时前用同一 peer_endpoint 重连 S2：
-    //    必须有界（~200ms，远小于 1.5s 黑洞）完成顶替、立即还原 S1 虚拟屏并恢复物理主屏 0 协商！
+    // 2. Switch to 5G and reconnect S2 with the same peer_endpoint before the QUIC 20s timeout:
+    //    the replacement must finish within bounds (~200ms, far below the 1.5s black hole), restore
+    //    S1's virtual display immediately and return negotiation to physical primary display 0!
     let reconnect_started = Instant::now();
     let (rec2, displays) = handshake(
         &host,
@@ -268,7 +282,8 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     assert_eq!(displays.len(), 1);
     assert!(!displays[0].is_virtual);
 
-    // 3. S2 重新挂载槽位 0 虚拟屏；随后模拟 20s 后 S1 超时触发滞后清理与控制残留，绝不能误拆 S2 的屏幕！
+    // 3. S2 attaches a slot 0 virtual display again; then simulate S1 timing out 20s later with
+    //    late cleanup and leftover control messages, which must never tear down S2's display!
     host.handle_control_message(
         rec2.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -342,7 +357,8 @@ async fn failed_auth_and_video_free_tool_sessions_preserve_active_video_session(
     )
     .expect("attach vdd");
 
-    // 1. 同对端提交错误 PIN 鉴权失败：既有活跃会话与虚拟屏必须完好无损。
+    // 1. The same peer submits a wrong PIN and fails authentication: the existing active session
+    //    and virtual displays must stay intact.
     let (v_bad, h_bad) = MemoryPeerTransport::pair(peer_id.clone(), host_id.clone());
     let (_v_bad_orch, bad_res) = connect_pair_with_host_transport(
         &host,
@@ -358,7 +374,8 @@ async fn failed_auth_and_video_free_tool_sessions_preserve_active_video_session(
     assert_eq!(host.active_sessions().len(), 1);
     assert_eq!(vdd.active_specs().len(), 1);
 
-    // 2. 同对端并发建立免视频 Plane 0+3 工具连接（supported_codecs = []）：与视频远控会话和谐并存。
+    // 2. The same peer concurrently sets up a video-free Plane 0+3 tool connection
+    //    (supported_codecs = []): it coexists peacefully with the video remote session.
     let mut tool_caps = CodecCapabilities::baseline();
     tool_caps.supported_codecs.clear();
     let (v_tool, h_tool) = MemoryPeerTransport::pair(peer_id.clone(), host_id.clone());
@@ -387,7 +404,8 @@ async fn failed_auth_and_video_free_tool_sessions_preserve_active_video_session(
     assert_eq!(vdd.active_specs().len(), 1);
 }
 
-/// 另一对端只能在原持有者主动退出后取得槽位，旧连接慢速关闭不影响新屏。
+/// Another peer may only take the slot after the original holder exits, and a slow close of the old
+/// connection does not affect the new display.
 #[tokio::test]
 async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassigned_slot() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -494,7 +512,8 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     );
 }
 
-/// 同一已验证对端可按任一顺序同时持有桌面控制与单应用连接；关闭其一不扰动另一路，竞争对端仍被拒绝。
+/// The same verified peer may hold desktop control and a standalone app connection in either order;
+/// closing one does not disturb the other, and competing peers are still refused.
 #[tokio::test]
 async fn same_peer_desktop_and_remote_app_coexist_both_orders_and_close_independently() {
     use ConnectionPurpose::{Desktop, StandaloneApp};
@@ -597,7 +616,8 @@ async fn same_peer_desktop_and_remote_app_coexist_both_orders_and_close_independ
         assert!(host.owns_clipboard_sync(app_next.session_id));
         assert!(!host.owns_clipboard_sync(desktop_owner.session_id));
 
-        // 关闭剪贴板同步 / 退为背景的会话必须让位，否则同对端前台会话永远无法同步。
+        // A session that turns off clipboard sync / goes to the background must yield, otherwise
+        // the same peer's foreground session can never sync.
         host.release_clipboard_owner_if(app_next.session_id);
         assert!(
             host.owns_clipboard_sync(desktop_owner.session_id),
@@ -630,8 +650,9 @@ async fn same_peer_desktop_and_remote_app_coexist_both_orders_and_close_independ
     }
 }
 
-/// 剪贴板归属只能在有权的完整控制会话上转移：观看模式会话不得抢占，
-/// 关闭同步/让位后同对端其它会话可以重新接管。
+/// Clipboard ownership may only move to an entitled full-control session: view-mode sessions may
+/// not take it,
+/// and after sync is turned off/yielded, other sessions of the same peer can take over again.
 #[tokio::test]
 async fn clipboard_ownership_requires_full_control_session() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -684,7 +705,8 @@ async fn clipboard_ownership_requires_full_control_session() {
     assert!(host.active_sessions().is_empty());
 }
 
-/// 同用途仍须更高代次顶替；不同对端跨用途或抢占单应用仍拒绝，撤权不可绕过。
+/// The same purpose still requires a higher generation to replace; cross-purpose or standalone app
+/// takeover by a different peer is still refused, and revocation cannot be bypassed.
 #[tokio::test]
 async fn same_peer_same_purpose_requires_higher_generation_and_other_peer_cross_purpose_conflicts()
 {
@@ -765,7 +787,8 @@ async fn same_peer_same_purpose_requires_higher_generation_and_other_peer_cross_
     }
 }
 
-/// 主动撤权在窗口仍在和移除后均拒绝旧认领，普通断线及新会话不受影响。
+/// Active revocation refuses old claims both while the window is present and after removal;
+/// ordinary disconnects and new sessions are unaffected.
 #[tokio::test]
 async fn revoked_app_claim_cannot_reconnect_but_new_session_can() {
     let host = build_host(SpyVirtualDisplayPort::new());
@@ -851,7 +874,8 @@ async fn revoked_app_claim_cannot_reconnect_but_new_session_can() {
     );
 }
 
-/// 重连已替换物理连接后，旧编号踢出仍须撤销并关闭同一逻辑会话。
+/// After a reconnect replaced the physical connection, a kick by the old ID must still revoke and
+/// close the same logical session.
 #[tokio::test]
 async fn kicking_superseded_app_id_revokes_current_connection() {
     let host = build_host(SpyVirtualDisplayPort::new());
@@ -924,7 +948,8 @@ async fn kicking_superseded_app_id_revokes_current_connection() {
     );
 }
 
-/// 连接先结束仍保留旧编号，但只有用户踢出后才撤销逻辑会话。
+/// If the connection ends first the old ID is kept, but the logical session is only revoked after
+/// the user kicks it.
 #[tokio::test]
 async fn kicking_app_id_after_eof_and_reconnect_revokes_current_connection() {
     for closing_message in [false, true] {
@@ -997,7 +1022,8 @@ async fn kicking_app_id_after_eof_and_reconnect_revokes_current_connection() {
     }
 }
 
-/// 未装配实时交互检查的无头宿主即使凭据正确也不准入应用。
+/// A headless host without the live interaction check wired up does not admit apps even with
+/// correct credentials.
 #[tokio::test]
 async fn noninteractive_host_refuses_standalone() {
     let host = Arc::try_unwrap(build_host(SpyVirtualDisplayPort::new()))
@@ -1019,7 +1045,8 @@ async fn noninteractive_host_refuses_standalone() {
     assert!(host.active_sessions().is_empty());
 }
 
-/// 应用不分配桌面订阅，禁止绕过窗口绑定直接输入、挂屏或触发系统命令。
+/// Apps are not given desktop subscriptions and may not bypass window binding to inject input,
+/// attach displays or trigger system commands.
 #[tokio::test]
 async fn app_requires_full_control_and_never_routes_desktop_actions() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -1090,8 +1117,10 @@ async fn app_requires_full_control_and_never_routes_desktop_actions() {
     assert!(vdd.active_specs().is_empty());
 }
 
-/// 回归验证（Bug #1）：`AttachVirtualDisplay(3456x2234)` 后若真实 OS 拓扑回落为 `1920x1080`，
-/// `HostSessionOrchestrator::update_displays` 必须同步重算活跃会话的 `negotiated` 宽高为 `1920x1080`。
+/// Regression (Bug #1): after `AttachVirtualDisplay(3456x2234)`, if the real OS topology falls back
+/// to `1920x1080`,
+/// `HostSessionOrchestrator::update_displays` must recompute the active session's `negotiated`
+/// width and height to `1920x1080`.
 #[tokio::test]
 async fn update_displays_recomputes_session_negotiation_after_virtual_display_mode_fallback() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -1173,7 +1202,8 @@ async fn update_displays_recomputes_session_negotiation_after_virtual_display_mo
     );
 }
 
-/// 没有设备名的驱动只能认领唯一新增虚拟屏，相同尺寸和临时编号都不能证明归属。
+/// A driver without device names may only claim the single newly added virtual display; neither
+/// equal size nor a temporary ID proves ownership.
 #[test]
 fn attachment_poll_rejects_multiple_candidates_and_missing_named_device() {
     use nndesk_application::{SessionTopologySyncState, ports::media::DisplayInfo};
@@ -1195,7 +1225,8 @@ fn attachment_poll_rejects_multiple_candidates_and_missing_named_device() {
     );
 }
 
-/// 切屏队列失败或本地发送失败时不能确认操作成功，过期时也不能再把旧快照交给传输层。
+/// When the display switch queue or local send fails the operation cannot be confirmed, and on
+/// expiry the old snapshot must not be handed to the transport.
 #[tokio::test]
 async fn direct_topology_requires_switch_and_send_before_success() {
     use nndesk_application::SessionTopologySyncState;
@@ -1238,7 +1269,8 @@ async fn direct_topology_requires_switch_and_send_before_success() {
     );
 }
 
-/// 握手和同步任务启动之间发生的更新必须补发，发送失败后的下一轮也必须保留。
+/// Updates between the handshake and the sync task start must be resent, and must be kept for the
+/// next round after a failed send.
 #[tokio::test]
 async fn startup_sync_replays_the_snapshot_that_raced_the_handshake() {
     let host = build_host(SpyVirtualDisplayPort::new());
@@ -1291,7 +1323,8 @@ async fn startup_sync_replays_the_snapshot_that_raced_the_handshake() {
     assert!(sync.pending_delivery(&host, record.session_id).is_none());
 }
 
-/// 关闭前序虚拟屏会让剩余屏换号。即使旧号仍在线，采集也必须跟随提交后的设备身份。
+/// Closing an earlier virtual display renumbers the remaining ones. Even if the old ID is still
+/// online, capture must follow the committed device identity.
 #[tokio::test]
 async fn detach_switch_follows_remapped_screen_even_when_old_id_is_reused() {
     let host = build_host(SpyVirtualDisplayPort::new());
@@ -1369,7 +1402,8 @@ async fn detach_switch_follows_remapped_screen_even_when_old_id_is_reused() {
     assert!(host.control_target_current(sid, generation, Some(0)));
 }
 
-/// 直接挂载的异步枚举结果只能和原会话、原句柄、原代际一起提交，拒绝时不得先改编号。
+/// An async enumeration result of a direct attach may only be committed with the original session,
+/// handle and generation, and no ID may be changed first on refusal.
 #[tokio::test]
 async fn stale_attachment_cannot_rebind_before_commit_or_resurrect_a_closed_display() {
     let host = build_host(SpyVirtualDisplayPort::new());
@@ -1454,8 +1488,10 @@ async fn stale_attachment_cannot_rebind_before_commit_or_resurrect_a_closed_disp
     );
 }
 
-/// 定向回收只处理本次新增且未被系统确认的挂载：主流与订阅回到挂载前，
-/// 已确认设备（含被重排编号）、后来选中的屏、其他会话与清理失败现场分别保留。
+/// Targeted reclamation only handles attaches added this time and not confirmed by the system: the
+/// main stream and subscriptions return to their pre-attach state,
+/// while confirmed devices (including renumbered ones), screens selected later, other sessions and
+/// failed cleanup sites are each kept.
 #[tokio::test]
 async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Result<(), AppError> {
     let vdd = SpyVirtualDisplayPort::new();
@@ -1477,13 +1513,16 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
     let baseline_handles = host.session_virtual_displays(sid);
     let baseline_subscribed = host.subscribed_displays(sid);
     let (baseline_generation, baseline_topology) = host.displays_with_generation();
-    // 主流基线与尝试一致：同时记编号与设备身份，旧号被热插拔屏复用时不会切错屏。
+    // The main stream baseline matches the attempt: both ID and device identity are recorded, so a
+    // hot-plugged display reusing the old ID does not cause a switch to the wrong display.
     let baseline_primary = baseline_topology[0].clone();
     assert!(baseline_handles.is_empty(), "会话初始不应持有虚拟屏");
     assert_eq!(host.active_display_id(sid), Some(0));
 
-    // 1) 未确认挂载（枚举始终只有物理屏）：回收后主流与订阅回到挂载前，
-    // 对外拓扑内容不变但代际必须前进，使已发出的在途枚举快照失效。
+    // 1) Unconfirmed attach (enumeration only ever shows physical displays): after reclamation the
+    //    main stream and subscriptions return to their pre-attach state,
+    // the external topology content is unchanged but the generation must advance, invalidating
+    // in-flight enumeration snapshots already issued.
     attach_extend(&host, sid, 0, &mut injector)?;
     let created = host.session_virtual_displays(sid);
     assert_eq!(created.len(), 1);
@@ -1503,7 +1542,8 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
         rolled_back_generation > baseline_generation,
         "定向回收成功必须推进代际使在途快照失效"
     );
-    // 在途枚举（旧代际、含刚被回收的屏）不得再被提交回来。
+    // An in-flight enumeration (old generation, including the just-reclaimed display) must not be
+    // committed back.
     let mut in_flight = baseline_topology.clone();
     let mut recycled = in_flight[0].clone();
     recycled.id = created[0].display_id;
@@ -1522,7 +1562,8 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
         "旧代际的在途快照不得绕过漂移入口重新广播"
     );
 
-    // 2) 已确认屏（已进入拓扑，即“已确认但后续发送失败”的现场）不得被回收。
+    // 2) A confirmed display (already in the topology, i.e. the "confirmed but later send failed"
+    //    case) must not be reclaimed.
     attach_extend(&host, sid, 0, &mut injector)?;
     let (base, confirmed) = host
         .active_display_attachment(sid)
@@ -1558,7 +1599,8 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
         .find(|display| display.id == real_id)
         .expect("confirmed descriptor");
 
-    // 3) 后来选中的屏不被误拆：再挂一块未确认屏并切回已确认屏，回收只针对新屏。
+    // 3) A display selected later is not torn down: attach another unconfirmed display and switch
+    //    back to the confirmed one; reclamation only targets the new display.
     attach_extend(&host, sid, 1, &mut injector)?;
     let pending = host
         .session_virtual_displays(sid)
@@ -1581,7 +1623,7 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
     assert_eq!(host.session_virtual_displays(sid), confirmed_handles);
     assert!(!vdd.active_specs().contains_key(&pending.display_id));
 
-    // 4) 其他（未知）会话无法回收本会话的屏幕。
+    // 4) Other (unknown) sessions cannot reclaim this session's displays.
     let generation_before = host.displays_with_generation().0;
     host.rollback_unconfirmed_attachment(
         nndesk_domain::SessionId::new(),
@@ -1596,7 +1638,8 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
         "未知会话的无动作调用不得推进代际"
     );
 
-    // 5) 清理失败保留句柄作为重试依据，且主流仍交还原屏。
+    // 5) A failed cleanup keeps the handle as the retry basis, and the main stream still goes back
+    //    to the original display.
     vdd.fail_restore
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let before_failure = host.session_virtual_displays(sid);
@@ -1635,8 +1678,10 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
     Ok(())
 }
 
-/// 回归锁死：首次探测已提交确认后，即使另一会话随后提交缺屏快照、第二次探测失败，
-/// 本次尝试也不得回滚已确认设备；未确认的尝试仍能被定向回收，失败也不会被包装成成功。
+/// Regression lock: after the first probe has committed confirmation, even if another session then
+/// commits a snapshot missing the display and the second probe fails,
+/// this attempt must not roll back the confirmed device; unconfirmed attempts can still be
+/// reclaimed in a targeted way, and failures are never wrapped as success.
 #[tokio::test]
 async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(), AppError> {
     let vdd = SpyVirtualDisplayPort::new();
@@ -1656,7 +1701,8 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
     let sid = record.session_id;
     let mut injector = NoopInjector;
 
-    // 首轮：驱动建屏后拓扑提交成功（等价于“已提交但后半程送达失败”的一轮）。
+    // First round: after the driver creates the display the topology commit succeeds (equivalent to
+    // a round that "committed but failed in the delivery half").
     let mut attempt = PendingDisplayAttach::begin(&host, sid);
     attach_extend(&host, sid, 0, &mut injector)?;
     let (base, handle) = host
@@ -1671,11 +1717,13 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
     live.push(added);
     host.try_commit_control_displays(sid, base, live, Some((&handle, handle.display_id)))
         .expect("commit confirms the screen");
-    // 调用方只观察到后半程失败，但必须记住身份已确认。
+    // The caller only observes the failure in the second half, but must remember the identity is
+    // confirmed.
     attempt.observe_commit(true);
     assert!(attempt.is_confirmed());
 
-    // 另一会话随后提交缺该屏的快照（该屏暂时从拓扑消失）。
+    // Another session then commits a snapshot missing that display (the display temporarily
+    // disappears from the topology).
     let physical_only = vec![host.displays()[0].clone()];
     host.update_displays(physical_only);
     assert_eq!(
@@ -1685,7 +1733,8 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
     );
     let generation = host.displays_with_generation().0;
 
-    // 第二轮探测失败后的回滚：已确认，必须完全不动（不拆屏幕、不推进代际）。
+    // Rollback after the second probe fails: confirmed, so nothing may change (no display torn
+    // down, no generation advance).
     attempt.rollback(&host, sid)?;
     assert_eq!(
         host.session_virtual_displays(sid).len(),
@@ -1699,7 +1748,8 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
         "已确认尝试的无动作回滚不得推进代际"
     );
 
-    // 对照：未确认的尝试仍可定向回收，且只回收本次新增的屏。
+    // Control: an unconfirmed attempt can still be reclaimed in a targeted way, and only the
+    // display added this time is reclaimed.
     let unconfirmed = PendingDisplayAttach::begin(&host, sid);
     attach_extend(&host, sid, 1, &mut injector)?;
     let pending = host
@@ -1724,7 +1774,8 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
     Ok(())
 }
 
-/// 以扩展模式挂载指定槽位的虚拟屏，供未确认回收回归复用。
+/// Attaches a virtual display in the given slot in extended mode, reused by the unconfirmed
+/// reclamation regressions.
 fn attach_extend(
     host: &HostSessionOrchestrator,
     session_id: nndesk_domain::SessionId,
@@ -1744,11 +1795,17 @@ fn attach_extend(
     )
 }
 
-/// 同时核对一次性重同步请求的消费边界，过期探测继续重试，有效提交才结束本轮探测。
-/// 回归验证（评审意见 2）：
-/// 1. 双会话并发时，会话 A 触发漂移提交新代际并送达后，会话 B 仍能感知新代际并同步注入器与控制端，绝不漏更新；
-/// 2. 首次发送失败时，不推进 `last_delivered_generation`，下个 tick 自动重试直至发送成功；
-/// 3. 异步枚举期间用户关闭虚拟屏推进代际后，旧快照条件提交必须被原子拒绝，绝不将已删除屏幕写回。
+/// Also checks the consumption boundary of the one-shot resync request: expired probes keep
+/// retrying, and only a valid commit ends this probe round.
+/// Regression (review comment 2):
+/// 1. With two concurrent sessions, after session A triggers a drift commit of a new generation and
+///    delivers it, session B still sees the new generation and syncs its injector and viewer, never
+///    missing an update;
+/// 2. When the first send fails, `last_delivered_generation` is not advanced and the next tick
+///    retries automatically until the send succeeds;
+/// 3. When the user closes a virtual display during async enumeration and the generation advances,
+///    the conditional commit of the old snapshot must be refused atomically, never writing back the
+///    deleted display.
 #[tokio::test]
 async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_snapshot_after_detach()
  {
@@ -1760,7 +1817,8 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
         .rotate_temporary_pin([5, 6, 7, 8, 1, 2, 3, 4], Utc::now(), 600, false)
         .expect("pin");
 
-    // 建立双会话：A（FullControl 桌面会话）与 B（ViewOnly 并发桌面会话）
+    // Set up two sessions: A (FullControl desktop session) and B (concurrent ViewOnly desktop
+    // session)
     let (rec_a, _) = handshake(
         &host,
         endpoint_id("peer_sync_a"),
@@ -1825,7 +1883,8 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     let mut sync_a = SessionTopologySyncState::new(gen_before_drift);
     let mut sync_b = SessionTopologySyncState::new(gen_before_drift);
 
-    // 1. 会话 A 检测到分辨率回落为 1920x1080 并条件提交新代际
+    // 1. Session A detects the resolution falling back to 1920x1080 and conditionally commits a new
+    //    generation
     let mut settled = initial_with_vdisp.clone();
     settled.last_mut().expect("vdisp").width = 1920;
     settled.last_mut().expect("vdisp").height = 1080;
@@ -1851,7 +1910,7 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     assert!(new_gen > gen_before_drift);
     assert!(!sync_a.should_probe_drift(now + cooldown * 2, cooldown, false, false));
 
-    // 会话 A 同步注入器并成功送达
+    // Session A syncs its injector and delivers successfully
     let (a_gen, a_need_inj, _) = sync_a
         .pending_delivery(&host, rec_a.session_id)
         .expect("A pending");
@@ -1861,7 +1920,8 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     sync_a.mark_delivered(a_gen);
     assert!(sync_a.pending_delivery(&host, rec_a.session_id).is_none());
 
-    // 2. 会话 B 不得因 A 已更新全局列表而跳过刷新；且首次发送失败后下次 tick 必须继续重试
+    // 2. Session B must not skip the refresh because A already updated the global list, and after
+    //    the first failed send the next tick must keep retrying
     let (b_gen_1, b_need_inj_1, b_displays_1) = sync_b
         .pending_delivery(&host, rec_b.session_id)
         .expect("B must also receive update");
@@ -1869,10 +1929,11 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     assert!(b_need_inj_1);
     assert_eq!(b_displays_1.last().expect("vdisp").width, 1920);
     sync_b.mark_injector_synced(b_gen_1);
-    // 模拟首次发送 DisplayTopology 失败：不调用 mark_delivered
+    // Simulate the first DisplayTopology send failing: mark_delivered is not called
     assert_eq!(sync_b.last_delivered_generation(), gen_before_drift);
 
-    // 下个 tick 重试：注入器无需重复同步，但控制消息仍待重试送达
+    // Retry on the next tick: the injector needs no repeated sync, but the control message is still
+    // pending delivery
     let (b_gen_2, b_need_inj_2, _) = sync_b
         .pending_delivery(&host, rec_b.session_id)
         .expect("B must retry after failed send");
@@ -1881,7 +1942,9 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     sync_b.mark_delivered(b_gen_2);
     assert!(sync_b.pending_delivery(&host, rec_b.session_id).is_none());
 
-    // 3. 异步枚举期间用户关闭虚拟屏：代际推进，旧枚举快照（仍含已删除虚拟屏）必须被原子拒绝
+    // 3. The user closes a virtual display during async enumeration: the generation advances, and
+    //    the old enumeration snapshot (still containing the deleted virtual display) must be
+    //    refused atomically
     let (gen_before_enum, stale_snapshot_with_vdisp) = host.displays_with_generation();
     host.handle_control_message(
         rec_a.session_id,

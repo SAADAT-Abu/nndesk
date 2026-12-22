@@ -1,12 +1,19 @@
-//! RFC 5389 国内优先的 STUN 公网映射与 NAT 拓扑异步探测引擎。
+//! RFC 5389 STUN public mapping and NAT topology async probe engine, preferring domestic servers.
 //!
-//! 设计原因与关键约束：
-//! - 自建双端口与国内节点优先，只有首轮零有效观测时才尝试海外节点。
-//! - **严防离线/沙箱/Fake-IP 误报 `UdpBlocked`**：DNS 超时、解析结果全为 Fake-IP、`send_to` 无路由失败或回包全为非公网地址时
-//!   一律返回 `StunNatTopology::Unknown`；仅当确已向真实公网 IP 发出 STUN 包全超时、且并发 TCP 公网连通性探针证实外网可达时，
-//!   才判定为防火墙封禁 UDP 出站（`StunNatTopology::UdpBlocked`）；
-//! - **消除 `drop` 再 `bind` 端口抢占竞态**：核心引擎 `probe_stun_on_socket` 直接在调用方持有的存活 `UdpSocket`
-//!   上原位完成探测；端点启动路径持续持有端口所有权至 `iroh::Endpoint::bind` 前一刻。
+//! Design and key constraints:
+//! - self-hosted dual ports and domestic nodes come first; overseas nodes are only tried when the
+//!   first round has zero valid observations.
+//! - **Never falsely report `UdpBlocked` when offline/sandboxed/under Fake-IP**: DNS timeouts,
+//!   resolution results that are all Fake-IP, `send_to` failing with no route, or replies that are
+//!   all non-public addresses
+//!   always return `StunNatTopology::Unknown`; only when STUN packets were really sent to real
+//!   public IPs and all timed out, and a concurrent TCP public connectivity probe confirms the
+//!   internet is reachable,
+//!   is it judged as a firewall blocking outbound UDP (`StunNatTopology::UdpBlocked`);
+//! - **Eliminates the port takeover race of `drop` then `bind`**: the core engine
+//!   `probe_stun_on_socket` probes in place on the live `UdpSocket`
+//!   the caller holds; the endpoint startup path keeps port ownership until right before
+//!   `iroh::Endpoint::bind`.
 //!
 //! @author kongweiguang
 
@@ -31,10 +38,11 @@ pub use crate::stun_wire::{
     parse_stun_binding_response, select_cone_external_addr,
 };
 
-/// 国内节点用于采集同一路由策略下的映射。
+/// Domestic nodes are used to collect mappings under the same routing policy.
 pub const DEFAULT_DOMESTIC_STUN_SERVERS: [&str; 2] =
     ["stun.miwifi.com:3478", "stun.chat.bilibili.com:3478"];
-/// 海外解析可能走代理出口，仅用于国内与自建节点均无有效观测时。
+/// Overseas resolution may go through a proxy exit, so it is only used when neither domestic nor
+/// self-hosted nodes give a valid observation.
 pub const FALLBACK_OVERSEAS_STUN_SERVERS: [&str; 1] = ["stun.cloudflare.com:3478"];
 
 const DEFAULT_STUN_DNS_BUDGET: Duration = Duration::from_millis(320);
@@ -42,13 +50,16 @@ const DEFAULT_STUN_PROBE_BUDGET: Duration = Duration::from_millis(620);
 const SECOND_OBSERVATION_SETTLE_BUDGET: Duration = Duration::from_millis(110);
 const DEFAULT_WAN_TCP_CHECK_BUDGET: Duration = Duration::from_millis(350);
 
-/// 直接在调用方已绑定且持续持有的 `UdpSocket` 上向异源 STUN 节点并发发起探测：
-/// 全程**零 `drop`、零重绑**，且自动结合公网 TCP 连通性区分离线 `Unknown` 与真实 `UdpBlocked`。
+/// Probes distinct-source STUN nodes concurrently directly on the `UdpSocket` the caller has bound
+/// and keeps holding:
+/// **zero `drop`, zero rebinding** throughout, automatically combining public TCP connectivity to
+/// tell offline `Unknown` from real `UdpBlocked`.
 pub async fn probe_stun_on_socket(socket: &UdpSocket, servers: &[&str]) -> StunTopologyProbe {
     probe_stun_on_socket_with_extra(socket, servers, &[]).await
 }
 
-/// 在存活 `UdpSocket` 上执行异源 STUN 探测，并允许调用方/测试显式注入用于二次确认外网可达性的 TCP 探测端点。
+/// Runs distinct-source STUN probes on a live `UdpSocket`, letting callers/tests explicitly inject
+/// the TCP probe endpoints used to double-check internet reachability.
 pub async fn probe_stun_on_socket_with_tcp_targets(
     socket: &UdpSocket,
     servers: &[&str],
@@ -57,7 +68,8 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
     probe_round(socket, servers, &[], custom_tcp_targets).await
 }
 
-/// 在指定套接字上优先发送自建端口探测，域名解析与这些事务并发执行。
+/// Sends the self-hosted port probes first on the given socket, with domain resolution running
+/// concurrently with those transactions.
 pub async fn probe_stun_on_socket_with_extra(
     socket: &UdpSocket,
     servers: &[&str],
@@ -66,7 +78,8 @@ pub async fn probe_stun_on_socket_with_extra(
     probe_round(socket, servers, extra_stun_addrs, None).await
 }
 
-/// 两阶段共用同一源端口，海外出口仅在整轮没有有效映射时参与。
+/// Both stages share the same source port; overseas exits only take part when the whole round has
+/// no valid mapping.
 pub(crate) async fn probe_preferred_routes(
     socket: &UdpSocket,
     extra_stun_addrs: &[SocketAddr],
@@ -80,7 +93,7 @@ pub(crate) async fn probe_preferred_routes(
     .await
 }
 
-/// 注入两组 STUN 路由，以便在同一个真实套接字上验证海外回退。
+/// Injects two groups of STUN routes, to verify the overseas fallback on the same real socket.
 async fn probe_routes(
     socket: &UdpSocket,
     domestic: &[&str],
@@ -103,7 +116,8 @@ async fn probe_routes(
 #[path = "../tests/unit/stun_fallback.rs"]
 mod tests;
 
-/// 一次成功发送对应一条独立事务；保留发包顺序供 NAT 端口分配预测使用。
+/// Each successful send corresponds to a separate transaction; send order is kept for NAT port
+/// allocation prediction.
 async fn send_probe(
     socket: &UdpSocket,
     target: SocketAddr,
@@ -120,7 +134,8 @@ async fn send_probe(
     }
 }
 
-/// 自建端点按完整地址去重，域名仍按 IP 去重以免同一 DNS 出口伪造共识。
+/// Self-hosted endpoints are deduped by full address, while domain names are still deduped by IP so
+/// the same DNS exit cannot fake consensus.
 async fn probe_round(
     socket: &UdpSocket,
     servers: &[&str],
@@ -263,7 +278,7 @@ async fn probe_round(
     report
 }
 
-/// 构造 `Unknown` 拓扑报告辅助函数。
+/// Helper building an `Unknown` topology report.
 fn unknown_probe(local_port: u16) -> StunTopologyProbe {
     StunTopologyProbe {
         local_port,
@@ -271,7 +286,8 @@ fn unknown_probe(local_port: u16) -> StunTopologyProbe {
     }
 }
 
-/// 组装公网 TCP 二次确认目标：结合本次实际发包的公网 STUN 节点 443 端口与国内外双高可用公共任播 HTTPS 端口。
+/// Assembles the public TCP double-check targets: port 443 of the public STUN nodes actually probed
+/// this time plus highly available public anycast HTTPS ports at home and abroad.
 fn build_default_wan_tcp_targets(public_stun_ips: &[IpAddr]) -> Vec<SocketAddr> {
     let mut targets = Vec::with_capacity(public_stun_ips.len() + 2);
     for &ip in public_stun_ips.iter().take(2) {
@@ -282,7 +298,9 @@ fn build_default_wan_tcp_targets(public_stun_ips: &[IpAddr]) -> Vec<SocketAddr> 
     targets
 }
 
-/// 并发发起轻量 TCP 三次握手探测，任一目标在预算内连通即证实本机具备基础外网出站路由（立即中止其余探测）。
+/// Starts lightweight TCP three-way handshake probes concurrently; any target connecting within the
+/// budget proves this machine has a basic outbound internet route (aborting the remaining probes
+/// immediately).
 async fn confirm_wan_tcp_reachable(targets: &[SocketAddr], budget: Duration) -> bool {
     if targets.is_empty() || budget.is_zero() {
         return false;
@@ -311,7 +329,8 @@ async fn confirm_wan_tcp_reachable(targets: &[SocketAddr], budget: Duration) -> 
     reachable
 }
 
-/// 使用独立临时 UDP 套接字向给定异源 STUN 列表探测本机 NAT 拓扑（不涉任何端口重绑）。
+/// Probes the local NAT topology against the given distinct-source STUN list with a separate
+/// temporary UDP socket (no port rebinding involved).
 pub async fn probe_stun_topology_with_servers(servers: &[&str]) -> StunTopologyProbe {
     let Ok(socket) =
         bind_resilient_udp_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()).await
@@ -321,7 +340,8 @@ pub async fn probe_stun_topology_with_servers(servers: &[&str]) -> StunTopologyP
     probe_stun_on_socket(&socket, servers).await
 }
 
-/// 诊断与端点绑定共用国内优先策略，避免二者报告不同出口。
+/// Diagnostics and endpoint binding share the domestic-first policy, so the two never report
+/// different exits.
 pub async fn probe_stun_topology() -> StunTopologyProbe {
     probe_stun_holding_socket_with_custom(&[])
         .await
@@ -329,8 +349,10 @@ pub async fn probe_stun_topology() -> StunTopologyProbe {
         .unwrap_or_default()
 }
 
-/// 绑定 IPv4 UDP 套接字执行国内优先探测并连同存活套接字一并返回，
-/// 使调用方在完成全部端点配置前持续持有端口所有权，消除构造窗口内的端口抢占。
+/// Binds an IPv4 UDP socket, runs the domestic-first probe and returns it together with the live
+/// socket,
+/// so the caller keeps port ownership until all endpoint configuration is complete, eliminating
+/// port takeover during the construction window.
 pub async fn probe_stun_holding_socket_with_custom(
     extra_stun_addrs: &[SocketAddr],
 ) -> Option<(UdpSocket, StunTopologyProbe)> {
@@ -344,7 +366,8 @@ pub async fn probe_stun_holding_socket_with_custom(
     Some((socket, probe))
 }
 
-/// 复用国内优先策略，向旧调用方提供可在原端口使用的锥形映射。
+/// Reuses the domestic-first policy to provide older callers with a cone mapping usable on the
+/// original port.
 pub async fn probe_domestic_stun_mapping() -> Option<StunNatProbeResult> {
     let report = probe_stun_topology().await;
     let result = report.to_cone_probe_result();

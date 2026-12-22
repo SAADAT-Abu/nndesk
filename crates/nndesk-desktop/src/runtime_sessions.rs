@@ -379,7 +379,7 @@ impl DesktopRuntime {
         self.runtime_handle.spawn(async move {
             let deadline = ShutdownDeadline::from_timeout(VIEWER_CONNECT_TIMEOUT);
             if let Err(err) = session_for_connect.connect_and_start(deadline).await {
-                warn!("主控端会话建链失败：{err}");
+                warn!("Failed to establish the controller session link: {err}");
             }
         });
 
@@ -397,7 +397,9 @@ impl DesktopRuntime {
             .await
             .is_err()
         {
-            warn!("停机时排空设置保存队列超时，可能存在未落盘设置");
+            warn!(
+                "Timed out draining the settings save queue at shutdown; some settings may not be saved"
+            );
         }
         self.pin_watchdog_cancel.cancel();
         if let Some(ref svc) = self.service_host {

@@ -155,7 +155,9 @@ pub fn create_headless_power_and_viewport_control(
     if !loopback_only {
         nndesk_infrastructure::configure_global_state_watchdog_dir(config_root.to_path_buf());
         if let Err(err) = controller.startup_self_heal() {
-            warn!("无头被控端启动自检恢复活动窗口视口自适应账本失败：{err}");
+            warn!(
+                "The headless host failed to restore the active window viewport adaptation ledger in the startup self-check: {err}"
+            );
         }
     }
     let _ = create_host_power_control;

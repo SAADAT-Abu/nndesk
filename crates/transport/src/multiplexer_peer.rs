@@ -1,4 +1,5 @@
-//! `IrohPeerTransport` 的 `PeerTransport` 端口实现、Plane 0 未知扩展控制帧容错读取与有界关闭流程。
+//! `IrohPeerTransport`'s `PeerTransport` port implementation, tolerant reading of unknown Plane 0
+//! extension control frames and bounded close flow.
 //!
 //! @author kongweiguang
 
@@ -25,7 +26,8 @@ const CONTROL_CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 const MAX_CLOSE_REASON_BYTES: usize = 512;
 
 impl Drop for IrohPeerTransport {
-    /// 兜底释放后台任务句柄并取消令牌，防止上层直接丢弃连接对象时泄漏协程。
+    /// Fallback release of background task handles and cancellation of tokens, so tasks do not leak
+    /// when upper layers drop the connection object directly.
     fn drop(&mut self) {
         self.shutdown.cancel();
         self.control.mark_closed_if_pending();
@@ -41,26 +43,27 @@ impl Drop for IrohPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for IrohPeerTransport {
-    /// 主连接的用途不受媒体链路切换影响。
+    /// The main connection's purpose is unaffected by media link switches.
     fn connection_purpose(&self) -> nndesk_application::ports::transport::ConnectionPurpose {
         crate::quic_adapter::negotiated_purpose(&self.conn).expect("validated NNDesk ALPN")
     }
 
-    /// 手动强制中继会撤销在途探测并使已发布的直连进入回退。
+    /// Manual forced relay revokes in-flight probes and makes the published direct path fall back.
     fn set_p2p_force_relay(&self, enabled: bool) {
         if let Some(actor) = &self.upgrade {
             actor.force_relay(enabled);
         }
     }
-    /// 将动态端口调用分派至同一具象会话控制器。
+    /// Dispatches dynamic port calls to the same concrete session controller.
     fn configure_p2p_upgrade(&self, bits: u64) {
         IrohPeerTransport::configure_p2p_upgrade(self, bits);
     }
-    /// 只通过本会话信令队列驱动探测。
+    /// Probes are driven only through this session's signalling queue.
     fn handle_p2p_upgrade_signal(&self, msg: nndesk_protocol::P2pUpgradeMessage) {
         IrohPeerTransport::handle_p2p_upgrade_signal(self, msg);
     }
-    /// UI 只读取本连接 actor 的状态，能力尚未协商时隐藏升级入口。
+    /// The UI only reads this connection actor's state, and hides the upgrade entry while
+    /// capabilities are not yet negotiated.
     fn p2p_upgrade_phase(&self) -> nndesk_domain::P2pUpgradePhase {
         self.upgrade
             .as_ref()
@@ -69,7 +72,8 @@ impl PeerTransport for IrohPeerTransport {
             })
     }
 
-    /// 请求通过同步单飞门闩，避免用户连点创建多轮套接字。
+    /// Requests pass a synchronous single-flight latch, so repeated user clicks do not create
+    /// multiple rounds of sockets.
     fn trigger_p2p_upgrade(&self) -> bool {
         self.upgrade.as_ref().is_some_and(|actor| actor.trigger())
     }
@@ -77,7 +81,7 @@ impl PeerTransport for IrohPeerTransport {
         self.remote_id.clone()
     }
 
-    /// 使用与 ABR 一致的当前路由采样。
+    /// Uses the same current route sample as ABR.
     fn stats(&self) -> PeerConnectionStats {
         let mut tracker = self
             .stats_tracker
@@ -86,13 +90,15 @@ impl PeerTransport for IrohPeerTransport {
         self.sample_active(&mut tracker)
     }
 
-    /// 所有业务发送入口与切换标记共用一把顺序锁。
+    /// Every business send entry point and the cutover marker share one order lock.
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
         self.mux.writer.write(message.clone()).await
     }
 
-    /// 读取下一条已知控制消息：对端新版本末尾追加的未知变体记录 `warn!` 后跳过继续读取，
-    /// 绝不因前向扩展炸断整条会话；帧长超限、已知变体畸形与流 EOF 保持原有报错/结束语义。
+    /// Reads the next known control message: unknown variants appended by newer peers are logged
+    /// with `warn!` and skipped,
+    /// never breaking the whole session over forward extensions; oversized frames, malformed known
+    /// variants and stream EOF keep the original error/end semantics.
     async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError> {
         let mut rx = self.control_rx.lock().await;
         let next = tokio::select! {biased; next=rx.recv()=>next.unwrap_or(Ok(None)),_=self.shutdown.cancelled()=>Ok(None)};
@@ -102,7 +108,8 @@ impl PeerTransport for IrohPeerTransport {
         next
     }
 
-    /// 报文整体写入；若直连已关闭可安全地在主路径重试失败的提交。
+    /// The packet is written as a whole; if the direct path is closed, the failed submit can safely
+    /// be retried on the main path.
     async fn send_datagram(&self, packet: &DatagramPacket) -> Result<(), AppError> {
         let (_, conn) = self.mux.route.snapshot();
         let encoded = packet.to_bytes()?;
@@ -110,7 +117,7 @@ impl PeerTransport for IrohPeerTransport {
             && encoded.len() > max_size
         {
             return Err(AppError::Transport(format!(
-                "Datagram 长度 {} 超过当前连接 Path MTU 上限 {}",
+                "Datagram length {} exceeds the current connection Path MTU limit {}",
                 encoded.len(),
                 max_size
             )));
@@ -126,10 +133,12 @@ impl PeerTransport for IrohPeerTransport {
                     Err(err)
                 }
             })
-            .map_err(|err| AppError::Transport(format!("发送 Plane 1 Datagram 失败：{err}")))
+            .map_err(|err| {
+                AppError::Transport(format!("Failed to send the Plane 1 datagram: {err}"))
+            })
     }
 
-    /// 单个消费者可同时收到两个端点的数据报。
+    /// A single consumer can receive datagrams from both endpoints at the same time.
     async fn recv_datagram(&self) -> Result<Option<DatagramPacket>, AppError> {
         let mut rx = self.datagram_rx.lock().await;
         let next = tokio::select! {biased; next=rx.recv()=>next.unwrap_or(Ok(None)),_=self.shutdown.cancelled()=>Ok(None)};
@@ -151,23 +160,20 @@ impl PeerTransport for IrohPeerTransport {
         Ok(self.incoming_video.pop().await)
     }
 
-    /// 流在打开时固定路由，切换不会迁移已打开的双工流。
+    /// Streams are routed at open time, and a cutover does not migrate already open duplex streams.
     async fn open_bulk_stream(
         &self,
         kind: BulkChannelKind,
     ) -> Result<Box<dyn BulkStream>, AppError> {
-        let (mut send, recv) = self
-            .mux
-            .route
-            .snapshot()
-            .1
-            .open_bi()
-            .await
-            .map_err(|err| AppError::Transport(format!("打开 Plane 3 批量子流失败：{err}")))?;
+        let (mut send, recv) = self.mux.route.snapshot().1.open_bi().await.map_err(|err| {
+            AppError::Transport(format!("Failed to open the Plane 3 bulk substream: {err}"))
+        })?;
         let _ = send.set_priority(BULK_STREAM_PRIORITY);
-        send.write_all(&[kind as u8])
-            .await
-            .map_err(|err| AppError::Transport(format!("写入 Plane 3 子通道标识失败：{err}")))?;
+        send.write_all(&[kind as u8]).await.map_err(|err| {
+            AppError::Transport(format!(
+                "Failed to write the Plane 3 subchannel identifier: {err}"
+            ))
+        })?;
         Ok(Box::new(IrohBulkStream::new(send, recv)))
     }
 
@@ -178,7 +184,8 @@ impl PeerTransport for IrohPeerTransport {
         tokio::select! {biased; item=rx.recv()=>Ok(item),_=self.conn.closed()=>Ok(None),_=self.shutdown.cancelled()=>Ok(None)}
     }
 
-    /// 在同一截止时间内等待升级演员释放直连套接字及四平面任务。
+    /// Waits within the same deadline for the upgrade actor to release the direct socket and the
+    /// four-plane tasks.
     async fn close(&self, reason: &str, deadline: Instant) -> Result<(), AppError> {
         let budget = ShutdownDeadline::at(deadline);
         let flush_deadline =
@@ -214,7 +221,9 @@ impl PeerTransport for IrohPeerTransport {
         };
         handles.extend(self.video_hub.drain_tasks());
         if await_or_abort_tasks(handles, budget).await {
-            return Err(AppError::Timeout("关闭四平面复用后台任务超时".to_owned()));
+            return Err(AppError::Timeout(
+                "Closing the four-plane multiplexing background task timed out".to_owned(),
+            ));
         }
         upgrade_result
     }

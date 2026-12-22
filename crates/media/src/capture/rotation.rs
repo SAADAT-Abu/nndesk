@@ -1,12 +1,13 @@
-//! DXGI 显示器旋转的纯 Rust 坐标、脏区与 BGRA 像素变换。
+//! Pure Rust coordinate, dirty rect and BGRA pixel transforms for DXGI display rotation.
 //!
-//! 这里不依赖 Windows 类型，以便所有平台复用同一套顺时针恢复数学；DXGI 原始枚举只在边界处归一化。
+//! This has no dependency on Windows types, so every platform reuses the same clockwise restoration
+//! math; raw DXGI enums are normalized only at the boundary.
 //!
 //! @author kongweiguang
 
 use nndesk_application::{AppError, ports::media::DirtyRect};
 
-/// DXGI 桌面表面相对 upright 桌面的顺时针旋转量。
+/// Clockwise rotation of the DXGI desktop surface relative to the upright desktop.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum DisplayRotation {
     #[default]
@@ -16,14 +17,18 @@ pub enum DisplayRotation {
     Rotate270,
 }
 
-/// 以 duplication 描述为权威来源归一化旋转；仅在 UNSPECIFIED 时回退到 output 描述。
+/// Normalizes the rotation using the duplication description as the authoritative source, falling
+/// back to the output description only when UNSPECIFIED.
 ///
-/// 未知枚举必须显式拒绝，避免把驱动新值静默解释成错误方向；两处已指定且不一致时保留 duplication 值并通知调用方记录诊断。
+/// Unknown enums must be refused explicitly, so new driver values are not silently interpreted as
+/// the wrong direction; when both are specified and disagree, the duplication value is kept and the
+/// caller told to log a diagnosis.
 pub fn resolve_dxgi_rotation(
     dupl_raw: i32,
     output_raw: i32,
 ) -> Result<(DisplayRotation, bool), i32> {
-    /// 将单个原始枚举拆成「未指定」或领域旋转，未知值原样返回供诊断。
+    /// Splits a single raw enum into "unspecified" or a domain rotation, returning unknown values
+    /// as-is for diagnosis.
     fn specified(raw: i32) -> Result<Option<DisplayRotation>, i32> {
         match raw {
             0 => Ok(None),
@@ -35,7 +40,8 @@ pub fn resolve_dxgi_rotation(
         }
     }
 
-    // 两个原始值都先验证，避免 authoritative 分支意外吞掉另一个接口返回的未知枚举。
+    // Both raw values are validated first, so the authoritative branch cannot accidentally swallow
+    // an unknown enum returned by the other interface.
     let dupl = specified(dupl_raw)?;
     let output = specified(output_raw)?;
     let (rotation, mismatched) = match (dupl, output) {
@@ -47,7 +53,8 @@ pub fn resolve_dxgi_rotation(
     Ok((rotation, mismatched))
 }
 
-/// 返回顺时针恢复后的尺寸；90°/270° 只交换宽高，不做缩放或裁剪。
+/// Returns the size after clockwise restoration; 90/270 degrees only swap width and height, without
+/// scaling or cropping.
 pub const fn rotated_dimensions(
     src_width: u32,
     src_height: u32,
@@ -59,7 +66,8 @@ pub const fn rotated_dimensions(
     }
 }
 
-/// 将 upright 目标像素反向映射到未旋转源像素，供 CPU 与 HLSL 保持完全一致的最近邻坐标契约。
+/// Maps upright target pixels back to unrotated source pixels, so the CPU and HLSL keep exactly the
+/// same nearest-neighbour coordinate contract.
 pub const fn map_dst_pixel_to_src(
     dst_x: u32,
     dst_y: u32,
@@ -78,9 +86,11 @@ pub const fn map_dst_pixel_to_src(
     }
 }
 
-/// 将源坐标系中的 half-open 脏区裁剪后前向变换到 upright 坐标系。
+/// Clips a half-open dirty rect in the source coordinate system, then transforms it forward into
+/// the upright coordinate system.
 ///
-/// 使用 `x1/y1` 而非矩形宽高直接旋转，才能让奇数尺寸和单像素边界与逐像素反向映射严格一致。
+/// Rotating `x1/y1` directly rather than the rect width and height is what keeps odd sizes and
+/// single-pixel boundaries strictly consistent with per-pixel reverse mapping.
 pub fn rotate_dirty_rect(
     rect: DirtyRect,
     src_width: u32,
@@ -109,9 +119,12 @@ pub fn rotate_dirty_rect(
     })
 }
 
-/// 按任意源/目标步长复制 BGRA 并顺时针恢复方向，不修改任何色彩字节。
+/// Copies BGRA with any source/target stride and restores the orientation clockwise, without
+/// modifying any color bytes.
 ///
-/// Buffer 长度按“最后一行只需有效像素字节”校验，允许 D3D11 `RowPitch` 尾部填充存在或缺失；失败时不写目标缓冲。
+/// Buffer length is checked as "the last row only needs valid pixel bytes", allowing D3D11
+/// `RowPitch` trailing padding to be present or absent; on failure the target buffer is not
+/// written.
 pub fn rotate_bgra_cpu(
     src: &[u8],
     src_stride: usize,
@@ -122,37 +135,44 @@ pub fn rotate_bgra_cpu(
     dst_stride: usize,
 ) -> Result<(u32, u32), AppError> {
     if src_width == 0 || src_height == 0 {
-        return Err(AppError::Media("旋转 BGRA 尺寸不能为零".to_owned()));
+        return Err(AppError::Media(
+            "The rotated BGRA size cannot be zero".to_owned(),
+        ));
     }
     let (dst_width, dst_height) = rotated_dimensions(src_width, src_height, rotation);
     let src_row_bytes = (src_width as usize)
         .checked_mul(4)
-        .ok_or_else(|| AppError::Media("旋转 BGRA 源行字节溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("Rotated BGRA source row bytes overflowed".to_owned()))?;
     let dst_row_bytes = (dst_width as usize)
         .checked_mul(4)
-        .ok_or_else(|| AppError::Media("旋转 BGRA 目标行字节溢出".to_owned()))?;
+        .ok_or_else(|| AppError::Media("Rotated BGRA target row bytes overflowed".to_owned()))?;
     if src_stride < src_row_bytes || dst_stride < dst_row_bytes {
         return Err(AppError::Media(format!(
-            "旋转 BGRA 步长不足：src={src_stride}/{src_row_bytes}, dst={dst_stride}/{dst_row_bytes}"
+            "Rotated BGRA stride too small: src={src_stride}/{src_row_bytes}, dst={dst_stride}/{dst_row_bytes}"
         )));
     }
     let src_required = (src_height as usize - 1)
         .checked_mul(src_stride)
         .and_then(|bytes| bytes.checked_add(src_row_bytes))
-        .ok_or_else(|| AppError::Media("旋转 BGRA 源缓冲长度溢出".to_owned()))?;
+        .ok_or_else(|| {
+            AppError::Media("Rotated BGRA source buffer length overflowed".to_owned())
+        })?;
     let dst_required = (dst_height as usize - 1)
         .checked_mul(dst_stride)
         .and_then(|bytes| bytes.checked_add(dst_row_bytes))
-        .ok_or_else(|| AppError::Media("旋转 BGRA 目标缓冲长度溢出".to_owned()))?;
+        .ok_or_else(|| {
+            AppError::Media("Rotated BGRA target buffer length overflowed".to_owned())
+        })?;
     if src.len() < src_required || dst.len() < dst_required {
         return Err(AppError::Media(format!(
-            "旋转 BGRA 缓冲不足：src={}/{src_required}, dst={}/{dst_required}",
+            "Rotated BGRA buffer too small: src={}/{src_required}, dst={}/{dst_required}",
             src.len(),
             dst.len()
         )));
     }
 
-    // Identity 是常见快速路径，按行复制同时保留两端步长填充，不引入逐像素开销。
+    // Identity is the common fast path, copying row by row while keeping the padding of both
+    // strides, without per-pixel overhead.
     if rotation == DisplayRotation::Identity {
         for y in 0..src_height as usize {
             let src_start = y * src_stride;

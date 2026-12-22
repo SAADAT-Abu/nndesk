@@ -18,9 +18,9 @@ use crate::{
 /// 将实际生效防窥模式转换为面向用户的中文标签，用于诚实展示被控端降级后的状态。
 fn privacy_mode_label(mode: PrivacyScreenMode) -> &'static str {
     match mode {
-        PrivacyScreenMode::Off => "防窥模式已关闭",
-        PrivacyScreenMode::BlackoutCurtain => "隐私黑屏",
-        PrivacyScreenMode::MonitorPowerOff => "关闭远端物理屏",
+        PrivacyScreenMode::Off => "Privacy mode turned off",
+        PrivacyScreenMode::BlackoutCurtain => "Privacy black screen",
+        PrivacyScreenMode::MonitorPowerOff => "Turn off remote physical screen",
     }
 }
 
@@ -46,11 +46,14 @@ impl SystemControlAckTracker {
             return AckOutcome::simple(BannerTone::Info, "");
         }
         let label = match action {
-            SystemControlKind::PrivacyScreen => "防窥模式",
-            SystemControlKind::LockRemoteInput => "远端键鼠锁定",
-            _ => "系统控制",
+            SystemControlKind::PrivacyScreen => "Privacy mode",
+            SystemControlKind::LockRemoteInput => "Remote keyboard & mouse lock",
+            _ => "System control",
         };
-        AckOutcome::simple(BannerTone::Error, format!("{label}指令发送失败：{detail}"))
+        AckOutcome::simple(
+            BannerTone::Error,
+            format!("Failed to send the {label} command: {detail}"),
+        )
     }
 
     /// 挂载和独占屏共用回执类型。挂载确认后只等拓扑，重复回执或迟到的拔除结果不再改变本次等待。
@@ -79,24 +82,24 @@ impl SystemControlAckTracker {
                 if op.legacy_uncertain_retry {
                     return AckOutcome::simple(
                         BannerTone::Error,
-                        "旧版被控端上一防窥请求已超时，实际状态不确定；已忽略迟到回执，请重新连接对账",
+                        "The previous privacy request to an older host timed out and the actual state is uncertain; the late receipt was ignored. Please reconnect to reconcile",
                     );
                 }
                 if ack.accepted {
                     self.commit_privacy_mode(op.target);
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         match op.target {
-                            PrivacyScreenMode::Off => "防窥模式已关闭",
-                            PrivacyScreenMode::BlackoutCurtain => "隐私黑屏已开启",
-                            PrivacyScreenMode::MonitorPowerOff => "已关闭远端物理屏",
+                            PrivacyScreenMode::Off => "Privacy mode turned off",
+                            PrivacyScreenMode::BlackoutCurtain => "Privacy black screen turned on",
+                            PrivacyScreenMode::MonitorPowerOff => "Remote physical screen turned off",
                         }
                         .to_owned()
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("被控端防窥模式操作失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换防窥模式".to_owned());
+                        .map(|d| format!("The host's privacy mode operation failed: {d}"))
+                        .unwrap_or_else(|| "The host refused to switch privacy mode".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -114,23 +117,23 @@ impl SystemControlAckTracker {
                 if op.legacy_uncertain_retry {
                     return AckOutcome::simple(
                         BannerTone::Error,
-                        "旧版被控端上一键鼠锁定请求已超时，实际状态不确定；已忽略迟到回执，请重新连接对账",
+                        "The previous keyboard & mouse lock request to an older host timed out and the actual state is uncertain; the late receipt was ignored. Please reconnect to reconcile",
                     );
                 }
                 if ack.accepted {
                     self.remote_input_locked = op.target;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if op.target {
-                            "已锁定远端键鼠".to_owned()
+                            "Remote keyboard & mouse locked".to_owned()
                         } else {
-                            "已解锁远端键鼠".to_owned()
+                            "Remote keyboard & mouse unlocked".to_owned()
                         }
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("锁定远端键鼠失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换键鼠锁定".to_owned());
+                        .map(|d| format!("Failed to lock the remote keyboard & mouse: {d}"))
+                        .unwrap_or_else(|| "The host refused to switch the keyboard & mouse lock".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -144,16 +147,16 @@ impl SystemControlAckTracker {
                     self.host_muted = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
-                            "已静音远端扬声器".to_owned()
+                            "Remote speakers muted".to_owned()
                         } else {
-                            "已恢复远端扬声器外放".to_owned()
+                            "Remote speakers restored".to_owned()
                         }
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("被控端静音切换失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换静音状态".to_owned());
+                        .map(|d| format!("The host's mute toggle failed: {d}"))
+                        .unwrap_or_else(|| "The host refused to switch the mute state".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -168,9 +171,9 @@ impl SystemControlAckTracker {
                         }
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                             if committed {
-                                "虚拟麦克风已开启".to_owned()
+                                "Virtual microphone turned on".to_owned()
                             } else {
-                                "虚拟麦克风已关闭".to_owned()
+                                "Virtual microphone turned off".to_owned()
                             }
                         });
                         AckOutcome::simple(BannerTone::Success, msg)
@@ -185,18 +188,20 @@ impl SystemControlAckTracker {
                     self.mic_passthrough_enabled = false;
                     let msg = custom_detail
                         .map(|d| {
-                            if d.contains("虚拟麦克风") {
+                            if d.contains("虚拟麦克风")
+                                || d.to_ascii_lowercase().contains("virtual microphone")
+                            {
                                 d.to_owned()
                             } else {
-                                format!("虚拟麦克风已中断：{d}")
+                                format!("Virtual microphone interrupted: {d}")
                             }
                         })
-                        .unwrap_or_else(|| "虚拟麦克风运行中断，已自动关闭".to_owned());
+                        .unwrap_or_else(|| "The virtual microphone was interrupted and turned off automatically".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("虚拟麦克风切换失败：{d}"))
-                        .unwrap_or_else(|| "被控端未配置虚拟声卡或拒绝开启虚拟麦克风".to_owned());
+                        .map(|d| format!("Failed to toggle the virtual microphone: {d}"))
+                        .unwrap_or_else(|| "The host has no virtual sound card configured or refused to turn on the virtual microphone".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -211,9 +216,9 @@ impl SystemControlAckTracker {
                         }
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                             if committed {
-                                "语音对讲已开启".to_owned()
+                                "Voice chat turned on".to_owned()
                             } else {
-                                "语音对讲已关闭".to_owned()
+                                "Voice chat turned off".to_owned()
                             }
                         });
                         AckOutcome::simple(BannerTone::Success, msg)
@@ -228,18 +233,18 @@ impl SystemControlAckTracker {
                     self.voice_intercom_enabled = false;
                     let msg = custom_detail
                         .map(|d| {
-                            if d.contains("语音对讲") {
+                            if d.contains("语音对讲") || d.to_ascii_lowercase().contains("voice chat") {
                                 d.to_owned()
                             } else {
-                                format!("语音对讲已中断：{d}")
+                                format!("Voice chat interrupted: {d}")
                             }
                         })
-                        .unwrap_or_else(|| "语音对讲运行中断，已自动关闭".to_owned());
+                        .unwrap_or_else(|| "Voice chat was interrupted and turned off automatically".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("语音对讲切换失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝开启语音对讲".to_owned());
+                        .map(|d| format!("Failed to toggle voice chat: {d}"))
+                        .unwrap_or_else(|| "The host does not support or refused to turn on voice chat".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -253,16 +258,16 @@ impl SystemControlAckTracker {
                     self.hardware_codec_enabled = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
-                            "本次会话已启用硬件编解码".to_owned()
+                            "Hardware encoding enabled for this session".to_owned()
                         } else {
-                            "本次会话已切换为软件编解码".to_owned()
+                            "Switched to software encoding for this session".to_owned()
                         }
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("切换硬件编解码失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持切换硬件编解码".to_owned());
+                        .map(|d| format!("Failed to switch hardware encoding: {d}"))
+                        .unwrap_or_else(|| "The host does not support switching hardware encoding".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -287,14 +292,14 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome {
                         tone: BannerTone::Success,
-                        message: custom_detail.unwrap_or("虚拟显示器已启用").to_owned(),
+                        message: custom_detail.unwrap_or("Virtual display enabled").to_owned(),
                         virtual_display_accepted: true,
                         displays_restored: false,
                     }
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("启用虚拟屏失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝创建虚拟显示器".to_owned());
+                        .map(|d| format!("Failed to enable the virtual display: {d}"))
+                        .unwrap_or_else(|| "The host does not support or refused to create a virtual display".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -306,12 +311,12 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("已单独销毁选中的虚拟显示器"),
+                        custom_detail.unwrap_or("Removed the selected virtual display"),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("销毁虚拟显示器失败：{d}"))
-                        .unwrap_or_else(|| "被控端未能销毁目标虚拟显示器".to_owned());
+                        .map(|d| format!("Failed to remove the virtual display: {d}"))
+                        .unwrap_or_else(|| "The host failed to remove the target virtual display".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -322,14 +327,14 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome {
                         tone: BannerTone::Success,
-                        message: custom_detail.unwrap_or("已恢复物理显示器拓扑").to_owned(),
+                        message: custom_detail.unwrap_or("Physical display topology restored").to_owned(),
                         virtual_display_accepted: false,
                         displays_restored: true,
                     }
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("恢复物理显示器失败：{d}"))
-                        .unwrap_or_else(|| "被控端未能恢复物理显示器拓扑".to_owned());
+                        .map(|d| format!("Failed to restore physical displays: {d}"))
+                        .unwrap_or_else(|| "The host failed to restore the physical display topology".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -340,9 +345,9 @@ impl SystemControlAckTracker {
                     BannerTone::Error
                 },
                 custom_detail.unwrap_or(if ack.accepted {
-                    "已订阅独立副屏画面流"
+                    "Subscribed to the separate secondary display stream"
                 } else {
-                    "订阅副屏画面流失败"
+                    "Failed to subscribe to the secondary display stream"
                 }),
             ),
             SystemControlKind::UnsubscribeDisplay => AckOutcome::simple(
@@ -352,9 +357,9 @@ impl SystemControlAckTracker {
                     BannerTone::Error
                 },
                 custom_detail.unwrap_or(if ack.accepted {
-                    "副屏已合并回主窗口"
+                    "Secondary display merged back into the main window"
                 } else {
-                    "取消订阅副屏失败"
+                    "Failed to unsubscribe from the secondary display"
                 }),
             ),
             SystemControlKind::DisplayMode => {
@@ -362,12 +367,12 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("远端显示器分辨率已切换"),
+                        custom_detail.unwrap_or("Remote display resolution changed"),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("切换远端分辨率失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝切换目标分辨率".to_owned());
+                        .map(|d| format!("Failed to change the remote resolution: {d}"))
+                        .unwrap_or_else(|| "The host does not support or refused to switch to the target resolution".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -376,12 +381,12 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("远端显示器缩放比例已生效"),
+                        custom_detail.unwrap_or("Remote display scaling applied"),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("修改远端缩放失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝修改缩放比例".to_owned());
+                        .map(|d| format!("Failed to change the remote scaling: {d}"))
+                        .unwrap_or_else(|| "The host does not support or refused to change the scaling".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -392,9 +397,9 @@ impl SystemControlAckTracker {
                     BannerTone::Error
                 },
                 custom_detail.unwrap_or(if ack.accepted {
-                    "加密中转策略已生效"
+                    "Encrypted relay policy applied"
                 } else {
-                    "切换加密中转失败"
+                    "Failed to switch the encrypted relay"
                 }),
             ),
             SystemControlKind::SelectAudioOutputDevice => AckOutcome::simple(
@@ -404,9 +409,9 @@ impl SystemControlAckTracker {
                     BannerTone::Error
                 },
                 custom_detail.unwrap_or(if ack.accepted {
-                    "音频输出设备已切换"
+                    "Audio output device switched"
                 } else {
-                    "切换音频输出设备失败"
+                    "Failed to switch the audio output device"
                 }),
             ),
             SystemControlKind::SelectAudioInputDevice => AckOutcome::simple(
@@ -416,25 +421,25 @@ impl SystemControlAckTracker {
                     BannerTone::Error
                 },
                 custom_detail.unwrap_or(if ack.accepted {
-                    "麦克风输入设备已切换"
+                    "Microphone input device switched"
                 } else {
-                    "切换麦克风输入设备失败"
+                    "Failed to switch the microphone input device"
                 }),
             ),
             SystemControlKind::ColorFormatMutualExclusion => AckOutcome::simple(
                 BannerTone::Info,
-                custom_detail.unwrap_or("锐利 4:4:4 与 10-bit HDR 硬件互斥，已自动协调色彩位深"),
+                custom_detail.unwrap_or("Sharp 4:4:4 and 10-bit HDR are mutually exclusive in hardware; the color bit depth was adjusted automatically"),
             ),
             SystemControlKind::LaunchApp => {
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("已在远端启动应用"),
+                        custom_detail.unwrap_or("App launched on the remote"),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("远端启动应用失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝启动指定应用".to_owned());
+                        .map(|d| format!("Failed to launch the app on the remote: {d}"))
+                        .unwrap_or_else(|| "The host refused to launch the given app".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -443,23 +448,23 @@ impl SystemControlAckTracker {
             | SystemControlKind::HostServiceTakeover => self.apply_input_elevation_ack(ack, false),
             SystemControlKind::PowerAction(power) => {
                 let action_label = match power {
-                    RemotePowerAction::LockScreen => "远端锁屏",
-                    RemotePowerAction::SignOut => "注销远端会话",
-                    RemotePowerAction::Restart => "重启远端设备",
-                    RemotePowerAction::Shutdown => "关闭远端设备",
-                    RemotePowerAction::SendCtrlAltDel => "发送 Ctrl+Alt+Del",
+                    RemotePowerAction::LockScreen => "Lock remote screen",
+                    RemotePowerAction::SignOut => "Sign out remote session",
+                    RemotePowerAction::Restart => "Restart remote device",
+                    RemotePowerAction::Shutdown => "Shut down remote device",
+                    RemotePowerAction::SendCtrlAltDel => "Send Ctrl+Alt+Del",
                 };
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
                         custom_detail
                             .map(str::to_owned)
-                            .unwrap_or_else(|| format!("被控端已执行：{action_label}")),
+                            .unwrap_or_else(|| format!("The host executed: {action_label}")),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("{action_label}失败：{d}"))
-                        .unwrap_or_else(|| format!("被控端拒绝执行：{action_label}"));
+                        .map(|d| format!("{action_label} failed: {d}"))
+                        .unwrap_or_else(|| format!("The host refused to execute: {action_label}"));
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
@@ -485,7 +490,7 @@ impl SystemControlAckTracker {
                     self.privacy_reconcile_seq = None;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         format!(
-                            "被控端状态已同步：{}",
+                            "Host state synced: {}",
                             privacy_mode_label(ack.effective_privacy_mode)
                         )
                     });
@@ -500,7 +505,7 @@ impl SystemControlAckTracker {
                         self.privacy_reconcile_seq = None;
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                             format!(
-                                "防窥状态已重新对账：{}",
+                                "Privacy state reconciled: {}",
                                 privacy_mode_label(ack.effective_privacy_mode)
                             )
                         });
@@ -520,14 +525,14 @@ impl SystemControlAckTracker {
                 self.privacy_recovery_pending = ack.recovery_pending;
                 if !ack.accepted {
                     let msg = custom_detail
-                        .map(|d| format!("被控端防窥模式操作失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换防窥模式".to_owned());
+                        .map(|d| format!("The host's privacy mode operation failed: {d}"))
+                        .unwrap_or_else(|| "The host refused to switch privacy mode".to_owned());
                     return AckOutcome::simple(BannerTone::Error, msg);
                 }
                 if ack.recovery_pending {
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         format!(
-                            "被控端已切换为{}，但仍有未完成的恢复责任，请确认资源已回收",
+                            "The host switched to {}, but a restore responsibility is still unfinished. Please confirm the resources were reclaimed",
                             privacy_mode_label(ack.effective_privacy_mode)
                         )
                     });
@@ -535,7 +540,7 @@ impl SystemControlAckTracker {
                 }
                 let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                     format!(
-                        "被控端已生效：{}",
+                        "Applied on the host: {}",
                         privacy_mode_label(ack.effective_privacy_mode)
                     )
                 });
@@ -551,9 +556,9 @@ impl SystemControlAckTracker {
                     self.input_lock_reconcile_seq = None;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if ack.input_locked {
-                            "被控端键鼠锁定状态已同步：已锁定".to_owned()
+                            "Host keyboard & mouse lock synced: locked".to_owned()
                         } else {
-                            "被控端键鼠锁定状态已同步：已解锁".to_owned()
+                            "Host keyboard & mouse lock synced: unlocked".to_owned()
                         }
                     });
                     return AckOutcome::simple(BannerTone::Info, msg);
@@ -567,9 +572,9 @@ impl SystemControlAckTracker {
                         self.input_lock_reconcile_seq = None;
                         let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                             if ack.input_locked {
-                                "键鼠锁定状态已重新对账：已锁定".to_owned()
+                                "Keyboard & mouse lock reconciled: locked".to_owned()
                             } else {
-                                "键鼠锁定状态已重新对账：已解锁".to_owned()
+                                "Keyboard & mouse lock reconciled: unlocked".to_owned()
                             }
                         });
                         return AckOutcome::simple(BannerTone::Info, msg);
@@ -587,21 +592,23 @@ impl SystemControlAckTracker {
                 self.input_lock_recovery_pending = ack.recovery_pending;
                 if !ack.accepted {
                     let msg = custom_detail
-                        .map(|d| format!("锁定远端键鼠失败：{d}"))
-                        .unwrap_or_else(|| "被控端拒绝切换键鼠锁定".to_owned());
+                        .map(|d| format!("Failed to lock the remote keyboard & mouse: {d}"))
+                        .unwrap_or_else(|| {
+                            "The host refused to switch the keyboard & mouse lock".to_owned()
+                        });
                     return AckOutcome::simple(BannerTone::Error, msg);
                 }
                 if ack.recovery_pending {
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
-                        "被控端已受理键鼠锁定请求，但物理输入锁仍存在未释放的恢复责任".to_owned()
+                        "The host accepted the keyboard & mouse lock request, but the physical input lock still has an unreleased restore responsibility".to_owned()
                     });
                     return AckOutcome::simple(BannerTone::Error, msg);
                 }
                 let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                     if ack.input_locked {
-                        "已锁定远端键鼠".to_owned()
+                        "Remote keyboard & mouse locked".to_owned()
                     } else {
-                        "已解锁远端键鼠".to_owned()
+                        "Remote keyboard & mouse unlocked".to_owned()
                     }
                 });
                 AckOutcome::simple(BannerTone::Success, msg)

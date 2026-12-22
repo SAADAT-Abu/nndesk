@@ -1,4 +1,5 @@
-//! 领域层会话状态机、代次防串扰、画质档位与设备聚合单元测试。
+//! Unit tests for the domain session state machine, generation cross-talk protection, quality tiers
+//! and the device aggregate.
 //!
 //! @author kongweiguang
 
@@ -31,7 +32,7 @@ fn session_follows_legal_lifecycle_and_rejects_illegal_jumps() {
     assert_eq!(session.generation(), SessionGeneration(1));
     assert!(!session.can_send_input());
 
-    // 禁止从 Idle 直接跳入 Streaming
+    // Jumping straight from Idle to Streaming is forbidden
     let err = session
         .transition_to(SessionPhase::Streaming, now)
         .expect_err("illegal jump must fail");
@@ -54,11 +55,11 @@ fn session_follows_legal_lifecycle_and_rejects_illegal_jumps() {
     assert!(session.can_send_input());
     assert!(session.connected_at().is_some());
 
-    // 降级为观看模式后必须立即禁止发送输入
+    // After downgrading to view mode, sending input must be forbidden immediately
     session.apply_granted_access_mode(AccessMode::ViewOnly, now);
     assert!(!session.can_send_input());
 
-    // 推流中支持热更新画质档位
+    // Quality tier hot updates are supported while streaming
     let mut game = StreamProfile::high_refresh_game();
     game.target_fps = 120;
     session
@@ -67,7 +68,8 @@ fn session_follows_legal_lifecycle_and_rejects_illegal_jumps() {
     assert_eq!(session.profile(), &game);
 }
 
-/// 重连后必须按代次隔离遥测，包括上一代已升级的路径状态。
+/// After reconnecting, telemetry must be isolated by generation, including path state upgraded by
+/// the previous generation.
 #[test]
 fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry() {
     let now = Utc::now();
@@ -147,7 +149,7 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         .expect_err("terminal session forbids profile update");
     assert_eq!(profile_err.code(), DomainErrorCode::InvalidStateTransition);
 
-    // 终态会话拒绝写入遥测快照
+    // Terminal sessions refuse telemetry snapshot writes
     let closed_gen = session.generation();
     let telemetry_err = session
         .record_telemetry(
@@ -161,7 +163,8 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         DomainErrorCode::InvalidStateTransition
     );
 
-    // 从 Closed 终态重启连接必须递增代次，且非法 begin_connect 不可破坏既有 last_error
+    // Restarting from the Closed terminal state must bump the generation, and an illegal
+    // begin_connect must not clobber the existing last_error
     let restarted = session
         .begin_connect(now + Duration::seconds(7))
         .expect("restart from Closed");

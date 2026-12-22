@@ -25,7 +25,7 @@ const WINDOWS_RESERVED_DIR_NAMES: &[&str] = &[
 
 /// 读取本机可读主机名（用于双栏文件传输窗口左侧“本机”标题展示）。
 pub fn local_hostname() -> String {
-    crate::shared_peer::detect_os_hostname().unwrap_or_else(|| "本机".to_owned())
+    crate::shared_peer::detect_os_hostname().unwrap_or_else(|| "This computer".to_owned())
 }
 
 /// 枚举本机“此电脑”盘符与用户常用快捷目录（桌面、文档、下载、图片、视频、音乐）。
@@ -40,9 +40,9 @@ pub fn list_local_roots() -> Result<FsDirectoryListing, String> {
             let root = format!("{ch}:\\");
             if Path::new(&root).exists() {
                 let name = if ch == 'C' {
-                    format!("系统 ({ch}:)")
+                    format!("System ({ch}:)")
                 } else {
-                    format!("本地磁盘 ({ch}:)")
+                    format!("Local Disk ({ch}:)")
                 };
                 if seen_paths.insert(root.to_ascii_lowercase()) {
                     entries.push(RemoteFsEntry {
@@ -62,7 +62,7 @@ pub fn list_local_roots() -> Result<FsDirectoryListing, String> {
         let root_path = "/".to_owned();
         if seen_paths.insert(root_path.clone()) {
             entries.push(RemoteFsEntry {
-                name: "根目录 (/)".to_owned(),
+                name: "Root (/)".to_owned(),
                 path: root_path,
                 kind: RemoteFsEntryKind::Drive,
                 size_bytes: 0,
@@ -70,17 +70,17 @@ pub fn list_local_roots() -> Result<FsDirectoryListing, String> {
             });
         }
         if let Some(home) = dirs::home_dir() {
-            push_quick_dir(&mut entries, &mut seen_paths, "主目录", home);
+            push_quick_dir(&mut entries, &mut seen_paths, "Home", home);
         }
     }
 
     let quick_dirs: [(&str, Option<PathBuf>); 6] = [
-        ("桌面", dirs::desktop_dir()),
-        ("我的文档", dirs::document_dir()),
-        ("下载", dirs::download_dir()),
-        ("图片", dirs::picture_dir()),
-        ("视频", dirs::video_dir()),
-        ("音乐", dirs::audio_dir()),
+        ("Desktop", dirs::desktop_dir()),
+        ("Documents", dirs::document_dir()),
+        ("Downloads", dirs::download_dir()),
+        ("Pictures", dirs::picture_dir()),
+        ("Videos", dirs::video_dir()),
+        ("Music", dirs::audio_dir()),
     ];
     for (label, maybe_dir) in quick_dirs {
         if let Some(dir) = maybe_dir {
@@ -103,7 +103,7 @@ pub fn list_local_dir(path: &str) -> Result<FsDirectoryListing, String> {
     }
     let dir_path = Path::new(trimmed);
     let read_dir = std::fs::read_dir(dir_path)
-        .map_err(|err| format!("读取本地目录「{trimmed}」失败：{err}"))?;
+        .map_err(|err| format!("Failed to read local directory “{trimmed}”: {err}"))?;
 
     let mut entries = Vec::new();
     for item in read_dir.flatten() {
@@ -166,12 +166,12 @@ pub fn list_local_dir(path: &str) -> Result<FsDirectoryListing, String> {
 pub fn create_local_dir(parent_path: &str, name: &str) -> Result<String, String> {
     let parent_trimmed = parent_path.trim();
     if parent_trimmed.is_empty() {
-        return Err("请先进入目标磁盘或目录后再新建文件夹".to_owned());
+        return Err("Please open the target disk or directory before creating a folder".to_owned());
     }
     let clean_name = validate_safe_folder_name(name)?;
     let target = Path::new(parent_trimmed).join(&clean_name);
     std::fs::create_dir(&target)
-        .map_err(|err| format!("创建本地文件夹「{clean_name}」失败：{err}"))?;
+        .map_err(|err| format!("Failed to create local folder “{clean_name}”: {err}"))?;
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -184,16 +184,23 @@ pub fn validate_safe_folder_name(raw: &str) -> Result<String, String> {
         || trimmed.ends_with('.')
         || trimmed.len() > 255
     {
-        return Err("文件夹名称不合法，禁止为空、点号或上级目录引用".to_owned());
+        return Err(
+            "Invalid folder name: it cannot be empty, a dot or a parent directory reference"
+                .to_owned(),
+        );
     }
     if trimmed.chars().any(|ch| {
         ch.is_control() || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
     }) {
-        return Err("文件夹名称包含非法路径或系统保留字符".to_owned());
+        return Err(
+            "The folder name contains an illegal path or system reserved characters".to_owned(),
+        );
     }
     let upper = trimmed.to_ascii_uppercase();
     if WINDOWS_RESERVED_DIR_NAMES.contains(&upper.as_str()) {
-        return Err(format!("文件夹名称命中系统保留名：{trimmed}"));
+        return Err(format!(
+            "The folder name is a system reserved name: {trimmed}"
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -240,8 +247,10 @@ pub async fn remote_create_dir(
         FileBrowserFrame::OpResult { ok: true, path, .. } => Ok(path),
         FileBrowserFrame::OpResult {
             ok: false, error, ..
-        } => Err(error.unwrap_or_else(|| "远端创建文件夹失败".to_owned())),
-        other => Err(format!("远端文件浏览服务返回非预期响应：{other:?}")),
+        } => Err(error.unwrap_or_else(|| "Failed to create the remote folder".to_owned())),
+        other => Err(format!(
+            "The remote file browsing service returned an unexpected response: {other:?}"
+        )),
     }
 }
 
@@ -286,8 +295,8 @@ async fn send_browser_rpc(
         transport.open_bulk_stream(BulkChannelKind::FileBrowser),
     )
     .await
-    .map_err(|_| "打开远端文件浏览通道超时".to_owned())?
-    .map_err(|err| format!("打开远端文件浏览通道失败：{err}"))?;
+    .map_err(|_| "Timed out opening the remote file browsing channel".to_owned())?
+    .map_err(|err| format!("Failed to open the remote file browsing channel: {err}"))?;
 
     let send_res = tokio::time::timeout(
         REMOTE_FS_RPC_TIMEOUT,
@@ -296,11 +305,13 @@ async fn send_browser_rpc(
     .await;
     if send_res.is_err() {
         let _ = stream.close().await;
-        return Err("发送远端文件浏览请求超时".to_owned());
+        return Err("Timed out sending the remote file browsing request".to_owned());
     }
     if let Ok(Err(err)) = send_res {
         let _ = stream.close().await;
-        return Err(format!("发送远端文件浏览请求失败：{err}"));
+        return Err(format!(
+            "Failed to send the remote file browsing request: {err}"
+        ));
     }
 
     let recv_res = tokio::time::timeout(REMOTE_FS_RPC_TIMEOUT, stream.recv_frame()).await;
@@ -308,10 +319,14 @@ async fn send_browser_rpc(
 
     match recv_res {
         Ok(Ok(Some(BulkFrame::FileBrowser(reply)))) => Ok(reply),
-        Ok(Ok(Some(other))) => Err(format!("远端文件浏览通道返回非预期帧：{other:?}")),
-        Ok(Ok(None)) => Err("远端文件浏览通道提前关闭".to_owned()),
-        Ok(Err(err)) => Err(format!("读取远端文件浏览响应失败：{err}")),
-        Err(_) => Err("等待远端文件浏览响应超时（10s）".to_owned()),
+        Ok(Ok(Some(other))) => Err(format!(
+            "The remote file browsing channel returned an unexpected frame: {other:?}"
+        )),
+        Ok(Ok(None)) => Err("The remote file browsing channel closed early".to_owned()),
+        Ok(Err(err)) => Err(format!(
+            "Failed to read the remote file browsing response: {err}"
+        )),
+        Err(_) => Err("Timed out waiting for the remote file browsing response (10s)".to_owned()),
     }
 }
 
@@ -333,7 +348,9 @@ fn parse_dir_listing_reply(reply: FileBrowserFrame) -> Result<FsDirectoryListing
                 entries,
             })
         }
-        other => Err(format!("远端文件浏览服务返回非预期响应：{other:?}")),
+        other => Err(format!(
+            "The remote file browsing service returned an unexpected response: {other:?}"
+        )),
     }
 }
 

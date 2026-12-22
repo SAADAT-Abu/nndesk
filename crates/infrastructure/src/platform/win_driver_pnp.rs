@@ -183,7 +183,7 @@ pub(crate) fn trust_catalog_signer_certificate(cat_path: &Path) -> Result<(), In
         let err = unsafe { GetLastError() };
         return Err(InfraError::VirtualDisplay {
             reason: format!(
-                "解析驱动目录签名 {} 失败（Win32 错误码 {}）",
+                "Failed to parse the driver catalog signature {} (Win32 error code {})",
                 cat_path.display(),
                 err.0
             ),
@@ -207,7 +207,7 @@ pub(crate) fn trust_catalog_signer_certificate(cat_path: &Path) -> Result<(), In
         let err = unsafe { GetLastError() };
         return Err(InfraError::VirtualDisplay {
             reason: format!(
-                "读取驱动签名者证书信息长度失败（{}，Win32 错误码 {}）",
+                "Failed to read the driver signer certificate info length ({}, Win32 error code {})",
                 cat_path.display(),
                 err.0
             ),
@@ -229,7 +229,7 @@ pub(crate) fn trust_catalog_signer_certificate(cat_path: &Path) -> Result<(), In
         let err = unsafe { GetLastError() };
         return Err(InfraError::VirtualDisplay {
             reason: format!(
-                "读取驱动签名者证书信息失败（{}，Win32 错误码 {}）",
+                "Failed to read the driver signer certificate info ({}, Win32 error code {})",
                 cat_path.display(),
                 err.0
             ),
@@ -248,7 +248,7 @@ pub(crate) fn trust_catalog_signer_certificate(cat_path: &Path) -> Result<(), In
         let err = unsafe { GetLastError() };
         return Err(InfraError::VirtualDisplay {
             reason: format!(
-                "在驱动目录 {} 中未找到叶级签名者证书（Win32 错误码 {}）",
+                "No leaf signer certificate was found in driver catalog {} (Win32 error code {})",
                 cat_path.display(),
                 err.0
             ),
@@ -271,7 +271,7 @@ pub(crate) fn trust_catalog_signer_certificate(cat_path: &Path) -> Result<(), In
         let err = unsafe { GetLastError() };
         return Err(InfraError::VirtualDisplay {
             reason: format!(
-                "打开本机 TrustedPublisher 证书存储失败（Win32 错误码 {}）",
+                "Failed to open the local TrustedPublisher certificate store (Win32 error code {})",
                 err.0
             ),
         });
@@ -291,7 +291,7 @@ pub(crate) fn trust_catalog_signer_certificate(cat_path: &Path) -> Result<(), In
         let err = unsafe { GetLastError() };
         return Err(InfraError::VirtualDisplay {
             reason: format!(
-                "将驱动签名者证书导入 TrustedPublisher 失败（Win32 错误码 {}）",
+                "Failed to import the driver signer certificate into TrustedPublisher (Win32 error code {})",
                 err.0
             ),
         });
@@ -318,7 +318,7 @@ pub(crate) fn ensure_root_vdd_device_installed(
     // SAFETY: 创建针对 Display 设备类的空设备信息集用于注册新的 Root 枚举设备节点。
     let dev_info = unsafe { SetupDiCreateDeviceInfoList(Some(&GUID_DEVCLASS_DISPLAY), None) }
         .map_err(|err| InfraError::VirtualDisplay {
-            reason: format!("创建 Display 设备信息集失败：{err}"),
+            reason: format!("Failed to create the Display device info set: {err}"),
         })?;
     let dev_info = OwnedDevInfoSet(dev_info);
 
@@ -340,7 +340,7 @@ pub(crate) fn ensure_root_vdd_device_installed(
         )
     }
     .map_err(|err| InfraError::VirtualDisplay {
-        reason: format!("创建虚拟显示设备节点（{hardware_id}）失败：{err}"),
+        reason: format!("Failed to create the virtual display device node ({hardware_id}): {err}"),
     })?;
 
     let hwid_multi_sz = encode_utf16_multi_sz(hardware_id);
@@ -354,13 +354,17 @@ pub(crate) fn ensure_root_vdd_device_installed(
         )
     }
     .map_err(|err| InfraError::VirtualDisplay {
-        reason: format!("写入虚拟显示设备硬件 ID（{hardware_id}）失败：{err}"),
+        reason: format!(
+            "Failed to write the virtual display device hardware ID ({hardware_id}): {err}"
+        ),
     })?;
 
     // SAFETY: 向 PnP 管理器正式注册设备节点。
     unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, dev_info.0, Some(&dev_data)) }.map_err(
         |err| InfraError::VirtualDisplay {
-            reason: format!("向 Windows PnP 注册虚拟显示设备节点失败：{err}"),
+            reason: format!(
+                "Failed to register the virtual display device node with Windows PnP: {err}"
+            ),
         },
     )?;
 
@@ -386,7 +390,7 @@ pub(crate) fn remove_root_vdd_devices(hardware_id: &str) -> Result<usize, InfraE
         )
     }
     .map_err(|err| InfraError::VirtualDisplay {
-        reason: format!("枚举 Display 设备类失败：{err}"),
+        reason: format!("Failed to enumerate the Display device class: {err}"),
     })?;
     let dev_info = OwnedDevInfoSet(dev_info);
 
@@ -411,7 +415,9 @@ pub(crate) fn remove_root_vdd_devices(hardware_id: &str) -> Result<usize, InfraE
             // SAFETY: 精确移除硬件 ID 匹配的 NNDesk 托管 MttVDD 设备节点。
             unsafe { SetupDiCallClassInstaller(DIF_REMOVE, dev_info.0, Some(&dev_data)) }.map_err(
                 |err| InfraError::VirtualDisplay {
-                    reason: format!("移除虚拟显示设备节点（{hardware_id}）失败：{err}"),
+                    reason: format!(
+                        "Failed to remove the virtual display device node ({hardware_id}): {err}"
+                    ),
                 },
             )?;
             removed += 1;
@@ -432,7 +438,7 @@ fn has_display_device_with_hwid(hardware_id: &str) -> Result<bool, InfraError> {
         )
     }
     .map_err(|err| InfraError::VirtualDisplay {
-        reason: format!("枚举本机 Display 设备节点失败：{err}"),
+        reason: format!("Failed to enumerate the local Display device nodes: {err}"),
     })?;
     let dev_info = OwnedDevInfoSet(dev_info);
 
@@ -520,7 +526,7 @@ fn update_driver_for_hardware_id(hardware_id: &str, inf_path: &Path) -> Result<b
         )
     }
     .map_err(|err| InfraError::VirtualDisplay {
-        reason: format!("加载系统 newdev.dll 失败：{err}"),
+        reason: format!("Failed to load the system newdev.dll: {err}"),
     })?;
     let _lib_guard = OwnedHModule(module);
 
@@ -532,7 +538,8 @@ fn update_driver_for_hardware_id(hardware_id: &str, inf_path: &Path) -> Result<b
         )
     }
     .ok_or_else(|| InfraError::VirtualDisplay {
-        reason: "系统 newdev.dll 缺少 UpdateDriverForPlugAndPlayDevicesW 导出函数".to_owned(),
+        reason: "The system newdev.dll is missing the UpdateDriverForPlugAndPlayDevicesW export"
+            .to_owned(),
     })?;
     // SAFETY: Win32 ABI 签名为 `BOOL WINAPI UpdateDriverForPlugAndPlayDevicesW(HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL)`。
     let update_driver: UpdateDriverForPlugAndPlayDevicesWFn =
@@ -556,7 +563,7 @@ fn update_driver_for_hardware_id(hardware_id: &str, inf_path: &Path) -> Result<b
         let err = unsafe { GetLastError() };
         return Err(InfraError::VirtualDisplay {
             reason: format!(
-                "绑定虚拟显示器驱动 {} 至 {} 失败（Win32 错误码 {}）",
+                "Binding virtual display driver {} to {} failed (Win32 error code {})",
                 inf_path.display(),
                 hardware_id,
                 err.0

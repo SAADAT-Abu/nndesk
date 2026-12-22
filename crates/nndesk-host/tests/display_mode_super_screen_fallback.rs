@@ -43,8 +43,7 @@ use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const EXPECTED_CLEAN_FALLBACK_HINT: &str =
-    "被控端物理屏不支持该分辨率，请在被控端「设置 → 驱动」启用虚拟屏驱动后使用超高分或窗口自适应";
+const EXPECTED_CLEAN_FALLBACK_HINT: &str = "The host physical display does not support this resolution. Enable the virtual display driver in “Settings → Drivers” on the host to use ultra high resolutions or window adaptation";
 
 /// 构造 `2240x1400` 物理内屏测试拓扑快照。
 fn sample_physical_display() -> DisplayInfo {
@@ -366,7 +365,10 @@ async fn headless_host_set_display_mode_auto_mounts_super_screen_and_handles_ele
         _ => None,
     })
     .await?;
-    assert_eq!(elev_detail, "被控端已运行于系统服务高权限模式");
+    assert_eq!(
+        elev_detail,
+        "The host is already running in elevated system service mode"
+    );
 
     // 2. 验证 SetDisplayMode(3840x2160, refresh_hz=0) 超物理屏上限自动回退独占超级屏
     transport

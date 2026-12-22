@@ -36,7 +36,10 @@ pub(super) async fn execute_port_command(
                     out.extend(collect_port_outputs(port, attached_ids));
                 }
                 Ok(Err(e)) => out.push(exit_err_frame(session_id, e.to_string())),
-                Err(e) => out.push(exit_err_frame(session_id, format!("启动终端异常：{e}"))),
+                Err(e) => out.push(exit_err_frame(
+                    session_id,
+                    format!("Starting the terminal failed: {e}"),
+                )),
             }
         }
         RemoteTerminalFrame::Attach {
@@ -59,7 +62,10 @@ pub(super) async fn execute_port_command(
                     out.push(listed_frame(port));
                 }
                 Ok(Err(e)) => out.push(exit_err_frame(session_id, e.to_string())),
-                Err(e) => out.push(exit_err_frame(session_id, format!("附着终端异常：{e}"))),
+                Err(e) => out.push(exit_err_frame(
+                    session_id,
+                    format!("Attaching the terminal failed: {e}"),
+                )),
             }
         }
         RemoteTerminalFrame::Rename {

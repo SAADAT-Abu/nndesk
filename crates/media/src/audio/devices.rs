@@ -1,12 +1,21 @@
-//! 跨平台音频输出（播放/环回）与输入（麦克风）端点枚举、保序去重、中英文虚拟声卡识别及按 ID/名称精确选择器。
+//! Cross-platform enumeration of audio output (playback/loopback) and input (microphone) endpoints,
+//! order-preserving dedup, Chinese/English virtual sound card recognition and precise selection by
+//! ID/name.
 //!
-//! 根因设计说明：
-//! 1. **输出与输入严格隔离**：无输出设备时绝不跨流向回退打开物理麦克风；
-//! 2. **多 Pin / 多宿主重复端点保序去重**：Windows NVIDIA High Definition Audio 等显卡音频驱动在多路 DP/HDMI
-//!    或同型号双显示器场景下会注册多个 `FriendlyName` 完全相同的活跃 `IMMDevice`（如两个 `PHL 279P1 (NVIDIA High Definition Audio)`），
-//!    且部分平台后端可能返回同 ID 重复项。`deduplicate_audio_devices` 在数据源头按稳定端点 `id` 与归一化名称做保序去重，
-//!    同名冲突时优先保留当前系统活跃默认端点（`is_default == true`）的真实 GUID；
-//! 3. **中英文虚拟声卡识别**：同时覆盖英文（`VB-Audio` / `CABLE Input` / `Virtual Audio`）与中文（`虚拟音频` / `UU远程虚拟音频设备` / `虚拟声卡`）。
+//! Root-cause design notes:
+//! 1. **Output and input are strictly isolated**: with no output device it never falls back across
+//!    directions to open the physical microphone;
+//! 2. **Order-preserving dedup of multi-pin / multi-host duplicate endpoints**: graphics audio
+//!    drivers such as Windows NVIDIA High Definition Audio, with multiple DP/HDMI
+//!    or two monitors of the same model, register several active `IMMDevice`s with exactly the same
+//!    `FriendlyName` (e.g. two `PHL 279P1 (NVIDIA High Definition Audio)`),
+//!    and some platform backends may return duplicates with the same ID.
+//!    `deduplicate_audio_devices` dedups at the data source by stable endpoint `id` and normalized
+//!    name, preserving order,
+//!    and on a name conflict prefers keeping the real GUID of the system's currently active default
+//!    endpoint (`is_default == true`);
+//! 3. **Chinese/English virtual sound card recognition**: covers both English (`VB-Audio` /
+//!    `CABLE Input` / `Virtual Audio`) and Chinese (`虚拟音频` / `UU远程虚拟音频设备` / `虚拟声卡`).
 //!
 //! @author kongweiguang
 
@@ -17,7 +26,8 @@ use cpal::{
 use nndesk_application::AppError;
 pub use nndesk_domain::AudioDeviceBrief;
 
-/// 常见虚拟音频线/虚拟麦克风渲染端点名称特征表（小写子串与中文关键字匹配）。
+/// Name signature table of common virtual audio cable/virtual microphone render endpoints
+/// (lowercase substring and Chinese keyword matching).
 const VIRTUAL_MIC_RENDER_PATTERNS: &[&str] = &[
     "cable input",
     "vb-audio",
@@ -38,7 +48,8 @@ const VIRTUAL_MIC_RENDER_PATTERNS: &[&str] = &[
     "虚拟麦克风",
 ];
 
-/// 常见虚拟扬声器/无头虚拟音频渲染端点名称特征表（小写子串与中文关键字匹配）。
+/// Name signature table of common virtual speaker/headless virtual audio render endpoints
+/// (lowercase substring and Chinese keyword matching).
 const VIRTUAL_SPEAKER_PATTERNS: &[&str] = &[
     "virtual speaker",
     "nndesk virtual speaker",
@@ -53,11 +64,15 @@ const VIRTUAL_SPEAKER_PATTERNS: &[&str] = &[
     "虚拟扬声器",
 ];
 
-/// 音频端点描述信息类型别名：直接对齐领域契约 `nndesk_domain::AudioDeviceBrief`，
-/// 供 `CodecCapabilities` 能力上报、控制中心「声音 / 外设」下拉菜单与端口热切换零转换共享。
+/// Type alias of audio endpoint descriptions: aligned directly with the domain contract
+/// `nndesk_domain::AudioDeviceBrief`,
+/// shared with zero conversion by `CodecCapabilities` capability reporting, the control center
+/// "Sound / Peripherals" dropdowns and port hot switching.
 pub type AudioDeviceInfo = AudioDeviceBrief;
 
-/// 虚拟声卡驱动家族分类，用于确保虚拟麦克风注入渲染端与录音端严格落在同一声卡家族，根治多虚拟声卡错配哑麦 Bug。
+/// Virtual sound card driver family classification, ensuring the virtual microphone injection
+/// render side and recording side fall strictly in the same sound card family, fixing the mute mic
+/// bug caused by mismatching multiple virtual sound cards.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum VirtualAudioFamily {
     Nndesk,
@@ -70,7 +85,8 @@ pub enum VirtualAudioFamily {
 }
 
 impl VirtualAudioFamily {
-    /// 返回虚拟声卡家族自动选择优先级（数值越小优先级越高）。
+    /// Returns the automatic selection priority of a virtual sound card family (lower values have
+    /// higher priority).
     pub const fn priority_rank(self) -> u8 {
         match self {
             Self::Nndesk => 0,
@@ -83,39 +99,42 @@ impl VirtualAudioFamily {
         }
     }
 
-    /// 返回面向用户界面与诊断提示的中文驱动家族名称。
+    /// Returns the Chinese driver family name for the user interface and diagnostic hints.
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Nndesk => "NNDesk 虚拟音频",
-            Self::VbCable => "VB-Cable 虚拟声卡",
-            Self::SteamStreaming => "Steam 虚拟声卡",
-            Self::Voicemeeter => "VoiceMeeter 虚拟声卡",
-            Self::UuRemote => "UU 远程虚拟音频",
-            Self::ToDesk => "ToDesk 虚拟音频",
-            Self::GenericVirtual => "通用虚拟声卡",
+            Self::Nndesk => "NNDesk virtual audio",
+            Self::VbCable => "VB-Cable virtual sound card",
+            Self::SteamStreaming => "Steam virtual sound card",
+            Self::Voicemeeter => "VoiceMeeter virtual sound card",
+            Self::UuRemote => "UU Remote virtual audio",
+            Self::ToDesk => "ToDesk virtual audio",
+            Self::GenericVirtual => "Generic virtual sound card",
         }
     }
 }
 
-/// 严格同家族成对绑定的虚拟麦克风路由方案（渲染注入端 + 系统默认录音端）。
+/// Virtual microphone routing plan bound strictly as a same-family pair (render injection side +
+/// system default recording side).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PairedVirtualMicRoute {
-    /// 所属虚拟声卡家族。
+    /// Owning virtual sound card family.
     pub family: VirtualAudioFamily,
-    /// 虚拟声卡音频注入目标渲染设备 ID。
+    /// ID of the render device targeted for virtual sound card audio injection.
     pub render_device_id: String,
-    /// 虚拟声卡音频注入目标渲染设备名称。
+    /// Name of the render device targeted for virtual sound card audio injection.
     pub render_device_name: String,
-    /// 虚拟声卡被控端系统默认录音设备 ID。
+    /// ID of the virtual sound card's system default recording device on the host.
     pub capture_device_id: String,
-    /// 虚拟声卡被控端系统默认录音设备名称。
+    /// Name of the virtual sound card's system default recording device on the host.
     pub capture_device_name: String,
 }
 
-/// 纯函数：将中英文音频端点友好名称归类到对应虚拟声卡家族；普通物理扬声器/耳机/麦克风返回 `None`。
+/// Pure function: classifies a Chinese/English audio endpoint friendly name into its virtual sound
+/// card family; ordinary physical speakers/headphones/microphones return `None`.
 ///
-/// 排序约束：`VoiceMeeter` 必须在 `VB-Audio` 之前识别，避免 `VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)`
-/// 被误归入 `VbCable` 而与真正的 `CABLE Output` 错配。
+/// Ordering constraint: `VoiceMeeter` must be recognized before `VB-Audio`, so
+/// `VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)`
+/// is not wrongly classified as `VbCable` and mismatched with the real `CABLE Output`.
 pub fn classify_virtual_audio_family(device_name: &str) -> Option<VirtualAudioFamily> {
     let lower = device_name.trim().to_lowercase();
     if lower.is_empty() {
@@ -171,9 +190,13 @@ pub fn classify_virtual_audio_family(device_name: &str) -> Option<VirtualAudioFa
     None
 }
 
-/// 纯函数：从在线渲染与录音设备列表中枚举全部严格同家族成对可用的虚拟麦克风路由（按家族优先级稳定排序并去重）。
+/// Pure function: enumerates every virtual microphone route usable as a strict same-family pair
+/// from the online render and recording device lists (sorted stably by family priority and
+/// deduped).
 ///
-/// 对齐约束：与 `nndesk-infrastructure::platform::win_audio_state::enumerate_paired_virtual_mic_devices` 逐项一致。
+/// Alignment constraint: matches
+/// `nndesk-infrastructure::platform::win_audio_state::enumerate_paired_virtual_mic_devices` item by
+/// item.
 pub fn enumerate_paired_virtual_mic_devices(
     render_devices: &[AudioDeviceBrief],
     capture_devices: &[AudioDeviceBrief],
@@ -224,7 +247,8 @@ pub fn enumerate_paired_virtual_mic_devices(
     routes
 }
 
-/// 计算同家族录音端角色惩罚值（供单选与全量枚举共用）。
+/// Computes the role penalty of same-family recording endpoints (shared by single selection and
+/// full enumeration).
 fn capture_role_penalty(family: VirtualAudioFamily, friendly_name: &str) -> u8 {
     let lower = friendly_name.to_lowercase();
     match family {
@@ -236,13 +260,18 @@ fn capture_role_penalty(family: VirtualAudioFamily, friendly_name: &str) -> u8 {
     }
 }
 
-/// 纯函数：从在线渲染与录音设备列表中解析严格同家族成对的虚拟麦克风路由。
+/// Pure function: resolves a strict same-family paired virtual microphone route from the online
+/// render and recording device lists.
 ///
-/// 根因保障：
-/// - 渲染端（注入音频）与录音端（切换系统默认麦）必须归属同一 `VirtualAudioFamily`，绝不跨声卡混配；
-/// - 若指定 `preferred` 命中了某个成对虚拟声卡家族的渲染或录音端点（按 ID 或名称子串），优先选中该家族并精确跟随；
-/// - 若某虚拟声卡仅存在单边（如只有虚拟扬声器但无同家族录音端），不判为可用虚拟麦克风；
-/// - 若不存在任何成对虚拟声卡，返回 `None`，绝不回退物理扬声器或物理麦克风。
+/// Root-cause guarantees:
+/// - the render side (injecting audio) and recording side (switching the system default mic) must
+///   belong to the same `VirtualAudioFamily`, never mixing across sound cards;
+/// - if the given `preferred` hits a render or recording endpoint of some paired virtual sound card
+///   family (by ID or name substring), that family is chosen first and followed precisely;
+/// - if a virtual sound card exists on one side only (e.g. a virtual speaker with no same-family
+///   recording side), it is not judged a usable virtual microphone;
+/// - if no paired virtual sound card exists, it returns `None`, never falling back to physical
+///   speakers or microphones.
 pub fn resolve_paired_virtual_mic_devices(
     render_devices: &[AudioDeviceBrief],
     capture_devices: &[AudioDeviceBrief],
@@ -275,7 +304,8 @@ pub fn resolve_paired_virtual_mic_devices(
             .filter(|(dev, _)| device_matches_selector(dev, pref_selector))
             .collect();
 
-        // 依次尝试所有命中录音端所属家族，避免首个命中单边残缺设备时漏掉后续已命中的成对偏好声卡。
+        // Tries the families of all matching recording endpoints in turn, so a first match on an
+        // incomplete one-sided device does not miss a later matched paired preferred sound card.
         let mut tried_capture_families = Vec::new();
         for &(_, family) in &matched_captures {
             if tried_capture_families.contains(&family) {
@@ -292,7 +322,8 @@ pub fn resolve_paired_virtual_mic_devices(
             }
         }
 
-        // 若命中录音端均无配对渲染端，再依次尝试所有命中渲染端所属家族。
+        // If none of the matching recording endpoints has a paired render side, tries the families
+        // of all matching render endpoints in turn.
         let mut tried_render_families = Vec::new();
         for &(_, family) in &matched_renders {
             if tried_render_families.contains(&family) {
@@ -329,7 +360,7 @@ pub fn resolve_paired_virtual_mic_devices(
     None
 }
 
-/// 构造 `PairedVirtualMicRoute` 结果结构体。
+/// Builds the `PairedVirtualMicRoute` result struct.
 fn build_paired_route(
     family: VirtualAudioFamily,
     render_dev: &AudioDeviceBrief,
@@ -344,7 +375,8 @@ fn build_paired_route(
     }
 }
 
-/// 剥离 `cpal` 端点 ID 可能携带的宿主前缀（如 `wasapi:` / `coreaudio:` / `alsa:`），与原生 COM Endpoint ID 对齐。
+/// Strips the host prefix a `cpal` endpoint ID may carry (such as `wasapi:` / `coreaudio:` /
+/// `alsa:`), aligning it with native COM Endpoint IDs.
 fn strip_audio_host_prefix(selector: &str) -> &str {
     for prefix in ["wasapi:", "coreaudio:", "alsa:", "pipewire:", "jack:"] {
         if let Some(rest) = selector
@@ -358,7 +390,8 @@ fn strip_audio_host_prefix(selector: &str) -> &str {
     selector
 }
 
-/// 判断给定音频设备是否按精确 ID（兼容 `wasapi:` 等宿主前缀双向对齐）或非空大小写不敏感名称子串命中选择器。
+/// Returns whether a given audio device matches the selector by exact ID (aligning `wasapi:` and
+/// other host prefixes in both directions) or by a non-empty case-insensitive name substring.
 fn device_matches_selector(dev: &AudioDeviceBrief, selector: &str) -> bool {
     let trimmed_sel = selector.trim();
     if trimmed_sel.is_empty() {
@@ -384,10 +417,12 @@ fn device_matches_selector(dev: &AudioDeviceBrief, selector: &str) -> bool {
     dev_name_lower.contains(&lower_sel) || lower_sel.contains(&dev_name_lower)
 }
 
-/// 在同一虚拟声卡家族中挑选最匹配的渲染注入端点（优先真实麦克风注入端与同类子通道名）。
+/// Picks the best matching render injection endpoint within the same virtual sound card family
+/// (preferring real microphone injection endpoints and similar sub-channel names).
 ///
-/// 对齐约束：与 `nndesk-infrastructure::platform::win_audio_state::pick_best_render_for_family` 保持逐项一致，
-/// 严禁基础设施层与媒体层出现选端漂移。
+/// Alignment constraint: stays consistent item by item with
+/// `nndesk-infrastructure::platform::win_audio_state::pick_best_render_for_family`,
+/// so endpoint selection can never drift between the infrastructure layer and the media layer.
 fn pick_best_render_for_family<'a>(
     virtual_renders: &[(&'a AudioDeviceBrief, VirtualAudioFamily)],
     family: VirtualAudioFamily,
@@ -414,7 +449,8 @@ fn pick_best_render_for_family<'a>(
         .map(|(_, (dev, _))| *dev)
 }
 
-/// 在同一虚拟声卡家族中挑选最匹配的录音端点（优先输出口/麦克风端与同类子通道名）。
+/// Picks the best matching recording endpoint within the same virtual sound card family (preferring
+/// output/microphone endpoints and similar sub-channel names).
 fn pick_best_capture_for_family<'a>(
     virtual_captures: &[(&'a AudioDeviceBrief, VirtualAudioFamily)],
     family: VirtualAudioFamily,
@@ -434,7 +470,8 @@ fn pick_best_capture_for_family<'a>(
         .map(|(_, (dev, _))| *dev)
 }
 
-/// 计算两个同家族端点名称的共有特征词得分（用于多通道如 `CABLE-A` / `CABLE-B`、`VAIO` / `AUX` 精确配对）。
+/// Computes the shared keyword score of two same-family endpoint names (for precise pairing of
+/// multi-channel devices such as `CABLE-A` / `CABLE-B`, `VAIO` / `AUX`).
 fn shared_subchannel_score(render_name: &str, capture_name: &str) -> usize {
     let tokenize = |s: &str| -> Vec<String> {
         s.to_lowercase()
@@ -456,14 +493,15 @@ fn shared_subchannel_score(render_name: &str, capture_name: &str) -> usize {
     a.iter().filter(|tok| b.contains(tok)).count()
 }
 
-/// 默认设备的后端身份快照（优先按唯一后端端点 `id` 精确匹配，仅在无 `id` 时回退按名称匹配）。
+/// Backend identity snapshot of the default device (matched precisely by unique backend endpoint
+/// `id` first, falling back to name matching only without an `id`).
 struct DefaultEndpointIdentity {
     id: Option<String>,
     name: Option<String>,
 }
 
 impl DefaultEndpointIdentity {
-    /// 从默认 `cpal::Device` 提取唯一端点 ID 与友好名称。
+    /// Extracts the unique endpoint ID and friendly name from the default `cpal::Device`.
     fn from_device(dev: &Device) -> Self {
         let id = dev
             .id()
@@ -478,8 +516,10 @@ impl DefaultEndpointIdentity {
         Self { id, name }
     }
 
-    /// 判断给定候选设备是否命中系统默认端点：当双方均具备后端唯一 `id` 时严格比较 `id`，
-    /// 防止同名非默认 HDMI/DP 端口被误标为默认设备。
+    /// Returns whether a candidate device matches the system default endpoint: when both sides have
+    /// a unique backend `id`, `id` is compared strictly,
+    /// so a non-default HDMI/DP port with the same name is not wrongly marked as the default
+    /// device.
     fn matches(&self, candidate_id: &str, candidate_name: &str) -> bool {
         if let Some(def_id) = &self.id
             && !candidate_id.is_empty()
@@ -492,10 +532,13 @@ impl DefaultEndpointIdentity {
     }
 }
 
-/// 判断音频输出端点名称是否属于虚拟音频线/虚拟麦克风渲染端点（支持中英文且不区分大小写）。
+/// Returns whether an audio output endpoint name belongs to a virtual audio cable/virtual
+/// microphone render endpoint (supports Chinese and English, case-insensitive).
 ///
-/// 设计原因：供被控端自动探测虚拟麦克风注入通道（含 `CABLE Input`、`UU远程虚拟音频设备` 等），
-/// 严格排除物理扬声器与耳机端点，避免主控端麦克风语音在宿主机物理外放产生回声。
+/// Design: lets the host auto-detect the virtual microphone injection channel (including
+/// `CABLE Input`, `UU远程虚拟音频设备` and so on),
+/// strictly excluding physical speaker and headphone endpoints, so the viewer's microphone voice
+/// does not echo out of the host's physical speakers.
 pub fn is_virtual_mic_render_endpoint_name(name: &str) -> bool {
     let lower = name.trim().to_lowercase();
     VIRTUAL_MIC_RENDER_PATTERNS
@@ -503,7 +546,8 @@ pub fn is_virtual_mic_render_endpoint_name(name: &str) -> bool {
         .any(|pattern| lower.contains(pattern))
 }
 
-/// 判断音频输出端点名称是否属于虚拟扬声器/虚拟音频端点（供无物理音箱的无头被控端绑定环回渲染源）。
+/// Returns whether an audio output endpoint name belongs to a virtual speaker/virtual audio
+/// endpoint (for headless hosts without physical speakers to bind a loopback render source).
 pub fn is_virtual_speaker_endpoint_name(name: &str) -> bool {
     let lower = name.trim().to_lowercase();
     VIRTUAL_SPEAKER_PATTERNS
@@ -511,9 +555,11 @@ pub fn is_virtual_speaker_endpoint_name(name: &str) -> bool {
         .any(|pattern| lower.contains(pattern))
 }
 
-/// 扫描本机全部 `cpal` 音频输出设备，返回首个命中虚拟麦克风渲染端点特征的设备名称。
+/// Scans every local `cpal` audio output device, returning the name of the first device matching
+/// the virtual microphone render endpoint signatures.
 ///
-/// 约束说明：只读枚举不打开音频流；未安装虚拟声卡驱动时返回 `None`，绝不回退默认物理扬声器。
+/// Constraint: read-only enumeration without opening audio streams; returns `None` when no virtual
+/// sound card driver is installed, never falling back to the default physical speaker.
 pub fn probe_virtual_mic_render_device() -> Option<String> {
     enumerate_audio_output_devices()
         .into_iter()
@@ -521,33 +567,42 @@ pub fn probe_virtual_mic_render_device() -> Option<String> {
         .map(|dev| dev.name)
 }
 
-/// 扫描本机渲染与录音端点，解析严格同家族成对可用的虚拟麦克风路由（注入渲染端 + 默认录音端）。
+/// Scans local render and recording endpoints, resolving a virtual microphone route usable as a
+/// strict same-family pair (injection render side + default recording side).
 ///
-/// 根因约束：仅当同一虚拟声卡同时具备在线渲染端与录音端时返回 `Some`，杜绝单边虚拟扬声器误报或跨声卡错配哑麦。
+/// Root-cause constraint: returns `Some` only when the same virtual sound card has both an online
+/// render side and a recording side, preventing false reports from one-sided virtual speakers or
+/// cross-card mismatched mute mics.
 pub fn probe_paired_virtual_mic(preferred: Option<&str>) -> Option<PairedVirtualMicRoute> {
     let renders = enumerate_audio_output_devices();
     let captures = enumerate_audio_input_devices();
     resolve_paired_virtual_mic_devices(&renders, &captures, preferred)
 }
 
-/// 只读探测本机是否存在严格成对可用的虚拟麦克风端点（同时存在同家族渲染端与录音端）。
+/// Probes read-only whether a strictly paired usable virtual microphone endpoint exists locally
+/// (with both a same-family render side and recording side).
 ///
-/// 设计原因：替代旧版 `probe_virtual_mic_render_device().is_some() || has_audio_playback_endpoint()`，
-/// 确保 `supports_mic_passthrough` 仅反映真实虚拟麦克风直通能力，绝不将物理音箱误报为虚拟麦克风。
+/// Design: replaces the old
+/// `probe_virtual_mic_render_device().is_some() || has_audio_playback_endpoint()`,
+/// ensuring `supports_mic_passthrough` reflects only real virtual microphone passthrough
+/// capability, never reporting physical speakers as a virtual microphone.
 pub fn has_paired_virtual_mic_endpoint() -> bool {
     probe_paired_virtual_mic(None).is_some()
 }
 
-/// 扫描本机输出设备中可用的虚拟扬声器端点信息（用于无默认物理播放设备时安全兜底环回）。
+/// Scans the virtual speaker endpoints available among local output devices (for a safe loopback
+/// fallback when there is no default physical playback device).
 ///
-/// 安全约束：仅在 `output_devices()` 渲染流向中检索虚拟扬声器，严禁访问任何 `input_devices()`。
+/// Safety constraint: virtual speakers are only searched in the `output_devices()` render
+/// direction, and accessing any `input_devices()` is strictly forbidden.
 pub fn probe_virtual_speaker_output_device() -> Option<AudioDeviceInfo> {
     enumerate_audio_output_devices()
         .into_iter()
         .find(|dev| is_virtual_speaker_endpoint_name(&dev.name))
 }
 
-/// 归一化设备选择器文本：`None`、空串、`"default"` 或 `"auto"` 均视为自动选择/跟随系统默认设备。
+/// Normalizes device selector text: `None`, an empty string, `"default"` or `"auto"` all mean
+/// automatic selection/following the system default device.
 pub fn normalize_device_selector(selector: Option<&str>) -> Option<String> {
     let trimmed = selector?.trim();
     if trimmed.is_empty()
@@ -560,14 +615,19 @@ pub fn normalize_device_selector(selector: Option<&str>) -> Option<String> {
     }
 }
 
-/// 对原始音频设备列表按稳定端点 `id` 与归一化展示名称执行保序去重，并将默认设备稳定置顶。
+/// Runs order-preserving dedup on the raw audio device list by stable endpoint `id` and normalized
+/// display name, pinning the default device stably to the top.
 ///
-/// 去重与冲突消解规则：
-/// - 过滤空白名称项，规范化首尾及连续多余空白；
-/// - 若存在重复 `id` 或重复归一化名称（例如 NVIDIA HDA 为多路 DP 注册的两个同名显示器音频端点），
-///   仅保留单个条目：当后续重复项为当前活跃默认端点（`is_default == true`）而既有项非默认时，
-///   原地替换为该活跃默认端点的真实 `id` 与标记，确保用户点击时绑定到活跃发声端点；
-/// - 最后按 `is_default` 执行稳定排序（默认设备排第 0 位，其余严格维持原始硬件枚举顺序）。
+/// Dedup and conflict resolution rules:
+/// - filters items with blank names, normalizing leading/trailing and repeated extra whitespace;
+/// - if duplicate `id`s or duplicate normalized names exist (e.g. two same-named monitor audio
+///   endpoints NVIDIA HDA registers for multiple DP outputs),
+///   only a single entry is kept: when a later duplicate is the currently active default endpoint
+///   (`is_default == true`) and the existing item is not default,
+///   it is replaced in place with that active default endpoint's real `id` and flag, so a user
+///   click binds to the endpoint actually producing sound;
+/// - finally a stable sort by `is_default` (the default device goes to position 0, and the rest
+///   keep the original hardware enumeration order strictly).
 pub fn deduplicate_audio_devices<I>(raw_devices: I) -> Vec<AudioDeviceInfo>
 where
     I: IntoIterator<Item = AudioDeviceInfo>,
@@ -607,7 +667,8 @@ where
     deduped
 }
 
-/// 枚举当前主机全部可用的音频播放（输出）设备列表（已保序去重，默认设备排在首位）。
+/// Enumerates every available audio playback (output) device on the current host (order-preserving
+/// deduped, default device first).
 pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
     let host = cpal::default_host();
     let default_id = host
@@ -619,7 +680,8 @@ pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
     collect_device_infos(devices, default_id.as_ref())
 }
 
-/// 枚举当前主机全部可用的麦克风（输入）设备列表（已保序去重，默认设备排在首位）。
+/// Enumerates every available microphone (input) device on the current host (order-preserving
+/// deduped, default device first).
 pub fn enumerate_audio_input_devices() -> Vec<AudioDeviceInfo> {
     let host = cpal::default_host();
     let default_id = host
@@ -631,17 +693,25 @@ pub fn enumerate_audio_input_devices() -> Vec<AudioDeviceInfo> {
     collect_device_infos(devices, default_id.as_ref())
 }
 
-/// 按选择器（设备后端 ID、`host:id` 或友好名称）解析目标音频输出设备。
+/// Resolves the target audio output device by selector (device backend ID, `host:id` or friendly
+/// name).
 ///
-/// 设计约束与取舍：
-/// - `selector = Some(target)`：严格在输出流向匹配（优先精确匹配唯一端点 ID；按名称匹配遇到同名多端点时优先选活跃默认端点），
-///   找不到立即返回 `AppError::NotFound`，绝不静默回退到其他扬声器；
-/// - `selector = None`：优先系统默认输出设备；无默认物理播放设备时仅尝试输出列表中的虚拟扬声器，**严禁回退打开物理麦克风**。
+/// Design constraints and trade-offs:
+/// - `selector = Some(target)`: matches strictly in the output direction (preferring an exact match
+///   on the unique endpoint ID; a name match with several same-named endpoints prefers the active
+///   default endpoint),
+///   returning `AppError::NotFound` immediately when not found, never silently falling back to
+///   another speaker;
+/// - `selector = None`: prefers the system default output device; with no default physical playback
+///   device it only tries virtual speakers in the output list, and **falling back to open the
+///   physical microphone is strictly forbidden**.
 pub fn resolve_output_device(host: &Host, selector: Option<&str>) -> Result<Device, AppError> {
     if let Some(target) = selector {
         let trimmed = target.trim();
         if trimmed.is_empty() {
-            return Err(AppError::Media("音频输出设备标识符不能为空".to_owned()));
+            return Err(AppError::Media(
+                "The audio output device identifier cannot be empty".to_owned(),
+            ));
         }
         let default_id = host
             .default_output_device()
@@ -650,7 +720,7 @@ pub fn resolve_output_device(host: &Host, selector: Option<&str>) -> Result<Devi
             host.output_devices(),
             trimmed,
             default_id.as_ref(),
-            "音频输出设备",
+            "audio output device",
         );
     }
 
@@ -669,16 +739,19 @@ pub fn resolve_output_device(host: &Host, selector: Option<&str>) -> Result<Devi
     }
 
     Err(AppError::NotFound(
-        "本机未检测到可用的音频播放输出设备（已拒绝回退物理麦克风）".to_owned(),
+        "No usable audio playback output device was detected on this computer (refused to fall back to the physical microphone)".to_owned(),
     ))
 }
 
-/// 按选择器（设备后端 ID、`host:id` 或友好名称）解析目标麦克风输入设备（绝不回退输出环回端点）。
+/// Resolves the target microphone input device by selector (device backend ID, `host:id` or
+/// friendly name), never falling back to an output loopback endpoint.
 pub fn resolve_input_device(host: &Host, selector: Option<&str>) -> Result<Device, AppError> {
     if let Some(target) = selector {
         let trimmed = target.trim();
         if trimmed.is_empty() {
-            return Err(AppError::Media("麦克风输入设备标识符不能为空".to_owned()));
+            return Err(AppError::Media(
+                "The microphone input device identifier cannot be empty".to_owned(),
+            ));
         }
         let default_id = host
             .default_input_device()
@@ -687,15 +760,19 @@ pub fn resolve_input_device(host: &Host, selector: Option<&str>) -> Result<Devic
             host.input_devices(),
             trimmed,
             default_id.as_ref(),
-            "麦克风输入设备",
+            "microphone input device",
         );
     }
 
-    host.default_input_device()
-        .ok_or_else(|| AppError::NotFound("本机未检测到可用的默认麦克风输入设备".to_owned()))
+    host.default_input_device().ok_or_else(|| {
+        AppError::NotFound(
+            "No usable default microphone input device was detected on this computer".to_owned(),
+        )
+    })
 }
 
-/// 将 `cpal` 设备迭代器采集为原始列表并交由 `deduplicate_audio_devices` 统一保序去重与置顶排序。
+/// Collects a `cpal` device iterator into a raw list and hands it to `deduplicate_audio_devices`
+/// for uniform order-preserving dedup and top pinning.
 fn collect_device_infos<I>(
     devices: I,
     default_identity: Option<&DefaultEndpointIdentity>,
@@ -728,7 +805,9 @@ where
     deduplicate_audio_devices(raw)
 }
 
-/// 在给定方向的 `cpal` 设备迭代器中按后端 ID、`host:id` 或友好名称查找目标设备；同名多端点优先命中默认活跃端点。
+/// Finds the target device in a `cpal` device iterator of the given direction by backend ID,
+/// `host:id` or friendly name; with several same-named endpoints the active default endpoint is
+/// preferred.
 fn find_device_in_iter<I>(
     iter_res: Result<I, cpal::Error>,
     target: &str,
@@ -738,8 +817,8 @@ fn find_device_in_iter<I>(
 where
     I: Iterator<Item = Device>,
 {
-    let devices =
-        iter_res.map_err(|err| AppError::Media(format!("枚举{kind_label}失败：{err}")))?;
+    let devices = iter_res
+        .map_err(|err| AppError::Media(format!("Failed to enumerate the {kind_label}: {err}")))?;
     let stripped_target = strip_audio_host_prefix(target);
     let target_name_key = normalize_display_name_key(target);
     let mut name_fallback: Option<Device> = None;
@@ -768,13 +847,21 @@ where
         }
     }
 
-    name_fallback.ok_or_else(|| AppError::NotFound(format!("未找到指定{kind_label}：{target}")))
+    name_fallback.ok_or_else(|| {
+        AppError::NotFound(format!(
+            "The specified {kind_label} was not found: {target}"
+        ))
+    })
 }
 
-/// 带选定设备离线优雅回退的音频流打开策略：
-/// - 若 `selected_device` 为 `Some(dev)` 且 `allow_default_fallback == true`（常规播放/环回/麦克风），
-///   当选定 USB 耳机/外置声卡中途拔出导致打开失败时，自动回退打开系统默认端点（`None`）并返回 `(opened, true)`；
-/// - 若 `allow_default_fallback == false`（如被控端固定虚拟麦克风 `CABLE Input` 注入器），严禁回退默认物理扬声器。
+/// Audio stream opening policy with graceful fallback when the selected device goes offline:
+/// - if `selected_device` is `Some(dev)` and `allow_default_fallback == true` (regular
+///   playback/loopback/microphone),
+///   when the selected USB headset/external sound card is unplugged midway and opening fails, it
+///   automatically falls back to opening the system default endpoint (`None`) and returns
+///   `(opened, true)`;
+/// - if `allow_default_fallback == false` (such as the host's fixed virtual microphone
+///   `CABLE Input` injector), falling back to the default physical speaker is strictly forbidden.
 pub fn try_open_with_default_fallback<T, F>(
     selected_device: Option<&str>,
     allow_default_fallback: bool,
@@ -797,12 +884,13 @@ where
     }
 }
 
-/// 压缩首尾及连续内部空白字符，统一不同驱动返回的名称空格格式。
+/// Collapses leading/trailing and repeated inner whitespace, unifying the name spacing returned by
+/// different drivers.
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 生成用于去重与大小写不敏感名称匹配的规范化键。
+/// Builds the normalized key used for dedup and case-insensitive name matching.
 fn normalize_display_name_key(name: &str) -> String {
     collapse_whitespace(name).to_lowercase()
 }

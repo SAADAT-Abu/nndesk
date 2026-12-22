@@ -1,4 +1,5 @@
-//! 光标表示边界的同步无损 FIFO：编码帧入队前发布，视频桥接收后即可同步排空。
+//! Synchronous lossless FIFO of cursor representation boundaries: published before encoded frames
+//! are queued, so the video bridge can drain it synchronously after receiving.
 //!
 //! @author kongweiguang
 
@@ -10,14 +11,17 @@ use std::{
 use nndesk_domain::CursorCaptureMode;
 use tokio::sync::Notify;
 
-/// 单个已编码帧对应的光标表示迁移边界。
+/// The cursor representation migration boundary for a single encoded frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CursorCaptureBoundary {
-    /// 平台已应用配置的单调 epoch，也是陈旧编码产物的 fenced 标识。
+    /// Monotonic epoch of the config the platform applied, also the fenced identifier of stale
+    /// encode products.
     pub revision: u64,
-    /// 后端确认并实际应用的形态，可能不同于控制面请求值。
+    /// The mode the backend confirmed and actually applied, which may differ from the control plane
+    /// request.
     pub capture_mode: CursorCaptureMode,
-    /// 该形态首个允许呈现的真实 runner 编码帧序号（从 1 开始）。
+    /// Sequence number (starting at 1) of the first real runner encoded frame allowed to present
+    /// that mode.
     pub first_runner_frame_seq: u64,
 }
 
@@ -34,14 +38,16 @@ fn lock_queue(queue: &Arc<Mutex<CursorBoundaryQueue>>) -> MutexGuard<'_, CursorB
     queue.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// 同步无损边界读取端；克隆共享同一 FIFO，不会像 watch 一样折叠中间迁移。
+/// Synchronous lossless boundary reader; clones share the same FIFO, and intermediate migrations
+/// are not folded the way a watch would.
 #[derive(Clone)]
 pub struct CursorBoundaryFeed {
     queue: Arc<Mutex<CursorBoundaryQueue>>,
     notify: Arc<Notify>,
 }
 
-/// 边界写入端；`send_boundary` 在调用方线程同步完成 FIFO 推入和唤醒。
+/// Boundary writer; `send_boundary` completes the FIFO push and wakeup synchronously on the
+/// caller's thread.
 #[derive(Clone)]
 pub struct CursorBoundaryFeedSender {
     queue: Arc<Mutex<CursorBoundaryQueue>>,
@@ -49,7 +55,8 @@ pub struct CursorBoundaryFeedSender {
 }
 
 impl CursorBoundaryFeed {
-    /// 创建一对共享队列端点；`initial` 只作为 latest，不占用迁移 FIFO 槽位。
+    /// Creates a pair of shared queue endpoints; `initial` only serves as latest and occupies no
+    /// migration FIFO slot.
     pub fn new_pair(initial: CursorCaptureBoundary) -> (CursorBoundaryFeedSender, Self) {
         let queue = Arc::new(Mutex::new(CursorBoundaryQueue {
             fifo: VecDeque::new(),
@@ -66,7 +73,8 @@ impl CursorBoundaryFeed {
         )
     }
 
-    /// 同步弹出所有 `first_runner_frame_seq <= runner_frame_seq` 的边界，严格保持发布顺序。
+    /// Synchronously pops every boundary with `first_runner_frame_seq <= runner_frame_seq`,
+    /// strictly keeping publish order.
     pub fn drain_up_to(&self, runner_frame_seq: u64) -> Vec<CursorCaptureBoundary> {
         let mut queue = lock_queue(&self.queue);
         let mut drained = Vec::new();
@@ -82,7 +90,8 @@ impl CursorBoundaryFeed {
         drained
     }
 
-    /// 非破坏性读取所有序号不超过指定帧的边界，保持与 `drain_up_to` 相同的 FIFO 顺序。
+    /// Non-destructively reads every boundary whose sequence does not exceed the given frame,
+    /// keeping the same FIFO order as `drain_up_to`.
     pub fn peek_up_to(&self, runner_frame_seq: u64) -> Vec<CursorCaptureBoundary> {
         lock_queue(&self.queue)
             .fifo
@@ -92,8 +101,10 @@ impl CursorBoundaryFeed {
             .collect()
     }
 
-    /// 把传输取消后未转发的边界按原顺序恢复到队首；恢复项优先保留，超限时从队尾截断。
-    /// 这不是新边界发布，因此不修改 `latest()`，但会唤醒等待方重新检查队列。
+    /// Restores boundaries left unforwarded after a transport cancel to the queue front in original
+    /// order; restored items are kept first, truncating from the tail when over the limit.
+    /// This is not a new boundary publish, so `latest()` is not modified, but waiters are woken to
+    /// recheck the queue.
     pub fn requeue_front(&self, boundaries: Vec<CursorCaptureBoundary>) {
         if boundaries.is_empty() {
             return;
@@ -109,17 +120,20 @@ impl CursorBoundaryFeed {
         self.notify.notify_waiters();
     }
 
-    /// 返回最近一次同步发布的边界；平台已应用但尚未编码的迁移不会提前修改它。
+    /// Returns the most recently synchronously published boundary; migrations applied by the
+    /// platform but not yet encoded do not modify it early.
     pub fn latest(&self) -> CursorCaptureBoundary {
         lock_queue(&self.queue).latest
     }
 
-    /// 等待下一次发布唤醒；唤醒可合并，返回后必须用 `drain_up_to` 获取无损序列。
+    /// Waits for the next publish wakeup; wakeups may coalesce, so after returning `drain_up_to`
+    /// must be used to get the lossless sequence.
     pub async fn notified(&self) {
         let observed_seq = lock_queue(&self.queue).publication_seq;
         let notified = self.notify.notified();
         tokio::pin!(notified);
-        // 先注册 waiter 再复核序号，notify_waiters 不留旧 permit，也不会丢失并发发布。
+        // Registers the waiter before rechecking the sequence, so notify_waiters leaves no stale
+        // permit and concurrent publishes are not lost.
         notified.as_mut().enable();
         if lock_queue(&self.queue).publication_seq != observed_seq {
             return;
@@ -129,7 +143,8 @@ impl CursorBoundaryFeed {
 }
 
 impl CursorBoundaryFeedSender {
-    /// 同步追加边界；仅在病理性积压超过 128 条时丢弃最旧项，最新状态始终保留。
+    /// Appends a boundary synchronously; only when a pathological backlog exceeds 128 entries is
+    /// the oldest dropped, and the latest state is always kept.
     pub fn send_boundary(&self, boundary: CursorCaptureBoundary) {
         {
             let mut queue = lock_queue(&self.queue);
@@ -143,7 +158,8 @@ impl CursorBoundaryFeedSender {
         self.notify.notify_waiters();
     }
 
-    /// 启动握手前重置为后端真实初始形态，不制造运行期迁移。
+    /// Resets to the backend's real initial mode before the startup handshake, without creating a
+    /// runtime migration.
     pub(crate) fn reset_latest(&self, initial: CursorCaptureBoundary) {
         let mut queue = lock_queue(&self.queue);
         queue.fifo.clear();
@@ -151,7 +167,7 @@ impl CursorBoundaryFeedSender {
         queue.publication_seq = 0;
     }
 
-    /// 克隆共享读取端，供 `HostMediaRunner` 在构造后分发给 Worker 3。
+    /// Clones the shared reader, for `HostMediaRunner` to hand to Worker 3 after construction.
     pub(crate) fn feed(&self) -> CursorBoundaryFeed {
         CursorBoundaryFeed {
             queue: Arc::clone(&self.queue),

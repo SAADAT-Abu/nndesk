@@ -47,7 +47,7 @@ mod native {
         /// CreateIconIndirect 复制两个位图，成功和失败路径都无需保留 GDI 对象。
         fn drop(&mut self) {
             if !self.0.is_null() && unsafe { DeleteObject(self.0) } == 0 {
-                tracing::warn!("释放应用图标位图失败");
+                tracing::warn!("Failed to release the app icon bitmap");
             }
         }
     }
@@ -58,7 +58,7 @@ mod native {
         /// 仅回收本模块创建的非共享句柄，绝不销毁 WM_SETICON 返回的借用图标。
         fn drop(&mut self) {
             if unsafe { DestroyIcon(self.0) } == 0 {
-                tracing::warn!("释放窗口图标失败");
+                tracing::warn!("Failed to release the window icon");
             }
         }
     }
@@ -84,14 +84,14 @@ mod native {
                 CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
             });
             if color.0.is_null() || bits.is_null() {
-                return Err("无法创建应用图标 DIB".into());
+                return Err("Cannot create the app icon DIB".into());
             }
             unsafe {
                 std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
             }
             let mask = Bitmap(unsafe { CreateBitmap(edge as i32, edge as i32, 1, 1, null()) });
             if mask.0.is_null() {
-                return Err("无法创建应用图标掩码".into());
+                return Err("Cannot create the app icon mask".into());
             }
             let handle = unsafe {
                 CreateIconIndirect(&ICONINFO {
@@ -102,13 +102,13 @@ mod native {
                 })
             };
             if handle.is_null() {
-                return Err("无法生成原生应用图标".into());
+                return Err("Cannot generate the native app icon".into());
             }
             Ok(Self(handle))
         }
     }
 
-    #[must_use = "请将图标守卫保留至窗口关闭"]
+    #[must_use = "Keep the icon guard until the window closes"]
     pub struct WindowIconGuard {
         hwnd: HWND,
         icons: [(u32, Icon, isize); 2],
@@ -119,7 +119,7 @@ mod native {
         pub fn apply(target: &SessionWindowTarget, png: &[u8]) -> Result<Self, String> {
             let hwnd = resolve_verified_own_hwnd(target)?;
             if unsafe { GetWindowThreadProcessId(hwnd, null_mut()) != GetCurrentThreadId() } {
-                return Err("请在窗口线程设置图标".into());
+                return Err("Set the icon on the window thread".into());
             }
             let mut bgra = nndesk_ui::app_window::decode_app_icon_png(png)?;
             for pixel in bgra.pixels_mut() {
@@ -133,7 +133,7 @@ mod native {
             let small = Icon::create(&bgra, if large { 32 } else { 16 })?;
             let big = Icon::create(&bgra, if large { 48 } else { 32 })?;
             if unsafe { !GetPropW(hwnd, OWNER).is_null() || SetPropW(hwnd, OWNER, small.0) == 0 } {
-                return Err("无法独占此窗口的应用图标".into());
+                return Err("Cannot take exclusive ownership of this window's app icon".into());
             }
             let mut guard = Self {
                 hwnd,
@@ -143,7 +143,7 @@ mod native {
                 *previous =
                     unsafe { SendMessageW(hwnd, WM_SETICON, *kind as usize, icon.0 as isize) };
                 if unsafe { SendMessageW(hwnd, WM_GETICON, *kind as usize, 0) } != icon.0 as isize {
-                    return Err("原生窗口未接受应用图标".into());
+                    return Err("The native window did not accept the app icon".into());
                 }
             }
             Ok(guard)

@@ -1,8 +1,11 @@
-//! 链路诊断 8 分支优先级白话归因决策树与时延/抖动/带宽质量判定纯函数。
+//! Eight-branch priority plain-language attribution decision tree for link diagnostics, plus pure
+//! functions judging latency, jitter and bandwidth quality.
 //!
-//! 归因顺序参考 OpenUU `LinkDiagnosisEvaluator.DiagnoseHolePunchFailure`，并补齐对端 TUN 与单端对称 NAT：
-//! 同局域网 mDNS 可见却走中继 → 本机 TUN → 对端 TUN → 双端 IPv6 直连待排查 → UDP 封禁 →
-//! 双端对称 NAT4 → 单端对称 NAT4 → 缺公网 IPv6 + 运营商 CGNAT。
+//! Attribution order follows OpenUU `LinkDiagnosisEvaluator.DiagnoseHolePunchFailure`, adding peer
+//! TUN and single-ended symmetric NAT:
+//! visible via LAN mDNS but relayed -> local TUN -> peer TUN -> both ends IPv6 not yet direct ->
+//! UDP blocked ->
+//! both ends symmetric NAT4 -> one end symmetric NAT4 -> no public IPv6 plus carrier CGNAT.
 //!
 //! @author kongweiguang
 
@@ -10,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{LinkDiagReport, NatTopologyKind};
 
-/// 诊断条目健康等级。
+/// Health level of a diagnostic item.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum DiagHealthLevel {
     #[default]
@@ -19,41 +22,45 @@ pub enum DiagHealthLevel {
     Critical,
 }
 
-/// 链路未能直连（或直连但存在隐患）的根因分类，按优先级从高到低排列。
+/// Root-cause categories for a link that failed to connect directly (or connected with hidden
+/// risk), ordered from highest to lowest priority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum LinkRootCause {
-    /// 链路已直连且无路径层面隐患。
+    /// The link is direct with no path-level risk.
     DirectHealthy,
-    /// ① 同局域网 mDNS 可见，却未走局域网直连（AP 隔离 / 多网段 / TUN 劫持局域网流量）。
+    /// (1) Visible via LAN mDNS but not using a LAN direct connection (AP isolation / multiple
+    /// subnets / TUN hijacking LAN traffic).
     SameLanMissed,
-    /// ② 本机 TUN 虚拟网卡劫持了 UDP 打洞流量。
+    /// (2) A local TUN virtual adapter hijacked the UDP hole-punching traffic.
     LocalTunHijack,
-    /// ③ 对端 TUN 虚拟网卡劫持了 UDP 打洞流量。
+    /// (3) The peer's TUN virtual adapter hijacked the UDP hole-punching traffic.
     RemoteTunHijack,
-    /// ④ 双端有公网 IPv6 但尚未直连。保留既有序列化名称，防火墙仅是待核实的原因之一。
+    /// (4) Both ends have public IPv6 but are not yet direct. Keeps the existing serialized name; a
+    /// firewall is only one candidate cause to verify.
     Ipv6FirewallBlocked,
-    /// ⑤ 至少一端网络封禁 UDP（企业网/校园网）。
+    /// (5) At least one end's network blocks UDP (corporate/campus network).
     UdpBlocked,
-    /// ⑥ 双端均为对称 NAT4。
+    /// (6) Both ends are symmetric NAT4.
     BothSymmetricNat,
-    /// ⑦ 单端为对称 NAT4。
+    /// (7) One end is symmetric NAT4.
     SingleSymmetricNat,
-    /// ⑧ 缺公网 IPv6，且 IPv4 处于运营商级 CGNAT 之后。
+    /// (8) No public IPv6, and IPv4 sits behind carrier-grade CGNAT.
     CgnatWithoutIpv6,
 }
 
-/// 归因决策树输出：根因、等级与白话标题/解释（中文，直接面向普通用户）。
+/// Decision tree output: root cause, level and plain-language title/explanation (aimed directly at
+/// ordinary users).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LinkDiagnosis {
     pub cause: LinkRootCause,
     pub level: DiagHealthLevel,
     pub headline: String,
     pub detail: String,
-    /// 是否建议展开「复制代理规则 / AI 排障提示词」指引。
+    /// Whether to suggest expanding the "copy proxy rules / AI troubleshooting prompt" guidance.
     pub suggest_guides: bool,
 }
 
-/// 时延/抖动/带宽质量判定结论。
+/// Verdict on latency, jitter and bandwidth quality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum LinkQualityVerdict {
     Good,
@@ -62,20 +69,22 @@ pub enum LinkQualityVerdict {
     LowBandwidth,
 }
 
-/// 严重抖动/丢包判定阈值（丢包 ≥2%、抖动 ≥42ms 或 RTT 极差 ≥95ms）。
+/// Severe jitter/loss thresholds (loss >= 2%, jitter >= 42ms, or RTT range >= 95ms).
 const SEVERE_LOSS_PERCENT: f32 = 2.0;
 const SEVERE_JITTER_MS: u32 = 42;
 const SEVERE_RTT_SPREAD_MS: u32 = 95;
-/// 高时延阈值（RTT 均值 ≥125ms）。
+/// High latency threshold (mean RTT >= 125ms).
 const HIGH_LATENCY_MS: u32 = 125;
-/// 低带宽阈值（下行 <2.4 Mbps 且已实测）。
+/// Low bandwidth threshold (downlink < 2.4 Mbps and actually measured).
 const LOW_BANDWIDTH_MBPS: f32 = 2.4;
 
-/// 执行 8 分支优先级白话归因决策树。
+/// Runs the eight-branch priority plain-language attribution decision tree.
 ///
-/// 设计原因：路径层面的根因必须按「最可能 + 最可操作」排序，用户只需看第一条结论即可动手；
-/// 约束：直连且未命中 mDNS 漏连时返回 `DirectHealthy`；本机代理（非 TUN）仅作为附加说明追加，
-/// 不抢占根因，因为系统代理通常不劫持 UDP。
+/// Design: path-level root causes must be ordered by "most likely + most actionable", so users only
+/// need the first conclusion to act;
+/// Constraint: returns `DirectHealthy` when direct and the mDNS miss does not apply; a local proxy
+/// (non-TUN) is only appended as an extra note
+/// and never takes the root cause, because system proxies usually do not hijack UDP.
 pub fn diagnose_link(report: &LinkDiagReport) -> LinkDiagnosis {
     let local = &report.local_env;
     let remote = &report.remote_env;
@@ -85,22 +94,22 @@ pub fn diagnose_link(report: &LinkDiagReport) -> LinkDiagnosis {
         return LinkDiagnosis {
             cause: LinkRootCause::SameLanMissed,
             level: DiagHealthLevel::Critical,
-            headline: "同一局域网却没走内网直连".to_owned(),
-            detail: "两台设备在局域网内能互相发现，但画面却绕道中继/公网。常见原因：路由器开启了 AP 隔离/访客网络、两台设备不在同一网段，或代理软件 TUN 模式接管了局域网流量。请关闭 AP 隔离或在代理中放行局域网网段。".to_owned(),
+            headline: "On the same LAN but not using a direct LAN connection".to_owned(),
+            detail: "The two devices can discover each other on the LAN, but the video detours through a relay/the internet. Common causes: the router has AP isolation/a guest network enabled, the two devices are not on the same subnet, or a proxy's TUN mode took over LAN traffic. Turn off AP isolation or allow the LAN subnet in the proxy.".to_owned(),
             suggest_guides: true,
         };
     }
     if report.path_mode.is_direct() {
-        let mut detail = "已建立点对点直连，画面不经过任何中继服务器。".to_owned();
+        let mut detail = "A peer-to-peer direct connection is established; the video does not go through any relay server.".to_owned();
         if let Some(tun) = local.tun_interface.as_deref().filter(|_| local.has_tun()) {
             detail.push_str(&format!(
-                "检测到本机虚拟网卡「{tun}」，若后续出现卡顿可为 NNDesk 添加直连规则。"
+                "A virtual network adapter “{tun}” was detected on this computer. If stuttering appears later, add direct rules for NNDesk."
             ));
         }
         return LinkDiagnosis {
             cause: LinkRootCause::DirectHealthy,
             level: DiagHealthLevel::Good,
-            headline: "点对点直连，路径最优".to_owned(),
+            headline: "Peer-to-peer direct connection, optimal path".to_owned(),
             detail,
             suggest_guides: false,
         };
@@ -109,7 +118,7 @@ pub fn diagnose_link(report: &LinkDiagReport) -> LinkDiagnosis {
     let (cause, headline, mut detail) = classify_relay_cause(report, &v6_note);
     if !local.has_tun() && local.proxy_detected {
         detail.push_str(
-            "另外检测到本机开启了系统代理，部分流量可能被代理绕行，建议为 NNDesk 设置直连。",
+            "A system proxy was also detected on this computer, so some traffic may detour through the proxy. Setting NNDesk to direct is recommended.",
         );
     }
     LinkDiagnosis {
@@ -121,7 +130,8 @@ pub fn diagnose_link(report: &LinkDiagReport) -> LinkDiagnosis {
     }
 }
 
-/// 对中继或未知路径给出排查方向。公网地址仅能证明接口配置，入站拦截需要独立证据。
+/// Gives troubleshooting direction for relayed or unknown paths. A public address only proves
+/// interface configuration; inbound blocking needs separate evidence.
 fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCause, String, String) {
     let local = &report.local_env;
     let remote = &report.remote_env;
@@ -130,36 +140,36 @@ fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCaus
     if local.has_tun() {
         let tun = local.tun_interface.as_deref().unwrap_or_default();
         let mut detail = format!(
-            "本机虚拟网卡「{tun}」（Clash/Mihomo/Surge 等 TUN 模式）接管了 UDP 流量，打洞包被送进代理隧道，只能退回中继。请为 nndesk-desktop / nndesk-host 进程与服务器域名添加 DIRECT 规则，或临时关闭 TUN。"
+            "This computer's virtual network adapter “{tun}” (TUN mode of Clash/Mihomo/Surge, etc.) took over UDP traffic, so hole punching packets go into the proxy tunnel and it can only fall back to a relay. Add DIRECT rules for the nndesk-desktop / nndesk-host processes and the server domain, or turn off TUN temporarily."
         );
         if !both_v6 {
             detail.push_str(v6_note);
         }
         return (
             LinkRootCause::LocalTunHijack,
-            "本机代理 TUN 劫持了直连流量".to_owned(),
+            "The local proxy TUN hijacked direct connection traffic".to_owned(),
             detail,
         );
     }
     if remote.has_tun() {
         let tun = remote.tun_interface.as_deref().unwrap_or_default();
         let mut detail = format!(
-            "被控端虚拟网卡「{tun}」接管了 UDP 流量，导致对端无法回应打洞。请在被控端代理软件中为 nndesk-host / nndesk-desktop 添加 DIRECT 规则或关闭 TUN。"
+            "The host's virtual network adapter “{tun}” took over UDP traffic, so the peer cannot answer hole punching. Add DIRECT rules for nndesk-host / nndesk-desktop in the host's proxy software or turn off TUN."
         );
         if !both_v6 {
             detail.push_str(v6_note);
         }
         return (
             LinkRootCause::RemoteTunHijack,
-            "对端代理 TUN 劫持了直连流量".to_owned(),
+            "The peer proxy TUN hijacked direct connection traffic".to_owned(),
             detail,
         );
     }
     if both_v6 {
         return (
             LinkRootCause::Ipv6FirewallBlocked,
-            "双方都有公网 IPv6，尚未确认直连".to_owned(),
-            "请先检查两端的 IPv6 连通性。若防火墙日志显示 NNDesk 的 UDP 流量被拦截，再为对应流量添加放行规则。".to_owned(),
+            "Both sides have public IPv6, but a direct connection is not confirmed yet".to_owned(),
+            "Check IPv6 connectivity on both sides first. If the firewall log shows NNDesk UDP traffic being blocked, add an allow rule for that traffic.".to_owned(),
         );
     }
     if local.nat_kind == NatTopologyKind::UdpBlocked
@@ -167,9 +177,9 @@ fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCaus
     {
         return (
             LinkRootCause::UdpBlocked,
-            "当前网络封禁了 UDP".to_owned(),
+            "The current network blocks UDP".to_owned(),
             format!(
-                "至少一端处于封禁 UDP 的网络（常见于公司、学校或酒店网络），无法打洞直连，只能使用中继。可尝试切换手机热点或家庭宽带。{v6_note}"
+                "At least one side is on a network that blocks UDP (common in company, school or hotel networks), so hole punching cannot connect directly and only a relay can be used. Try switching to a phone hotspot or home broadband.{v6_note}"
             ),
         );
     }
@@ -178,46 +188,54 @@ fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCaus
     if local_sym && remote_sym {
         return (
             LinkRootCause::BothSymmetricNat,
-            "双方都是对称 NAT4，直连取决于两端的端口映射".to_owned(),
+            "Both sides are symmetric NAT4; a direct connection depends on port mapping on both sides".to_owned(),
             format!(
-                "两端的公网端口都可能随目的地址变化。支持直连升级的双方会保持中继会话，在后台按端口步长或生日碰撞策略自动尝试直连。若仍经中继，可启用 IPv6 或检查路由器的 UPnP 设置。{v6_note}"
+                "The public ports on both sides may change with the destination address. When both sides support direct upgrades, they keep the relay session and try a direct connection automatically in the background with port stepping or birthday collision strategies. If it still goes through the relay, enable IPv6 or check the router's UPnP settings.{v6_note}"
             ),
         );
     }
     if local_sym || remote_sym {
-        let side = if local_sym { "本机" } else { "被控端" };
+        let side = if local_sym {
+            "This computer"
+        } else {
+            "The host"
+        };
         return (
             LinkRootCause::SingleSymmetricNat,
-            format!("{side}是对称 NAT4，打洞困难"),
+            format!("{side} is symmetric NAT4, so hole punching is difficult"),
             format!(
-                "{side}的公网端口可能随目的地址变化。支持直连升级的双方会在后台按端口步长或生日碰撞策略自动尝试直连，期间继续使用中继。若仍经中继，可在{side}启用 IPv6 或检查路由器的 UPnP 设置。{v6_note}"
+                "The public port of {side} may change with the destination address. When both sides support direct upgrades, they try a direct connection automatically in the background with port stepping or birthday collision strategies while continuing to use the relay. If it still goes through the relay, enable IPv6 on {side} or check the router's UPnP settings.{v6_note}"
             ),
         );
     }
     (
         LinkRootCause::CgnatWithoutIpv6,
-        "运营商大内网 + 缺少公网 IPv6".to_owned(),
+        "Carrier-grade NAT + no public IPv6".to_owned(),
         format!(
-            "宽带处于运营商级 NAT（CGNAT，大内网）之后，又缺少可用的公网 IPv6，暂时只能经中继转发。可向运营商申请公网 IP 或在光猫开启 IPv6。{v6_note}"
+            "The broadband is behind carrier-grade NAT (CGNAT) and has no usable public IPv6, so it can only forward through a relay for now. Ask the carrier for a public IP or enable IPv6 on the modem.{v6_note}"
         ),
     )
 }
 
-/// 根据双端 IPv6 可用性生成补充说明，供多个归因分支复用。
+/// Builds the supplementary note from both ends' IPv6 availability, reused by several attribution
+/// branches.
 pub fn ipv6_status_note(local_v6: bool, remote_v6: bool) -> String {
     match (local_v6, remote_v6) {
-        (false, false) => "（双方均无公网 IPv6）",
-        (false, true) => "（本机缺少公网 IPv6）",
-        (true, false) => "（被控端缺少公网 IPv6）",
+        (false, false) => " (neither side has public IPv6)",
+        (false, true) => " (this computer has no public IPv6)",
+        (true, false) => " (the host has no public IPv6)",
         (true, true) => "",
     }
     .to_owned()
 }
 
-/// 判定时延/抖动/带宽质量：严重抖动丢包 > 高时延 > 低带宽 > 良好。
+/// Judges latency/jitter/bandwidth quality: severe jitter or loss > high latency > low bandwidth >
+/// good.
 ///
-/// 设计原因：抖动与丢包对远控体验破坏最大（卡顿/花屏），优先级高于稳定的高时延；
-/// 带宽仅在实测值大于 0 时参与判定，避免未测速时误报。
+/// Design: jitter and loss hurt remote control the most (stutter, corrupted frames), so they
+/// outrank steady high latency;
+/// bandwidth only counts when the measured value is above 0, avoiding false alarms before a speed
+/// test.
 pub fn evaluate_link_quality(report: &LinkDiagReport) -> LinkQualityVerdict {
     let spread = report.rtt_max_ms.saturating_sub(report.rtt_min_ms);
     if report.loss_percent >= SEVERE_LOSS_PERCENT

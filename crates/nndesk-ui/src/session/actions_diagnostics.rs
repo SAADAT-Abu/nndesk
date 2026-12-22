@@ -119,7 +119,10 @@ impl RemoteSessionView {
         match self.bridge.copy_to_clipboard(&rules) {
             Ok(()) => {
                 self.record_session_diag_copy_feedback(DiagCopyTarget::ProxyRules, cx);
-                self.show_banner_note("已复制代理软件 DIRECT + fake-ip-filter 直连规则", cx);
+                self.show_banner_note(
+                    "Copied the proxy software DIRECT + fake-ip-filter direct rules",
+                    cx,
+                );
             }
             Err(err) => self.show_error_banner(err, cx),
         }
@@ -134,7 +137,10 @@ impl RemoteSessionView {
         match self.bridge.copy_to_clipboard(&prompt) {
             Ok(()) => {
                 self.record_session_diag_copy_feedback(DiagCopyTarget::AiPrompt, cx);
-                self.show_banner_note("已复制 AI 排障提示词，可直接粘贴至 AI 助手", cx);
+                self.show_banner_note(
+                    "Copied the AI troubleshooting prompt; paste it into an AI assistant",
+                    cx,
+                );
             }
             Err(err) => self.show_error_banner(err, cx),
         }

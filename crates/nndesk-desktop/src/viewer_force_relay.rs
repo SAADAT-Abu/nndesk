@@ -41,8 +41,7 @@ impl ForceRelayResolution {
 }
 
 /// 不可用时展示给用户的中文原因（不暴露底层错误码）。
-pub const FORCE_RELAY_UNAVAILABLE_REASON: &str =
-    "本机尚未连上中继服务器，暂时无法切换安全中转；请检查「设置 → 网络」中继策略后重试";
+pub const FORCE_RELAY_UNAVAILABLE_REASON: &str = "This computer is not connected to a relay server yet, so the secure relay cannot be switched. Please check the relay policy in “Settings → Network” and retry";
 
 /// 把可能为空白的 URL 规整为 `None`，避免空字符串被当作有效中继。
 fn normalize_relay(raw: Option<&str>) -> Option<String> {
@@ -142,9 +141,9 @@ impl LiveViewerSession {
             {
                 self.reconnect_and_restart(
                     if enabled {
-                        "切换至强制安全中转路径"
+                        "Switch to the forced secure relay path"
                     } else {
-                        "恢复 P2P 直连优先路径"
+                        "Restore the P2P direct-first path"
                     },
                     ShutdownDeadline::from_timeout(Duration::from_secs(10)),
                 )
@@ -156,14 +155,14 @@ impl LiveViewerSession {
         if let Err(err) = &result {
             self.force_relay.store(previous, Ordering::Release);
             if let Err(rollback) = self.orchestrator.set_force_relay(previous).await {
-                tracing::warn!(%rollback, "恢复中继策略失败");
+                tracing::warn!(%rollback, "Failed to restore the relay policy");
             }
             *self
                 .force_relay_error
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some((
                 self.orchestrator.snapshot().generation,
-                format!("切换安全中转失败：{err}"),
+                format!("Failed to switch the secure relay: {err}"),
             ));
         }
         // 无论成功或失败均立即唤醒会话窗口刷新开关状态与错误横幅，不依赖 240ms 轮询延迟。

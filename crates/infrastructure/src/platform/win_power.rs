@@ -272,7 +272,7 @@ impl SystemControlAdapter {
             .lock()
             .map_err(|_| InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "Windows 隐私屏平台串行锁已中毒".to_owned(),
+                reason: "The Windows privacy screen platform serial lock is poisoned".to_owned(),
             })?;
         self.ensure_security_effect_generation()?;
         self.backend.set_privacy_mode(mode)?;
@@ -298,7 +298,7 @@ impl SystemControlAdapter {
             .lock()
             .map_err(|_| InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "Windows 隐私屏平台串行锁已中毒".to_owned(),
+                reason: "The Windows privacy screen platform serial lock is poisoned".to_owned(),
             })?;
         ticket.check().map_err(|err| InfraError::SystemControl {
             action: "security_command",
@@ -317,7 +317,7 @@ impl SystemControlAdapter {
             self.lock_state()?.privacy_mode = restored;
             return Err(InfraError::InvalidInput {
                 field: "security_command_generation",
-                reason: "安全命令提交前票据已失效，已本地回滚原隐私模式".to_owned(),
+                reason: "The ticket expired before the security command was committed; the original privacy mode was rolled back locally".to_owned(),
             });
         } else {
             self.lock_state()?.privacy_mode = effective;
@@ -486,20 +486,22 @@ impl SystemControlAdapter {
         }
         let mut failures = Vec::new();
         if need_unlock && let Err(err) = self.force_release_remote_input() {
-            failures.push(format!("解除输入锁定失败：{err}"));
+            failures.push(format!("Unlocking input failed: {err}"));
         }
         if need_wake && let Err(err) = self.set_privacy_mode(PrivacyScreenMode::Off) {
-            failures.push(format!("关闭隐私黑屏失败：{err}"));
+            failures.push(format!("Closing the privacy black screen failed: {err}"));
         }
         if has_saved_audio && let Err(err) = self.restore_host_audio_state() {
-            failures.push(format!("恢复宿主机扬声器静音状态失败：{err}"));
+            failures.push(format!(
+                "Restoring the host speaker mute state failed: {err}"
+            ));
         }
         if failures.is_empty() {
             Ok(())
         } else {
             Err(InfraError::SystemControl {
                 action: "restore_safe_defaults",
-                reason: failures.join("；"),
+                reason: failures.join("; "),
             })
         }
     }
@@ -507,7 +509,7 @@ impl SystemControlAdapter {
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, SystemControlState>, InfraError> {
         self.state.lock().map_err(|_| InfraError::SystemControl {
             action: "state_lock",
-            reason: "系统控制状态锁已中毒".to_owned(),
+            reason: "The system control state lock is poisoned".to_owned(),
         })
     }
 }
@@ -686,7 +688,10 @@ impl HostPowerControlPort for SystemControlAdapter {
         } else {
             Err(AppError::from(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: format!("兜底恢复隐私屏/物理输入锁失败：{}", errors.join("；")),
+                reason: format!(
+                    "The fallback restore of the privacy screen/physical input lock failed: {}",
+                    errors.join("; ")
+                ),
             }))
         }
     }

@@ -1,9 +1,14 @@
-//! Windows 原生零外部扩展依赖 D3D11VA HEVC（4:2:0 Main `NV12` + 4:4:4 RExt `AYUV`）硬件解码器。
+//! Windows native D3D11VA HEVC (4:2:0 Main `NV12` + 4:4:4 RExt `AYUV`) hardware decoder with no
+//! external extension dependency.
 //!
-//! 设计原因：纯净 Windows 默认未预装 Microsoft Store 付费「HEVC 视频扩展」，且显卡厂商（如 NVIDIA）不提供
-//! HEVC 解码 MFT；即便安装系统 HEVC MFT，部分驱动在 `chroma_format_idc == 3`（4:4:4）下也会黑屏或拒收。
-//! 本模块直驱 `ID3D11VideoDevice` + `ID3D11VideoContext` Short Slice 硬件解码管线，配合 `D3d11AyuvToBgraConverter`
-//! 与 `DXGI_ERROR_DEVICE_REMOVED / RESET` 自动重建及 `take_idr_request()` 实现探测与解码 1:1 闭环。
+//! Design: a clean Windows install does not preinstall the paid Microsoft Store "HEVC Video
+//! Extensions", and GPU vendors (such as NVIDIA) do not ship
+//! an HEVC decode MFT; even with a system HEVC MFT installed, some drivers go black or refuse input
+//! under `chroma_format_idc == 3` (4:4:4).
+//! This module drives the `ID3D11VideoDevice` + `ID3D11VideoContext` Short Slice hardware decode
+//! pipeline directly, together with `D3d11AyuvToBgraConverter`,
+//! automatic rebuilds on `DXGI_ERROR_DEVICE_REMOVED / RESET` and `take_idr_request()`, closing the
+//! loop 1:1 between probing and decoding.
 //!
 //! @author kongweiguang
 
@@ -57,7 +62,7 @@ struct PendingPicture<'a> {
     slices: Vec<&'a [u8]>,
 }
 
-/// 原生 D3D11VA HEVC（4:2:0 `NV12` + 4:4:4 `AYUV`）硬件视频解码器。
+/// Native D3D11VA HEVC (4:2:0 `NV12` + 4:4:4 `AYUV`) hardware video decoder.
 pub struct WinD3d11vaHevcDecoder {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -74,32 +79,36 @@ pub struct WinD3d11vaHevcDecoder {
     pending_idr_request: bool,
 }
 
-// SAFETY: 解码器由单一查看端解码线程串行驱动，且创建时已对 `ID3D11Device` 开启 `ID3D11Multithread` 保护。
+// SAFETY: the decoder is driven serially by a single viewer decode thread, and `ID3D11Multithread`
+// protection was enabled on `ID3D11Device` at creation.
 unsafe impl Send for WinD3d11vaHevcDecoder {}
 
 impl WinD3d11vaHevcDecoder {
-    /// 创建原生 D3D11VA HEVC 硬件解码器（要求显卡支持 HEVC Main 4:2:0 或 Main 4:4:4）。
+    /// Creates the native D3D11VA HEVC hardware decoder (the GPU must support HEVC Main 4:2:0 or
+    /// Main 4:4:4).
     pub fn new() -> Result<Self, AppError> {
         let probe = probe_d3d11va_hevc_support();
         if !probe.main_nv12 && !probe.main_444_ayuv {
             return Err(AppError::Media(
-                "当前显卡不支持 D3D11VA HEVC 硬件解码".to_owned(),
+                "This graphics card does not support D3D11VA HEVC hardware decoding".to_owned(),
             ));
         }
         Self::build_fresh(HevcParamSetStore::default())
     }
 
-    /// 创建显式校验过 `DXVA_ModeHEVC_VLD_Main_444` 能力的 D3D11VA HEVC 4:4:4 解码器。
+    /// Creates a D3D11VA HEVC 4:4:4 decoder whose `DXVA_ModeHEVC_VLD_Main_444` capability has been
+    /// checked explicitly.
     pub fn new_444() -> Result<Self, AppError> {
         if !probe_d3d11va_hevc_support().main_444_ayuv {
             return Err(AppError::Media(
-                "当前显卡不支持 DXVA_ModeHEVC_VLD_Main_444 (AYUV) 硬件解码".to_owned(),
+                "This graphics card does not support DXVA_ModeHEVC_VLD_Main_444 (AYUV) hardware decoding".to_owned(),
             ));
         }
         Self::build_fresh(HevcParamSetStore::default())
     }
 
-    /// 创建全新多线程保护的 D3D11 视频设备与 `AYUV -> BGRA8` GPU 转换器并继承参数集仓库。
+    /// Creates a brand-new multithread-protected D3D11 video device and `AYUV -> BGRA8` GPU
+    /// converter, inheriting the parameter set store.
     fn build_fresh(params: HevcParamSetStore) -> Result<Self, AppError> {
         let (device, context, video_device, video_context) = create_protected_video_device()?;
         let ayuv_converter = D3d11AyuvToBgraConverter::new(device.clone(), context.clone())?;
@@ -120,25 +129,29 @@ impl WinD3d11vaHevcDecoder {
         })
     }
 
-    /// 预注入缓存的 `VPS / SPS / PPS` NAL 单元（供 `MfHardwareDecoder` 遇到 4:4:4 SPS 热切时无缝继承参数集）。
+    /// Pre-injects cached `VPS / SPS / PPS` NAL units (so `MfHardwareDecoder` inherits parameter
+    /// sets seamlessly when it meets a hot-switched 4:4:4 SPS).
     pub fn ingest_parameter_set_nal(&mut self, nal: &[u8]) -> Result<(), AppError> {
         self.params.insert_nal(nal)
     }
 
-    /// 返回当前绑定的底层 `ID3D11Device` 原始 COM 指针地址（供设备丢失自动重建测试核验）。
+    /// Returns the raw COM pointer address of the currently bound underlying `ID3D11Device` (for
+    /// device-lost automatic rebuild tests to check).
     pub fn device_raw_ptr(&self) -> usize {
         self.device.as_raw() as usize
     }
 
-    /// 查询底层 `ID3D11Device` 当前移除原因 `HRESULT`（设备健康时返回 `S_OK`）。
+    /// Queries the current removal reason `HRESULT` of the underlying `ID3D11Device` (returns
+    /// `S_OK` when the device is healthy).
     fn device_removed_hresult(&self) -> HRESULT {
-        // SAFETY: 只读查询 D3D11 设备当前移除原因。
+        // SAFETY: a read-only query of the D3D11 device's current removal reason.
         unsafe { self.device.GetDeviceRemovedReason() }
             .err()
             .map_or(HRESULT(0), |e| e.code())
     }
 
-    /// 校验给定的 D3D11/DXGI `HRESULT`：若属于设备丢失/重置，立即重建 D3D11 设备并置位 `pending_idr_request`。
+    /// Checks the given D3D11/DXGI `HRESULT`: if it is a device lost/reset, rebuilds the D3D11
+    /// device immediately and sets `pending_idr_request`.
     pub fn handle_device_lost_hresult(&mut self, hr: HRESULT) -> Result<bool, AppError> {
         if !is_dxgi_device_lost_hresult(hr) {
             return Ok(false);
@@ -160,7 +173,8 @@ impl WinD3d11vaHevcDecoder {
         Ok(true)
     }
 
-    /// 解析整包 Annex-B HEVC 接入单元，依次更新参数集、提交 DXVA 硬件解码并回读最终 `BGRA8` 图像。
+    /// Parses a whole Annex-B HEVC access unit, updating parameter sets, submitting DXVA hardware
+    /// decoding and reading back the final `BGRA8` image in turn.
     fn decode_access_unit(
         &mut self,
         packet: &EncodedFrame,
@@ -191,7 +205,9 @@ impl WinD3d11vaHevcDecoder {
                 } else {
                     self.pending_idr_request = true;
                     return Err((
-                        AppError::Media("收到缺少首分段标志的 HEVC Slice".to_owned()),
+                        AppError::Media(
+                            "Received an HEVC slice missing the first-segment flag".to_owned(),
+                        ),
                         None,
                     ));
                 }
@@ -223,7 +239,8 @@ impl WinD3d11vaHevcDecoder {
         }))
     }
 
-    /// 对单个已完成分片聚合的 HEVC 图像执行 DPB 参考求解、DXVA 缓冲提交与 DPB 提交。
+    /// Runs DPB reference resolution, DXVA buffer submission and DPB commit for a single HEVC
+    /// picture whose slices have been aggregated.
     fn decode_one_picture(
         &mut self,
         pic: PendingPicture<'_>,
@@ -235,7 +252,7 @@ impl WinD3d11vaHevcDecoder {
             || sps.bit_depth_chroma != 8
         {
             let msg = format!(
-                "D3D11VA HEVC 仅支持 8-bit 4:2:0 或 4:4:4，实际 chroma={}, depth={}",
+                "D3D11VA HEVC only supports 8-bit 4:2:0 or 4:4:4, actual chroma={}, depth={}",
                 sps.chroma_format_idc, sps.bit_depth_luma
             );
             return Err((AppError::Media(msg), None));
@@ -298,7 +315,8 @@ impl WinD3d11vaHevcDecoder {
         )))
     }
 
-    /// 按当前 SPS 分辨率与色度格式懒创建或重建 DXVA 解码器与纹理数组池。
+    /// Lazily creates or rebuilds the DXVA decoder and texture array pool by the current SPS
+    /// resolution and chroma format.
     fn ensure_pool(&mut self, sps: &HevcSps) -> D3dResult<()> {
         let count = usize::from(sps.max_dec_pic_buffering) + 4;
         let key = (
@@ -322,7 +340,8 @@ impl WinD3d11vaHevcDecoder {
         Ok(())
     }
 
-    /// 将最新有效参考帧内容显存拷贝至替身参考槽位，防止未初始化显存引发宏块花屏。
+    /// Copies the latest valid reference frame content in VRAM into the stand-in reference slot,
+    /// preventing uninitialized VRAM from causing macroblock corruption.
     fn populate_stand_in_surfaces(&mut self, pic_refs: &HevcPictureRefs) {
         if let Some(pool) = self.pool.as_ref()
             && let Some((_, src_slot)) = self
@@ -348,12 +367,13 @@ impl WinD3d11vaHevcDecoder {
         self.stand_in_count += pic_refs.stand_in_indices.len() as u64;
     }
 
-    /// 从解码纹理数组池轮转申请一张当前未被 DPB 引用的空闲表面索引。
+    /// Rotates through the decode texture array pool to request a free surface index not currently
+    /// referenced by the DPB.
     fn acquire_free_surface(&mut self) -> Result<usize, AppError> {
         let pool = self
             .pool
             .as_mut()
-            .ok_or_else(|| AppError::Media("解码表面池未就绪".to_owned()))?;
+            .ok_or_else(|| AppError::Media("The decode surface pool is not ready".to_owned()))?;
         let n = pool.views.len();
         for offset in 0..n {
             let idx = (pool.next_cursor + offset) % n;
@@ -362,10 +382,13 @@ impl WinD3d11vaHevcDecoder {
                 return Ok(idx);
             }
         }
-        Err(AppError::Media(format!("D3D11VA 表面池耗尽（{n} 槽）")))
+        Err(AppError::Media(format!(
+            "The D3D11VA surface pool is exhausted ({n} slots)"
+        )))
     }
 
-    /// 将刚解码完成的表面切片（4:4:4 走 HLSL GPU 着色器、4:2:0 走 NV12 Staging）回读为 `BGRA8`。
+    /// Reads back the just decoded surface slice as `BGRA8` (4:4:4 through the HLSL GPU shader,
+    /// 4:2:0 through NV12 staging).
     fn readback_decoded_surface(
         &mut self,
         surface_idx: usize,
@@ -391,7 +414,8 @@ impl WinD3d11vaHevcDecoder {
         dst_bgra.resize((bgra_stride as usize) * (height as usize), 0);
         let staging =
             ensure_nv12_staging(&self.device, &mut self.nv12_staging, aligned_w, aligned_h)?;
-        // SAFETY: 拷贝解码数组 Slice 至单层 NV12 Staging，映射后零中转直接 SIMD 转换为 BGRA8 并立即 `Unmap`。
+        // SAFETY: copies the decode array slice into single-layer NV12 staging, maps it and
+        // converts directly to BGRA8 with SIMD and no intermediate copy, then `Unmap`s immediately.
         unsafe {
             let src_res: ID3D11Resource = tex.cast().map_err(|e| d3d_err("tex cast", e))?;
             let dst_res: ID3D11Resource = staging.cast().map_err(|e| d3d_err("stg cast", e))?;
@@ -411,7 +435,7 @@ impl WinD3d11vaHevcDecoder {
                 .map_err(|e| d3d_err("Map(NV12 Staging)", e))?;
             let pitch = mapped.RowPitch as usize;
             let res = if mapped.pData.is_null() || pitch < even_w as usize {
-                Err(AppError::Media("NV12 Staging 映射无效".to_owned()))
+                Err(AppError::Media("Invalid NV12 staging mapping".to_owned()))
             } else {
                 Nv12Layout::with_strides(even_w, even_h, mapped.RowPitch, mapped.RowPitch).and_then(
                     |l| {
@@ -438,23 +462,24 @@ impl WinD3d11vaHevcDecoder {
 }
 
 impl VideoDecoder for WinD3d11vaHevcDecoder {
-    /// 返回固定协议类型 `VideoCodecKind::Hevc`。
+    /// Returns the fixed protocol type `VideoCodecKind::Hevc`.
     fn kind(&self) -> VideoCodecKind {
         VideoCodecKind::Hevc
     }
 
-    /// 标识原生 D3D11VA HEVC 解码器为硬件加速实现。
+    /// Marks the native D3D11VA HEVC decoder as a hardware accelerated implementation.
     fn is_hardware(&self) -> bool {
         true
     }
 
-    /// 解码单帧 HEVC 压缩包并返回新分配的 `BGRA8` 帧。
+    /// Decodes a single HEVC compressed packet and returns a newly allocated `BGRA8` frame.
     fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
         let mut bgra = Vec::new();
         self.decode_into(packet, &mut bgra)
     }
 
-    /// 解码单帧 HEVC 压缩包并复用 `dst_bgra` 输出缓冲；遇设备丢失自动重建并尝试原地恢复 IDR。
+    /// Decodes a single HEVC compressed packet reusing the `dst_bgra` output buffer; on device loss
+    /// it rebuilds automatically and tries to recover the IDR in place.
     fn decode_into(
         &mut self,
         packet: &EncodedFrame,
@@ -485,12 +510,13 @@ impl VideoDecoder for WinD3d11vaHevcDecoder {
         }
     }
 
-    /// 清空 HEVC DPB 参考帧表并等待下一个 IRAP 关键帧重新锚定。
+    /// Clears the HEVC DPB reference frame table and waits for the next IRAP keyframe to re-anchor.
     fn flush(&mut self) {
         self.dpb.clear();
     }
 
-    /// 原子取出并清零待发送给远端的 IDR 关键帧恢复请求标志。
+    /// Atomically takes and clears the flag for the IDR keyframe recovery request to send to the
+    /// remote.
     fn take_idr_request(&mut self) -> bool {
         std::mem::replace(&mut self.pending_idr_request, false)
     }

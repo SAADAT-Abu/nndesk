@@ -1,15 +1,23 @@
-//! macOS 运行中应用与窗口标题快照：`NSWorkspace.runningApplications` + `CGWindowListCopyWindowInfo`
-//! 的只读采集、解析与纯函数匹配。
+//! Snapshot of running macOS apps and window titles: `NSWorkspace.runningApplications` +
+//! `CGWindowListCopyWindowInfo`
+//! read-only collection, parsing and pure function matching.
 //!
-//! 设计取舍：
-//! - 不引入 ObjC 绑定依赖，通过单次只读 JXA（`osascript -l JavaScript`）同时采集
-//!   `NSWorkspace.sharedWorkspace.runningApplications`（精确拿 `bundleURL`/`executableURL`/`pid`）
-//!   与 `CGWindowListCopyWindowInfo`（普通层级 `layer == 0` 的可见窗口标题），并保留 `ps` 作为降级兜底；
-//! - 解析与匹配全部为纯函数，可在任意平台用假 JSON / 假快照做单元测试；
-//! - 匹配规则：进程 `bundle_path` 与 `.app` 路径一致，或 `command` 以 `<app>/Contents/MacOS/` 开头
-//!   （不把独立 Helper 误判为主应用）；
-//! - 窗口标题受 macOS 屏幕录制权限约束，未授权时 `window_titles` 为空但 `is_running` 仍由
-//!   `NSWorkspace.runningApplications` 准确给出；外部命令带超时保护，失败降级为空快照。
+//! Design trade-offs:
+//! - no ObjC binding dependency is added; a single read-only JXA (`osascript -l JavaScript`)
+//!   collects both
+//!   `NSWorkspace.sharedWorkspace.runningApplications` (getting `bundleURL`/`executableURL`/`pid`
+//!   exactly)
+//!   and `CGWindowListCopyWindowInfo` (visible window titles at the normal level `layer == 0`),
+//!   keeping `ps` as the degraded fallback;
+//! - parsing and matching are all pure functions, unit testable with fake JSON / fake snapshots on
+//!   any platform;
+//! - matching rule: the process `bundle_path` equals the `.app` path, or `command` starts with
+//!   `<app>/Contents/MacOS/`
+//!   (so separate Helpers are not mistaken for the main app);
+//! - window titles are bound by the macOS screen recording permission, and without authorization
+//!   `window_titles` is empty while `is_running` is still
+//!   given accurately by `NSWorkspace.runningApplications`; external commands have timeout
+//!   protection and degrade to an empty snapshot on failure.
 //!
 //! @author kongweiguang
 
@@ -18,14 +26,15 @@ use std::{process::Command, sync::mpsc, thread, time::Duration};
 
 use serde::Deserialize;
 
-/// 单个应用最多保留的窗口标题数。
+/// Maximum number of window titles kept per app.
 pub const MAX_WINDOW_TITLES_PER_APP: usize = 8;
 
-/// 外部只读采集命令最长等待时间。
+/// Maximum wait time of external read-only collection commands.
 #[cfg(target_os = "macos")]
 const SNAPSHOT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 通过 JXA 同时查询 `NSWorkspace.runningApplications` 与 `CGWindowListCopyWindowInfo`（layer 0 可见窗口）。
+/// Queries both `NSWorkspace.runningApplications` and `CGWindowListCopyWindowInfo` (visible layer 0
+/// windows) through JXA.
 #[cfg(target_os = "macos")]
 const RUNNING_APPS_AND_WINDOWS_JXA: &str = r#"ObjC.import('AppKit');
 ObjC.import('CoreGraphics');
@@ -45,7 +54,8 @@ var windows = list.filter(function (w) { return w.kCGWindowLayer === 0 && w.kCGW
 });
 JSON.stringify({ processes: running, windows: windows });"#;
 
-/// 运行中的 macOS 应用进程快照项（支持 `NSWorkspace.runningApplications` 的 `bundle_path` 与 `command`）。
+/// Snapshot entry of a running macOS app process (supporting `bundle_path` and `command` from
+/// `NSWorkspace.runningApplications`).
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct MacProcess {
     pub pid: u32,
@@ -55,7 +65,7 @@ pub struct MacProcess {
     pub command: String,
 }
 
-/// 屏幕上可见窗口（所属进程 pid 与标题）。
+/// A window visible on screen (the owning process pid and title).
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 pub struct MacWindow {
     pub pid: u32,
@@ -63,7 +73,7 @@ pub struct MacWindow {
     pub title: String,
 }
 
-/// macOS 运行状态快照（运行中进程列表 + 可见窗口标题列表）。
+/// macOS running state snapshot (list of running processes + list of visible window titles).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
 pub struct MacRunningSnapshot {
     #[serde(default)]
@@ -72,7 +82,8 @@ pub struct MacRunningSnapshot {
     pub windows: Vec<MacWindow>,
 }
 
-/// 解析 `ps -axo pid=,comm=` 降级输出（每行 `pid 命令路径`），忽略无法解析的行。
+/// Parses the degraded `ps -axo pid=,comm=` output (`pid command-path` per line), ignoring
+/// unparsable lines.
 pub fn parse_ps_output(output: &str) -> Vec<MacProcess> {
     output
         .lines()
@@ -90,20 +101,22 @@ pub fn parse_ps_output(output: &str) -> Vec<MacProcess> {
         .collect()
 }
 
-/// 解析 JXA 输出的完整快照 JSON（`{ processes, windows }`）；非法 JSON 返回空快照并清理空白窗口标题。
+/// Parses the full snapshot JSON (`{ processes, windows }`) output by JXA; illegal JSON returns an
+/// empty snapshot, and blank window titles are cleaned up.
 pub fn parse_running_snapshot_json(json: &str) -> MacRunningSnapshot {
     let mut snapshot = serde_json::from_str::<MacRunningSnapshot>(json.trim()).unwrap_or_default();
     snapshot.windows = sanitize_windows(snapshot.windows);
     snapshot
 }
 
-/// 解析 JXA 输出的纯窗口 JSON 数组；非法 JSON 返回空列表，空标题条目被丢弃。
+/// Parses the plain window JSON array output by JXA; illegal JSON returns an empty list, and
+/// entries with empty titles are dropped.
 pub fn parse_window_list_json(json: &str) -> Vec<MacWindow> {
     let raw = serde_json::from_str::<Vec<MacWindow>>(json.trim()).unwrap_or_default();
     sanitize_windows(raw)
 }
 
-/// 裁剪窗口标题首尾空白并过滤空标题。
+/// Trims leading and trailing whitespace of window titles and filters out empty titles.
 fn sanitize_windows(windows: Vec<MacWindow>) -> Vec<MacWindow> {
     windows
         .into_iter()
@@ -117,7 +130,8 @@ fn sanitize_windows(windows: Vec<MacWindow>) -> Vec<MacWindow> {
         .collect()
 }
 
-/// 判断进程是否属于指定 `.app` 包：优先匹配 `bundle_path`，其次匹配 `<app>/Contents/MacOS/` 主可执行路径。
+/// Returns whether a process belongs to the given `.app` bundle: matching `bundle_path` first, then
+/// the `<app>/Contents/MacOS/` main executable path.
 pub fn process_belongs_to_app(process: &MacProcess, app_path: &str) -> bool {
     let app = app_path.trim_end_matches('/');
     if app.is_empty() {
@@ -134,7 +148,8 @@ pub fn process_belongs_to_app(process: &MacProcess, app_path: &str) -> bool {
         .is_some_and(|rest| rest.starts_with("/Contents/MacOS/"))
 }
 
-/// 在快照中匹配指定 `.app`：返回（是否运行中, 去重且有上限的窗口标题）。
+/// Matches the given `.app` in the snapshot: returns (whether it is running, deduplicated and
+/// capped window titles).
 pub fn match_running_app(app_path: &str, snapshot: &MacRunningSnapshot) -> (bool, Vec<String>) {
     let pids: Vec<u32> = snapshot
         .processes
@@ -157,8 +172,10 @@ pub fn match_running_app(app_path: &str, snapshot: &MacRunningSnapshot) -> (bool
     (true, titles)
 }
 
-/// 采集当前 macOS 运行应用快照：优先一次 JXA 采集 `NSWorkspace.runningApplications` + 窗口列表，
-/// 失败时降级用 `ps` 补齐运行进程；非 macOS 平台返回空快照。
+/// Collects the current macOS running app snapshot: prefers one JXA collection of
+/// `NSWorkspace.runningApplications` + the window list,
+/// degrading to `ps` to fill in running processes on failure; returns an empty snapshot on
+/// non-macOS platforms.
 pub fn collect_running_snapshot() -> MacRunningSnapshot {
     #[cfg(target_os = "macos")]
     {
@@ -185,7 +202,8 @@ pub fn collect_running_snapshot() -> MacRunningSnapshot {
     }
 }
 
-/// 在独立线程中运行只读系统命令并限时等待标准输出；超时、失败或非零退出返回 `None`。
+/// Runs a read-only system command on a separate thread and waits for stdout with a time limit;
+/// returns `None` on timeout, failure or a non-zero exit.
 #[cfg(target_os = "macos")]
 fn run_with_timeout(program: &'static str, args: &[&str]) -> Option<String> {
     let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();

@@ -1,6 +1,8 @@
-//! Windows WASAPI 静默渲染保活流（`SilentRenderKeepAlive`）：
-//! 向目标渲染端点持续提交携带 `AUDCLNT_BUFFERFLAGS_SILENT` 标志的静默缓冲，
-//! 阻止声卡省电休眠导致的首字吞音与常规 Loopback 时钟中断停止。
+//! Windows WASAPI silent render keepalive stream (`SilentRenderKeepAlive`):
+//! keeps submitting silent buffers flagged `AUDCLNT_BUFFERFLAGS_SILENT` to the target render
+//! endpoint,
+//! preventing the sound card's power-saving sleep from swallowing the first syllable and stopping
+//! the regular loopback clock.
 //!
 //! @author kongweiguang
 
@@ -17,7 +19,7 @@ use crate::audio::win_wasapi_activate::{
     HNS_BUFFER_DURATION_40MS, activate_audio_client_on_device,
 };
 
-/// 静默渲染保活流句柄。
+/// Silent render keepalive stream handle.
 pub(crate) struct SilentRenderKeepAlive {
     audio_client: IAudioClient,
     render_client: IAudioRenderClient,
@@ -25,12 +27,14 @@ pub(crate) struct SilentRenderKeepAlive {
 }
 
 impl SilentRenderKeepAlive {
-    /// 在给定渲染 `IMMDevice` 上启动共享模式静默保活流。
+    /// Starts a shared mode silent keepalive stream on the given render `IMMDevice`.
     pub fn start(endpoint: &IMMDevice) -> Result<Self, AppError> {
         let audio_client = activate_audio_client_on_device(endpoint)?;
-        // SAFETY: `GetMixFormat` 分配的内存由 `CoTaskMemFree` 立即配对释放。
-        let mix_ptr = unsafe { audio_client.GetMixFormat() }
-            .map_err(|err| AppError::Media(format!("保活流 GetMixFormat 失败：{err}")))?;
+        // SAFETY: memory allocated by `GetMixFormat` is released immediately in a matching
+        // `CoTaskMemFree`.
+        let mix_ptr = unsafe { audio_client.GetMixFormat() }.map_err(|err| {
+            AppError::Media(format!("Keep-alive stream GetMixFormat failed: {err}"))
+        })?;
         let init_res = unsafe {
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -42,12 +46,19 @@ impl SilentRenderKeepAlive {
             )
         };
         unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-        init_res.map_err(|err| AppError::Media(format!("保活流 Initialize 失败：{err}")))?;
+        init_res.map_err(|err| {
+            AppError::Media(format!("Keep-alive stream Initialize failed: {err}"))
+        })?;
 
-        let buffer_frames = unsafe { audio_client.GetBufferSize() }
-            .map_err(|err| AppError::Media(format!("保活流 GetBufferSize 失败：{err}")))?;
-        let render_client: IAudioRenderClient = unsafe { audio_client.GetService() }
-            .map_err(|err| AppError::Media(format!("保活流获取 IAudioRenderClient 失败：{err}")))?;
+        let buffer_frames = unsafe { audio_client.GetBufferSize() }.map_err(|err| {
+            AppError::Media(format!("Keep-alive stream GetBufferSize failed: {err}"))
+        })?;
+        let render_client: IAudioRenderClient =
+            unsafe { audio_client.GetService() }.map_err(|err| {
+                AppError::Media(format!(
+                    "The keep-alive stream failed to get IAudioRenderClient: {err}"
+                ))
+            })?;
 
         if buffer_frames > 0
             && let Ok(_buf) = unsafe { render_client.GetBuffer(buffer_frames) }
@@ -56,8 +67,11 @@ impl SilentRenderKeepAlive {
                 render_client.ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
             };
         }
-        unsafe { audio_client.Start() }
-            .map_err(|err| AppError::Media(format!("启动静默保活渲染流失败：{err}")))?;
+        unsafe { audio_client.Start() }.map_err(|err| {
+            AppError::Media(format!(
+                "Failed to start the silent keep-alive render stream: {err}"
+            ))
+        })?;
 
         Ok(Self {
             audio_client,
@@ -66,7 +80,8 @@ impl SilentRenderKeepAlive {
         })
     }
 
-    /// 补充静默帧填充，维持渲染时钟连续运转；若端点失效返回底层 COM 错误供上层触发热重绑。
+    /// Tops up silent frames to keep the render clock running continuously; if the endpoint fails
+    /// it returns the underlying COM error so the upper layer can trigger a hot rebind.
     pub fn pump_silence(&self) -> Result<(), windows::core::Error> {
         let padding = unsafe { self.audio_client.GetCurrentPadding() }?;
         let avail = self.buffer_frames.saturating_sub(padding);

@@ -34,7 +34,9 @@ const HEADLESS_DISPLAY_POLL_ATTEMPTS: usize = 30;
 pub fn map_headless_mount_failure(err: &AppError) -> AppError {
     let raw = err.to_string();
     let detail = nndesk_application::strip_redundant_media_error_prefix(&raw);
-    AppError::Media(format!("无头被控端自动挂载虚拟主屏失败：{detail}"))
+    AppError::Media(format!(
+        "The headless host failed to mount the virtual primary display automatically: {detail}"
+    ))
 }
 
 /// 管理无头被控端在认证会话生命周期内的无头主虚拟屏按需申请与 15 秒延迟回收。
@@ -97,7 +99,11 @@ impl HeadlessDisplayGuard {
         let hz = refresh_hz.clamp(30, 120);
         let acquired = tokio::task::spawn_blocking(move || port.acquire_headless_session(w, h, hz))
             .await
-            .map_err(|err| AppError::Internal(format!("申请无头虚拟主屏任务异常：{err}")))??;
+            .map_err(|err| {
+                AppError::Internal(format!(
+                    "The task requesting the headless virtual primary display failed: {err}"
+                ))
+            })??;
         if acquired.is_some() {
             *self
                 .deferred_reclaim_epoch
@@ -170,7 +176,7 @@ impl HeadlessDisplayGuard {
             Ok(Some(epoch)) => epoch,
             Ok(None) => return,
             Err(err) => {
-                warn!(%session_id, "无头被控端释放虚拟主屏引用失败：{err}");
+                warn!(%session_id, "The headless host failed to release the virtual primary display reference: {err}");
                 return;
             }
         };
@@ -178,7 +184,7 @@ impl HeadlessDisplayGuard {
             info!(
                 %session_id,
                 epoch,
-                "已释放无头会话引用；因开启「断开远控后保留虚拟显示器」，暂缓回收空闲无头主虚拟屏"
+                "Released the headless session reference; because “Keep virtual displays after remote control disconnects” is on, reclaiming the idle headless primary virtual display is deferred"
             );
             return;
         }
@@ -257,7 +263,7 @@ impl HeadlessDisplayGuard {
         debug!(
             epoch,
             grace_secs = grace.as_secs(),
-            "已调度无头被控端虚拟主屏延迟回收"
+            "Scheduled the delayed reclaim of the headless host virtual primary display"
         );
         tokio::spawn(async move {
             tokio::select! {
@@ -274,7 +280,7 @@ impl HeadlessDisplayGuard {
             if Self::defer_reclaim_if_kept(&deferred_reclaim_epoch, epoch, &should_keep) {
                 debug!(
                     epoch,
-                    "宽限期内用户重新开启「断开远控后保留虚拟显示器」，取消无头被控端虚拟主屏回收"
+                    "The user turned on “Keep the virtual display after remote control disconnects” during the grace period; cancelling the headless host virtual primary display reclaim"
                 );
                 return;
             }
@@ -284,16 +290,25 @@ impl HeadlessDisplayGuard {
             })
             .await;
             match res {
-                Ok(Ok(true)) => info!(epoch, "无头被控端自动虚拟主屏宽限期满且空闲，已自动回收"),
+                Ok(Ok(true)) => info!(
+                    epoch,
+                    "The headless host automatic virtual primary display was idle when the grace period ended and was reclaimed automatically"
+                ),
                 Ok(Ok(false)) => {
                     debug!(
                         epoch,
                         active_now,
-                        "无头被控端延迟回收被重连/活跃会话取消，或因唯一显示防黑屏保护保留"
+                        "The headless host delayed reclaim was cancelled by a reconnect/active session, or kept by the only-display anti-black-screen protection"
                     )
                 }
-                Ok(Err(err)) => warn!(epoch, "无头被控端延迟回收虚拟主屏失败：{err}"),
-                Err(err) => warn!(epoch, "无头被控端延迟回收阻塞任务异常：{err}"),
+                Ok(Err(err)) => warn!(
+                    epoch,
+                    "The headless host failed to reclaim the virtual primary display after the delay: {err}"
+                ),
+                Err(err) => warn!(
+                    epoch,
+                    "The headless host delayed reclaim blocking task failed: {err}"
+                ),
             }
         });
     }
@@ -314,7 +329,7 @@ impl HeadlessDisplayGuard {
 /// 构造无头虚拟主屏等待超时的面向用户可读错误，供上层释放引用并向主控端发送 `SessionClosing`。
 fn headless_display_wait_failure() -> AppError {
     AppError::Media(
-        "已启动虚拟显示器，但系统在预期时间内未识别到可用屏幕，请检查虚拟显示器驱动状态后重试"
+        "The virtual display was started, but the system did not detect a usable screen in the expected time. Please check the virtual display driver status and retry"
             .to_owned(),
     )
 }

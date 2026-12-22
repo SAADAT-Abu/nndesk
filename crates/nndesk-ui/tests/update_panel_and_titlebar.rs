@@ -90,7 +90,7 @@ fn background_downloading_stays_quiet_across_progress_ticks_then_reopens_when_re
     );
     assert_eq!(
         downloading.titlebar_tooltip().as_deref(),
-        Some("正在下载更新 v0.1.9 (80%)")
+        Some("Downloading update v0.1.9 (80%)")
     );
 
     // 下载与 SHA-256 校验完成切入 ReadyToInstall：自动重新浮出提醒用户“重启并安装”。

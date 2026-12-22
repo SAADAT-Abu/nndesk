@@ -7,7 +7,8 @@ use nndesk_application::{
 };
 use nndesk_media::capture::win_wgc_popup::{aligned_size, composite, same_process_popup};
 
-/// 使用非零原点及负坐标，避免只覆盖单屏左上角的退化样例。
+/// Uses a non-zero origin and negative coordinates, avoiding degenerate samples that only cover the
+/// top-left corner of a single display.
 fn area(x: i32, y: i32) -> Rect {
     Rect {
         x,
@@ -17,7 +18,8 @@ fn area(x: i32, y: i32) -> Rect {
     }
 }
 
-/// 偶数行距与有效内容分开；即使弹窗超过右下边缘也不能覆盖补边。
+/// Even row pitch is kept separate from valid content; even when a popup extends past the
+/// bottom-right edge it must not overwrite the padding.
 #[test]
 fn odd_content_has_zero_padding() {
     assert_eq!(aligned_size(1, 1), Some((2, 2)));
@@ -37,7 +39,8 @@ fn odd_content_has_zero_padding() {
     }
 }
 
-/// 左上角裁剪必须同时推进源行与列，短缓冲区或无交集不能修改父帧。
+/// Top-left cropping must advance both source rows and columns, and short buffers or no
+/// intersection must not modify the parent frame.
 #[test]
 fn negative_origin_clips_source_without_partial_write() {
     let parent = area(-10, -20);
@@ -58,7 +61,8 @@ fn negative_origin_clips_source_without_partial_write() {
     assert_eq!(expected, output);
 }
 
-/// 相同句柄不是同一实例的证明，弹窗授权也不能跨越进程重启。
+/// The same handle is no proof of the same instance, and popup authorization cannot span a process
+/// restart.
 #[test]
 fn token_and_popup_mismatch_refused() {
     let parent = WindowInstanceToken {
@@ -97,7 +101,8 @@ fn token_and_popup_mismatch_refused() {
     assert!(!same_process_popup(&parent, &popup));
 }
 
-/// 禁止初始化、读回或弹窗分支绕回全屏采集工厂，含新增后端时也必须审查此清单。
+/// Initialization, readback or popup branches are forbidden from looping back to the full-screen
+/// capture factory, and this list must be reviewed whenever a backend is added.
 #[test]
 fn no_desktop_capture_dependencies() {
     let sources = [
@@ -141,25 +146,26 @@ mod native {
 
     struct Local(WindowInstanceToken);
     impl WindowDiscoveryPort for Local {
-        /// 采集端不得用全局枚举替代精确验证。
+        /// The capture side must not replace exact verification with global enumeration.
         fn enumerate(&self, _: &str, _: u32) -> Result<Vec<DiscoveredWindow>, Error> {
             panic!("unexpected scan")
         }
-        /// 以固定本地身份模拟过期令牌。
+        /// Simulates an expired token with a fixed local identity.
         fn validate(&self, token: &WindowInstanceToken) -> bool {
             self.0.matches(token)
         }
-        /// 无法捕获父帧时不应查询弹窗。
+        /// Popups should not be queried when the parent frame cannot be captured.
         fn owned_popups(&self, _: &WindowInstanceToken) -> Result<Vec<DiscoveredWindow>, Error> {
             panic!("unexpected popup")
         }
-        /// 钩子生命周期由宿主维护，采集端不应创建。
+        /// The hook lifecycle is maintained by the host, and the capture side should not create it.
         fn subscribe(&self) -> Result<Box<dyn WindowLifecycleSubscription>, Error> {
             panic!("unexpected subscription")
         }
     }
 
-    /// 消息窗没有合成表面且不可打印，失败后必须拒绝输出而非给出桌面帧。
+    /// A message window has no composition surface and cannot be printed, so after failure output
+    /// must be refused rather than giving a desktop frame.
     #[test]
     fn inaccessible_window_fails_closed_and_rebind_revokes() {
         let handle = unsafe {

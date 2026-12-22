@@ -1,4 +1,5 @@
-//! 供 CPAL 输入采集与实时输出播放共用的多采样格式（`F32`/`I16`/`U16`/`I32`）流构建器与 5ms 防爆音淡入斜坡。
+//! Stream builder for multiple sample formats (`F32`/`I16`/`U16`/`I32`) and the 5ms anti-pop
+//! fade-in ramp, shared by CPAL input capture and real-time output playback.
 //!
 //! @author kongweiguang
 
@@ -20,7 +21,8 @@ use nndesk_application::AppError;
 pub(crate) use super::cpal_input::RawPcmCaptureChunk;
 use super::cpal_input::{CaptureFramePool, MAX_QUEUED_RAW_PCM_CHUNKS};
 
-/// CPAL 输出错误通过原子槽发布，实际格式化/日志由播放工作线程在非实时上下文完成。
+/// CPAL output errors are published through an atomic slot, and the actual formatting/logging is
+/// done by the playback worker thread in a non-real-time context.
 #[derive(Clone)]
 pub(crate) struct CpalOutputErrorSink {
     invalidated: Arc<AtomicBool>,
@@ -41,7 +43,8 @@ impl CpalOutputErrorSink {
         }
     }
 
-    /// 实时错误回调只写原子，不格式化错误、不分配、不记录日志。
+    /// The real-time error callback only writes atomics, without formatting errors, allocating or
+    /// logging.
     pub(crate) fn publish(&self, err: &cpal::Error) {
         let kind = if is_stream_device_invalidated(err) {
             self.invalidated.store(true, Ordering::Release);
@@ -52,7 +55,7 @@ impl CpalOutputErrorSink {
         self.pending.store(kind as u32, Ordering::Release);
     }
 
-    /// 非实时线程读取并清除待处理错误。
+    /// A non-real-time thread reads and clears pending errors.
     pub(crate) fn take_pending(&self) -> Option<CpalOutputErrorKind> {
         match self.pending.swap(0, Ordering::AcqRel) {
             1 => Some(CpalOutputErrorKind::DeviceInvalidated),
@@ -62,10 +65,11 @@ impl CpalOutputErrorSink {
     }
 }
 
-/// 非 F32 输出转换的栈缓冲样本数上限。
+/// Cap on the number of stack buffer samples for non-F32 output conversion.
 pub(crate) const CONVERT_CHUNK_SAMPLES: usize = 4096;
 
-/// 将转换块向下对齐到完整输出帧；返回 0 表示单帧都无法放入固定栈缓冲。
+/// Aligns the conversion block down to whole output frames; returning 0 means not even a single
+/// frame fits in the fixed stack buffer.
 pub(crate) fn output_conversion_chunk_samples(channels: usize) -> usize {
     let ch = channels.max(1);
     if ch > CONVERT_CHUNK_SAMPLES {
@@ -76,10 +80,12 @@ pub(crate) fn output_conversion_chunk_samples(channels: usize) -> usize {
 
 use crate::audio::{STREAM_AUDIO_SAMPLE_RATE, StatefulResampler, is_stream_device_invalidated};
 
-/// 热切换采集设备后的 5ms（48kHz 下 240 帧/声道）线性淡入长度，消除不同声卡 ADC 直流偏置跳变咔哒声。
+/// 5ms linear fade-in length after hot switching the capture device (240 frames/channel at 48kHz),
+/// removing the click from DC offset jumps between different sound card ADCs.
 pub(crate) const HOTSWAP_FADE_IN_FRAMES_48K: usize = 240;
 
-/// 对设备热切换或重绑后的首段交错 `f32` 样本施加 `5ms`（240 frames/ch）`0.0 -> 1.0` 线性淡入斜坡。
+/// Applies a `5ms` (240 frames/ch) `0.0 -> 1.0` linear fade-in ramp to the first interleaved `f32`
+/// samples after a device hot switch or rebind.
 pub(crate) fn apply_hotswap_fade_in(
     samples: &mut [f32],
     channels: usize,
@@ -104,8 +110,10 @@ pub(crate) fn apply_hotswap_fade_in(
     }
 }
 
-/// 在给定 `cpal::Device` 上启动有状态重采样定长分帧输入流（覆盖 `F32`/`I16`/`U16`/`I32` 采样格式）。
-/// RT 输入回调只使用固定栈转换、构造期预分配的重采样/暂存容量及可回收帧池，不分配堆内存或记录日志。
+/// Starts a stateful resampling fixed-length framing input stream on the given `cpal::Device`
+/// (covering the `F32`/`I16`/`U16`/`I32` sample formats).
+/// The RT input callback only uses fixed stack conversion, resampling/staging capacity preallocated
+/// at construction and the recyclable frame pool, never allocating heap memory or logging.
 pub(crate) fn build_raw_pcm_input_stream_from_device(
     device: &Device,
     supported: SupportedStreamConfig,
@@ -171,19 +179,26 @@ pub(crate) fn build_raw_pcm_input_stream_from_device(
         ),
         other => {
             return Err(AppError::Media(format!(
-                "不支持的{stream_label}采集采样格式：{other:?}"
+                "Unsupported {stream_label} capture sample format: {other:?}"
             )));
         }
     }
-    .map_err(|err| AppError::Media(format!("构建 cpal {stream_label}采集流失败：{err}")))?;
+    .map_err(|err| {
+        AppError::Media(format!(
+            "Failed to build the cpal {stream_label} capture stream: {err}"
+        ))
+    })?;
 
-    stream
-        .play()
-        .map_err(|err| AppError::Media(format!("启动 cpal {stream_label}采集流失败：{err}")))?;
+    stream.play().map_err(|err| {
+        AppError::Media(format!(
+            "Failed to start the cpal {stream_label} capture stream: {err}"
+        ))
+    })?;
     Ok((stream, rx, error_sink))
 }
 
-/// 在给定输出 `cpal::Device` 上构建并启动实时渲染流（兼容 `F32`/`I16`/`U16`/`I32` 声卡输出格式）。
+/// Builds and starts a real-time render stream on the given output `cpal::Device` (compatible with
+/// `F32`/`I16`/`U16`/`I32` sound card output formats).
 pub(crate) fn build_f32_output_stream_from_device<F>(
     device: &Device,
     sample_format: SampleFormat,
@@ -203,11 +218,12 @@ where
     let conversion_chunk = output_conversion_chunk_samples(output_channels);
     if conversion_chunk == 0 {
         return Err(AppError::Media(format!(
-            "音频输出声道数 {output_channels} 超过实时转换栈缓冲能力"
+            "The audio output channel count {output_channels} exceeds the realtime conversion stack buffer capacity"
         )));
     }
 
-    // 非 F32 输出格式转换使用栈上固定块缓冲，确保实时回调内零堆分配且不拆分声道帧。
+    // Non-F32 output format conversion uses a fixed block buffer on the stack, ensuring zero heap
+    // allocation inside the real-time callback without splitting channel frames.
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             stream_config,
@@ -264,20 +280,28 @@ where
         ),
         other => {
             return Err(AppError::Media(format!(
-                "不支持的音频输出采样格式：{other:?}"
+                "Unsupported audio output sample format: {other:?}"
             )));
         }
     }
-    .map_err(|err| AppError::Media(format!("构建 cpal 音频播放流失败：{err}")))?;
+    .map_err(|err| {
+        AppError::Media(format!(
+            "Failed to build the cpal audio playback stream: {err}"
+        ))
+    })?;
 
-    stream
-        .play()
-        .map_err(|err| AppError::Media(format!("启动 cpal 音频播放流失败：{err}")))?;
+    stream.play().map_err(|err| {
+        AppError::Media(format!(
+            "Failed to start the cpal audio playback stream: {err}"
+        ))
+    })?;
     Ok(stream)
 }
 
-/// 回调侧有状态连续重采样与定长 10ms 分帧累积器。
-/// 所有可变 Vec 的容量在构造期按最坏单块输出计算；回调只在证明容量足够时 extend，绝不靠运行期扩容。
+/// Callback-side stateful continuous resampling and fixed-length 10ms framing accumulator.
+/// The capacity of every mutable Vec is computed at construction from the worst-case single block
+/// output; the callback only extends once capacity is proven sufficient, never relying on runtime
+/// growth.
 const CAPTURE_PENDING_FRAMES: usize = 8;
 const MAX_CAPTURE_RESAMPLED_CHUNK_SAMPLES: usize = 65_536;
 const MAX_CAPTURE_PENDING_SAMPLES: usize = 1024 * 1024;
@@ -294,7 +318,8 @@ struct StatefulCaptureAccumulator {
 }
 
 impl StatefulCaptureAccumulator {
-    /// 初始化有状态重采样器、固定帧池与有界暂存；任何无法证明无分配的格式都在建流时拒绝。
+    /// Initializes the stateful resampler, fixed frame pool and bounded staging; any format that
+    /// cannot be proven allocation-free is refused when the stream is built.
     fn new(
         tx: Sender<RawPcmCaptureChunk>,
         src_rate: u32,
@@ -310,40 +335,43 @@ impl StatefulCaptureAccumulator {
             || !frame_samples.is_multiple_of(dst_channels)
         {
             return Err(AppError::Media(format!(
-                "{stream_label}采集格式非法：src_rate={src_rate}, src_channels={src_channels}, dst_channels={dst_channels}, frame_samples={frame_samples}"
+                "Invalid {stream_label} capture format: src_rate={src_rate}, src_channels={src_channels}, dst_channels={dst_channels}, frame_samples={frame_samples}"
             )));
         }
         let chunk_samples = output_conversion_chunk_samples(src_channels);
         if chunk_samples == 0 {
             return Err(AppError::Media(format!(
-                "{stream_label}采集声道数 {src_channels} 超过固定栈缓冲能力"
+                "The {stream_label} capture channel count {src_channels} exceeds the fixed stack buffer capacity"
             )));
         }
         let chunk_frames = chunk_samples / src_channels;
-        // 捕获路径不启用漂移补偿；额外 0.1% 与 4 帧余量覆盖跨块插值和 reserve 估算。
+        // The capture path does not enable drift compensation; an extra 0.1% and 4 frames of
+        // headroom cover cross-block interpolation and reserve estimates.
         let min_step = (f64::from(src_rate) / f64::from(STREAM_AUDIO_SAMPLE_RATE)) * 0.999;
         if !min_step.is_finite() || min_step <= 0.0 {
             return Err(AppError::Media(format!(
-                "{stream_label}采集采样率无法计算固定重采样容量"
+                "Cannot compute a fixed resampling capacity for the {stream_label} capture sample rate"
             )));
         }
         let max_output_frames =
             ((chunk_frames as f64 / min_step).ceil() as usize).saturating_add(4);
-        let resampled_capacity = max_output_frames
-            .checked_mul(dst_channels)
-            .ok_or_else(|| AppError::Media(format!("{stream_label}重采样容量溢出")))?;
+        let resampled_capacity = max_output_frames.checked_mul(dst_channels).ok_or_else(|| {
+            AppError::Media(format!("{stream_label} resampling capacity overflowed"))
+        })?;
         if resampled_capacity > MAX_CAPTURE_RESAMPLED_CHUNK_SAMPLES {
             return Err(AppError::Media(format!(
-                "{stream_label}单块重采样容量 {resampled_capacity} 超过实时安全上限"
+                "The {stream_label} single-block resampling capacity {resampled_capacity} exceeds the realtime safety limit"
             )));
         }
         let pending_capacity = frame_samples
             .checked_mul(CAPTURE_PENDING_FRAMES)
             .and_then(|frames| frames.checked_add(resampled_capacity))
-            .ok_or_else(|| AppError::Media(format!("{stream_label} PCM 暂存容量溢出")))?;
+            .ok_or_else(|| {
+                AppError::Media(format!("{stream_label} PCM staging capacity overflowed"))
+            })?;
         if pending_capacity > MAX_CAPTURE_PENDING_SAMPLES {
             return Err(AppError::Media(format!(
-                "{stream_label} PCM 暂存容量 {pending_capacity} 超过实时安全上限"
+                "The {stream_label} PCM staging capacity {pending_capacity} exceeds the realtime safety limit"
             )));
         }
 
@@ -364,7 +392,8 @@ impl StatefulCaptureAccumulator {
         })
     }
 
-    /// 将任意长度输入切给固定大小块，确保 resampler 的 reserve 永远落在构造期容量内。
+    /// Cuts input of any length into fixed-size blocks, so the resampler's reserve always stays
+    /// within the construction-time capacity.
     fn push_f32(&mut self, input: &[f32]) {
         for chunk in input.chunks(self.chunk_samples) {
             let complete_samples = (chunk.len() / self.src_channels) * self.src_channels;
@@ -377,13 +406,14 @@ impl StatefulCaptureAccumulator {
             if !self.make_pending_room(produced) {
                 continue;
             }
-            // 容量已在上一步证明，extend_from_slice 不会分配。
+            // Capacity was proven in the previous step, so extend_from_slice does not allocate.
             self.pending.extend_from_slice(&self.resampled_scratch);
             self.emit_frames();
         }
     }
 
-    /// 为新输出腾出整帧空间；无法满足时丢弃当前块而非触发 Vec 扩容，保持 RT 回调无堆分配。
+    /// Makes room for a whole frame of new output; when that cannot be met the current block is
+    /// dropped rather than triggering Vec growth, keeping the RT callback free of heap allocation.
     fn make_pending_room(&mut self, incoming: usize) -> bool {
         if incoming == 0 {
             return true;
@@ -403,14 +433,16 @@ impl StatefulCaptureAccumulator {
             self.pending.drain(..drop_frames * self.frame_samples);
         }
         if self.pending.len().saturating_add(incoming) > capacity {
-            // 保留不变量的最后防线：清空旧暂存并跳过当前块，绝不调用可能分配的 extend。
+            // Last line of defence for the invariant: clear old staging and skip the current block,
+            // never calling an extend that might allocate.
             self.pending.clear();
             return false;
         }
         true
     }
 
-    /// 只从固定池借出 Vec 并复制整帧；池耗尽或下游满载时丢弃音频，不分配新 Vec。
+    /// Only borrows Vecs from the fixed pool and copies whole frames; when the pool is exhausted or
+    /// downstream is full the audio is dropped, without allocating new Vecs.
     fn emit_frames(&mut self) {
         while self.pending.len() >= self.frame_samples {
             let Some(mut samples) = self.pool.checkout() else {
@@ -418,7 +450,8 @@ impl StatefulCaptureAccumulator {
                 continue;
             };
             if samples.capacity() < self.frame_samples {
-                // 池不变量遭破坏时宁可丢帧，也绝不在 RT 回调中 reserve。
+                // If the pool invariant is broken it would rather drop frames than ever reserve
+                // inside the RT callback.
                 self.pending.drain(..self.frame_samples);
                 continue;
             }
@@ -436,7 +469,8 @@ impl StatefulCaptureAccumulator {
     }
 }
 
-/// 将整数 CPAL 输入逐块转换到固定栈缓冲，完整声道帧后再进入累积器；尾部半帧绝不提交。
+/// Converts integer CPAL input block by block into a fixed stack buffer, entering the accumulator
+/// only after whole channel frames; a trailing half frame is never committed.
 fn push_converted_input<T: Copy>(
     acc: &mut StatefulCaptureAccumulator,
     input: &[T],
@@ -458,7 +492,7 @@ fn push_converted_input<T: Copy>(
     }
 }
 
-/// 返回当前 UNIX 微秒时间戳。
+/// Returns the current UNIX timestamp in microseconds.
 fn now_unix_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -1,4 +1,5 @@
-//! AIMD / GCC-Lite 自适应码率控制器（`AbrController`）单元测试：验证拥塞回退、平滑恢复与路径切换约束。
+//! Unit tests of the AIMD / GCC-Lite adaptive bitrate controller (`AbrController`): verifies
+//! congestion backoff, smooth recovery and path switch constraints.
 //!
 //! @author kongweiguang
 
@@ -11,7 +12,8 @@ use nndesk_transport::{
     aggregate_sliding_loss_pct, compute_window_loss_pct, initial_bitrate_for_path,
 };
 
-/// 只注入影响码率的路径与反馈，避免让 ABR 测试依赖诊断文案。
+/// Injects only the paths and feedback that affect bitrate, so ABR tests do not depend on
+/// diagnostic text.
 fn sample(
     path_kind: TransportPathKind,
     rtt_ms: u32,
@@ -35,7 +37,8 @@ fn sample(
     }
 }
 
-/// 验证局域网直连健康状态下，码率平稳加性增长至上限且每步变幅受平滑门禁约束，绝无剧烈抖动。
+/// Verifies that on a healthy LAN direct link the bitrate grows additively and steadily to the cap,
+/// with each step bounded by the smoothing gate and no sharp jitter.
 #[test]
 fn healthy_lan_ramps_up_smoothly_without_oscillation() {
     let mut abr = AbrController::new(AbrConfig {
@@ -68,7 +71,8 @@ fn healthy_lan_ramps_up_smoothly_without_oscillation() {
     assert_eq!(abr.current_fps(), 120);
 }
 
-/// 验证高丢包与高排队延迟触发乘性降速、阶梯降帧率并建议请求 IDR，恢复后阶梯平滑回升。
+/// Verifies that high loss and high queueing delay trigger a multiplicative slowdown, stepwise
+/// frame rate reduction and an IDR request suggestion, with a stepwise smooth climb after recovery.
 #[test]
 fn severe_congestion_backs_off_and_recovers_with_hysteresis() {
     let mut abr = AbrController::new(AbrConfig {
@@ -82,12 +86,12 @@ fn severe_congestion_backs_off_and_recovers_with_hysteresis() {
     });
     let mut now = Instant::now();
 
-    // 先建立低延迟基线（10ms）。
+    // First establish a low-latency baseline (10ms).
     let _ = abr.observe(&sample(TransportPathKind::DirectWan, 10, 0.0, 0, now));
     now += Duration::from_millis(300);
     let before_congestion = abr.current_bitrate_kbps();
 
-    // 注入持续 8% 丢包与排队延迟飙升（180ms）。
+    // Inject sustained 8% loss and a queueing delay spike (180ms).
     let mut saw_idr_request = false;
     for _ in 0..5 {
         let decision = abr.observe(&sample(TransportPathKind::DirectWan, 180, 8.0, 0, now));
@@ -109,7 +113,8 @@ fn severe_congestion_backs_off_and_recovers_with_hysteresis() {
         "严重拥塞应平滑降帧率，实际={dropped_fps}"
     );
 
-    // 恢复健康链路后，帧率与码率均应稳步恢复，但不会一步骤跳回满血。
+    // After the link is healthy again, frame rate and bitrate should both recover steadily, but
+    // never jump back to full in one step.
     let low_bitrate = abr.current_bitrate_kbps();
     for _ in 0..16 {
         let _ = abr.observe(&sample(TransportPathKind::DirectWan, 12, 0.0, 0, now));
@@ -119,7 +124,8 @@ fn severe_congestion_backs_off_and_recovers_with_hysteresis() {
     assert!(abr.current_fps() > dropped_fps);
 }
 
-/// 验证从 `DirectLan` 回落至 `Relay` 时严格限制码率与帧率上限，打洞恢复直连后再平滑回升。
+/// Verifies that falling from `DirectLan` back to `Relay` strictly limits the bitrate and frame
+/// rate caps, climbing back smoothly once hole punching restores the direct link.
 #[test]
 fn relay_fallback_caps_bitrate_and_fps_then_recovers_on_direct() {
     let mut abr = AbrController::new(AbrConfig {
@@ -136,13 +142,13 @@ fn relay_fallback_caps_bitrate_and_fps_then_recovers_on_direct() {
     let _ = abr.observe(&sample(TransportPathKind::DirectLan, 3, 0.0, 0, now));
     now += Duration::from_millis(300);
 
-    // 跌落到加密 Relay 路径。
+    // Drop to the encrypted Relay path.
     let switch_decision = abr.observe(&sample(TransportPathKind::Relay, 45, 0.2, 0, now));
     assert_eq!(switch_decision.reason, AbrAdjustmentReason::PathChanged);
     assert!(switch_decision.recommended_bitrate_kbps <= 10_000);
     assert!(switch_decision.recommended_fps <= 60);
 
-    // 继续在 Relay 下运行，码率绝不超过 Relay 上限。
+    // Keep running on Relay; the bitrate never exceeds the Relay cap.
     for _ in 0..8 {
         now += Duration::from_millis(300);
         let d = abr.observe(&sample(TransportPathKind::Relay, 42, 0.0, 0, now));
@@ -150,7 +156,7 @@ fn relay_fallback_caps_bitrate_and_fps_then_recovers_on_direct() {
         assert!(d.recommended_fps <= 60);
     }
 
-    // 重新打洞升级回 DirectLan，码率放开并平稳上升。
+    // Punch back up to DirectLan; the bitrate is released and rises steadily.
     now += Duration::from_millis(300);
     let _ = abr.observe(&sample(TransportPathKind::DirectLan, 4, 0.0, 0, now));
     let after_upgrade = abr.current_bitrate_kbps();
@@ -161,14 +167,16 @@ fn relay_fallback_caps_bitrate_and_fps_then_recovers_on_direct() {
     assert!(abr.current_bitrate_kbps() > after_upgrade);
 }
 
-/// 验证视频队列丢帧背压、节流门禁与 `StreamProfile` 热重配钳位边界。
+/// Verifies video queue drop backpressure, the throttle gate and the `StreamProfile` hot
+/// reconfiguration clamp boundaries.
 #[test]
 fn queue_backpressure_throttling_and_profile_reconfigure() {
     let mut abr = AbrController::from_profile(&StreamProfile::high_refresh_game());
     let t0 = Instant::now();
 
     let _ = abr.observe(&sample(TransportPathKind::DirectLan, 5, 0.0, 0, t0));
-    // 间隔小于 250ms 的高频采样应被节流，避免无意义震荡。
+    // High-frequency samples less than 250ms apart should be throttled to avoid pointless
+    // oscillation.
     let throttled = abr.observe(&sample(
         TransportPathKind::DirectLan,
         5,
@@ -178,7 +186,7 @@ fn queue_backpressure_throttling_and_profile_reconfigure() {
     ));
     assert_eq!(throttled.reason, AbrAdjustmentReason::Throttled);
 
-    // 队列一次丢弃 >= 3 帧触发 QueueBackpressure 严重降速。
+    // Dropping >= 3 frames from the queue at once triggers a severe QueueBackpressure slowdown.
     let before = abr.current_bitrate_kbps();
     let backpressure = abr.observe(&sample(
         TransportPathKind::DirectLan,
@@ -191,7 +199,7 @@ fn queue_backpressure_throttling_and_profile_reconfigure() {
     assert_eq!(backpressure.congestion_level, CongestionLevel::Severe);
     assert!(backpressure.recommended_bitrate_kbps < before);
 
-    // 热切换为均衡画质档位，上下限立即生效。
+    // Hot switch to the balanced quality profile; the bounds take effect immediately.
     let balanced = StreamProfile::balanced();
     abr.reconfigure_from_profile(&balanced);
     assert!(abr.current_bitrate_kbps() >= balanced.min_bitrate_kbps);
@@ -199,7 +207,8 @@ fn queue_backpressure_throttling_and_profile_reconfigure() {
     assert!(abr.current_fps() <= balanced.target_fps);
 }
 
-/// 验证丢包突增（0% -> 12%）与 RTT 瞬间飙升（5ms -> 180ms）在首拍即判定 Severe 并立即止血降码率。
+/// Verifies that a loss surge (0% -> 12%) and an instant RTT spike (5ms -> 180ms) are judged Severe
+/// on the first tick and the bitrate is cut immediately to stop the bleeding.
 #[test]
 fn sudden_loss_spike_and_rtt_surge_back_off_on_first_sample() {
     let mut abr = AbrController::new(AbrConfig {
@@ -212,12 +221,13 @@ fn sudden_loss_spike_and_rtt_surge_back_off_on_first_sample() {
     });
     let mut now = Instant::now();
 
-    // 建立稳定低延迟基线（5ms, 0% 丢包）。
+    // Establish a stable low-latency baseline (5ms, 0% loss).
     let _ = abr.observe(&sample(TransportPathKind::DirectWan, 5, 0.0, 0, now));
     now += Duration::from_millis(300);
     let healthy_bitrate = abr.current_bitrate_kbps();
 
-    // 突发 12% 丢包 + 180ms RTT 飙升：首拍必须直接进入 Severe 并大幅止血（不能被慢 EMA 拖延）。
+    // Sudden 12% loss + 180ms RTT spike: the first tick must go straight to Severe and cut hard (it
+    // must not be delayed by the slow EMA).
     let first_spike = abr.observe(&sample(TransportPathKind::DirectWan, 180, 12.0, 0, now));
     assert_eq!(first_spike.congestion_level, CongestionLevel::Severe);
     assert!(first_spike.should_request_idr);
@@ -227,7 +237,8 @@ fn sudden_loss_spike_and_rtt_surge_back_off_on_first_sample() {
         first_spike.recommended_bitrate_kbps
     );
 
-    // 持续 15% 丢包下应迅速收敛至接近最低保护码率而不卡死在过高档位。
+    // Under sustained 15% loss it should converge quickly to near the minimum protection bitrate
+    // rather than getting stuck at a too-high level.
     for _ in 0..8 {
         now += Duration::from_millis(300);
         let _ = abr.observe(&sample(TransportPathKind::DirectWan, 190, 15.0, 0, now));
@@ -240,7 +251,8 @@ fn sudden_loss_spike_and_rtt_surge_back_off_on_first_sample() {
     assert_eq!(abr.current_fps(), 30);
 }
 
-/// 验证从 `DirectLan(120fps)` 骤降至 `Relay` 且同时伴随 10% 丢包时，帧率与码率均被严格钳位在 Relay 上限内。
+/// Verifies that when dropping sharply from `DirectLan(120fps)` to `Relay` with 10% loss at the
+/// same time, frame rate and bitrate are both clamped strictly within the Relay caps.
 #[test]
 fn direct_to_relay_with_simultaneous_loss_still_clamps_fps_and_bitrate() {
     let mut abr = AbrController::new(AbrConfig {
@@ -257,7 +269,8 @@ fn direct_to_relay_with_simultaneous_loss_still_clamps_fps_and_bitrate() {
     let _ = abr.observe(&sample(TransportPathKind::DirectLan, 3, 0.0, 0, now));
     assert_eq!(abr.current_fps(), 120);
 
-    // 路径切至 Relay 同时携带 10% 丢包：必须同时触发拥塞降速且帧率严守 Relay <= 60fps 上限。
+    // Path switches to Relay carrying 10% loss: it must trigger the congestion slowdown and keep
+    // the frame rate within the Relay <= 60fps cap at the same time.
     now += Duration::from_millis(300);
     let decision = abr.observe(&sample(TransportPathKind::Relay, 95, 10.0, 0, now));
     assert_eq!(decision.congestion_level, CongestionLevel::Severe);
@@ -269,7 +282,8 @@ fn direct_to_relay_with_simultaneous_loss_still_clamps_fps_and_bitrate() {
     );
 }
 
-/// 验证严重拥塞后的冷却保持期与高抖动门禁可有效抑制锯齿震荡，待链路平稳后再平滑回升。
+/// Verifies that the cooldown hold period after severe congestion and the high jitter gate
+/// effectively suppress sawtooth oscillation, climbing back smoothly once the link is stable.
 #[test]
 fn high_jitter_and_post_congestion_cooldown_prevent_sawtooth_oscillation() {
     let mut abr = AbrController::new(AbrConfig {
@@ -284,17 +298,19 @@ fn high_jitter_and_post_congestion_cooldown_prevent_sawtooth_oscillation() {
     });
     let mut now = Instant::now();
 
-    // 建立稳定基线。
+    // Establish a stable baseline.
     let _ = abr.observe(&sample(TransportPathKind::DirectWan, 15, 0.0, 0, now));
     now += Duration::from_millis(300);
 
-    // 经历一次突发丢包降速。
+    // Go through one sudden loss slowdown.
     let dropped = abr.observe(&sample(TransportPathKind::DirectWan, 160, 9.0, 0, now));
     assert_eq!(dropped.congestion_level, CongestionLevel::Severe);
     let post_drop_bitrate = dropped.recommended_bitrate_kbps;
 
-    // 紧接着切回干净低 RTT，冷却保持期（recovery_hold_ticks）内应先稳住码率不立刻反冲。
-    // 由于非对称 EMA 恢复较慢，先喂入干净样本让 smoothed_loss 与 smoothed_rtt 回到健康区后验证冷却与平稳恢复。
+    // Then switch straight back to clean low RTT; within the cooldown hold period
+    // (recovery_hold_ticks) the bitrate should hold first and not rebound immediately.
+    // Since the asymmetric EMA recovers slowly, feed clean samples first so smoothed_loss and
+    // smoothed_rtt return to the healthy zone, then verify the cooldown and steady recovery.
     let mut saw_steady_hold = false;
     let mut prev_bitrate = post_drop_bitrate;
     for _ in 0..8 {
@@ -312,7 +328,8 @@ fn high_jitter_and_post_congestion_cooldown_prevent_sawtooth_oscillation() {
         "从严重拥塞恢复时应经过冷却保持期避免锯齿震荡"
     );
 
-    // 注入高抖动（15ms <-> 55ms 交替，未达严重拥塞但抖动剧烈），码率应保持克制不盲目飙升。
+    // Inject high jitter (alternating 15ms <-> 55ms, not severe congestion but sharp jitter); the
+    // bitrate should stay restrained and not surge blindly.
     let before_jitter = abr.current_bitrate_kbps();
     for idx in 0..6 {
         now += Duration::from_millis(300);
@@ -326,7 +343,7 @@ fn high_jitter_and_post_congestion_cooldown_prevent_sawtooth_oscillation() {
         abr.current_bitrate_kbps()
     );
 
-    // 抖动彻底平息后，码率应平滑恢复上升。
+    // Once the jitter fully settles, the bitrate should recover and rise smoothly.
     let after_jitter = abr.current_bitrate_kbps();
     for _ in 0..12 {
         now += Duration::from_millis(300);
@@ -335,18 +352,21 @@ fn high_jitter_and_post_congestion_cooldown_prevent_sawtooth_oscillation() {
     assert!(abr.current_bitrate_kbps() > after_jitter);
 }
 
-/// 验证统计窗口丢包率函数：小包样本不产生 100% 伪尖刺、静默期平滑衰减归零、大样本精准还原丢包率。
+/// Verifies the statistics window loss rate function: small samples do not create 100% false
+/// spikes, silent periods decay smoothly to zero, and large samples restore the loss rate
+/// precisely.
 #[test]
 fn stats_window_loss_handles_small_samples_and_idle_decay() {
-    // 仅有 1 个心跳包丢失时，不应直接把 0% 拉成 100%，应平滑抑制在 40%。
+    // When only 1 heartbeat packet is lost, 0% should not jump straight to 100%; it should be
+    // smoothed down to 40%.
     let small_spike = compute_window_loss_pct(1, 1, 0.0);
     assert!((small_spike - 40.0).abs() < 0.01);
 
-    // 正常流媒体大样本（100 发 12 丢）应精准反馈 12.0%。
+    // A normal large streaming sample (100 sent, 12 lost) should report exactly 12.0%.
     let exact = compute_window_loss_pct(100, 12, 0.0);
     assert!((exact - 12.0).abs() < 0.01);
 
-    // 静默无包期间逐步衰减直至完全归零。
+    // It decays step by step to exactly zero during silent periods with no packets.
     let mut loss = exact;
     for _ in 0..30 {
         loss = compute_window_loss_pct(0, 0, loss);
@@ -354,8 +374,10 @@ fn stats_window_loss_handles_small_samples_and_idle_decay() {
     assert_eq!(loss, 0.0);
 }
 
-/// 验证 Relay 默认码率上限收敛为 4 Mbps、稳态高绝对 RTT（260ms）主动降速至 <= 2 Mbps & <= 30 fps，
-/// 以及 `initial_bitrate_for_path` 在 Relay/Connecting 路径下收敛低初始码率防止首帧拥堵。
+/// Verifies that the default Relay bitrate cap converges to 4 Mbps, that a steady high absolute RTT
+/// (260ms) actively slows down to <= 2 Mbps & <= 30 fps,
+/// and that `initial_bitrate_for_path` converges to a low initial bitrate on Relay/Connecting paths
+/// to avoid first frame congestion.
 #[test]
 fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
     let default_cfg = AbrConfig::default();
@@ -378,7 +400,8 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
         8_000
     );
 
-    // 稳态 260ms 高 RTT Relay（零丢包且 queue_delay == 0）：绝不能盲目拉高码率，必须收敛 <= 2000 kbps & <= 30 fps。
+    // Steady 260ms high RTT Relay (zero loss and queue_delay == 0): the bitrate must never be
+    // raised blindly and must converge to <= 2000 kbps & <= 30 fps.
     let mut abr = AbrController::new(AbrConfig::default());
     let mut now = Instant::now();
     for _ in 0..10 {
@@ -396,18 +419,21 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
         now += Duration::from_millis(300);
     }
 
-    // 180ms 中等高 RTT Relay：默认 4 Mbps 上限下优先锁定 <= 30 fps 保护单帧清晰度，码率 <= 3000 kbps。
+    // 180ms moderately high RTT Relay: under the default 4 Mbps cap it prefers locking <= 30 fps to
+    // protect per-frame clarity, with bitrate <= 3000 kbps.
     let mut abr_mid = AbrController::new(AbrConfig::default());
     let mid_decision = abr_mid.observe(&sample(TransportPathKind::Relay, 180, 0.0, 0, now));
     assert!(mid_decision.recommended_bitrate_kbps <= 3_000);
     assert!(mid_decision.recommended_fps <= 30);
 
-    // 56ms 低延迟国内中继（默认 4 Mbps 上限）：主动锁定 30 fps 把单帧画质预算翻倍，杜绝 60fps 稀释糊屏。
+    // 56ms low-latency domestic relay (default 4 Mbps cap): actively locks 30 fps to double the
+    // per-frame quality budget, avoiding the blur of diluting it at 60fps.
     let mut abr_cn_relay = AbrController::new(AbrConfig::default());
     let cn_decision = abr_cn_relay.observe(&sample(TransportPathKind::Relay, 56, 0.0, 0, now));
     assert_eq!(cn_decision.recommended_fps, 30);
 
-    // 验证 `initial_bitrate_for_path` 对 Relay / Connecting / DirectLan 与 profile 上下限钳位。
+    // Verifies `initial_bitrate_for_path` for Relay / Connecting / DirectLan and profile bound
+    // clamping.
     let balanced = StreamProfile::balanced();
     let relay_low_rtt = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 80);
     assert!((2_500..=3_000).contains(&relay_low_rtt));
@@ -419,8 +445,10 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
     assert!(lan_init > relay_low_rtt);
 }
 
-/// 验证海外慢速 Relay 出现极端高延迟（如 4165ms）时，ABR 可突破 2000kbps 常规下限压降至 <= 500kbps & 15fps 排空缓冲，
-/// 打洞升级至 DirectWan 后立即恢复高码率与流畅帧率。
+/// Verifies that when a slow overseas Relay shows extreme high latency (e.g. 4165ms), ABR can break
+/// through the usual 2000kbps floor down to <= 500kbps & 15fps to drain buffers,
+/// recovering high bitrate and smooth frame rate immediately after hole punching upgrades to
+/// DirectWan.
 #[test]
 fn relay_extreme_rtt_breaks_profile_floor_to_drain_bufferbloat() {
     let balanced = StreamProfile::balanced();
@@ -440,7 +468,8 @@ fn relay_extreme_rtt_breaks_profile_floor_to_drain_bufferbloat() {
     );
     assert_eq!(abr.current_fps(), 15);
 
-    // 升级为公网 P2P 直连（28ms RTT）后，码率应迅速恢复至正常区间以上且帧率回升。
+    // After upgrading to a public P2P direct link (28ms RTT), the bitrate should recover quickly
+    // above the normal range and the frame rate climb back.
     for _ in 0..16 {
         let _ = abr.observe(&sample(TransportPathKind::DirectWan, 28, 0.0, 0, now));
         now += Duration::from_millis(300);
@@ -449,8 +478,10 @@ fn relay_extreme_rtt_breaks_profile_floor_to_drain_bufferbloat() {
     assert!(abr.current_fps() >= 30);
 }
 
-/// 回归测试：从 `Connecting`（2.5 Mbps）或 `Relay` 升级到 `DirectLan` 时必须立刻跃迁至局域网清晰初始码率与 >= 60fps，
-/// 彻底消除局域网刚连上或刚完成打洞后长时间停留在 2.5 Mbps 糊屏慢爬的问题。
+/// Regression test: upgrading from `Connecting` (2.5 Mbps) or `Relay` to `DirectLan` must jump
+/// immediately to the clear LAN initial bitrate and >= 60fps,
+/// fully removing the long blurry slow climb from 2.5 Mbps right after a LAN connects or hole
+/// punching completes.
 #[test]
 fn connecting_or_relay_upgrade_to_lan_immediately_boosts_bitrate_and_fps() {
     let mut abr = AbrController::new(AbrConfig {
@@ -463,7 +494,8 @@ fn connecting_or_relay_upgrade_to_lan_immediately_boosts_bitrate_and_fps() {
     });
     let mut now = Instant::now();
 
-    // 建链初期位于 Connecting，码率被压至 <= 2500 kbps、帧率 30fps。
+    // Early in connection setup it is on Connecting, with the bitrate held to <= 2500 kbps and
+    // frame rate 30fps.
     for _ in 0..3 {
         let d = abr.observe(&sample(TransportPathKind::Connecting, 35, 0.0, 0, now));
         assert!(d.recommended_bitrate_kbps <= 2_500);
@@ -471,16 +503,20 @@ fn connecting_or_relay_upgrade_to_lan_immediately_boosts_bitrate_and_fps() {
         now += Duration::from_millis(300);
     }
 
-    // 路径立即升级为 DirectLan（2ms RTT，0% 丢包）：首拍即跃迁至档位中点（26 Mbps）与 60fps，不再从 2.5 Mbps 慢爬。
+    // The path upgrades immediately to DirectLan (2ms RTT, 0% loss): the first tick jumps to the
+    // profile midpoint (26 Mbps) and 60fps instead of climbing slowly from 2.5 Mbps.
     let upgraded = abr.observe(&sample(TransportPathKind::DirectLan, 2, 0.0, 0, now));
     assert_eq!(upgraded.reason, AbrAdjustmentReason::PathChanged);
     assert_eq!(upgraded.recommended_bitrate_kbps, 26_000);
     assert_eq!(upgraded.recommended_fps, 60);
 }
 
-/// 验证所有画质档位在 Relay / Connecting 各 RTT 阈值处的边界统一且 `floor <= cap`：
-/// 高码率档位（游戏/4K）绝不能被 `min_bitrate_kbps` 反向抬高中继上限，
-/// 初始码率、控制器构造与热重配均严格落在有效边界内。
+/// Verifies that every quality profile has unified boundaries at each Relay / Connecting RTT
+/// threshold with `floor <= cap`:
+/// high bitrate profiles (gaming/4K) must never have the relay cap raised in reverse by
+/// `min_bitrate_kbps`,
+/// and the initial bitrate, controller construction and hot reconfiguration all fall strictly
+/// within valid bounds.
 #[test]
 fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
     let mut smooth = StreamProfile::balanced();
@@ -560,7 +596,7 @@ fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
                 );
             }
         }
-        // DirectLan / DirectWan 保留 min_bitrate_kbps 下限与既有上限策略。
+        // DirectLan / DirectWan keep the min_bitrate_kbps floor and the existing cap policy.
         let (lan_floor, lan_cap) =
             cfg.effective_path_bitrate_bounds(TransportPathKind::DirectLan, 2);
         assert_eq!(
@@ -578,9 +614,12 @@ fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
     }
 }
 
-/// 首拍采样前收到 Ultra/4K 档位热重配时，已绑定启动路径的控制器必须按路径边界钳位，
-/// 未绑定路径的默认控制器只按安全下限与上限钳位且不执行扩容 boost，两者都绝不能把 500 kbps
-/// 跳升到 8~10 Mbps；而未绑定路径的 65 Mbps 协商档位收紧到均衡档时应落在 45 Mbps 上限。
+/// When an Ultra/4K profile hot reconfiguration arrives before the first sample, a controller
+/// already bound to a startup path must clamp by the path bounds,
+/// while a default controller with no bound path only clamps by the safe floor and cap without the
+/// expansion boost; neither may jump 500 kbps
+/// to 8~10 Mbps, and a 65 Mbps negotiated profile on an unbound path tightened to the balanced
+/// profile should land on the 45 Mbps cap.
 #[test]
 fn reconfigure_before_first_sample_respects_startup_relay_and_unbound_controller_bounds() {
     let ultra = StreamProfile::ultra_hdr();
@@ -594,7 +633,8 @@ fn reconfigure_before_first_sample_respects_startup_relay_and_unbound_controller
     assert!((floor..=cap).contains(&relay_controller.current_bitrate_kbps()));
     assert_eq!(relay_controller.current_bitrate_kbps(), 500);
 
-    // 默认 `new()` 未绑定路径时按安全下限/档位上限钳位且不 boost，500 kbps 绝不跳升至 8~10 Mbps。
+    // The default `new()` with no bound path clamps by the safe floor/profile cap without boosting;
+    // 500 kbps never jumps to 8~10 Mbps.
     let mut default_cfg = AbrConfig::from_profile(&StreamProfile::balanced());
     default_cfg.initial_bitrate_kbps = 500;
     let mut conservative = AbrController::new(default_cfg);
@@ -605,7 +645,8 @@ fn reconfigure_before_first_sample_respects_startup_relay_and_unbound_controller
     assert!(conservative.current_bitrate_kbps() >= connecting_floor);
     assert!(conservative.current_bitrate_kbps() <= 500);
 
-    // 还原 `build_negotiated_abr_controller`：65 Mbps 协商初始值在首拍前收紧到均衡档应精确落在 45 Mbps。
+    // Reproduces `build_negotiated_abr_controller`: a 65 Mbps negotiated initial value tightened to
+    // the balanced profile before the first tick should land exactly on 45 Mbps.
     let mut negotiated_cfg = AbrConfig::from_profile(&StreamProfile::high_refresh_game());
     negotiated_cfg.initial_bitrate_kbps = 65_000;
     let mut negotiated = AbrController::new(negotiated_cfg);
@@ -613,8 +654,10 @@ fn reconfigure_before_first_sample_respects_startup_relay_and_unbound_controller
     assert_eq!(negotiated.current_bitrate_kbps(), 45_000);
 }
 
-/// 手工构造倒置区间（`min_bitrate_kbps > max_bitrate_kbps`）的 ABR 配置时，
-/// 所有路径边界与热重配/升级直连分支均须安全归一化，绝不能因 `clamp(min, max)` 产生 panic。
+/// When an ABR config with an inverted range (`min_bitrate_kbps > max_bitrate_kbps`) is constructed
+/// by hand,
+/// every path bound and the hot reconfiguration/direct upgrade branches must normalize it safely,
+/// never panicking from `clamp(min, max)`.
 #[test]
 fn inverted_manual_abr_bounds_are_normalized_without_panic() {
     let cfg = AbrConfig {
@@ -648,7 +691,8 @@ fn inverted_manual_abr_bounds_are_normalized_without_panic() {
     assert!(abr.current_bitrate_kbps() > 0);
 }
 
-/// 验证 `reconfigure_for_path` 在 LAN -> 600ms Relay 热切高画质时重置旧路径基线并统一收敛到 Relay 边界。
+/// Verifies that `reconfigure_for_path` resets the old path baseline on a LAN -> 600ms Relay hot
+/// switch to high quality and converges uniformly to the Relay bounds.
 #[test]
 fn reconfigure_for_path_resets_lan_state_and_converges_to_relay_600ms_bounds() {
     let balanced = StreamProfile::balanced();
@@ -686,7 +730,8 @@ fn reconfigure_for_path_resets_lan_state_and_converges_to_relay_600ms_bounds() {
     assert_eq!(abr.baseline_rtt_ms(), None);
     assert_eq!(abr.smoothed_jitter_ms(), 0.0);
 
-    // 热切换清空旧采样时间，随后仅 10ms 的新路径观察也不得被旧 250ms 节流窗口丢弃。
+    // The hot switch clears the old sample time, so a new path observation only 10ms later must not
+    // be dropped by the old 250ms throttle window.
     let next = abr.observe(&sample(
         TransportPathKind::Relay,
         600,
@@ -698,7 +743,8 @@ fn reconfigure_for_path_resets_lan_state_and_converges_to_relay_600ms_bounds() {
     assert!(next.recommended_fps <= 20);
 }
 
-/// 验证 WebRTC Direct 真实媒体路径下 `reconfigure_for_path` 保持 Direct 档位边界而不被旧 Relay 路径压回。
+/// Verifies that on a real WebRTC Direct media path `reconfigure_for_path` keeps the Direct profile
+/// bounds and is not pressed back by the old Relay path.
 #[test]
 fn reconfigure_for_path_on_direct_media_path_keeps_direct_bounds() {
     let balanced = StreamProfile::balanced();
@@ -719,7 +765,8 @@ fn reconfigure_for_path_on_direct_media_path_keeps_direct_bounds() {
     assert_eq!(abr.current_fps(), 144);
 }
 
-/// Relay 静帧 IdleHold 期间 RTT 从 100ms 恶化到 1200ms 时，FPS 必须立即从 30 降至路径上限 15。
+/// When RTT worsens from 100ms to 1200ms during Relay still-frame IdleHold, FPS must drop
+/// immediately from 30 to the path cap of 15.
 #[test]
 fn idle_hold_relay_rtt_increase_clamps_fps_to_path_ceiling() {
     let profile = StreamProfile::balanced();
@@ -756,7 +803,8 @@ fn idle_hold_relay_rtt_increase_clamps_fps_to_path_ceiling() {
     assert!(abr.is_in_idle_hold());
 }
 
-/// Relay/Connecting 紧急保活下限常量镜像（350 kbps），避免测试对私有常量直接依赖。
+/// Mirror of the Relay/Connecting emergency keepalive floor constant (350 kbps), so tests do not
+/// depend on the private constant directly.
 fn nndesk_transport_emergency_floor() -> u32 {
     350
 }

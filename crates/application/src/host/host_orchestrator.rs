@@ -1,4 +1,5 @@
-//! 被控端会话编排器：管理活跃会话、观看模式门禁、多槽位虚拟屏与多屏订阅编排及有界回收。
+//! Host session orchestrator: manages active sessions, the view-mode gate, multi-slot virtual
+//! displays and multi-display subscriptions, and bounded reclamation.
 //!
 //! @author kongweiguang
 
@@ -34,14 +35,19 @@ use crate::{
     },
 };
 
-/// 宿主显示器枚举依赖。
+/// Host display enumeration dependency.
 ///
-/// 设计原因：真实 DXGI/SCK 枚举只能在桌面宿主执行，而无桌面验收测试与无头场景需要一套与虚拟屏端口
-/// 自洽的可见设备快照，才能在同一个控制闭环里验证“创建设备后系统真实可见”后的编号重绑。
-/// 约束：仅由组合根注入，必须返回与句柄令牌设备名一致的稳定编号，不得按临时号猜测身份。
+/// Design: real DXGI/SCK enumeration can only run on a desktop host, while desktop-less acceptance
+/// tests and headless scenarios need a visible device snapshot consistent with the virtual display
+/// port,
+/// so that ID rebinding after "the device is really visible to the system once created" can be
+/// verified in the same control loop.
+/// Constraint: only injected by the composition root, and must return stable IDs consistent with
+/// the device names in handle tokens, never guessing identity from temporary IDs.
 pub type DisplayEnumerator = Arc<dyn Fn() -> Vec<DisplayInfo> + Send + Sync>;
 
-/// 远程协助鉴权方式门控策略：严格约束入站连接允许使用的交互式认证方式。
+/// Remote assistance authentication method gating policy: strictly constrains which interactive
+/// authentication methods inbound connections may use.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum AssistAuthMode {
     TempPinOnly,
@@ -50,7 +56,7 @@ pub enum AssistAuthMode {
     Both,
 }
 
-/// 被控端静态能力与初始显示器配置。
+/// Host static capabilities and initial display configuration.
 #[derive(Clone, Debug)]
 pub struct HostSessionConfig {
     pub host_name: String,
@@ -60,7 +66,7 @@ pub struct HostSessionConfig {
     pub default_profile: StreamProfile,
 }
 
-/// 已通过鉴权并建立协商的活跃入站会话记录。
+/// Record of an active inbound session that passed authentication and completed negotiation.
 #[derive(Clone, Debug)]
 pub struct HostSessionRecord {
     pub session_id: SessionId,
@@ -76,9 +82,11 @@ pub struct HostSessionRecord {
     pub peer_capabilities: CodecCapabilities,
     pub initial_profile: StreamProfile,
     pub current_profile: StreamProfile,
-    /// 最近一次真正成功提交的媒体配置，绝不被尚未完成重建的候选 profile 覆盖。
+    /// The most recent media config that was really committed successfully; never overwritten by a
+    /// candidate profile still being rebuilt.
     pub last_committed_profile: StreamProfile,
-    /// 与 last_committed_profile 配套的运行期降级约束，仅在真正提交成功时更新。
+    /// Runtime downgrade constraints paired with last_committed_profile, only updated on a real
+    /// successful commit.
     pub last_committed_effective_fallback: Option<EffectiveStreamConstraint>,
     pub active_display_id: u16,
     pub subscribed_displays: BTreeMap<u16, StreamProfile>,
@@ -89,27 +97,32 @@ pub struct HostSessionRecord {
 }
 
 impl HostSessionRecord {
-    /// 同一设备重编号时只迁移目标，保留已协商的分辨率和编码参数，避免拓扑尚未刷新时重新选屏。
+    /// When the same device is renumbered only the target moves, keeping the negotiated resolution
+    /// and encoding parameters, so no display is re-picked before the topology refreshes.
     fn remap_active_display(&mut self, display_id: u16) {
         self.active_display_id = display_id;
         self.negotiated.display_id = display_id;
     }
 
-    /// 只有桌面视频可以唤屏、枚举设备和挂载虚拟显示器。
+    /// Only desktop video may wake the display, enumerate devices and attach virtual displays.
     pub fn is_desktop_video_session(&self) -> bool {
         self.connection_purpose == crate::ports::transport::ConnectionPurpose::Desktop
             && !self.peer_capabilities.supported_codecs.is_empty()
     }
 
-    /// 应用即使尚未绑定窗口也独占交互桌面，轻量工具不占位。
+    /// An app holds the interactive desktop exclusively even before binding a window; lightweight
+    /// tools do not take a slot.
     pub fn owns_interactive_slot(&self) -> bool {
         self.connection_purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp
             || self.is_desktop_video_session()
     }
 }
 
-/// 会话级已生效编码回退约束：在显式更换编解码/硬软编偏好、拓扑重探或新会话前，
-/// 常规码率/帧率更新不得把已降级会话重新算回不可用的高保真格式。
+/// Session-level encoding fallback constraints already in effect: until the codec or
+/// hardware/software preference is explicitly changed, the topology is reprobed, or a new session
+/// starts,
+/// routine bitrate/frame rate updates must not compute a downgraded session back to an unavailable
+/// high-fidelity format.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EffectiveStreamConstraint {
     pub codec: VideoCodecKind,
@@ -118,7 +131,8 @@ pub struct EffectiveStreamConstraint {
     pub reasons: Vec<String>,
 }
 
-/// 最后成功提交的媒体配置及当前候选 revision fence，供提交与回滚围栏共同使用。
+/// The last successfully committed media config and the current candidate revision fence, used by
+/// both the commit and rollback fences.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommittedHostMediaProfile {
     pub profile: StreamProfile,
@@ -126,17 +140,20 @@ pub struct CommittedHostMediaProfile {
     pub revision: u64,
 }
 
-/// 单次 UpdateProfile 的原子安装结果，组合根不得再另取快照或自行推算候选 revision。
+/// Atomic install result of one UpdateProfile; the composition root must not take another snapshot
+/// or derive the candidate revision itself.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostMediaProfileTransaction {
     pub snapshot: CommittedHostMediaProfile,
     pub candidate_revision: u64,
     pub candidate_profile: StreamProfile,
-    /// 候选安装瞬间的独立协商快照，后续已提交 profile 的恢复不得覆盖它。
+    /// Independent negotiation snapshot at the moment the candidate is installed; restoring the
+    /// committed profile later must not overwrite it.
     pub candidate_negotiation: StreamNegotiation,
 }
 
-/// 生效流更新的提交语义；格式恢复与候选 profile 提升必须由不同分支处理。
+/// Commit semantics of an effective stream update; format restore and candidate profile promotion
+/// must go through different branches.
 #[derive(Clone, Copy)]
 enum EffectiveStreamUpdate<'a> {
     Legacy,
@@ -155,9 +172,11 @@ pub(crate) struct ActiveHostSession {
     pub rollback_snapshot: Option<CommittedHostMediaProfile>,
 }
 
-/// A的已提交格式恢复与B候选交叠时，只写A的last-committed fallback，完整保留B的运行协商状态。
+/// When A's committed-format restore overlaps candidate B, only A's last-committed fallback is
+/// written, keeping B's runtime negotiation state intact.
 ///
-/// 返回值仅供 A 的恢复调用方使用；它不是当前候选 B 的 negotiation，也不得写回候选共享字段。
+/// The return value is only for A's restore caller; it is not the current candidate B's negotiation
+/// and must not be written back to shared candidate fields.
 fn commit_committed_format_during_candidate(
     entry: &mut ActiveHostSession,
     effective: StreamNegotiation,
@@ -201,13 +220,15 @@ pub(crate) struct HostInternalState {
 }
 
 impl HostInternalState {
-    /// 递增全局显示器拓扑代际，供多会话拓扑送达追踪与异步枚举过期快照拦截使用。
+    /// Increments the global display topology generation, used for multi-session topology delivery
+    /// tracking and to block stale snapshots from async enumeration.
     pub(crate) fn bump_topology_generation(&mut self) -> u64 {
         self.topology_generation = self.topology_generation.saturating_add(1);
         self.topology_generation
     }
 
-    /// 保留最近的单应用物理编号供主动踢出定位；普通断线本身不撤权。
+    /// Keeps the most recent standalone app physical IDs for locating kicks; an ordinary disconnect
+    /// does not revoke authorization by itself.
     pub(crate) fn remove_session(&mut self, session_id: SessionId) -> Option<ActiveHostSession> {
         let session = self.sessions.remove(&session_id)?;
         self.clipboard_owners
@@ -228,7 +249,8 @@ impl HostInternalState {
     }
 }
 
-/// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏归属隔离与同对端重连顶替回收。
+/// Core host orchestrator: enforces access policy, brute-force lockout, capability negotiation,
+/// multi-slot virtual display ownership isolation, and reclamation when the same peer reconnects.
 pub struct HostSessionOrchestrator {
     pub(crate) admission: tokio::sync::Mutex<()>,
     pub(crate) interactive_desktop: fn() -> bool,
@@ -242,11 +264,15 @@ pub struct HostSessionOrchestrator {
 }
 
 impl HostSessionOrchestrator {
-    /// 创建被控端编排器，注入安全策略、本机能力配置、鉴权核验器与可选多槽位虚拟屏端口。
+    /// Creates the host orchestrator, injecting the security policy, local capability config,
+    /// authentication verifier and an optional multi-slot virtual display port.
     ///
-    /// 设计原因：在构造阶段即由 `policy.allow_unattended` 推导初始 `assist_auth_mode`（`Both` 或
-    /// `TempPinOnly`），避免早期硬编码 `Both` 导致策略与运行态鉴权门控出现初始不一致。
-    /// 约束：策略与默认流配置必须先通过领域校验；此后运行期由 `assist_auth_mode` 作为权威门控。
+    /// Design: the initial `assist_auth_mode` (`Both` or `TempPinOnly`) is derived from
+    /// `policy.allow_unattended` at construction,
+    /// avoiding an early hard-coded `Both` that left the policy and runtime authentication gating
+    /// initially inconsistent.
+    /// Constraint: the policy and default stream config must pass domain validation first; after
+    /// that, `assist_auth_mode` is the authoritative gate at runtime.
     pub fn new(
         policy: AccessPolicy,
         config: HostSessionConfig,
@@ -292,42 +318,52 @@ impl HostSessionOrchestrator {
         })
     }
 
-    /// 组合根注入宿主显示器枚举依赖，使无桌面验收与真实 DXGI 枚举复用同一套显示控制闭环。
+    /// The composition root injects the host display enumeration dependency, so desktop-less
+    /// acceptance tests and real DXGI enumeration reuse the same display control loop.
     pub fn with_display_enumerator(mut self, enumerate: DisplayEnumerator) -> Self {
         self.display_enumerator = Some(enumerate);
         self
     }
 
-    /// 返回注入的显示器枚举依赖；生产组合根未注入时由调用方回退到系统枚举。
+    /// Returns the injected display enumeration dependency; when the production composition root
+    /// injects none, callers fall back to system enumeration.
     pub fn display_enumerator(&self) -> Option<DisplayEnumerator> {
         self.display_enumerator.clone()
     }
 
-    /// 组合根注入实时检查，避免把启动时未锁屏误当成永久授权。
+    /// The composition root injects a live check, so "not locked at startup" is never mistaken for
+    /// permanent authorization.
     pub fn with_interactive_desktop(mut self, check: fn() -> bool) -> Self {
         self.interactive_desktop = check;
         self
     }
 
-    /// 组合根注入实时时钟回调，使异步握手在跨网络往返阶段能读取最新时间而非入站快照时间。
+    /// The composition root injects a live clock callback, so the async handshake reads the latest
+    /// time during network round trips rather than the inbound snapshot time.
     ///
-    /// 设计原因：保留入站方法签名中的 `now` 参数以兼容确定性单测；生产组合根注入实时时钟后，
-    /// 预检与最终核验可分别读取最新时间戳，避免等待对端报文期间临时 PIN 或信任过期判定滞后。
+    /// Design: keeps the `now` parameter in the inbound method signature for deterministic unit
+    /// tests; once production injects a live clock,
+    /// the precheck and final verification each read the latest timestamp, so temporary PIN or
+    /// trust expiry checks do not lag while waiting for the peer's messages.
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
         self.clock = Some(clock);
         self
     }
 
-    /// 解析当前阶段应采用的时间戳：若已注入实时时钟则调用时钟回调，否则回退到 `fallback`。
+    /// Resolves the timestamp to use at the current stage: calls the clock callback if a live clock
+    /// is injected, otherwise falls back to `fallback`.
     pub(super) fn resolve_now(&self, fallback: DateTime<Utc>) -> DateTime<Utc> {
         self.clock.as_ref().map_or(fallback, |clock| clock())
     }
 
-    /// 热更新远程协助鉴权模式（`TempPinOnly` / `UnattendedOnly` / `Both`）。
+    /// Hot-updates the remote assistance authentication mode (`TempPinOnly` / `UnattendedOnly` /
+    /// `Both`).
     ///
-    /// 设计原因：确立 `assist_auth_mode` 为运行态唯一权威，并在同一把状态锁内同步维护派生位
-    /// `policy.allow_unattended`，使 `AccessPolicy::evaluate_peer` 的确认提示语义与门控保持一致。
-    /// 取舍：以 `assist_auth_mode` 反向覆盖 `policy.allow_unattended`，避免外部双写时产生状态脑裂。
+    /// Design: makes `assist_auth_mode` the single runtime authority and keeps the derived bit
+    /// `policy.allow_unattended` in sync under the same state lock, so the confirmation semantics
+    /// and gating of `AccessPolicy::evaluate_peer` stay consistent.
+    /// Trade-off: `assist_auth_mode` overrides `policy.allow_unattended`, avoiding split-brain
+    /// state when both are written externally.
     pub fn set_assist_auth_mode(&self, mode: AssistAuthMode) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         guard.assist_auth_mode = mode;
@@ -335,7 +371,7 @@ impl HostSessionOrchestrator {
             matches!(mode, AssistAuthMode::UnattendedOnly | AssistAuthMode::Both);
     }
 
-    /// 查询当前生效的远程协助鉴权模式。
+    /// Queries the remote assistance authentication mode in effect.
     pub fn assist_auth_mode(&self) -> AssistAuthMode {
         self.state
             .lock()
@@ -343,7 +379,7 @@ impl HostSessionOrchestrator {
             .assist_auth_mode
     }
 
-    /// 热更新宿主机平台能力与缺失权限声明。
+    /// Hot-updates the host platform capabilities and missing permission declarations.
     pub fn set_platform_capabilities(&self, capabilities: HostPlatformCapabilities) {
         self.state
             .lock()
@@ -351,7 +387,7 @@ impl HostSessionOrchestrator {
             .platform_capabilities = capabilities;
     }
 
-    /// 查询当前缓存的宿主机平台能力矩阵快照。
+    /// Queries the currently cached snapshot of the host platform capability matrix.
     pub fn platform_capabilities(&self) -> HostPlatformCapabilities {
         self.state
             .lock()
@@ -360,10 +396,13 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 热更新「断开远控后保留虚拟显示器」开关（默认关闭）。
+    /// Hot-updates the "keep virtual displays after remote control disconnects" switch (off by
+    /// default).
     ///
-    /// 设计意图：开启后远控会话断开（含同对端重连顶替）不再自动卸载该会话挂载的虚拟屏，
-    /// 而是将句柄暂存于 `retained_virtual_displays` 供后续重连自动重新纳管，满足服务器常驻高分桌面需求。
+    /// Design intent: when on, a disconnecting remote session (including being replaced by a
+    /// reconnect from the same peer) no longer detaches the virtual displays it attached;
+    /// instead the handles are stashed in `retained_virtual_displays` for automatic re-adoption on
+    /// the next reconnect, meeting the need for an always-on high-resolution server desktop.
     pub fn set_keep_virtual_displays_on_disconnect(&self, enabled: bool) {
         self.state
             .lock()
@@ -374,7 +413,8 @@ impl HostSessionOrchestrator {
         }
     }
 
-    /// 查询当前「断开远控后保留虚拟显示器」开关状态。
+    /// Queries the current state of the "keep virtual displays after remote control disconnects"
+    /// switch.
     pub fn keep_virtual_displays_on_disconnect(&self) -> bool {
         self.state
             .lock()
@@ -382,7 +422,8 @@ impl HostSessionOrchestrator {
             .keep_virtual_displays_on_disconnect
     }
 
-    /// 返回当前因断开保留而暂存、等待下次重连纳管的虚拟显示器句柄快照。
+    /// Returns a snapshot of the virtual display handles currently stashed for disconnect retention
+    /// and waiting to be adopted on the next reconnect.
     pub fn retained_virtual_displays(&self) -> Vec<VirtualDisplayHandle> {
         self.state
             .lock()
@@ -391,7 +432,8 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 取出并清空重连纳管时因设备已离线或失效而被丢弃的保留虚拟显示器句柄列表，供宿主日志/诊断显式记录。
+    /// Takes and clears the list of retained virtual display handles discarded on re-adoption
+    /// because the device was offline or invalid, for host logs/diagnostics to record explicitly.
     pub fn take_discarded_retained_displays(&self) -> Vec<VirtualDisplayHandle> {
         std::mem::take(
             &mut self
@@ -402,7 +444,7 @@ impl HostSessionOrchestrator {
         )
     }
 
-    /// 轮换本机 6 位临时协助 PIN 并返回新 PIN。
+    /// Rotates the local 6-digit temporary assistance PIN and returns the new PIN.
     pub fn rotate_temporary_pin(
         &self,
         entropy: [u8; 8],
@@ -418,7 +460,8 @@ impl HostSessionOrchestrator {
         Ok(pin)
     }
 
-    /// 按当前 `AccessPolicy.pin_rotation` 策略签发并替换本机 6 位临时协助 PIN。
+    /// Issues and replaces the local 6-digit temporary assistance PIN per the current
+    /// `AccessPolicy.pin_rotation` policy.
     pub fn rotate_temporary_pin_with_policy(
         &self,
         entropy: [u8; 8],
@@ -431,7 +474,8 @@ impl HostSessionOrchestrator {
         Ok(pin)
     }
 
-    /// 检查当前临时 PIN 是否仍有效；若缺失、已过期或已被单次消耗则自动按策略轮换。
+    /// Checks whether the current temporary PIN is still valid; rotates automatically per policy if
+    /// it is missing, expired or already used once.
     pub fn ensure_fresh_temporary_pin(
         &self,
         entropy: [u8; 8],
@@ -449,7 +493,7 @@ impl HostSessionOrchestrator {
         Ok(pin)
     }
 
-    /// 配置或清除无人值守模式核验密钥。
+    /// Configures or clears the unattended mode verification secret.
     pub fn set_unattended_secret(&self, secret: Option<Vec<u8>>) {
         self.state
             .lock()
@@ -457,10 +501,12 @@ impl HostSessionOrchestrator {
             .unattended_secret = secret;
     }
 
-    /// 查询当前是否已配置非空无人值守接入密钥。
+    /// Queries whether a non-empty unattended access secret is currently configured.
     ///
-    /// 设计原因：统一将 `None` 与空字节切片视为未配置，供预检与宿主状态诊断复用同一口径，不暴露密钥内容。
-    /// 约束：仅反映密钥是否存在，不替代 `assist_auth_mode` 的模式启用判断。
+    /// Design: treats `None` and an empty byte slice alike as unconfigured, so the precheck and
+    /// host status diagnostics share one definition without exposing the secret.
+    /// Constraint: only reflects whether a secret exists; it does not replace the
+    /// `assist_auth_mode` check for whether the mode is enabled.
     pub fn has_unattended_secret(&self) -> bool {
         let guard = self.state.lock().expect("host state mutex poisoned");
         guard
@@ -469,11 +515,15 @@ impl HostSessionOrchestrator {
             .is_some_and(|s| !s.is_empty())
     }
 
-    /// 使用当前运行时密钥和鉴权策略核验无人值守 proof，不修改 PIN、会话或暴力破解计数。
+    /// Verifies an unattended proof against the current runtime secret and authentication policy,
+    /// without changing the PIN, sessions or brute-force counters.
     ///
-    /// 设计原因：直接以 `assist_auth_mode`（`UnattendedOnly | Both`）作为唯一模式门控并校验非空
-    /// `unattended_secret`，消除对派生位 `policy.allow_unattended` 的冗余依赖，避免脑裂导致误拒或误放。
-    /// 约束：供诊断与端到端回归复用与真实握手相同的 verifier，清除或置空密钥后旧 proof 必然失败。
+    /// Design: uses `assist_auth_mode` (`UnattendedOnly | Both`) directly as the only mode gate and
+    /// checks for a non-empty
+    /// `unattended_secret`, removing the redundant dependency on the derived bit
+    /// `policy.allow_unattended` so split-brain state cannot wrongly refuse or allow.
+    /// Constraint: diagnostics and end-to-end regressions reuse the same verifier as the real
+    /// handshake, so an old proof always fails once the secret is cleared or emptied.
     pub fn verify_unattended_proof(
         &self,
         peer: &EndpointIdentity,
@@ -495,12 +545,16 @@ impl HostSessionOrchestrator {
                 .verify_proof(peer, nonce, proof, None, secret, now)
     }
 
-    /// 更新运行期安全访问策略。
+    /// Updates the runtime security access policy.
     ///
-    /// 设计原因：保留调用方更新的 `allow_incoming`、`trusted_peers`、`pin_rotation` 等字段，
-    /// 同时强制将 `policy.allow_unattended` 维持与当前 `assist_auth_mode` 一致，防止外部同步旧
-    /// `AccessPolicy` 快照时把 `allow_unattended` 覆盖回 `false` 造成策略脑裂。
-    /// 约束：调用前仍需满足 `AccessPolicy::validate` 校验；若需调整无人值守启用状态应调用 `set_assist_auth_mode`。
+    /// Design: keeps caller-updated fields such as `allow_incoming`, `trusted_peers` and
+    /// `pin_rotation`,
+    /// while forcing `policy.allow_unattended` to stay consistent with the current
+    /// `assist_auth_mode`, so an external sync of an old
+    /// `AccessPolicy` snapshot cannot overwrite `allow_unattended` back to `false` and split the
+    /// policy.
+    /// Constraint: `AccessPolicy::validate` must still pass before calling; to change whether
+    /// unattended access is enabled, call `set_assist_auth_mode`.
     pub fn update_access_policy(&self, mut policy: AccessPolicy) -> Result<(), AppError> {
         policy.validate()?;
         let mut guard = self.state.lock().expect("host state mutex poisoned");
@@ -512,7 +566,7 @@ impl HostSessionOrchestrator {
         Ok(())
     }
 
-    /// 返回当前生效的安全访问策略快照。
+    /// Returns a snapshot of the security access policy in effect.
     pub fn access_policy(&self) -> AccessPolicy {
         self.state
             .lock()
@@ -521,7 +575,7 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 返回被控端当前宣告的编码器能力矩阵。
+    /// Returns the encoder capability matrix the host currently announces.
     pub fn host_capabilities(&self) -> CodecCapabilities {
         self.state
             .lock()
@@ -531,7 +585,7 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 热更新被控端宣告的编码器与音频设备能力矩阵。
+    /// Hot-updates the encoder and audio device capability matrix the host announces.
     pub fn update_host_capabilities(&self, capabilities: CodecCapabilities) {
         self.state
             .lock()
@@ -540,7 +594,8 @@ impl HostSessionOrchestrator {
             .capabilities = capabilities;
     }
 
-    /// 热更新被控端对外通告的计算机显示名称（用于用户修改本机名称后同步后续 `HostInfo`）。
+    /// Hot-updates the computer display name the host advertises (used to sync later `HostInfo`
+    /// after the user renames this machine).
     pub fn update_host_name(&self, host_name: impl Into<String>) {
         let next = host_name.into();
         let trimmed = next.trim();
@@ -553,7 +608,7 @@ impl HostSessionOrchestrator {
         }
     }
 
-    /// 查询被控端当前对外通告的计算机显示名称。
+    /// Queries the computer display name the host currently advertises.
     pub fn host_name(&self) -> String {
         self.state
             .lock()
@@ -563,14 +618,17 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流，并同步重算活跃屏的 `StreamNegotiation` 分辨率。
+    /// Atomically moves slots, subscriptions and main stream IDs by stable device name, so a reused
+    /// old ID never cross-streams, and recomputes the active display's `StreamNegotiation`
+    /// resolution.
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let rebindings = self.take_port_device_rebindings();
         Self::apply_displays_locked(&mut guard, displays, &rebindings);
     }
 
-    /// 在拓扑对齐前消费端口侧 PnP 重启产生的设备名映射，保持旧名句柄不会与新拓扑错配。
+    /// Consumes the device name mapping produced by a port-side PnP restart before topology
+    /// alignment, so handles with old names never mismatch the new topology.
     fn take_port_device_rebindings(&self) -> Vec<(String, String)> {
         self.virtual_display_port
             .as_ref()
@@ -578,13 +636,14 @@ impl HostSessionOrchestrator {
             .unwrap_or_default()
     }
 
-    /// 返回当前全局显示器拓扑快照及其单调递增代际，供多会话同步与过期枚举校验使用。
+    /// Returns the current global display topology snapshot and its monotonically increasing
+    /// generation, for multi-session sync and stale enumeration checks.
     pub fn displays_with_generation(&self) -> (u64, Vec<DisplayDescriptor>) {
         let guard = self.state.lock().expect("host state mutex poisoned");
         (guard.topology_generation, guard.config.displays.clone())
     }
 
-    /// 判断指定会话当前是否仍处于活跃会话表中。
+    /// Returns whether the given session is still in the active session table.
     pub fn is_session_active(&self, session_id: SessionId) -> bool {
         self.state
             .lock()
@@ -593,10 +652,13 @@ impl HostSessionOrchestrator {
             .contains_key(&session_id)
     }
 
-    /// 异步分辨率漂移枚举完成后的条件提交：
-    /// 仅当 `session_id` 仍有效且当前 `topology_generation == expected_generation` 时才提交并推进代际；
-    /// 若异步枚举期间用户关闭虚拟屏或发生其他拓扑变更导致代际已推进，直接拒绝过期快照返回 `None`。
-    /// 与直接控制共用快照校验，短暂重复编号不得污染设备绑定历史。
+    /// Conditional commit after an async resolution-drift enumeration completes:
+    /// commits and advances the generation only when `session_id` is still valid and the current
+    /// `topology_generation == expected_generation`;
+    /// if the user closed a virtual display or another topology change advanced the generation
+    /// during async enumeration, the stale snapshot is refused and `None` returned.
+    /// Shares snapshot validation with direct control, so transient duplicate IDs cannot pollute
+    /// the device binding history.
     pub fn try_commit_drifted_displays(
         &self,
         session_id: SessionId,
@@ -606,10 +668,14 @@ impl HostSessionOrchestrator {
         self.try_commit_control_displays(session_id, expected_generation, displays, None)
     }
 
-    /// 锁内原子刷新缓存拓扑、对齐全部活跃/暂存虚拟屏编号、重算活跃会话协商参数并递增拓扑代际。
+    /// Under the lock, atomically refreshes the cached topology, aligns every active/stashed
+    /// virtual display ID, recomputes active session negotiation and increments the topology
+    /// generation.
     ///
-    /// 设备名重绑定必须严格先于 `reconcile_display_ids` 应用：PnP 重启后旧 `\\.\DISPLAY#`
-    /// 可能已被新屏占用，若先按编号/旧名对齐会把句柄和订阅误绑到另一块显示输出。
+    /// Device name rebinding must strictly precede `reconcile_display_ids`: after a PnP restart the
+    /// old `\\.\DISPLAY#`
+    /// may already belong to a new display, and aligning by ID/old name first would bind handles
+    /// and subscriptions to a different display output.
     fn apply_displays_locked(
         guard: &mut HostInternalState,
         displays: Vec<DisplayDescriptor>,
@@ -645,7 +711,8 @@ impl HostSessionOrchestrator {
                 recompute_session_negotiation(entry, None, &host_caps, &displays, None);
             }
         }
-        // 同步按稳定设备名对齐暂存的常驻虚拟屏句柄编号，防止重编号后旧 ID 被其他虚拟屏复用导致误清。
+        // Also aligns the IDs of stashed resident virtual display handles by stable device name, so
+        // after a renumber an old ID reused by another virtual display is never cleared by mistake.
         for handle in &mut guard.retained_virtual_displays {
             if let Some(dev) = handle.device_name()
                 && let Some(live) = displays
@@ -659,7 +726,8 @@ impl HostSessionOrchestrator {
         guard.bump_topology_generation()
     }
 
-    /// 读取本次挂载完成后的原始句柄与代际，避免将两次独立读取拼成不同版本的状态。
+    /// Reads the raw handles and generation after this attach completes, so two independent reads
+    /// are never combined into state from different versions.
     pub fn active_display_attachment(
         &self,
         session_id: SessionId,
@@ -678,12 +746,15 @@ impl HostSessionOrchestrator {
             .then_some((guard.topology_generation, handle))
     }
 
-    /// 周期广播只同步整份拓扑，不因用户在同一拓扑上手动切屏而失效。
+    /// The periodic broadcast only syncs the whole topology and is not invalidated by the user
+    /// switching displays manually on the same topology.
     pub fn session_has_topology(&self, session_id: SessionId, generation: u64) -> bool {
         self.control_target_current(session_id, generation, None)
     }
 
-    /// 手动切屏不推进拓扑代际，异步挂载和关屏还须在同一锁内核对主流目标，避免切回旧屏。
+    /// A manual display switch does not advance the topology generation; async attach and close
+    /// must also check the main stream target under the same lock, so it never switches back to an
+    /// old display.
     pub fn control_target_current(
         &self,
         session_id: SessionId,
@@ -698,7 +769,8 @@ impl HostSessionOrchestrator {
                 .is_some_and(|entry| target.is_none_or(|id| entry.record.active_display_id == id))
     }
 
-    /// 关屏时槽位可能随拓扑提交重新编号，必须从同一代际的会话记录读取真实主流目标。
+    /// On close the slot may be renumbered by the topology commit, so the real main stream target
+    /// must be read from the session record of the same generation.
     pub fn control_switch_target(&self, session_id: SessionId, generation: u64) -> Option<u16> {
         let guard = self.state.lock().expect("host state mutex poisoned");
         let active = guard.sessions.get(&session_id)?.record.active_display_id;
@@ -711,12 +783,18 @@ impl HostSessionOrchestrator {
         .then_some(active)
     }
 
-    /// 枚举期间可能已关屏或换主屏。全部前置条件与重绑、拓扑提交在同一临界区完成，拒绝时不产生局部写入。
+    /// The display may have been closed or the primary changed during enumeration. All
+    /// preconditions, rebinding and the topology commit happen in one critical section, with no
+    /// partial write on refusal.
     ///
-    /// 重排处理：真实主机在追加虚拟屏时会把既有屏整体重排（A: 2 -> 3、新屏 B 占 2），
-    /// 因此这里不再按“目标编号是否已被其他句柄占用”拒绝，而是要求按完整且唯一的设备身份
-    /// 先规划出全部句柄的目标编号，再由 `apply_displays_locked` 在同一临界区原子迁移；
-    /// 身份缺失/重名、旧编号本身重合或重排后仍重复时计划不成立，保持拒绝，不放宽校验。
+    /// Reorder handling: when a virtual display is added, real hosts renumber existing displays as
+    /// a whole (A: 2 -> 3 while new display B takes 2),
+    /// so this no longer refuses based on "is the target ID already used by another handle";
+    /// instead it requires a complete and unique device identity
+    /// to plan the target IDs of all handles first, then `apply_displays_locked` moves them
+    /// atomically within the same critical section;
+    /// a missing/duplicate identity, overlapping old IDs or collisions after the reorder make the
+    /// plan fail and it stays refused, without relaxing validation.
     pub fn try_commit_control_displays(
         &self,
         session_id: SessionId,
@@ -770,10 +848,13 @@ impl HostSessionOrchestrator {
         ))
     }
 
-    /// 在同一次临界区内读取会话主流身份与已登记句柄，供挂载尝试建立失败回滚基线。
+    /// Reads the session's main stream identity and registered handles within one critical section,
+    /// establishing the rollback baseline for an attach attempt.
     ///
-    /// 设计原因：主流编号可能被后续热插拔屏复用，只记编号会在失败回滚时切到另一块屏；
-    /// 基线必须同时携带设备身份，回滚才能按设备名交还原屏。
+    /// Design: the main stream ID may be reused by a later hot-plugged display, so recording only
+    /// the ID would switch to a different display on rollback;
+    /// the baseline must also carry the device identity so rollback can return to the original
+    /// display by device name.
     pub fn display_attach_baseline(
         &self,
         session_id: SessionId,
@@ -789,16 +870,26 @@ impl HostSessionOrchestrator {
         Some((active, entry.display_slots.active_handles()))
     }
 
-    /// 定向回收本次未被系统确认的虚拟屏挂载，并把会话主流交还挂载前的屏幕。
+    /// Reclaims this attempt's virtual display attach that the system never confirmed, handing the
+    /// session's main stream back to the display used before the attach.
     ///
-    /// 设计原因：驱动已建屏但枚举始终看不到目标时，临时号会作为会话主流长期留在槽位表中，
-    /// 客户端重试会不断占用新槽位。回收范围严格限定为“挂载前快照之外新增且尚未进入拓扑”的唯一句柄，
-    /// 并按槽位、工作模式与令牌定位，不用可能重排或复用的编号猜设备；已确认设备（编号可能已被重排）、
-    /// 被同槽新请求替换的句柄、归属已转移的槽位与其他会话的屏幕一律保留。
-    /// 驱动卸载失败时保留句柄作为还原/断线清理的重试依据，并先把主流交还原屏，避免拖垮会话。
-    /// 交还主流按设备身份（名称）核对，旧编号被热插拔屏复用时不会切到另一块屏；
-    /// 回收成功会推进拓扑代际，使已发出的在途枚举快照失效，无法把刚回收的屏重新广播。
-    /// 调用方必须已持有该会话的异步显示操作锁，使“新增句柄差集”仍能准确代表本次请求。
+    /// Design: when the driver created a display but enumeration never sees the target, the
+    /// temporary ID stays in the slot table as the main stream indefinitely,
+    /// and client retries keep taking new slots. Reclamation is strictly limited to the single
+    /// handle "added beyond the pre-attach snapshot and not yet in the topology",
+    /// located by slot, mode and token rather than guessing the device from an ID that may be
+    /// reordered or reused; confirmed devices (whose IDs may have been reordered),
+    /// handles replaced by a new request on the same slot, slots whose ownership moved and other
+    /// sessions' displays are all kept.
+    /// When the driver detach fails, the handle is kept as the retry basis for restore/disconnect
+    /// cleanup, and the main stream goes back to the original display first so the session is not
+    /// dragged down.
+    /// Handing back the main stream is checked by device identity (name), so it never switches to
+    /// another display when the old ID was reused by a hot-plugged one;
+    /// a successful reclaim advances the topology generation, invalidating in-flight enumeration
+    /// snapshots so they cannot broadcast the just-reclaimed display again.
+    /// The caller must already hold this session's async display operation lock, so the "new handle
+    /// difference" still accurately represents this request.
     pub fn rollback_unconfirmed_attachment(
         &self,
         session_id: SessionId,
@@ -820,11 +911,13 @@ impl HostSessionOrchestrator {
         }) else {
             return Ok(());
         };
-        // 身份不确定（无设备名）时不回收：无法证明该屏未被确认，交由还原/断线清理按令牌处理。
+        // No reclaim when identity is uncertain (no device name): there is no proof the display was
+        // unconfirmed, so restore/disconnect cleanup handles it by token.
         let Some(device) = current.device_name() else {
             return Ok(());
         };
-        // 已确认：同一设备的在线虚拟屏已在拓扑中，即使编号被重排也属于已确认设备，不能拆除。
+        // Confirmed: an online virtual display of the same device is already in the topology; even
+        // if its ID was reordered it is a confirmed device and must not be torn down.
         let confirmed = displays
             .iter()
             .any(|display| display.is_virtual && device.eq_ignore_ascii_case(&display.name));
@@ -834,10 +927,11 @@ impl HostSessionOrchestrator {
         let detached_id = current.display_id;
         let detached = match guard.sessions.get_mut(&session_id) {
             Some(entry) => match self.virtual_display_port.as_deref() {
-                // 按（槽位 + 模式 + 令牌）定向卸载：即使临时号已与别的屏重号，也只拆本次尝试创建的那一块。
+                // Targeted detach by (slot + mode + token): even if the temporary ID now collides
+                // with another display, only the one created by this attempt is torn down.
                 Some(port) => entry.display_slots.detach_exact(port, &current),
                 None => Err(AppError::InvalidState(
-                    "当前主机未启用虚拟显示器能力".to_owned(),
+                    "This host has not enabled the virtual display capability".to_owned(),
                 )),
             },
             None => return Ok(()),
@@ -847,13 +941,17 @@ impl HostSessionOrchestrator {
             guard
                 .slot_registry
                 .release_detached_handle(session_id, &current);
-            // 拆除成功立即推进代际：即使后续主流收敛失败，已发出的在途枚举快照也不能再把该屏广播回来。
+            // A successful teardown advances the generation immediately: even if converging the
+            // main stream later fails, in-flight enumeration snapshots can no longer broadcast this
+            // display back.
             guard.bump_topology_generation();
         }
         let Some(entry) = guard.sessions.get_mut(&session_id) else {
             return Ok(());
         };
-        // 主流只在仍指向本次未确认屏时交还；按设备名核对，避免旧编号被热插拔屏复用时切到另一块屏。
+        // The main stream is handed back only while it still points at this attempt's unconfirmed
+        // display; checking by device name avoids switching to another display when the old ID was
+        // reused by a hot-plugged one.
         if entry.record.active_display_id == detached_id
             && let Some(previous) = restore_active.and_then(|expected| {
                 (!expected.name.trim().is_empty())
@@ -873,7 +971,8 @@ impl HostSessionOrchestrator {
         detached.map(|_| ())
     }
 
-    /// 独立重绑也要使并发枚举的旧代际失效，避免后续快照覆盖主流编号。
+    /// A standalone rebind must also invalidate the old generation of concurrent enumerations, so
+    /// later snapshots cannot overwrite the main stream ID.
     pub fn rebind_virtual_display_id(
         &self,
         session_id: SessionId,
@@ -894,7 +993,8 @@ impl HostSessionOrchestrator {
         true
     }
 
-    /// 重绑与拓扑提交共享已有锁，避免中途释放锁暴露不一致的订阅与主流编号。
+    /// Rebinding and the topology commit share the lock already held, so releasing it midway never
+    /// exposes inconsistent subscriptions and main stream IDs.
     fn rebind_locked(
         entry: &mut ActiveHostSession,
         old_display_id: u16,
@@ -912,7 +1012,7 @@ impl HostSessionOrchestrator {
         rebound
     }
 
-    /// 返回当前被控端已缓存的显示器拓扑快照。
+    /// Returns the display topology snapshot currently cached by the host.
     pub fn displays(&self) -> Vec<DisplayDescriptor> {
         self.state
             .lock()
@@ -922,7 +1022,7 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 查询指定活跃会话当前绑定的目标主显示器标识。
+    /// Queries the target primary display currently bound to an active session.
     pub fn active_display_id(&self, session_id: SessionId) -> Option<u16> {
         self.state
             .lock()
@@ -932,7 +1032,7 @@ impl HostSessionOrchestrator {
             .map(|entry| entry.record.active_display_id)
     }
 
-    /// 查询指定会话已激活的全部多槽位虚拟显示器句柄快照。
+    /// Queries a snapshot of every multi-slot virtual display handle active in a session.
     pub fn session_virtual_displays(&self, session_id: SessionId) -> Vec<VirtualDisplayHandle> {
         self.state
             .lock()
@@ -943,7 +1043,8 @@ impl HostSessionOrchestrator {
             .unwrap_or_default()
     }
 
-    /// 查询指定会话当前所有单连接分窗订阅的 `(display_id -> StreamProfile)` 映射。
+    /// Queries every single-connection split-window subscription `(display_id -> StreamProfile)`
+    /// mapping of a session.
     pub fn subscribed_displays(&self, session_id: SessionId) -> BTreeMap<u16, StreamProfile> {
         self.state
             .lock()
@@ -954,9 +1055,12 @@ impl HostSessionOrchestrator {
             .unwrap_or_default()
     }
 
-    /// 记录最近获得前台输入/焦点活动的会话为同对端共享剪贴板唯一所有者，避免桌面与单应用互写抢焦点。
+    /// Records the session that most recently got foreground input/focus activity as the sole owner
+    /// of the clipboard shared with that peer, so desktop and standalone apps do not overwrite each
+    /// other or steal focus.
     ///
-    /// 返回 `false` 表示该会话不存在或无权转移归属（例如观看模式、已结束会话），调用方不得据此推断成功。
+    /// Returns `false` when the session does not exist or may not take ownership (e.g. view mode,
+    /// ended session); callers must not infer success from it.
     pub fn set_clipboard_owner(&self, session_id: SessionId) -> bool {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let Some(entry) = guard.sessions.get(&session_id) else {
@@ -970,7 +1074,8 @@ impl HostSessionOrchestrator {
         true
     }
 
-    /// 条件释放剪贴板归属：仅当该会话当前持有同对端归属时移除，供关闭同步/背景会话让位给前台会话。
+    /// Conditionally releases clipboard ownership: removes it only if this session currently holds
+    /// ownership for that peer, letting closing/background sessions yield to the foreground one.
     pub fn release_clipboard_owner_if(&self, session_id: SessionId) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         guard
@@ -978,7 +1083,8 @@ impl HostSessionOrchestrator {
             .retain(|_, owner| *owner != session_id);
     }
 
-    /// 仅同已验证对端当前获授前台活动的会话拥有剪贴板同步权；无有效归属时由首个调用会话原子认领。
+    /// Only the session currently granted foreground activity by the verified peer has clipboard
+    /// sync rights; with no valid owner, the first calling session claims it atomically.
     pub fn owns_clipboard_sync(&self, session_id: SessionId) -> bool {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let Some(peer) = guard
@@ -1000,7 +1106,7 @@ impl HostSessionOrchestrator {
         true
     }
 
-    /// 返回当前所有活跃入站会话快照。
+    /// Returns a snapshot of every active inbound session.
     pub fn active_sessions(&self) -> Vec<HostSessionRecord> {
         self.state
             .lock()
@@ -1011,8 +1117,11 @@ impl HostSessionOrchestrator {
             .collect()
     }
 
-    /// 显式同步指定会话的硬/软编解码偏好（含软编重建失败回滚场景），并重算返回权威 `StreamNegotiation`。
-    /// 偏好变化会清除之前的运行期回退约束，允许重新尝试用户请求的硬件编码。
+    /// Explicitly syncs a session's hardware/software codec preference (including the
+    /// software-rebuild-failure rollback case) and recomputes the authoritative
+    /// `StreamNegotiation`.
+    /// A preference change clears earlier runtime fallback constraints, allowing the hardware
+    /// encoding the user requested to be tried again.
     pub fn set_session_hardware_codec(
         &self,
         session_id: SessionId,
@@ -1030,7 +1139,9 @@ impl HostSessionOrchestrator {
         Some(entry.record.negotiated.clone())
     }
 
-    /// 兼容旧 unfenced 调用；候选 pending 时只更新运行协商，不提升 profile、不更新已提交 fallback、不清rollback快照。
+    /// Compatibility for old unfenced calls; while a candidate is pending only the runtime
+    /// negotiation is updated, without promoting the profile, updating the committed fallback or
+    /// clearing the rollback snapshot.
     pub fn commit_effective_stream(
         &self,
         session_id: SessionId,
@@ -1045,7 +1156,8 @@ impl HostSessionOrchestrator {
         )
     }
 
-    /// 按会话代次与媒体 revision 双重围栏提交候选 profile，这是唯一允许提升候选 profile 的生效流路径。
+    /// Commits a candidate profile behind both the session generation fence and the media revision
+    /// fence; this is the only effective-stream path allowed to promote a candidate profile.
     pub fn commit_effective_stream_for_revision(
         &self,
         session_id: SessionId,
@@ -1061,10 +1173,13 @@ impl HostSessionOrchestrator {
         )
     }
 
-    /// 只提交已确认 profile 的硬件切换/编码器恢复格式，绝不提升 pending candidate 或清除其 rollback 快照。
+    /// Only commits a hardware switch / encoder restore format for an already confirmed profile,
+    /// never promoting a pending candidate or clearing its rollback snapshot.
     ///
-    /// `expected_committed_profile` 必须仍等于 last-committed profile；因此 A 的恢复可以与 B pending 交叠，
-    /// 但若 B 已先提交，迟到的 A 恢复会被拒绝。该路径刻意不比较 candidate revision。
+    /// `expected_committed_profile` must still equal the last-committed profile; so A's restore may
+    /// overlap B pending,
+    /// but if B committed first, a late A restore is refused. This path deliberately does not
+    /// compare the candidate revision.
     pub fn update_effective_stream_without_promoting_profile(
         &self,
         session_id: SessionId,
@@ -1080,7 +1195,8 @@ impl HostSessionOrchestrator {
         )
     }
 
-    /// 在同一把会话锁内合并生效流，再按更新语义决定哪些 last-committed 字段可以变化。
+    /// Merges the effective stream under the same session lock, then decides by update semantics
+    /// which last-committed fields may change.
     fn commit_effective_stream_inner(
         &self,
         session_id: SessionId,
@@ -1092,17 +1208,18 @@ impl HostSessionOrchestrator {
         let entry = guard
             .sessions
             .get_mut(&session_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+            .ok_or_else(|| AppError::NotFound(format!("Session {session_id} not found")))?;
         if entry.record.session_generation != expected_generation {
             return Err(AppError::InvalidState(
-                "会话代次已变化，忽略过期的生效流配置".to_owned(),
+                "The session generation changed; ignoring the expired effective stream config"
+                    .to_owned(),
             ));
         }
         if let EffectiveStreamUpdate::ProfileRevision(expected_revision) = &update
             && entry.media_revision != *expected_revision
         {
             return Err(AppError::Conflict(format!(
-                "媒体 revision 已变化（期望 {expected_revision}，当前 {}），忽略过期提交流",
+                "The media revision changed (expected {expected_revision}, current {}); ignoring the expired commit stream",
                 entry.media_revision
             )));
         }
@@ -1110,13 +1227,14 @@ impl HostSessionOrchestrator {
             && &entry.record.last_committed_profile != *expected_profile
         {
             return Err(AppError::Conflict(
-                "生效流对应的已提交 profile 已变化，忽略过期硬件或恢复结果".to_owned(),
+                "The committed profile for the effective stream changed; ignoring expired hardware or recovery results".to_owned(),
             ));
         }
         let candidate_pending = entry.record.current_profile != entry.record.last_committed_profile
             || entry.rollback_snapshot.is_some();
         if candidate_pending && matches!(update, EffectiveStreamUpdate::CommittedProfile(_)) {
-            // 必须在通用合并逻辑前返回，避免提前读取/take候选B的negotiation和effective_fallback。
+            // Must return before the generic merge logic, so candidate B's negotiation and
+            // effective_fallback are not read/taken early.
             return Ok(commit_committed_format_during_candidate(entry, effective));
         }
         let previous = entry.record.negotiated.clone();
@@ -1171,7 +1289,7 @@ impl HostSessionOrchestrator {
         Ok(merged)
     }
 
-    /// 查询指定会话当前的硬/软编解码偏好（默认 `true`）。
+    /// Queries a session's current hardware/software codec preference (default `true`).
     pub fn session_prefers_hardware_codec(&self, session_id: SessionId) -> Option<bool> {
         self.state
             .lock()
@@ -1181,7 +1299,8 @@ impl HostSessionOrchestrator {
             .map(|entry| entry.prefer_hardware_codec)
     }
 
-    /// 查询指定会话对端上报的扩展能力快照（旧版主控端未上报时为 `None`）。
+    /// Queries the extended capability snapshot reported by a session's peer (`None` when an older
+    /// viewer did not report it).
     pub fn peer_capabilities_ext(&self, session_id: SessionId) -> Option<PeerCapabilitiesExtInfo> {
         self.state
             .lock()
@@ -1191,10 +1310,14 @@ impl HostSessionOrchestrator {
             .and_then(|entry| entry.peer_capabilities_ext.clone())
     }
 
-    /// 获取或惰性创建按 `peer_id` 隔离的异步握手互斥锁，并自动回收已无活跃握手的弱引用条目。
+    /// Gets or lazily creates the async handshake mutex isolated per `peer_id`, automatically
+    /// reclaiming weak entries with no active handshake.
     ///
-    /// 设计原因：同一主控端并发重连时必须串行化完整握手至会话登记，确保后一条连接在鉴权后必然顶替前一条会话，
-    /// 彻底根治双活跃视频会话与双编码泵竞态；采用 `Weak` 存储防止海量随机 `EndpointIdentity` 造成内存泄漏。
+    /// Design: when the same viewer reconnects concurrently, the whole handshake up to session
+    /// registration must be serialized, so the later connection always replaces the earlier session
+    /// after authentication,
+    /// eliminating the race of two active video sessions and two encoder pumps; `Weak` storage
+    /// prevents memory leaks from huge numbers of random `EndpointIdentity` values.
     pub(crate) fn peer_handshake_mutex(
         &self,
         peer_id: &EndpointIdentity,
@@ -1212,7 +1335,8 @@ impl HostSessionOrchestrator {
         mutex
     }
 
-    /// 撤权与准入串行，旧编号只映射同一对端及逻辑会话；记录限最近 4096 项。
+    /// Revocation and admission are serialized; old IDs only map to the same peer and logical
+    /// session; records are limited to the most recent 4096.
     pub async fn revoke_standalone_session(&self, session_id: SessionId) -> Option<SessionId> {
         let _admission = self.admission.lock().await;
         let mut state = self.state.lock().expect("host state mutex poisoned");
@@ -1251,7 +1375,9 @@ impl HostSessionOrchestrator {
         active
     }
 
-    /// 断开并回收单个入站会话（被动断网/通道结束路径）：移出活跃表、按常驻开关策略处理虚拟屏，再有界关闭底层传输。
+    /// Disconnects and reclaims a single inbound session (passive network loss / channel end path):
+    /// removes it from the active table, handles virtual displays per the resident switch, then
+    /// closes the transport within bounds.
     pub async fn disconnect_session(
         &self,
         session_id: SessionId,
@@ -1262,7 +1388,8 @@ impl HostSessionOrchestrator {
             .await
     }
 
-    /// 主动踢出先封禁单应用逻辑身份并定位最新连接，桌面则只强制卸载指定会话的虚拟屏。
+    /// An active kick first bans the standalone app's logical identity and locates the latest
+    /// connection; for desktops it only forcibly detaches that session's virtual displays.
     pub async fn revoke_session(
         &self,
         session_id: SessionId,
@@ -1272,13 +1399,17 @@ impl HostSessionOrchestrator {
         let revoke = self.revoke_standalone_session(session_id);
         let target = tokio::time::timeout(deadline.remaining(), revoke)
             .await
-            .map_err(|_| AppError::Timeout("等待交互会话撤权超时".into()))?
+            .map_err(|_| {
+                AppError::Timeout("Timed out waiting for the interactive session revocation".into())
+            })?
             .unwrap_or(session_id);
         self.disconnect_session_inner(target, reason, deadline, true)
             .await
     }
 
-    /// 先在硬件锁内摘除会话并交接槽位，再无锁关闭传输；驱动失败也要关闭连接并优先反馈清理错误。
+    /// The session is removed and its slots handed over under the hardware lock first, then the
+    /// transport is closed without the lock; even on driver failure the connection is closed and
+    /// the cleanup error is reported first.
     async fn disconnect_session_inner(
         &self,
         session_id: SessionId,
@@ -1295,7 +1426,8 @@ impl HostSessionOrchestrator {
         Ok(true)
     }
 
-    /// 按统一绝对截止时间关闭所有活跃入站连接，并无条件还原所有已激活虚拟显示器拓扑。
+    /// Closes every active inbound connection by the shared absolute deadline, and unconditionally
+    /// restores the topology of every active virtual display.
     pub async fn shutdown_all(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         let drained: Vec<ActiveHostSession> = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
@@ -1340,13 +1472,18 @@ impl HostSessionOrchestrator {
     }
 }
 
-/// 一次虚拟屏挂载尝试的确认状态。
+/// Confirmation state of one virtual display attach attempt.
 ///
-/// 设计原因：控制闭环里“本次挂载是否已被系统确认”与“这次拓扑是否送达”是两件事：
-/// `apply_runner_and_broadcast_topology` 的失败同时覆盖“从未提交”和“已提交但切屏/发送失败”。
-/// 若回滚只看最新拓扑，另一会话随后提交一份缺该屏的快照，已确认设备就会彼误拆。
-/// 因此把确认事实记在尝试对象里：一旦提交成功就永久确认，后续快照缺失也不再回滚；
-/// 未确认的尝试才按挂载前快照定向回收，失败也不会被包装成成功。
+/// Design: in the control loop, "has the system confirmed this attach" and "was this topology
+/// delivered" are two separate things:
+/// a failure of `apply_runner_and_broadcast_topology` covers both "never committed" and "committed
+/// but the switch/send failed".
+/// If rollback only looked at the latest topology, another session later committing a snapshot
+/// missing this display would get the confirmed device torn down by mistake.
+/// So the confirmation fact is recorded on the attempt object: once a commit succeeds it is
+/// confirmed permanently, and a later snapshot missing it no longer triggers rollback;
+/// only unconfirmed attempts are reclaimed against the pre-attach snapshot, and a failure is never
+/// reported as success.
 #[derive(Clone, Debug, Default)]
 pub struct PendingDisplayAttach {
     before: Vec<VirtualDisplayHandle>,
@@ -1355,7 +1492,8 @@ pub struct PendingDisplayAttach {
 }
 
 impl PendingDisplayAttach {
-    /// 在同一次临界区内读取挂载前主流身份与已登记句柄，建立本次尝试的基线。
+    /// Reads the pre-attach main stream identity and registered handles in one critical section,
+    /// establishing this attempt's baseline.
     pub fn begin(host: &HostSessionOrchestrator, session_id: SessionId) -> Self {
         let (restore_active, before) = host
             .display_attach_baseline(session_id)
@@ -1367,17 +1505,20 @@ impl PendingDisplayAttach {
         }
     }
 
-    /// 记录一次拓扑提交结果：提交成功即确认身份，后续送达失败不得再回滚。
+    /// Records the result of one topology commit: a successful commit confirms identity, and a
+    /// later delivery failure must not roll back.
     pub fn observe_commit(&mut self, committed: bool) {
         self.confirmed |= committed;
     }
 
-    /// 本次挂载是否已被系统确认（已确认设备即使暂时从快照消失也不再可回滚）。
+    /// Whether this attach has been confirmed by the system (a confirmed device is never rolled
+    /// back, even if it briefly disappears from a snapshot).
     pub fn is_confirmed(&self) -> bool {
         self.confirmed
     }
 
-    /// 仅对未确认的尝试执行定向回收；已确认或无可回收句柄时不做任何动作（不推进代际）。
+    /// Only performs targeted reclamation for unconfirmed attempts; does nothing (without advancing
+    /// the generation) when confirmed or nothing is reclaimable.
     pub fn rollback(
         &self,
         host: &HostSessionOrchestrator,

@@ -1,6 +1,7 @@
-//! USB HID Usage Page 0x07 唯一跨平台键盘枢纽：
-//! 统一承载键名 / USB HID Usage ID ↔ Windows PS/2 Set-1 / macOS `CGKeyCode` / Linux `evdev` (X11 `+8/-8`)
-//! 双向常量映射表，以及 Win/Linux ↔ macOS 可逆修饰键重映射策略。
+//! The single cross-platform keyboard hub for USB HID Usage Page 0x07:
+//! carries the two-way constant mapping tables between key names / USB HID Usage IDs and Windows
+//! PS/2 Set-1 / macOS `CGKeyCode` / Linux `evdev` (X11 `+8/-8`),
+//! plus the reversible Win/Linux <-> macOS modifier remapping strategy.
 //!
 //! @author kongweiguang
 
@@ -9,10 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::input::ModifierFlags;
 
-/// Linux `evdev` 键码转 X11 keycode 的标准偏移量（`x11 = evdev + 8`）。
+/// Standard offset from a Linux `evdev` key code to an X11 keycode (`x11 = evdev + 8`).
 pub const LINUX_EVDEV_TO_X11_OFFSET: u16 = 8;
 
-/// 常用 USB HID Usage Page 0x07 键码常量（含全部 8 个左右修饰键与特殊控制键）。
+/// Common USB HID Usage Page 0x07 key code constants (including all 8 left/right modifiers and
+/// special control keys).
 pub mod usage {
     pub const A: u16 = 0x04;
     pub const Z: u16 = 0x1D;
@@ -58,19 +60,23 @@ pub mod usage {
     pub const META_RIGHT: u16 = 0xE7;
 }
 
-/// Windows PS/2 Set-1 硬件扫描码描述：对 `Pause/Break`、`PrintScreen`、`NumLock` 等特殊键保留 `vk_fallback`。
+/// Windows PS/2 Set-1 hardware scan code description: keeps a `vk_fallback` for special keys such
+/// as `Pause/Break`, `PrintScreen` and `NumLock`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct WinScancode {
-    /// 8 位基础扫描码（`0` 表示无稳定单字节 Set-1 扫描码，应优先使用 `vk_fallback`）。
+    /// 8-bit base scan code (`0` means there is no stable single-byte Set-1 scan code, and
+    /// `vk_fallback` should be used instead).
     pub code: u16,
-    /// 是否需要附加 `KEYEVENTF_EXTENDEDKEY`（`0xE0` 前缀）。
+    /// Whether `KEYEVENTF_EXTENDEDKEY` (the `0xE0` prefix) is required.
     pub extended: bool,
-    /// Win32 虚拟键码兜底（如 `VK_PAUSE = 0x13`、`VK_SNAPSHOT = 0x2C`、`VK_NUMLOCK = 0x90`）。
+    /// Win32 virtual key code fallback (e.g. `VK_PAUSE = 0x13`, `VK_SNAPSHOT = 0x2C`, `VK_NUMLOCK =
+    /// 0x90`).
     pub vk_fallback: Option<u16>,
 }
 
 impl WinScancode {
-    /// 打包为协议层 `ReliableInputEvent::Key.scancode` 紧凑编码（扩展键高字节为 `0xE0`）。
+    /// Packs into the protocol layer's compact `ReliableInputEvent::Key.scancode` encoding
+    /// (extended keys have a high byte of `0xE0`).
     pub const fn to_wire_scancode(self) -> u32 {
         if self.code == 0 {
             0
@@ -82,7 +88,8 @@ impl WinScancode {
     }
 }
 
-/// macOS 物理键盘布局差异标识，用于精确处理 ISO 键盘上的 `0x0A` (`kVK_ISO_Section`) 与 `0x32` (`kVK_ANSI_Grave`) 互换。
+/// macOS physical keyboard layout difference marker, used to swap `0x0A` (`kVK_ISO_Section`) and
+/// `0x32` (`kVK_ANSI_Grave`) precisely on ISO keyboards.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum MacKeyboardLayout {
     #[default]
@@ -90,7 +97,7 @@ pub enum MacKeyboardLayout {
     Iso,
 }
 
-/// 单条 USB HID 0x07 跨平台映射表记录。
+/// Single USB HID 0x07 cross-platform mapping table record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HidKeyEntry {
     pub hid: u16,
@@ -98,11 +105,12 @@ pub struct HidKeyEntry {
     pub win: Option<WinScancode>,
     pub mac_ansi: Option<u16>,
     pub linux_evdev: Option<u16>,
-    /// 指示该条目在 macOS 反向查表（`CGKeyCode -> HID`）中是否为规范主键（例如 `0x69` 归属 `F13` 而非 `PrintScreen`）。
+    /// Marks whether this entry is the canonical key for macOS reverse lookup (`CGKeyCode -> HID`)
+    /// (e.g. `0x69` belongs to `F13`, not `PrintScreen`).
     pub mac_reverse_canonical: bool,
 }
 
-/// 构造 Windows PS/2 Set-1 扫描码表项，保持常量表紧凑可读。
+/// Builds a Windows PS/2 Set-1 scan code entry, keeping the constant table compact and readable.
 const fn win(code: u16, extended: bool, vk_fallback: Option<u16>) -> Option<WinScancode> {
     Some(WinScancode {
         code,
@@ -111,7 +119,7 @@ const fn win(code: u16, extended: bool, vk_fallback: Option<u16>) -> Option<WinS
     })
 }
 
-/// 构造单条 USB HID 跨平台键码映射记录。
+/// Builds a single USB HID cross-platform key code mapping record.
 const fn key(
     hid: u16,
     canonical_name: &'static str,
@@ -130,9 +138,10 @@ const fn key(
     }
 }
 
-/// 全量跨平台 USB HID Usage Page 0x07 常量映射表（覆盖 126 个标准 ANSI/ISO/Numpad/F1-F24/修饰键/媒体键）。
+/// Full cross-platform USB HID Usage Page 0x07 constant mapping table (covering 126 standard
+/// ANSI/ISO/Numpad/F1-F24/modifier/media keys).
 pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
-    // 字母键 A-Z（HID 0x04..=0x1D）
+    // Letter keys A-Z (HID 0x04..=0x1D)
     key(
         0x04,
         "a",
@@ -341,7 +350,7 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
         Some(44),
         true,
     ),
-    // 主键盘数字键 1-0（HID 0x1E..=0x27）
+    // Main keyboard digit keys 1-0 (HID 0x1E..=0x27)
     key(0x1E, "1", win(0x02, false, None), Some(0x12), Some(2), true),
     key(0x1F, "2", win(0x03, false, None), Some(0x13), Some(3), true),
     key(0x20, "3", win(0x04, false, None), Some(0x14), Some(4), true),
@@ -366,7 +375,7 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
         Some(11),
         true,
     ),
-    // 主区控制键与标点符号（HID 0x28..=0x39）
+    // Main block control keys and punctuation (HID 0x28..=0x39)
     key(
         0x28,
         "enter",
@@ -503,7 +512,7 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
         Some(58),
         true,
     ),
-    // 功能键 F1-F12（HID 0x3A..=0x45）
+    // Function keys F1-F12 (HID 0x3A..=0x45)
     key(
         0x3A,
         "f1",
@@ -600,7 +609,8 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
         Some(88),
         true,
     ),
-    // 系统与导航键（HID 0x46..=0x52）：PrintScreen/ScrollLock/Pause 特殊处理
+    // System and navigation keys (HID 0x46..=0x52): PrintScreen/ScrollLock/Pause get special
+    // handling
     key(
         0x46,
         "printscreen",
@@ -705,7 +715,8 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
         Some(103),
         true,
     ),
-    // 小键盘区（HID 0x53..=0x63 + 0x67 + 0x85）：Windows NumLock 采用 E0 45 + VK_NUMLOCK 兜底，macOS 对应 Clear (0x47)
+    // Numpad (HID 0x53..=0x63 + 0x67 + 0x85): Windows NumLock uses E0 45 + VK_NUMLOCK as fallback;
+    // the macOS equivalent is Clear (0x47)
     key(
         0x53,
         "numlock",
@@ -858,7 +869,7 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
         Some(121),
         true,
     ),
-    // ISO 扩展键、上下文菜单、F13-F24、Help 与常用媒体/日文键
+    // ISO extra key, context menu, F13-F24, Help and common media/Japanese keys
     key(
         0x64,
         "intlbackslash",
@@ -991,7 +1002,7 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
         Some(124),
         true,
     ),
-    // 左右修饰键（HID 0xE0..=0xE7）
+    // Left/right modifiers (HID 0xE0..=0xE7)
     key(
         0xE0,
         "controlleft",
@@ -1058,13 +1069,15 @@ pub const HID_KEY_TABLE: &[HidKeyEntry] = &[
     ),
 ];
 
-/// 按 USB HID Usage ID 查找完整映射条目。
+/// Looks up the full mapping entry by USB HID Usage ID.
 pub fn lookup_hid_entry(hid: u16) -> Option<&'static HidKeyEntry> {
     HID_KEY_TABLE.iter().find(|entry| entry.hid == hid)
 }
 
-/// 将全角 ASCII（`！..～` / `０..９` / `Ａ..Ｚ` / `ａ..ｚ`）与中日文输入法常见物理标点键
-/// 归一化为对应的标准 ASCII 键名，避免 macOS / Windows 处于中文输入法态时 `,` (`，`)、`.` (`。`) 等物理键被丢弃。
+/// Normalizes fullwidth ASCII (`！..～` / `０..９` / `Ａ..Ｚ` / `ａ..ｚ`) and the physical punctuation keys
+/// common in Chinese/Japanese IMEs
+/// to the matching standard ASCII key names, so physical keys like `,` (`，`) and `.` (`。`) are not
+/// dropped when macOS / Windows is in a Chinese IME.
 fn normalize_fullwidth_or_cjk_key(key_name: &str) -> Option<String> {
     let mapped = match key_name {
         "\u{3000}" => "space",            // 全角空格
@@ -1084,7 +1097,7 @@ fn normalize_fullwidth_or_cjk_key(key_name: &str) -> Option<String> {
             if chars.next().is_some() {
                 return None;
             }
-            // Unicode Fullwidth ASCII 区间 U+FF01 ('！')..=U+FF5E ('～') -> ASCII 0x21..=0x7E
+            // Unicode Fullwidth ASCII range U+FF01 ('！')..=U+FF5E ('～') -> ASCII 0x21..=0x7E
             let code = ch as u32;
             if (0xFF01..=0xFF5E).contains(&code) {
                 let ascii = (code - 0xFEE0) as u8 as char;
@@ -1096,7 +1109,8 @@ fn normalize_fullwidth_or_cjk_key(key_name: &str) -> Option<String> {
     Some(mapped.to_owned())
 }
 
-/// 将 GPUI / W3C / 常见逻辑键名（大小写不敏感，兼容全角及中日文输入法标点）解析为 USB HID Usage Page 0x07 键码。
+/// Parses GPUI / W3C / common logical key names (case-insensitive, tolerating fullwidth and
+/// Chinese/Japanese IME punctuation) into USB HID Usage Page 0x07 key codes.
 pub fn key_name_to_hid(key_name: &str) -> Option<u16> {
     let normalized = normalize_fullwidth_or_cjk_key(key_name);
     let lower = normalized
@@ -1178,17 +1192,19 @@ pub fn key_name_to_hid(key_name: &str) -> Option<u16> {
         .map(|entry| entry.hid)
 }
 
-/// 将 USB HID Usage ID 转换为规范小写键名。
+/// Converts a USB HID Usage ID to its canonical lowercase key name.
 pub fn hid_to_key_name(hid: u16) -> Option<&'static str> {
     lookup_hid_entry(hid).map(|entry| entry.canonical_name)
 }
 
-/// 将 USB HID Usage ID 转换为 Windows PS/2 Set-1 扫描码（含 `extended` 与 `vk_fallback`）。
+/// Converts a USB HID Usage ID to a Windows PS/2 Set-1 scan code (with `extended` and
+/// `vk_fallback`).
 pub fn hid_to_win_scancode(hid: u16) -> Option<WinScancode> {
     lookup_hid_entry(hid).and_then(|entry| entry.win)
 }
 
-/// 将协议层 Windows PS/2 Set-1 扫描码（兼容 `0xE0xx`/`0xE1xx` 及 Win32 `0x0100_0000` 扩展位）反向映射为 USB HID Usage ID。
+/// Maps a protocol-layer Windows PS/2 Set-1 scan code (accepting `0xE0xx`/`0xE1xx` and the Win32
+/// `0x0100_0000` extended bit) back to a USB HID Usage ID.
 pub fn win_scancode_to_hid(scancode: u32) -> Option<u16> {
     let low = (scancode & 0xFF) as u16;
     if low == 0 {
@@ -1196,7 +1212,8 @@ pub fn win_scancode_to_hid(scancode: u32) -> Option<u16> {
     }
     let prefix = (scancode >> 8) & 0xFF;
     let extended = prefix == 0xE0 || (scancode & 0x0100_0000) != 0;
-    // PS/2 Pause/Break 在部分客户端以 `0xE11D` 或 `0xE145` 上报，统一归并为 HID Pause (`0x48`)。
+    // PS/2 Pause/Break is reported as `0xE11D` or `0xE145` by some clients; both are folded into
+    // HID Pause (`0x48`).
     if prefix == 0xE1 && (low == 0x1D || low == 0x45) {
         return Some(usage::PAUSE);
     }
@@ -1210,19 +1227,21 @@ pub fn win_scancode_to_hid(scancode: u32) -> Option<u16> {
         .map(|entry| entry.hid)
 }
 
-/// 统一解析协议键盘事件的 USB HID Usage ID：优先使用显式 `hid_usage`，缺失时按 Windows Set-1 `scancode` 兜底反查。
+/// Resolves the USB HID Usage ID of a protocol keyboard event: prefers the explicit `hid_usage`,
+/// falling back to a reverse lookup of the Windows Set-1 `scancode`.
 pub fn resolve_hid_usage(scancode: u32, hid_usage: Option<u16>) -> Option<u16> {
     hid_usage
         .filter(|usage| *usage != 0)
         .or_else(|| win_scancode_to_hid(scancode))
 }
 
-/// 将 USB HID Usage ID 转换为 ANSI macOS `CGKeyCode`（常用默认入口）。
+/// Converts a USB HID Usage ID to an ANSI macOS `CGKeyCode` (the common default entry point).
 pub fn hid_to_mac_keycode(hid: u16) -> Option<u16> {
     hid_to_mac_keycode_for_layout(hid, MacKeyboardLayout::Ansi)
 }
 
-/// 按 ANSI / ISO 物理键盘布局将 USB HID Usage ID 转换为 macOS `CGKeyCode`（ISO 下正确互换 `0x0A` 与 `0x32`）。
+/// Converts a USB HID Usage ID to a macOS `CGKeyCode` for an ANSI or ISO physical layout (swapping
+/// `0x0A` and `0x32` correctly on ISO).
 pub fn hid_to_mac_keycode_for_layout(hid: u16, layout: MacKeyboardLayout) -> Option<u16> {
     if layout == MacKeyboardLayout::Iso {
         match hid {
@@ -1234,12 +1253,13 @@ pub fn hid_to_mac_keycode_for_layout(hid: u16, layout: MacKeyboardLayout) -> Opt
     lookup_hid_entry(hid).and_then(|entry| entry.mac_ansi)
 }
 
-/// 将 ANSI macOS `CGKeyCode` 反向映射为规范 USB HID Usage ID。
+/// Maps an ANSI macOS `CGKeyCode` back to its canonical USB HID Usage ID.
 pub fn mac_keycode_to_hid(keycode: u16) -> Option<u16> {
     mac_keycode_to_hid_for_layout(keycode, MacKeyboardLayout::Ansi)
 }
 
-/// 按 ANSI / ISO 物理键盘布局将 macOS `CGKeyCode` 反向映射为规范 USB HID Usage ID。
+/// Maps a macOS `CGKeyCode` back to its canonical USB HID Usage ID for an ANSI or ISO physical
+/// layout.
 pub fn mac_keycode_to_hid_for_layout(keycode: u16, layout: MacKeyboardLayout) -> Option<u16> {
     if layout == MacKeyboardLayout::Iso {
         match keycode {
@@ -1259,12 +1279,13 @@ pub fn mac_keycode_to_hid_for_layout(keycode: u16, layout: MacKeyboardLayout) ->
         .map(|entry| entry.hid)
 }
 
-/// 将 USB HID Usage ID 转换为 Linux `evdev` 键码（Wayland Portal / uinput 直接使用，**不加 8**）。
+/// Converts a USB HID Usage ID to a Linux `evdev` key code (used directly by Wayland Portal /
+/// uinput, **without adding 8**).
 pub fn hid_to_linux_evdev(hid: u16) -> Option<u16> {
     lookup_hid_entry(hid).and_then(|entry| entry.linux_evdev)
 }
 
-/// 将 Linux `evdev` 键码反向映射为 USB HID Usage ID。
+/// Maps a Linux `evdev` key code back to a USB HID Usage ID.
 pub fn linux_evdev_to_hid(evdev_code: u16) -> Option<u16> {
     HID_KEY_TABLE
         .iter()
@@ -1272,27 +1293,28 @@ pub fn linux_evdev_to_hid(evdev_code: u16) -> Option<u16> {
         .map(|entry| entry.hid)
 }
 
-/// 将 Linux `evdev` 键码转换为 X11 keycode（统一 `+8`）。
+/// Converts a Linux `evdev` key code to an X11 keycode (always `+8`).
 pub const fn evdev_to_x11_keycode(evdev_code: u16) -> u16 {
     evdev_code.saturating_add(LINUX_EVDEV_TO_X11_OFFSET)
 }
 
-/// 将 X11 keycode 转换回 Linux `evdev` 键码（统一 `-8`，小于 8 返回 `None` 防止下溢）。
+/// Converts an X11 keycode back to a Linux `evdev` key code (always `-8`; below 8 returns `None` to
+/// prevent underflow).
 pub const fn x11_keycode_to_evdev(x11_keycode: u16) -> Option<u16> {
     x11_keycode.checked_sub(LINUX_EVDEV_TO_X11_OFFSET)
 }
 
-/// 将 USB HID Usage ID 转换为 X11 keycode（`hid_to_linux_evdev + 8`）。
+/// Converts a USB HID Usage ID to an X11 keycode (`hid_to_linux_evdev + 8`).
 pub fn hid_to_x11_keycode(hid: u16) -> Option<u16> {
     hid_to_linux_evdev(hid).map(evdev_to_x11_keycode)
 }
 
-/// 将 X11 keycode 反向映射为 USB HID Usage ID（`x11 - 8 -> evdev -> hid`）。
+/// Maps an X11 keycode back to a USB HID Usage ID (`x11 - 8 -> evdev -> hid`).
 pub fn x11_keycode_to_hid(x11_keycode: u16) -> Option<u16> {
     x11_keycode_to_evdev(x11_keycode).and_then(linux_evdev_to_hid)
 }
 
-/// 远控 macOS 时本地修饰键的映射目标。
+/// Mapping target of a local modifier key when controlling macOS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum MacModifierTarget {
     Command,
@@ -1300,7 +1322,8 @@ pub enum MacModifierTarget {
     Control,
 }
 
-/// Win/Linux 与 macOS 之间的三键修饰键映射配置（Win / Alt / Ctrl ↔ Command / Option / Control）。
+/// Three-key modifier mapping between Win/Linux and macOS (Win / Alt / Ctrl <-> Command / Option /
+/// Control).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct MacKeyMapping {
     pub win_key: MacModifierTarget,
@@ -1309,7 +1332,7 @@ pub struct MacKeyMapping {
 }
 
 impl Default for MacKeyMapping {
-    /// 默认直觉映射：Win→Command、Alt→Option、Ctrl→Control。
+    /// Default intuitive mapping: Win->Command, Alt->Option, Ctrl->Control.
     fn default() -> Self {
         Self {
             win_key: MacModifierTarget::Command,
@@ -1320,7 +1343,8 @@ impl Default for MacKeyMapping {
 }
 
 impl MacKeyMapping {
-    /// 办公快捷键互换预设：Ctrl→Command、Win→Control、Alt→Option，让 Windows/Linux 习惯 `Ctrl+C/V` 无缝操作 macOS。
+    /// Office shortcut swap preset: Ctrl->Command, Win->Control, Alt->Option, so Windows/Linux
+    /// `Ctrl+C/V` habits work seamlessly on macOS.
     pub const fn ctrl_command_swap() -> Self {
         Self {
             win_key: MacModifierTarget::Control,
@@ -1329,7 +1353,8 @@ impl MacKeyMapping {
         }
     }
 
-    /// 判断当前三键配置是否为严格双射（Command/Option/Control 各出现一次），确保双向重映射完全可逆。
+    /// Returns whether the current three-key config is a strict bijection (Command/Option/Control
+    /// each appear once), keeping two-way remapping fully reversible.
     pub const fn is_bijective(self) -> bool {
         let mut mask = 0u8;
         mask |= target_bit(self.win_key);
@@ -1339,7 +1364,8 @@ impl MacKeyMapping {
     }
 }
 
-/// 跨操作系统修饰键重映射策略：支持透传、Win/Linux→macOS 与 macOS→Win/Linux 双向转换。
+/// Cross-OS modifier remapping strategy: supports passthrough and two-way Win/Linux->macOS and
+/// macOS->Win/Linux conversion.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum ModifierMappingPolicy {
     #[default]
@@ -1349,7 +1375,8 @@ pub enum ModifierMappingPolicy {
 }
 
 impl ModifierMappingPolicy {
-    /// 按主控端与被控端操作系统组合自动推导修饰键映射方向；同构平台保持 `Identity`。
+    /// Derives the modifier mapping direction from the viewer and host OS combination;
+    /// same-platform pairs stay `Identity`.
     pub const fn for_os_pair(
         local_os: DeviceOs,
         remote_os: DeviceOs,
@@ -1362,7 +1389,8 @@ impl ModifierMappingPolicy {
         }
     }
 
-    /// 返回当前策略的逆向策略，便于双向端到端验证与对称重映射。
+    /// Returns the inverse of the current strategy, for two-way end-to-end verification and
+    /// symmetric remapping.
     pub const fn inverse(self) -> Self {
         match self {
             Self::Identity => Self::Identity,
@@ -1371,7 +1399,8 @@ impl ModifierMappingPolicy {
         }
     }
 
-    /// 对单个 USB HID Usage ID 执行修饰键重映射，严格保留左右手区分，普通键与 Shift 透传不变。
+    /// Applies modifier remapping to a single USB HID Usage ID, strictly preserving left/right;
+    /// ordinary keys and Shift pass through unchanged.
     pub const fn remap_hid_usage(self, hid_usage: u16) -> u16 {
         match self {
             Self::Identity => hid_usage,
@@ -1408,7 +1437,8 @@ impl ModifierMappingPolicy {
         }
     }
 
-    /// 对协议层 `ModifierFlags` 位图执行与 `remap_hid_usage` 一致的修饰键位重映射。
+    /// Applies to the protocol-layer `ModifierFlags` bitmap the same modifier bit remapping as
+    /// `remap_hid_usage`.
     pub const fn remap_modifier_flags(self, flags: ModifierFlags) -> ModifierFlags {
         match self {
             Self::Identity => flags,
@@ -1450,7 +1480,8 @@ impl ModifierMappingPolicy {
     }
 }
 
-/// 将 macOS 修饰键目标转为位掩码，用于快速校验三键配置是否为双射。
+/// Converts a macOS modifier target to a bitmask, for quickly checking whether a three-key config
+/// is a bijection.
 const fn target_bit(target: MacModifierTarget) -> u8 {
     match target {
         MacModifierTarget::Command => 1 << 0,
@@ -1459,7 +1490,8 @@ const fn target_bit(target: MacModifierTarget) -> u8 {
     }
 }
 
-/// 将 macOS 修饰键目标与左右手标志转换为对应 USB HID 修饰键 Usage ID。
+/// Converts a macOS modifier target plus a left/right flag to the matching USB HID modifier Usage
+/// ID.
 const fn mac_target_to_hid(target: MacModifierTarget, right: bool) -> u16 {
     match (target, right) {
         (MacModifierTarget::Command, false) => usage::META_LEFT,
@@ -1471,7 +1503,8 @@ const fn mac_target_to_hid(target: MacModifierTarget, right: bool) -> u16 {
     }
 }
 
-/// 按正向 `MacKeyMapping` 反求 macOS 修饰键应映射回的 Win/Linux USB HID 修饰键（保留左右手）。
+/// Using the forward `MacKeyMapping`, finds which Win/Linux USB HID modifier a macOS modifier maps
+/// back to (preserving left/right).
 const fn inverse_mac_target_to_hid(
     mapping: MacKeyMapping,
     target: MacModifierTarget,
@@ -1500,7 +1533,7 @@ const fn inverse_mac_target_to_hid(
     }
 }
 
-/// 将 macOS 修饰键目标转换为 `ModifierFlags` 对应位。
+/// Converts a macOS modifier target to its `ModifierFlags` bit.
 const fn mac_target_to_flag(target: MacModifierTarget) -> u8 {
     match target {
         MacModifierTarget::Command => ModifierFlags::META,
@@ -1509,7 +1542,8 @@ const fn mac_target_to_flag(target: MacModifierTarget) -> u8 {
     }
 }
 
-/// 按正向 `MacKeyMapping` 反求 macOS 修饰键在 Win/Linux 侧对应的 `ModifierFlags` 位。
+/// Using the forward `MacKeyMapping`, finds the Win/Linux-side `ModifierFlags` bit for a macOS
+/// modifier.
 const fn inverse_mac_target_to_flag(mapping: MacKeyMapping, target: MacModifierTarget) -> u8 {
     if matches_target(mapping.ctrl_key, target) {
         ModifierFlags::CTRL
@@ -1522,7 +1556,7 @@ const fn inverse_mac_target_to_flag(mapping: MacKeyMapping, target: MacModifierT
     }
 }
 
-/// 在 `const fn` 上下文中比较两个 `MacModifierTarget` 是否相等。
+/// Compares two `MacModifierTarget` values for equality in a `const fn` context.
 const fn matches_target(a: MacModifierTarget, b: MacModifierTarget) -> bool {
     matches!(
         (a, b),

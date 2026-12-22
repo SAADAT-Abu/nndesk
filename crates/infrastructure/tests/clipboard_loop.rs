@@ -150,9 +150,9 @@ fn clipboard_rejects_png_decompression_bomb_before_allocating() -> TestResult {
         .err()
         .ok_or("10000x10000 超大尺寸 PNG 必须在解码前被拦截")?;
     assert!(
-        err.to_string().contains("尺寸")
+        err.to_string().contains("size")
             || err.to_string().contains("limits")
-            || err.to_string().contains("头部"),
+            || err.to_string().contains("header"),
         "错误应明确指出尺寸或头部上限限制：{err}"
     );
     Ok(())

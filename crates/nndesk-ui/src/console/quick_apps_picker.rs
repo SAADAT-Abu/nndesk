@@ -55,7 +55,7 @@ pub(super) fn frame(
                         .ghost()
                         .small()
                         .icon(IconName::X)
-                        .tooltip("关闭")
+                        .tooltip("Close")
                         .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                 ),
         )
@@ -70,7 +70,7 @@ pub(super) fn feedback(view: &MainConsoleView, theme: ThemeTokens) -> Div {
         .text_color(theme.danger)
         .truncate()
         .when_some(view.picker.save_error.clone(), |row, error| {
-            row.child(format!("保存失败：{error}"))
+            row.child(format!("Save failed: {error}"))
         })
 }
 
@@ -161,7 +161,7 @@ fn row(
                     .flex_shrink_0()
                     .text_size(theme.text_xs)
                     .text_color(theme.success_text)
-                    .child("运行中"),
+                    .child("Running"),
             )
         })
         .child(
@@ -198,17 +198,17 @@ fn catalog(
 ) -> AnyElement {
     let picker = &view.picker;
     let state = if picker.quota == 0 {
-        Some("此页应用已满（24/24），请先移除应用".to_owned())
+        Some("This page is full of apps (24/24). Please remove an app first".to_owned())
     } else if !view.apps_online(id) {
-        Some("设备离线，无法获取应用目录".into())
+        Some("Device offline; unable to get the app directory".into())
     } else if picker.loading {
-        Some("正在获取应用目录…".into())
+        Some("Getting the app directory…".into())
     } else if let Some(error) = &picker.load_error {
-        Some(format!("刷新失败：{error}"))
+        Some(format!("Refresh failed: {error}"))
     } else if picker.catalog.is_empty() {
-        Some("暂无可添加的应用".into())
+        Some("No apps available to add".into())
     } else if picker.visible.is_empty() {
-        Some("没有匹配的应用".into())
+        Some("No matching apps".into())
     } else {
         None
     };
@@ -232,7 +232,7 @@ fn catalog(
                         Button::new("app-retry")
                             .outline()
                             .small()
-                            .label("重试")
+                            .label("Retry")
                             .on_click(
                                 cx.listener(move |view, _, _, cx| view.refresh_catalog(id, cx)),
                             ),
@@ -279,7 +279,7 @@ pub(super) fn render(
     let count = picker.selected.len();
     let unavailable = !manual && (!online || picker.quota == 0);
     let mut card = frame(
-        format!("添加到「{}」", mode_label(picker.mode)),
+        format!("Add to “{}”", mode_label(picker.mode)),
         unavailable,
         theme,
         window,
@@ -296,16 +296,16 @@ pub(super) fn render(
                 .flex_col()
                 .gap(theme.metrics.gap)
                 .text_size(theme.text_sm)
-                .child("应用名称")
+                .child("App name")
                 .child(Input::new(&view.quick_app_name_input).disabled(picker.saving))
-                .child("远端可执行文件路径或命令")
+                .child("Remote executable path or command")
                 .child(Input::new(&view.quick_app_path_input).disabled(picker.saving)),
         );
     } else {
         let status = if picker.remaining() == 0 {
-            "已达本组上限".into()
+            "Group limit reached".into()
         } else {
-            format!("还可选 {} 个", picker.remaining())
+            format!("{} more can be selected", picker.remaining())
         };
         card = card
             .child(
@@ -322,13 +322,13 @@ pub(super) fn render(
                     .text_size(theme.text_xs)
                     .text_color(theme.muted)
                     .child(div().flex_1().truncate().child(status))
-                    .child(format!("已选 {count} 个"))
+                    .child(format!("{count} selected"))
                     .child(
                         Button::new("app-refresh")
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .tooltip("刷新应用目录")
+                            .tooltip("Refresh app directory")
                             .disabled(picker.loading || picker.saving)
                             .on_click(
                                 cx.listener(move |view, _, _, cx| view.refresh_catalog(id, cx)),
@@ -341,13 +341,13 @@ pub(super) fn render(
         || picker.quota == 0
         || (!manual && (count == 0 || !online || picker.loading || picker.load_error.is_some()));
     let label = if picker.saving {
-        "保存中…".into()
+        "Saving…".into()
     } else if picker.save_error.is_some() {
-        "重试".into()
+        "Retry".into()
     } else if manual {
-        "添加".into()
+        "Add".into()
     } else {
-        format!("添加 ({count})")
+        format!("Add ({count})")
     };
     card.child(feedback(view, theme))
         .child(
@@ -367,9 +367,9 @@ pub(super) fn render(
                                 .ghost()
                                 .small()
                                 .label(if manual {
-                                    "返回列表"
+                                    "Back to list"
                                 } else {
-                                    "手动添加…"
+                                    "Add manually…"
                                 })
                                 .disabled(picker.saving)
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -383,7 +383,7 @@ pub(super) fn render(
                     Button::new("app-cancel")
                         .outline()
                         .small()
-                        .label(if unavailable { "关闭" } else { "取消" })
+                        .label(if unavailable { "Close" } else { "Cancel" })
                         .disabled(picker.saving)
                         .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
                 )

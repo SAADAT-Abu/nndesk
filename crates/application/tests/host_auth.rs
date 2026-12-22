@@ -1,4 +1,5 @@
-//! 被控端鉴权与防爆破锁定、设备目录 mDNS 合并、文件传输 BLAKE3 校验与端口映射冲突测试。
+//! Tests for host authentication and brute-force lockout, device directory mDNS merging, file
+//! transfer BLAKE3 checks and port mapping conflicts.
 //!
 //! @author kongweiguang
 
@@ -203,7 +204,8 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
         .rotate_temporary_pin([5, 4, 3, 2, 1, 0, 9, 8], t0, 600, false)
         .expect("pin");
 
-    // 连续 2 次错误 PIN 触发防爆破锁定，第 3 次（即使仍在锁定期内提交正确 PIN）必须立即被拦截
+    // Two consecutive wrong PINs trigger the brute-force lockout, and the third attempt (even with
+    // the correct PIN during the lockout) must be blocked immediately
     for attempt in 0..3 {
         let host_clone = Arc::clone(&host);
         let host_ep_clone = Arc::clone(&host_ep);
@@ -255,9 +257,10 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
         if attempt < 2 {
             assert!(matches!(host_res, Err(AppError::AuthFailed(_))));
         } else {
-            // 被控端锁定后不仅本地返回 AuthLockedOut，还要向客户端下发可读中文锁定原因
+            // After lockout the host not only returns AuthLockedOut locally but also sends the
+            // client a readable lockout reason
             match viewer_res {
-                Err(AppError::AuthFailed(msg)) => assert!(msg.contains("已锁定"), "got {msg}"),
+                Err(AppError::AuthFailed(msg)) => assert!(msg.contains("locked for"), "got {msg}"),
                 other => panic!("expected viewer AuthFailed lockout reason, got {other:?}"),
             }
             match host_res {
@@ -269,7 +272,8 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
         }
     }
 
-    // 锁定期过期后使用正确 PIN 可正常建链、激活超级屏并在 shutdown_all 时强制还原物理屏
+    // After the lockout expires the correct PIN connects normally, activates the super display, and
+    // shutdown_all forcibly restores the physical display
     let host_clone = Arc::clone(&host);
     let host_ep_clone = Arc::clone(&host_ep);
     let after_lockout = t0 + ChronoDuration::seconds(45);
@@ -324,7 +328,8 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
         &mut injector,
     )
     .expect("virtual display activated");
-    // 连续请求虚拟显示器必须先还原旧句柄，避免重复堆叠泄漏
+    // Consecutive virtual display requests must restore the old handle first, so handles never
+    // stack up and leak
     host.handle_control_message(
         record.session_id,
         &ControlMessage::RequestVirtualDisplay {
@@ -338,7 +343,8 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
     .expect("second virtual display replaces old");
     assert_eq!(vdisp.active.lock().expect("lock").len(), 1);
 
-    // 收到 SessionClosing 时单会话即刻移除、释放修饰键并还原虚拟显示器（不依赖整机 shutdown_all）
+    // On SessionClosing the single session is removed at once, modifiers released and virtual
+    // displays restored (without relying on a whole-machine shutdown_all)
     host.handle_control_message(
         record.session_id,
         &ControlMessage::SessionClosing {
@@ -361,7 +367,8 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
     assert!(*vdisp.restored_all.lock().expect("lock"));
 }
 
-/// 合并发现快照后须保持节点主键，防止后续工具操作和应用编辑无法找到原选择。
+/// The node primary key must be kept after merging a discovery snapshot, so later tool operations
+/// and app edits can still find the original selection.
 #[tokio::test]
 async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts() {
     let saved_id = peer_id("saved");
@@ -422,7 +429,7 @@ async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts()
     let parsed = dir.parse_connect_target(&ticket).expect("ticket decoded");
     assert_eq!(parsed.address.endpoint_id, saved_id);
 
-    // 文件传输 BLAKE3 完整性端到端闭环
+    // End-to-end file transfer BLAKE3 integrity loop
     let (sender_stream, receiver_stream) = MemoryBulkStream::pair();
     let sender_svc = Arc::new(FileTransferService::new());
     let receiver_svc = Arc::new(FileTransferService::new());
@@ -454,7 +461,7 @@ async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts()
     assert_eq!(recv_task.state, TransferState::Completed);
     assert_eq!(received_bytes, payload);
 
-    // 端口映射冲突检测
+    // Port mapping conflict detection
     let pf = PortForwardService::new();
     let rule1 = PortMappingRule {
         id: Uuid::new_v4(),
@@ -518,8 +525,9 @@ fn negotiate_stream_parameters_clamps_h264_to_420_8bit_even_when_hevc_caps_exist
     assert_eq!(hevc_neg.color_depth, ColorDepth::Bit10);
 }
 
-/// 回归测试：`PinRotationPolicy` 按周期过期自动轮换、且在 `PerSession` 单次消费后立即补发新 PIN，
-/// 杜绝默认 30 分钟后静默永久失效。
+/// Regression test: `PinRotationPolicy` rotates automatically when the period expires, and issues a
+/// new PIN immediately after single use under `PerSession`,
+/// so the PIN never silently becomes permanently invalid after the default 30 minutes.
 #[test]
 fn pin_rotation_policy_auto_refreshes_expired_and_consumed_pins() {
     use nndesk_domain::PinRotationPolicy;
@@ -548,20 +556,21 @@ fn pin_rotation_policy_auto_refreshes_expired_and_consumed_pins() {
         .expect("initial policy pin");
     assert_eq!(pin1.expires_at(), t0 + ChronoDuration::seconds(60));
 
-    // 未过期期间保持原 PIN 不抖动。
+    // The original PIN stays stable while not expired.
     let same = host
         .ensure_fresh_temporary_pin([9, 9, 9, 9, 9, 9, 9, 9], t0 + ChronoDuration::seconds(30))
         .expect("still active pin");
     assert_eq!(same.code(), pin1.code());
 
-    // 超过 60 秒后自动按策略签发全新有效 PIN。
+    // After 60 seconds a brand-new valid PIN is issued automatically per policy.
     let rotated = host
         .ensure_fresh_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], t0 + ChronoDuration::seconds(61))
         .expect("auto rotated pin");
     assert_ne!(rotated.code(), pin1.code());
     assert!(rotated.is_active(t0 + ChronoDuration::seconds(90)));
 
-    // 切换至 PerSession：单次 PIN 到期/缺失后同样由 ensure_fresh_temporary_pin 自动签发。
+    // Switching to PerSession: once the single-use PIN expires or is missing,
+    // ensure_fresh_temporary_pin issues one automatically as well.
     policy.pin_rotation = PinRotationPolicy::PerSession;
     host.update_access_policy(policy).expect("update policy");
     let per_sess = host

@@ -1,18 +1,21 @@
-//! 应用内签名自更新状态模型：隔离下载、验签与平台替换细节，仅向 UI 暴露可渲染的只读快照。
+//! In-app signed self-update state model: isolates download, signature verification and platform
+//! replacement details, exposing only a renderable read-only snapshot to the UI.
 //!
 //! @author kongweiguang
 
-/// 应用内更新状态机当前阶段；绝不泄露下载 URL、公钥或签名原文。
+/// Current stage of the in-app update state machine; never leaks the download URL, public key or
+/// raw signature.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum UpdatePhase {
-    /// 尚未检查或已复位至空闲态。
+    /// Not yet checked, or reset to idle.
     #[default]
     Idle,
-    /// 正在从官方发布源拉取并校验 Ed25519 签名清单。
+    /// Fetching the Ed25519-signed manifest from the official release source and verifying it.
     Checking,
-    /// 已完成检查且当前已是最新正式版本。
+    /// Check finished and this is already the latest stable version.
     UpToDate { checked_at: String },
-    /// 发现更高 SemVer 版本且平台产物元数据校验通过，等待用户确认下载。
+    /// A higher SemVer version was found and the platform artifact metadata validated; waiting for
+    /// the user to confirm the download.
     Available {
         version: String,
         release_tag: String,
@@ -20,25 +23,27 @@ pub enum UpdatePhase {
         published_at: String,
         size_bytes: u64,
     },
-    /// 正在流式下载目标平台归档包并实时统计字节进度。
+    /// Streaming the target platform archive and tracking byte progress live.
     Downloading {
         version: String,
         received_bytes: u64,
         total_bytes: u64,
     },
-    /// 归档包已通过 SHA-256 与目录安全校验并完成解压暂存，等待用户点击“重启并安装”。
+    /// The archive passed SHA-256 and directory safety checks and has been extracted to staging;
+    /// waiting for the user to click "Restart and install".
     ReadyToInstall {
         version: String,
         release_tag: String,
         notes: String,
     },
-    /// 已拉起外部替换进程或完成二进制原子替换，正在优雅退出当前实例并重启新版。
+    /// An external replacement process was launched or the binary was atomically replaced;
+    /// gracefully exiting this instance and restarting the new version.
     Installing { version: String },
-    /// 检查、下载、验签或安装阶段发生可恢复错误。
+    /// A recoverable error occurred while checking, downloading, verifying or installing.
     Error { message: String },
 }
 
-/// 供主控制台与设置页展示的应用更新只读快照。
+/// Read-only app update snapshot shown by the main console and settings page.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpdateStatusSnapshot {
     pub current_version: String,
@@ -50,7 +55,8 @@ pub struct UpdateStatusSnapshot {
 }
 
 impl UpdateStatusSnapshot {
-    /// 构造已配置签名更新信任根且支持应用内自动安装的初始空闲快照。
+    /// Builds the initial idle snapshot with a configured signed update trust root and in-app
+    /// automatic install supported.
     pub fn configured_idle(current_version: impl Into<String>) -> Self {
         Self {
             current_version: current_version.into(),
@@ -62,7 +68,8 @@ impl UpdateStatusSnapshot {
         }
     }
 
-    /// 构造已配置签名更新信任根、允许检查新版本但需手动升级的空闲快照（如 Linux `.deb` 或只读挂载卷）。
+    /// Builds an idle snapshot with a configured signed update trust root that may check for new
+    /// versions but needs a manual upgrade (e.g. Linux `.deb` or a read-only mounted volume).
     pub fn configured_manual_only(
         current_version: impl Into<String>,
         reason: impl Into<String>,
@@ -77,7 +84,8 @@ impl UpdateStatusSnapshot {
         }
     }
 
-    /// 构造未配置公钥或当前运行平台不支持应用内更新的只读快照。
+    /// Builds a read-only snapshot for when no public key is configured or the current platform
+    /// does not support in-app updates.
     pub fn unavailable(current_version: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             current_version: current_version.into(),
@@ -89,7 +97,8 @@ impl UpdateStatusSnapshot {
         }
     }
 
-    /// 判断当前是否已配置更新信任根且存在可用新版本或已完成下载等待安装（用于红点/角标提示，口径与顶栏一致）。
+    /// Returns whether an update trust root is configured and a new version is available or
+    /// downloaded and waiting to install (for the dot/badge hint, consistent with the top bar).
     pub fn has_actionable_update(&self) -> bool {
         self.configured
             && matches!(
@@ -98,11 +107,14 @@ impl UpdateStatusSnapshot {
             )
     }
 
-    /// 判断主控制台标题栏右侧是否应按需渲染「更新」快捷图标。
+    /// Returns whether the "update" shortcut icon on the right of the main console title bar should
+    /// be rendered.
     ///
-    /// 设计约束：仅在已配置更新信任根（`self.configured`）且处于待关注或进行中的阶段
-    /// （`Available`、`Downloading`、`ReadyToInstall`、`Installing`、`Error`）时显示；
-    /// 空闲、后台检查中、已是最新或未配置信任根的开发构建一律隐藏，确保日常使用零视觉噪点。
+    /// Design constraint: only shown when an update trust root is configured (`self.configured`)
+    /// and in a stage needing attention or in progress
+    /// (`Available`, `Downloading`, `ReadyToInstall`, `Installing`, `Error`);
+    /// idle, background checking, already latest, or development builds without a trust root are
+    /// always hidden, keeping everyday use free of visual noise.
     pub fn has_titlebar_indicator(&self) -> bool {
         self.configured
             && matches!(
@@ -115,20 +127,23 @@ impl UpdateStatusSnapshot {
             )
     }
 
-    /// 判断当前更新阶段是否处于可恢复错误态，供顶栏角标与浮层区分强调色与错误告警色。
+    /// Returns whether the current update stage is a recoverable error, so the top bar badge and
+    /// popover can use the error color instead of the accent color.
     pub fn is_error(&self) -> bool {
         matches!(self.phase, UpdatePhase::Error { .. })
     }
 
-    /// 生成标题栏「更新」快捷图标的语义化悬停提示文案；隐藏态返回 `None`。
+    /// Produces the semantic hover tooltip for the title bar "update" shortcut icon; returns `None`
+    /// when hidden.
     pub fn titlebar_tooltip(&self) -> Option<String> {
         if !self.has_titlebar_indicator() {
             return None;
         }
         match &self.phase {
-            UpdatePhase::Available { version, .. } => {
-                Some(format!("发现新版本 {}", normalize_version_tag(version)))
-            }
+            UpdatePhase::Available { version, .. } => Some(format!(
+                "New version available: {}",
+                normalize_version_tag(version)
+            )),
             UpdatePhase::Downloading {
                 version,
                 received_bytes,
@@ -138,26 +153,29 @@ impl UpdateStatusSnapshot {
                 if *total_bytes > 0 {
                     let ratio = (*received_bytes as f64 / *total_bytes as f64).clamp(0.0, 1.0);
                     let pct = (ratio * 100.0).round() as u32;
-                    Some(format!("正在下载更新 {tag} ({pct}%)"))
+                    Some(format!("Downloading update {tag} ({pct}%)"))
                 } else {
-                    Some(format!("正在下载更新 {tag}"))
+                    Some(format!("Downloading update {tag}"))
                 }
             }
             UpdatePhase::ReadyToInstall { version, .. } => Some(format!(
-                "更新 {} 已就绪，点击重启并安装",
+                "Update {} is ready; click to restart and install",
                 normalize_version_tag(version)
             )),
             UpdatePhase::Installing { version } => Some(format!(
-                "正在安装更新 {} 并准备重启…",
+                "Installing update {} and preparing to restart…",
                 normalize_version_tag(version)
             )),
-            UpdatePhase::Error { .. } => Some("应用更新异常，点击查看或重试".to_owned()),
+            UpdatePhase::Error { .. } => {
+                Some("The app update failed; click to view or retry".to_owned())
+            }
             UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate { .. } => None,
         }
     }
 }
 
-/// 将版本号规范化为单 `v` 前缀标签，避免来源字符串已含 `v`/`V` 时出现重复前缀。
+/// Normalizes the version to a tag with a single `v` prefix, avoiding a doubled prefix when the
+/// source string already has `v`/`V`.
 pub fn normalize_version_tag(version: &str) -> String {
     let trimmed = version.trim();
     if trimmed.is_empty() {
@@ -173,11 +191,12 @@ pub fn normalize_version_tag(version: &str) -> String {
 }
 
 impl Default for UpdateStatusSnapshot {
-    /// 默认以当前 crate 版本返回未接入更新服务快照，避免测试桩伪造可用态。
+    /// Returns a no-update-service snapshot for the current crate version by default, so test stubs
+    /// cannot fake an available state.
     fn default() -> Self {
         Self::unavailable(
             env!("CARGO_PKG_VERSION"),
-            "当前构建未配置更新信任根，请前往 GitHub Releases 获取新版本",
+            "This build has no update trust root configured. Please get new versions from GitHub Releases",
         )
     }
 }

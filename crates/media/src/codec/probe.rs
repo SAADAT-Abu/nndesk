@@ -1,5 +1,7 @@
-//! 启动期硬件编解码能力探测与打分：扫描原生 NVENC、Windows Media Foundation Hardware MFT（NVENC / AMF / QSV）、
-//! macOS VideoToolbox 及 OpenH264 软编解兜底，输出有序候选列表及协议 v3 握手用的 `CodecCapabilities`。
+//! Startup hardware codec capability probe and scoring: scans native NVENC, Windows Media
+//! Foundation Hardware MFTs (NVENC / AMF / QSV),
+//! macOS VideoToolbox and the OpenH264 software encode/decode fallback, producing an ordered
+//! candidate list and the `CodecCapabilities` for the protocol v3 handshake.
 //!
 //! @author kongweiguang
 
@@ -22,7 +24,8 @@ use crate::codec::{
     probe_admission::update_admitted_native_nvenc_codecs_from_report,
 };
 
-/// 编解码实现后端标识，供工厂择优选择并在 HUD 中如实展示硬件加速来源。
+/// Codec implementation backend identifier, for the factory to pick the best and the HUD to show
+/// the hardware acceleration source faithfully.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CodecBackendKind {
     NvencNative,
@@ -38,12 +41,13 @@ pub enum CodecBackendKind {
 }
 
 impl CodecBackendKind {
-    /// 判断该后端是否属于 GPU 硬件加速路径。
+    /// Returns whether this backend is a GPU hardware acceleration path.
     pub const fn is_hardware(self) -> bool {
         !matches!(self, Self::OpenH264Software)
     }
 
-    /// 返回固定优先级分值（原生 NVENC > VideoToolbox > MF/Linux NVENC > 原生 D3D11VA > Linux VA-API / AMD AMF > Intel QSV > 通用硬件 MFT > 软编解）。
+    /// Returns a fixed priority score (native NVENC > VideoToolbox > MF/Linux NVENC > native
+    /// D3D11VA > Linux VA-API / AMD AMF > Intel QSV > generic hardware MFT > software).
     pub const fn priority_score(self) -> u16 {
         match self {
             Self::NvencNative => 1100,
@@ -60,7 +64,7 @@ impl CodecBackendKind {
     }
 }
 
-/// 单个被探测到的编解码器条目。
+/// A single probed codec entry.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodecDescriptor {
     pub codec: VideoCodecKind,
@@ -70,8 +74,10 @@ pub struct CodecDescriptor {
     pub score: u16,
 }
 
-/// 隔离探针已预实测的高保真格式能力缓存，避免父进程调用 `host_capabilities()`/`viewer_capabilities()`
-/// 时在主进程内二次激活 MFT 或创建 D3D11 视频设备触发显卡驱动崩溃。
+/// Cache of high-fidelity format capabilities already tested by the isolated probe, so when the
+/// parent process calls `host_capabilities()`/`viewer_capabilities()`
+/// it does not activate MFTs again or create D3D11 video devices in the main process and trigger
+/// GPU driver crashes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PreprobedFormatSupport {
     pub host_hdr10: bool,
@@ -80,7 +86,8 @@ pub struct PreprobedFormatSupport {
     pub viewer_yuv444: bool,
 }
 
-/// 本机编解码能力探测报告，同时覆盖编码器与解码器清单以及协商能力摘要。
+/// Local codec capability probe report, covering both the encoder and decoder lists and the
+/// negotiated capability summary.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodecProbeReport {
     pub encoders: Vec<CodecDescriptor>,
@@ -91,33 +98,36 @@ pub struct CodecProbeReport {
 }
 
 impl CodecProbeReport {
-    /// 返回指定视频标准下得分最高的编码器候选。
+    /// Returns the highest scoring encoder candidate for the given video codec.
     pub fn best_encoder(&self, codec: VideoCodecKind) -> Option<&CodecDescriptor> {
         self.encoders.iter().find(|entry| entry.codec == codec)
     }
 
-    /// 返回指定视频标准下得分最高的解码器候选。
+    /// Returns the highest scoring decoder candidate for the given video codec.
     pub fn best_decoder(&self, codec: VideoCodecKind) -> Option<&CodecDescriptor> {
         self.decoders.iter().find(|entry| entry.codec == codec)
     }
 
-    /// 判断本机是否具备任意硬件视频编码器。
+    /// Returns whether this machine has any hardware video encoder.
     pub fn has_hardware_encoder(&self) -> bool {
         self.encoders.iter().any(|entry| entry.is_hardware)
     }
 
-    /// 判断本机是否具备任意硬件视频解码器。
+    /// Returns whether this machine has any hardware video decoder.
     pub fn has_hardware_decoder(&self) -> bool {
         self.decoders.iter().any(|entry| entry.is_hardware)
     }
 
-    /// 返回作为被控端（编码侧）对外声明的协议能力清单，如实反映 NVENC / QSV / AMF 的 4:4:4 与 10-bit HDR10
-    /// 真实硬件能力、互斥约束、真 Opus 支持及本机可用音频输出/输入设备列表。
+    /// Returns the protocol capability list declared as the host (encode side), faithfully
+    /// reflecting the real 4:4:4 and 10-bit HDR10 hardware capabilities of NVENC / QSV / AMF,
+    /// mutual exclusion constraints, real Opus support and the local available audio output/input
+    /// device lists.
     pub fn host_capabilities(&self) -> CodecCapabilities {
         self.host_capabilities_for_platform(platform_supports_hardware_codecs())
     }
 
-    /// 供合成报告测试显式模拟目标平台；公开生产入口始终使用当前编译目标能力。
+    /// Lets composite report tests simulate the target platform explicitly; the public production
+    /// entry always uses the current compile target's capabilities.
     #[doc(hidden)]
     pub fn host_capabilities_for_platform(&self, platform_supported: bool) -> CodecCapabilities {
         let mut caps = build_role_capabilities(&self.encoders);
@@ -127,8 +137,10 @@ impl CodecProbeReport {
         caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
         caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
 
-        // 用户关闭/守护熔断硬件编解码必须覆盖预探测缓存，只保留真实软件描述，
-        // 否则历史预探测报告会继续宣告 HEVC 或 HDR/4:4:4 等硬件专属能力。
+        // When the user turns off hardware codecs or the guard's circuit breaker trips, the
+        // pre-probed cache must be overridden, keeping only real software descriptions,
+        // otherwise the historical pre-probe report would keep advertising hardware-only
+        // capabilities such as HEVC or HDR/4:4:4.
         if !is_hardware_codec_allowed() || !platform_supported {
             let software: Vec<CodecDescriptor> = self
                 .encoders
@@ -150,8 +162,9 @@ impl CodecProbeReport {
             .iter()
             .any(|entry| entry.codec == VideoCodecKind::Hevc && entry.is_hardware);
         if let Some(pre) = self.preprobed_format_support {
-            // 预探测高级格式仅对真实存在的硬件 HEVC 编码器生效，
-            // H.264 4:4:4 或历史缓存均不得提升 HEVC HDR/4:4:4 能力。
+            // Pre-probed advanced formats only take effect for hardware HEVC encoders that really
+            // exist;
+            // neither H.264 4:4:4 nor a historical cache may promote HEVC HDR/4:4:4 capabilities.
             caps.supports_hdr10 |= pre.host_hdr10 && hevc_hw_encoder;
             caps.supports_yuv444 |= pre.host_yuv444 && hevc_hw_encoder;
             #[cfg(target_os = "macos")]
@@ -182,18 +195,23 @@ impl CodecProbeReport {
                 .best_encoder(VideoCodecKind::Hevc)
                 .is_some_and(|best| best.is_hardware);
             if hevc_encoder_advertised && let Some(nv) = nv_caps {
-                // 高级色彩能力仅由已确认可用的 HEVC 编码后端声明，H.264 4:4:4 不提升 HEVC 能力。
+                // Advanced color capabilities are only declared by HEVC encode backends confirmed
+                // usable, and H.264 4:4:4 does not promote HEVC capabilities.
                 caps.supports_yuv444 |= nv.hevc_yuv444;
                 caps.supports_hdr10 |= nv.hevc_10bit;
             }
-            // 双卡环境下若原生 NVENC 已是对应格式首选硬件编码器，不再额外激活低优先级核显 MFT（如 AMD 核显），
-            // 既避免核显能力误混入主独显声明，也彻底消除闲置核显老驱动拖崩主独显路径的隐患。
+            // On dual-GPU systems, if native NVENC is already the preferred hardware encoder for
+            // the format, no lower-priority iGPU MFT (such as an AMD iGPU) is activated in
+            // addition,
+            // which keeps iGPU capabilities from mixing into the main dGPU declaration and fully
+            // removes the risk of an idle iGPU's old driver crashing the main dGPU path.
             let best_hevc = self.best_encoder(VideoCodecKind::Hevc);
             let hevc_uses_mf = best_hevc.is_some_and(|best| {
                 best.is_hardware && best.backend != CodecBackendKind::NvencNative
             });
             if hevc_uses_mf {
-                // 将格式证据绑定到实际准入的 MF 后端，避免多 GPU 主机把另一块显卡的 HDR/4:4:4 能力混入声明。
+                // Binds format evidence to the MF backend actually admitted, so multi-GPU hosts do
+                // not mix another GPU's HDR/4:4:4 capabilities into the declaration.
                 let mf_hevc =
                     crate::codec::win_mf_probe::probe_hardware_encoder_format_support_for_backend(
                         VideoCodecKind::Hevc,
@@ -205,8 +223,10 @@ impl CodecProbeReport {
         }
         #[cfg(target_os = "macos")]
         {
-            // macOS ScreenCaptureKit 当前为 8-bit SDR 采集路径，在端到端 10-bit P010 + BT.2020-PQ 色调映射闭环前
-            // 诚实保持 `supports_hdr10 = false`，避免将 8-bit BT.709 帧错误标为 BT.2020-PQ 导致严重发灰偏色。
+            // macOS ScreenCaptureKit is currently an 8-bit SDR capture path, so until an end-to-end
+            // 10-bit P010 + BT.2020-PQ tone mapping loop exists
+            // it honestly keeps `supports_hdr10 = false`, avoiding labelling 8-bit BT.709 frames as
+            // BT.2020-PQ, which would make them badly grey and off-color.
             if self
                 .encoders
                 .iter()
@@ -218,18 +238,21 @@ impl CodecProbeReport {
                 caps.supports_yuv444 |= vt.hevc_444_encoder;
             }
         }
-        // D3D11 / VideoToolbox 硬件管线在 8-bit AYUV (4:4:4) 与 10-bit P010 (HDR10) 表面格式间严格互斥。
+        // D3D11 / VideoToolbox hardware pipelines are strictly mutually exclusive between the 8-bit
+        // AYUV (4:4:4) and 10-bit P010 (HDR10) surface formats.
         caps.yuv444_hdr_mutually_exclusive = true;
         caps
     }
 
-    /// 返回作为主控端（解码侧）对外声明的协议能力清单，仅包含本机真实可解码的视频格式（含 D3D11VA P010 / AYUV 实测）
-    /// 与真 Opus 音频播放能力。
+    /// Returns the protocol capability list declared as the controller (decode side), containing
+    /// only video formats this machine can really decode (including measured D3D11VA P010 / AYUV)
+    /// and real Opus audio playback capability.
     pub fn viewer_capabilities(&self) -> CodecCapabilities {
         self.viewer_capabilities_for_platform(platform_supports_hardware_codecs())
     }
 
-    /// 解码侧与编码侧使用相同的显式平台注入约束，避免测试替身绕过真实公开入口。
+    /// The decode side uses the same explicit platform injection constraint as the encode side, so
+    /// test doubles cannot bypass the real public entry.
     #[doc(hidden)]
     pub fn viewer_capabilities_for_platform(&self, platform_supported: bool) -> CodecCapabilities {
         let mut caps = build_role_capabilities(&self.decoders);
@@ -295,7 +318,9 @@ impl CodecProbeReport {
         }
         #[cfg(target_os = "macos")]
         {
-            // 与编码侧保持一致：解码侧当前未做 PQ -> SDR 色调映射，不提前宣告 HDR10；同时放开至 5K 覆盖 16" MBP 与 Studio Display。
+            // Consistent with the encode side: the decode side does no PQ -> SDR tone mapping yet,
+            // so it does not advertise HDR10 early; it is also opened up to 5K to cover the 16" MBP
+            // and Studio Display.
             if self
                 .decoders
                 .iter()
@@ -312,7 +337,8 @@ impl CodecProbeReport {
     }
 }
 
-/// 构造纯 OpenH264 软件编解码兜底报告（零显卡驱动/D3D11/MFT 触碰，仍保留真实本机音频能力）。
+/// Builds a pure OpenH264 software codec fallback report (touching no GPU driver/D3D11/MFT, while
+/// still keeping the real local audio capabilities).
 pub fn software_only_codec_probe_report() -> CodecProbeReport {
     let encoders = vec![CodecDescriptor {
         codec: VideoCodecKind::H264,
@@ -343,8 +369,10 @@ pub fn software_only_codec_probe_report() -> CodecProbeReport {
     }
 }
 
-/// 仅保留通过真实基线编码器准入验证的硬件描述，避免“仅注册可枚举但无法激活/配置”的 MFT 被宣告。
-/// 非硬件描述（OpenH264 软兜底）始终保留，验证结果按编码标准在本次调用内只缓存一次。
+/// Only hardware descriptions that passed admission with a real baseline encoder are kept, so MFTs
+/// that are "only registered and enumerable but cannot be activated/configured" are not advertised.
+/// Non-hardware descriptions (the OpenH264 software fallback) are always kept, and validation
+/// results are cached once per codec within this call.
 pub fn admit_validated_hardware_encoders(
     descriptors: Vec<CodecDescriptor>,
     mut validate: impl FnMut(VideoCodecKind) -> bool,
@@ -370,7 +398,8 @@ pub fn admit_validated_hardware_encoders(
         .collect()
 }
 
-/// 按后端验证描述真实性（已由 `probe_admission` 去重调用，仅保留供旧路径或独立验证复用）。
+/// Validates description authenticity by backend (deduplicated calls are already made by
+/// `probe_admission`; kept only for reuse by the old path or standalone validation).
 #[cfg(all(feature = "desktop", windows))]
 fn baseline_admission_encoder_config() -> nndesk_application::ports::media::EncoderConfig {
     nndesk_application::ports::media::EncoderConfig {
@@ -384,7 +413,8 @@ fn baseline_admission_encoder_config() -> nndesk_application::ports::media::Enco
     }
 }
 
-/// 使用真实 1280×720 基线配置验证原生 NVENC 编码器能否激活并匹配目标编码标准。
+/// Validates with a real 1280x720 baseline config whether the native NVENC encoder can be activated
+/// and matches the target codec.
 #[cfg(all(feature = "desktop", windows))]
 fn validate_native_nvenc_baseline_for(codec: VideoCodecKind) -> bool {
     let started = Instant::now();
@@ -409,8 +439,10 @@ fn validate_native_nvenc_baseline_for(codec: VideoCodecKind) -> bool {
     result
 }
 
-/// 每个编码标准最多构造一次 `MfHardwareEncoder` 并返回真实胜出后端与友好名，
-/// 立即释放编码器以触发 MFT 排空，再进入下一编码标准，避免重复激活与重复排空开销。
+/// Constructs `MfHardwareEncoder` at most once per codec and returns the real winning backend and
+/// friendly name,
+/// releasing the encoder immediately to trigger MFT draining before moving to the next codec,
+/// avoiding repeated activation and draining costs.
 #[cfg(all(feature = "desktop", windows))]
 fn probe_mf_hardware_baseline_for(codec: VideoCodecKind) -> Option<AdmittedMfEncoderInfo> {
     let started = Instant::now();
@@ -438,8 +470,10 @@ fn probe_mf_hardware_baseline_for(codec: VideoCodecKind) -> Option<AdmittedMfEnc
     result
 }
 
-/// 执行本机硬件与软件编解码能力探测，并按优先级降序生成 `CodecProbeReport`。
-/// 当全局硬件编解码护盾处于禁用或驱动异常熔断态时，立即 0ms 返回纯软件编解码报告，绝不触碰显卡驱动。
+/// Runs the local hardware and software codec capability probe, producing a `CodecProbeReport` in
+/// descending priority order.
+/// When the global hardware codec shield is disabled or the driver fault circuit breaker has
+/// tripped, it returns a pure software codec report in 0ms, never touching the GPU driver.
 pub fn probe_local_codecs() -> CodecProbeReport {
     if !is_hardware_codec_allowed() || !platform_supports_hardware_codecs() {
         let report = software_only_codec_probe_report();
@@ -449,7 +483,8 @@ pub fn probe_local_codecs() -> CodecProbeReport {
     probe_local_codecs_with_stages(|_| {})
 }
 
-/// 恢复探测用的无副作用进程内入口：忽略旧的临时 ProbeUnavailable，但尊重平台、环境、CLI、用户和驱动熔断。
+/// Side-effect-free in-process entry for recovery probes: ignores the old temporary
+/// ProbeUnavailable, but respects the platform, environment, CLI, user and driver circuit breaker.
 pub fn probe_local_codecs_unpublished() -> CodecProbeReport {
     if !platform_supports_hardware_codecs()
         || is_hardware_codec_disabled_by_env()
@@ -462,24 +497,26 @@ pub fn probe_local_codecs_unpublished() -> CodecProbeReport {
     probe_local_codecs_with_stages_unpublished(|_| {})
 }
 
-/// 带阶段上报的既有探测入口，保持原有 NVENC 发布语义。
+/// Existing probe entry with stage reporting, keeping the original NVENC publishing semantics.
 pub(crate) fn probe_local_codecs_with_stages(on_stage: impl FnMut(&str)) -> CodecProbeReport {
     probe_local_codecs_with_stages_impl(on_stage, true)
 }
 
-/// 不发布 NVENC 的进程内探测，供代次门控调用方延后提交。
+/// In-process probe that does not publish NVENC, for generation-gated callers to commit later.
 pub(crate) fn probe_local_codecs_with_stages_unpublished(
     on_stage: impl FnMut(&str),
 ) -> CodecProbeReport {
     probe_local_codecs_with_stages_impl(on_stage, false)
 }
 
-/// 带阶段上报回调的底层硬件编解码探测实现，供隔离探针子进程精确定位任意原生驱动崩溃阶段。
+/// Underlying hardware codec probe implementation with a stage reporting callback, letting the
+/// isolated probe child process pinpoint the stage of any native driver crash.
 fn probe_local_codecs_with_stages_impl(
     mut on_stage: impl FnMut(&str),
     publish_admission: bool,
 ) -> CodecProbeReport {
-    // 平台能力在进入任何后端前再次fail-closed，防止直接子进程入口或未来调用方绕过外层门控。
+    // Platform capability fails closed again before entering any backend, so the direct child
+    // process entry or future callers cannot bypass the outer gate.
     if !platform_supports_hardware_codecs() {
         let report = software_only_codec_probe_report();
         if publish_admission {
@@ -533,7 +570,8 @@ fn probe_local_codecs_with_stages_impl(
             decoders.extend(hw_dec);
         }
         mark_stage("hardware_encoder_admission");
-        // 按编码标准去重准入：原生 NVENC 与 MF 各自最多激活一次，避免同编码标准重复构造与排空。
+        // Deduplicated admission per codec: native NVENC and MF are each activated at most once,
+        // avoiding repeated construction and draining for the same codec.
         encoders = admit_validated_hardware_encoders_dedup(
             encoders,
             validate_native_nvenc_baseline_for,
@@ -599,8 +637,9 @@ fn probe_local_codecs_with_stages_impl(
         }
     }
 
-    // Linux 暂未实现 VA-API/NVENC/NVDEC 后端；不在此执行动态库或 DRM 扫描，
-    // 由平台门控直接返回 OpenH264 软件报告，避免把「平台不支持」误报为硬件检测失败。
+    // Linux has no VA-API/NVENC/NVDEC backend yet; no dynamic library or DRM scan runs here,
+    // and the platform gate returns the OpenH264 software report directly, so "platform
+    // unsupported" is not misreported as a hardware detection failure.
 
     encoders.push(CodecDescriptor {
         codec: VideoCodecKind::H264,
@@ -662,7 +701,7 @@ fn probe_local_codecs_with_stages_impl(
     report
 }
 
-/// 根据 MFT 友好名称识别硬件厂商并分配优先级后端类型。
+/// Recognizes the hardware vendor from the MFT friendly name and assigns the priority backend type.
 pub fn classify_mft_backend(friendly_name: &str) -> CodecBackendKind {
     let lower = friendly_name.to_ascii_lowercase();
     if lower.contains("nvidia") || lower.contains("nvenc") || lower.contains("nvdec") {
@@ -676,7 +715,8 @@ pub fn classify_mft_backend(friendly_name: &str) -> CodecBackendKind {
     }
 }
 
-/// 由编解码探测列表生成双向通用 `CodecCapabilities`：无软兜底的 HEVC 仅在编码与解码**同时可用**时宣告。
+/// Generates the bidirectional generic `CodecCapabilities` from the codec probe list: HEVC without
+/// a software fallback is only advertised when encode and decode are **both available**.
 pub fn build_capabilities_from_descriptors(
     encoders: &[CodecDescriptor],
     decoders: &[CodecDescriptor],
@@ -707,7 +747,8 @@ pub fn build_capabilities_from_descriptors(
     }
 }
 
-/// 判断给定解码器列表中得分最高的 H.264 解码器是否退化为 OpenH264 软件解码。
+/// Returns whether the highest scoring H.264 decoder in the given decoder list degrades to OpenH264
+/// software decoding.
 fn best_h264_decoder_requires_constrained_baseline(decoders: &[CodecDescriptor]) -> bool {
     let best_h264 = decoders
         .iter()
@@ -719,7 +760,8 @@ fn best_h264_decoder_requires_constrained_baseline(decoders: &[CodecDescriptor])
     }
 }
 
-/// 按单一角色（纯编码侧或纯解码侧）的候选列表构造协议能力声明。
+/// Builds the protocol capability declaration from the candidate list of a single role (encode side
+/// only or decode side only).
 fn build_role_capabilities(descriptors: &[CodecDescriptor]) -> CodecCapabilities {
     let mut supported_codecs = Vec::new();
     if descriptors.iter().any(|d| d.codec == VideoCodecKind::Hevc) {

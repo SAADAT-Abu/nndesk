@@ -1,6 +1,9 @@
-//! Wave 2 Windows 媒体管线硬化全套外置单测与 GPU 真机端到端回归测试入口：
-//! 覆盖纯 std HEVC 语法/RExt/DPB Stand-in 替身帧、DXVA 结构体静态布局与 128B 填充、
-//! `ViewerMediaRunner` 跨编解码器切换失败异构包阻断恢复、编码背压抑制钩子，以及 Windows GPU 集成测试。
+//! Entry for the full set of external unit tests for Wave 2 Windows media pipeline hardening and
+//! GPU real device end-to-end regression tests:
+//! covers pure std HEVC syntax/RExt/DPB stand-in frames, the static layout and 128B padding of DXVA
+//! structs,
+//! `ViewerMediaRunner` heterogeneous packet blocking recovery on failed cross-codec switches, the
+//! encode backpressure suppression hook, and Windows GPU integration tests.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -40,7 +43,8 @@ use nndesk_media::{
 };
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 
-/// 验证 HEVC RBSP 脱壳、DXVA 结构体字节尺寸、RExt bit6/bit7 对调与 Bitstream 128B 零填充。
+/// Verifies HEVC RBSP unwrapping, DXVA struct byte sizes, the RExt bit6/bit7 swap and Bitstream
+/// 128B zero padding.
 #[test]
 fn hevc_rbsp_dxva_sizes_rext_bit67_swap_and_128b_padding_are_exact() {
     assert_eq!(size_of::<DxvaPicParamsHevc>(), 232);
@@ -131,7 +135,8 @@ fn hevc_rbsp_dxva_sizes_rext_bit67_swap_and_128b_padding_are_exact() {
     );
 }
 
-/// 验证 HEVC DPB 的 POC 卷绕、Apple VideoToolbox 替身参考槽位借用与真实丢帧报错拒绝。
+/// Verifies HEVC DPB POC wraparound, Apple VideoToolbox stand-in reference slot borrowing and
+/// rejecting real frame loss errors.
 #[test]
 fn hevc_dpb_handles_poc_wraparound_apple_vt_stand_in_and_rejects_true_loss() {
     let sps = HevcSps {
@@ -213,17 +218,18 @@ struct CountingH264Decoder {
 }
 
 impl VideoDecoder for CountingH264Decoder {
-    /// 返回测试桩声明的 H.264 编码协议类型。
+    /// Returns the H.264 codec protocol type the test stub declares.
     fn kind(&self) -> VideoCodecKind {
         VideoCodecKind::H264
     }
 
-    /// 标识测试桩为纯内存软解桩实现。
+    /// Marks the test stub as a pure in-memory software decode stub implementation.
     fn is_hardware(&self) -> bool {
         false
     }
 
-    /// 断言所有落入的包均为 H.264 并累加调用次数后返回空白 `BGRA8` 帧。
+    /// Asserts every arriving packet is H.264, increments the call count and returns a blank
+    /// `BGRA8` frame.
     fn decode(&mut self, pkt: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
         assert_eq!(
             pkt.header.codec_kind().unwrap(),
@@ -242,11 +248,11 @@ impl VideoDecoder for CountingH264Decoder {
             data: vec![0u8; 16 * 16 * 4],
         }))
     }
-    /// 冲刷测试桩状态（无内部参考帧需清理）。
+    /// Flushes the test stub state (no internal reference frames to clean up).
     fn flush(&mut self) {}
 }
 
-/// 构造指定序号、编码协议与关键帧标志的测试用 `EncodedFrame`。
+/// Builds a test `EncodedFrame` with the given sequence, codec protocol and keyframe flag.
 fn make_test_packet(
     seq: u64,
     codec: WireVideoCodec,
@@ -261,7 +267,9 @@ fn make_test_packet(
     }
 }
 
-/// 验证跨编解码器切换失败时异构包绝不落入旧解码器、显式进入恢复态且切回兼容编码可自动自愈。
+/// Verifies that on a failed cross-codec switch heterogeneous packets never reach the old decoder,
+/// the explicit recovery state is entered, and switching back to a compatible codec self-heals
+/// automatically.
 #[test]
 fn viewer_runner_blocks_foreign_packets_on_failed_codec_switch_and_recovers() {
     let h264_calls = Arc::new(AtomicUsize::new(0));
@@ -329,7 +337,8 @@ fn viewer_runner_blocks_foreign_packets_on_failed_codec_switch_and_recovers() {
         .unwrap();
 }
 
-/// 验证 `HostMediaConfig` 背压标志与跨层 `VideoSendBackpressureToken` 实时同步状态。
+/// Verifies the `HostMediaConfig` backpressure flag stays in live sync with the cross-layer
+/// `VideoSendBackpressureToken`.
 #[test]
 fn host_media_config_backpressure_hook_tracks_dynamic_congestion_flag() {
     let congested = Arc::new(AtomicBool::new(false));
@@ -349,7 +358,8 @@ fn host_media_config_backpressure_hook_tracks_dynamic_congestion_flag() {
     assert!(!cfg_token.is_backpressured());
 }
 
-/// 测试用高位优先比特流编码器（用于精确合成带 VUI/HRD 与 RExt 的标准 HEVC SPS）。
+/// Test MSB-first bitstream encoder (for precisely synthesizing standard HEVC SPS with VUI/HRD and
+/// RExt).
 #[derive(Default)]
 struct TestBitWriter {
     bytes: Vec<u8>,
@@ -357,7 +367,7 @@ struct TestBitWriter {
 }
 
 impl TestBitWriter {
-    /// 写入低 `n` 位定长无符号整数。
+    /// Writes a fixed-length unsigned integer of the low `n` bits.
     fn write_bits(&mut self, val: u32, n: usize) {
         for shift in (0..n).rev() {
             if self.bit_pos.is_multiple_of(8) {
@@ -371,7 +381,7 @@ impl TestBitWriter {
         }
     }
 
-    /// 按 ITU-T H.265 9.2 写入无符号指数哥伦布码 `ue(v)`。
+    /// Writes an unsigned Exp-Golomb code `ue(v)` per ITU-T H.265 9.2.
     fn write_ue(&mut self, v: u32) {
         let code = v + 1;
         let bits = (u32::BITS - code.leading_zeros()) as usize;
@@ -379,7 +389,8 @@ impl TestBitWriter {
         self.write_bits(code, bits);
     }
 
-    /// 封装为含 2 字节 SPS NAL 头与 RBSP 尾比特的完整字节流（含防竞争 `0x03` 插入）。
+    /// Wraps it into a complete byte stream with a 2-byte SPS NAL header and RBSP trailing bits
+    /// (with emulation prevention `0x03` inserted).
     fn into_sps_nal(mut self) -> Vec<u8> {
         self.write_bits(1, 1);
         let mut nal = vec![0x42, 0x01];
@@ -396,7 +407,8 @@ impl TestBitWriter {
     }
 }
 
-/// 验证含 `vui_parameters` + `hrd_parameters`（非零码率/CPB 与 `cbr_flag=1`）的 4:4:4 SPS 精准越过 VUI/HRD 并解出 `range_ext`。
+/// Verifies a 4:4:4 SPS with `vui_parameters` + `hrd_parameters` (non-zero bitrate/CPB and
+/// `cbr_flag=1`) skips VUI/HRD exactly and parses `range_ext`.
 #[test]
 fn hevc_sps_with_vui_hrd_parses_444_range_extension_precisely() {
     let mut w = TestBitWriter::default();
@@ -446,7 +458,8 @@ fn hevc_sps_with_vui_hrd_parses_444_range_extension_precisely() {
     ] {
         w.write_bits(v, n);
     }
-    // elemental_duration=0, cpb_cnt=0, bit_rate=1000(首比特为0，回归 E.2.3 无开关位), cpb_size=2000
+    // elemental_duration=0, cpb_cnt=0, bit_rate=1000 (first bit is 0, regressing E.2.3 without the
+    // switch bit), cpb_size=2000
     for v in [0, 0, 1000, 2000] {
         w.write_ue(v);
     }

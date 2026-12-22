@@ -1,5 +1,7 @@
-//! macOS 两阶段零泄密防窥幕布（先排除 `CGWindowID` 后置 `alpha = 1`）、`SetsCursorInBackground` 物理藏光标、
-//! `⌃⌥P` 本地紧急退出与 `CGSetDisplayTransferByTable` 全黑 Gamma 真熄屏安全封装。
+//! Safe wrapper of the macOS two-phase zero-leak privacy curtain (excluding the `CGWindowID` first,
+//! then setting `alpha = 1`), physical cursor hiding through `SetsCursorInBackground`,
+//! the `Ctrl+Option+P` local emergency exit and real screen-off with an all-black Gamma through
+//! `CGSetDisplayTransferByTable`.
 //!
 //! @author kongweiguang
 
@@ -27,23 +29,28 @@ use crate::platform::{
     },
 };
 
-/// macOS 物理键盘 `P` 键的 Carbon/CGEvent 虚拟键码（`kVK_ANSI_P`）。
+/// Carbon/CGEvent virtual keycode of the physical keyboard `P` key on macOS (`kVK_ANSI_P`).
 pub const MAC_VK_ANSI_P: i64 = 0x23;
 
-/// AppKit 主线程显影前取消检查返回 false 时桥接层的专用取消码（无任何 OS 副作用）。
+/// Dedicated cancel code of the bridge layer when the cancel check before the AppKit main thread
+/// reveal returns false (with no OS side effects).
 pub const MAC_PRIVACY_REVEAL_CANCELLED: i32 = -5;
 
-/// macOS 防窥遮罩窗排除同步器：接收阶段一创建的透明窗口 `CGWindowID` 切片，待 `SCContentFilter` 更新生效后返回 `Ok(())`。
+/// macOS privacy curtain window exclusion synchronizer: receives the slice of transparent window
+/// `CGWindowID`s created in phase one, returning `Ok(())` once the `SCContentFilter` update takes
+/// effect.
 pub type MacWindowExclusionSyncFn =
     Arc<dyn Fn(&[u32]) -> Result<(), InfraError> + Send + Sync + 'static>;
 
-/// macOS 物理键盘 `⌃⌥P` 紧急退出回调类型。
+/// Callback type of the macOS physical keyboard `Ctrl+Option+P` emergency exit.
 pub type MacPrivacyEmergencyExitCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// macOS 屏幕插拔重排导致重建透明防窥窗时的布局变更通知回调（携带 layout_epoch 与新一代透明窗口 ID 并集）。
+/// Layout change notification callback when macOS screen plug/rearrange rebuilds the transparent
+/// privacy windows (carrying layout_epoch and the union of new generation transparent window IDs).
 pub type MacPrivacyLayoutChangedCallback = Arc<dyn Fn(u64, Vec<u32>) + Send + Sync + 'static>;
 
-/// macOS 屏幕拓扑回滚决策结果：区分安全回退旧窗口、覆盖守卫保留全屏遮罩与代次过期。
+/// macOS screen topology rollback decision result: tells apart a safe fallback to old windows, the
+/// override guard keeping the full-screen curtain, and an expired generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LayoutRollbackOutcome {
     RolledBackToPrevious,
@@ -51,7 +58,8 @@ pub enum LayoutRollbackOutcome {
     StaleEpoch,
 }
 
-/// 跨平台确定性测试观测到的模拟 macOS 防窥幕布布局与显影状态快照。
+/// Snapshot of the simulated macOS privacy curtain layout and reveal state observed by
+/// deterministic cross-platform tests.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SimulatedMacLayoutSnapshot {
     pub active_displays: Vec<DisplayCoverageBounds>,
@@ -65,8 +73,10 @@ pub struct SimulatedMacLayoutSnapshot {
 
 static MAC_ACTIVE_PRIVACY_MODE: AtomicU8 = AtomicU8::new(0);
 static MAC_LAYOUT_EPOCH: AtomicU64 = AtomicU64::new(1);
-/// 测试注入的模拟布局代次开关：即使运行在 macOS 上也使用可推进的非零模拟代次，
-/// 避免原生 AppKit 未进入事件循环时 epoch==0 使热插拔回归测试被错误丢弃。
+/// Simulated layout generation switch injected by tests: even on macOS it uses an advanceable
+/// non-zero simulated generation,
+/// so hot plug regression tests are not wrongly dropped when native AppKit has not entered the
+/// event loop and epoch==0.
 static MAC_SIMULATED_LAYOUT_EPOCH: AtomicBool = AtomicBool::new(false);
 static MAC_EMERGENCY_CB: OnceLock<Mutex<Option<MacPrivacyEmergencyExitCallback>>> = OnceLock::new();
 static MAC_LAYOUT_CB: OnceLock<Mutex<Option<MacPrivacyLayoutChangedCallback>>> = OnceLock::new();
@@ -113,7 +123,7 @@ unsafe extern "C" {
     fn nndesk_mac_privacy_layout_epoch() -> u64;
 }
 
-/// 将 `PrivacyScreenMode` 编码为原子字节标签。
+/// Encodes `PrivacyScreenMode` into an atomic byte label.
 const fn encode_mac_mode(mode: PrivacyScreenMode) -> u8 {
     match mode {
         PrivacyScreenMode::Off => 0,
@@ -122,7 +132,7 @@ const fn encode_mac_mode(mode: PrivacyScreenMode) -> u8 {
     }
 }
 
-/// 读取当前全局原子记录的 macOS 防窥激活模式。
+/// Reads the macOS active privacy mode currently recorded in the global atomic.
 pub fn current_mac_privacy_mode() -> PrivacyScreenMode {
     match MAC_ACTIVE_PRIVACY_MODE.load(Ordering::Acquire) {
         1 => PrivacyScreenMode::BlackoutCurtain,
@@ -131,13 +141,17 @@ pub fn current_mac_privacy_mode() -> PrivacyScreenMode {
     }
 }
 
-/// 更新全局原子防窥模式标签（供 `MacPowerControl` 与紧急退出回调同步状态）。
+/// Updates the global atomic privacy mode label (for `MacPowerControl` and the emergency exit
+/// callback to sync state).
 pub(crate) fn set_global_mac_privacy_mode_tag(mode: PrivacyScreenMode) {
     MAC_ACTIVE_PRIVACY_MODE.store(encode_mac_mode(mode), Ordering::Release);
 }
 
-/// 绑定到 `MacPowerControl` 实例的共享运行态弱引用：热键紧急退出时同步撤销模式、生命周期、真实资源标记并唤醒重试线程。
-/// macOS 拓扑排除重试取消接口：用于在 `⌃⌥P` 物理紧急退出时立即取消退避状态并唤醒后台线程。
+/// Weak reference to the shared runtime state bound to a `MacPowerControl` instance: on a hotkey
+/// emergency exit it revokes the mode, lifecycle and real resource markers in sync and wakes the
+/// retry thread.
+/// macOS topology exclusion retry cancel interface: used to cancel the backoff state immediately
+/// and wake the background thread on a `Ctrl+Option+P` physical emergency exit.
 pub(crate) trait MacLayoutResyncCanceller: Send + Sync {
     fn cancel_resync(&self);
 }
@@ -150,7 +164,8 @@ struct BoundMacPrivacyState {
     resync_canceller: Weak<dyn MacLayoutResyncCanceller>,
 }
 
-/// 将 `MacPowerControl` 实例的共享状态弱引用注册到 `⌃⌥P` 自动归零列表，并按 `mode` 弱指针去重防止重复触发。
+/// Registers a weak reference to a `MacPowerControl` instance's shared state in the `Ctrl+Option+P`
+/// auto reset list, deduplicating by the `mode` weak pointer to avoid repeated triggers.
 pub(crate) fn bind_mac_power_mode_slot(
     slot: &Arc<Mutex<PrivacyScreenMode>>,
     lifecycle: &Arc<Mutex<crate::platform::privacy_lifecycle::PrivacyLifecycleController>>,
@@ -175,12 +190,16 @@ pub(crate) fn bind_mac_power_mode_slot(
     }
 }
 
-/// 处理物理键盘 `⌃⌥P` 紧急退出状态重置：清零全局原子态、同步撤销全部绑定的 `MacPowerControl` 生命周期并触发上层回调。
+/// Handles the physical keyboard `Ctrl+Option+P` emergency exit state reset: clears the global
+/// atomic state, revokes the lifecycle of every bound `MacPowerControl` in sync and fires the upper
+/// layer callback.
 pub fn handle_mac_emergency_hotkey_reset() {
     handle_mac_emergency_hotkey_reset_with_cleanup_status(0);
 }
 
-/// 透传 Objective-C 原生清理真实结果：失败时保留光标恢复责任与 watchdog，绝不伪报紧急退出成功。
+/// Passes through the real result of the Objective-C native cleanup: on failure it keeps the cursor
+/// restore responsibility and the watchdog, never falsely reporting the emergency exit as
+/// successful.
 pub fn handle_mac_emergency_hotkey_reset_with_cleanup_status(cleanup_status: i32) {
     let cleanup_ok = cleanup_status == 0;
     MAC_ACTIVE_PRIVACY_MODE.store(0, Ordering::Release);
@@ -214,7 +233,7 @@ pub fn handle_mac_emergency_hotkey_reset_with_cleanup_status(cleanup_status: i32
                 && let Ok(mut lc) = lifecycle.lock()
             {
                 let now = std::time::Instant::now();
-                lc.force_target_off("macOS 物理 ⌃⌥P 紧急退出防窥", now);
+                lc.force_target_off("macOS physical ⌃⌥P emergency exit from privacy mode", now);
                 if cleanup_ok {
                     for resource in [
                         crate::platform::privacy_lifecycle::PrivacyResource::CurtainWindows,
@@ -235,7 +254,7 @@ pub fn handle_mac_emergency_hotkey_reset_with_cleanup_status(cleanup_status: i32
                     }
                     let _ = lc.note_recovery_attempt(
                         Err(format!(
-                            "macOS 紧急退出清理未完成（状态码 {cleanup_status}），物理光标仍隐藏待恢复"
+                            "macOS emergency exit cleanup did not finish (status code {cleanup_status}); the physical cursor is still hidden and waiting to be restored"
                         )),
                         now,
                     );
@@ -267,7 +286,8 @@ pub fn handle_mac_emergency_hotkey_reset_with_cleanup_status(cleanup_status: i32
     crate::platform::privacy_lifecycle::notify_privacy_state_push_callbacks();
 }
 
-/// Objective-C 异步 Gamma 定时刷新/拓扑变化发现部分失败已恢复 ColorSync 时，通知 Rust 同步降级实际模式。
+/// When the Objective-C async Gamma timed refresh/topology change detection partly fails and
+/// ColorSync was restored, notifies Rust to downgrade the actual mode in sync.
 pub fn handle_mac_gamma_downgraded() {
     let mut changed = false;
     if let Some(list) = MAC_BOUND_MODE_SLOTS.get()
@@ -311,7 +331,9 @@ pub fn handle_mac_gamma_downgraded() {
     crate::platform::privacy_lifecycle::notify_privacy_state_push_callbacks();
 }
 
-/// 纯函数判定一次 macOS `CGEvent` 键盘事件是否属于本机真实物理按键 `⌃⌥P`（严格过滤本进程远端注入的 `source_pid == self_pid`）。
+/// Pure function deciding whether a macOS `CGEvent` keyboard event is a real local physical
+/// `Ctrl+Option+P` press (strictly filtering remote injections from this process with
+/// `source_pid == self_pid`).
 pub const fn is_mac_physical_emergency_hotkey(
     keycode: i64,
     ctrl_held: bool,
@@ -327,11 +349,12 @@ pub const fn is_mac_physical_emergency_hotkey(
     keycode == MAC_VK_ANSI_P && ctrl_held && alt_held && !cmd_held && autorepeat == 0
 }
 
-/// 探测当前宿主环境是否支持创建 macOS AppKit `CGShieldingWindowLevel` 防窥保护幕。
+/// Probes whether the current host environment supports creating a macOS AppKit
+/// `CGShieldingWindowLevel` privacy curtain.
 pub fn is_mac_privacy_curtain_supported() -> bool {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: 只读检测 AppKit `NSApp` 运行时初始化状态。
+        // SAFETY: read-only check of the AppKit `NSApp` runtime initialization state.
         unsafe { nndesk_mac_privacy_is_supported() }
     }
     #[cfg(not(target_os = "macos"))]
@@ -340,7 +363,8 @@ pub fn is_mac_privacy_curtain_supported() -> bool {
     }
 }
 
-/// 注册或替换 macOS 物理 `⌃⌥P` 紧急退出后的上层锁屏/状态同步回调。
+/// Registers or replaces the upper layer lock screen/state sync callback after the macOS physical
+/// `Ctrl+Option+P` emergency exit.
 pub fn register_mac_privacy_emergency_exit_callback(cb: Option<MacPrivacyEmergencyExitCallback>) {
     let slot = MAC_EMERGENCY_CB.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
@@ -350,7 +374,8 @@ pub fn register_mac_privacy_emergency_exit_callback(cb: Option<MacPrivacyEmergen
     ensure_objc_callbacks_installed();
 }
 
-/// 注册或替换 macOS 显示器插拔重排后的新透明遮罩窗 `CGWindowID` 回调。
+/// Registers or replaces the callback for new transparent curtain window `CGWindowID`s after macOS
+/// display plug/rearrange.
 pub fn register_mac_privacy_layout_change_callback(cb: Option<MacPrivacyLayoutChangedCallback>) {
     let slot = MAC_LAYOUT_CB.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
@@ -360,7 +385,8 @@ pub fn register_mac_privacy_layout_change_callback(cb: Option<MacPrivacyLayoutCh
     ensure_objc_callbacks_installed();
 }
 
-/// 返回 macOS 当前单调布局代次（供回调校验过期事件与确定性测试构造）。
+/// Returns the current macOS monotonic layout generation (for callbacks to check expired events and
+/// for deterministic test construction).
 pub(crate) fn current_mac_privacy_layout_epoch() -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -377,7 +403,8 @@ pub(crate) fn current_mac_privacy_layout_epoch() -> u64 {
     }
 }
 
-/// 测试注入非零模拟布局代次并进入可推进模拟模式，返回当前生效代次。
+/// Tests inject a non-zero simulated layout generation and enter the advanceable simulation mode,
+/// returning the generation in effect.
 pub fn inject_mac_privacy_layout_epoch_for_test(initial_epoch: u64) -> u64 {
     let epoch = initial_epoch.max(1);
     MAC_LAYOUT_EPOCH.store(epoch, Ordering::Release);
@@ -385,12 +412,13 @@ pub fn inject_mac_privacy_layout_epoch_for_test(initial_epoch: u64) -> u64 {
     epoch
 }
 
-/// 获取模拟 macOS 布局状态槽（供跨平台确定性热插拔回归测试读写）。
+/// Gets the simulated macOS layout state slot (for deterministic cross-platform hot plug regression
+/// tests to read and write).
 fn simulated_layout_slot() -> &'static Mutex<SimulatedMacLayoutSnapshot> {
     MAC_SIMULATED_LAYOUT.get_or_init(|| Mutex::new(SimulatedMacLayoutSnapshot::default()))
 }
 
-/// 读取当前模拟 macOS 防窥幕布布局与覆盖状态快照。
+/// Reads the current simulated macOS privacy curtain layout and coverage state snapshot.
 pub fn simulated_mac_layout_snapshot() -> SimulatedMacLayoutSnapshot {
     simulated_layout_slot()
         .lock()
@@ -398,7 +426,8 @@ pub fn simulated_mac_layout_snapshot() -> SimulatedMacLayoutSnapshot {
         .clone()
 }
 
-/// 初始化或重置测试模拟 macOS 防窥幕布的当前覆盖屏幕、窗口 ID 与显影状态。
+/// Initializes or resets the covered screens, window IDs and reveal state of the test-simulated
+/// macOS privacy curtain.
 pub fn set_simulated_mac_layout_screens_for_test(
     displays: Vec<DisplayCoverageBounds>,
     window_ids: Vec<u32>,
@@ -420,10 +449,14 @@ pub fn set_simulated_mac_layout_screens_for_test(
     };
 }
 
-/// 供跨平台确定性单测模拟触发带真实物理屏集合变化的 macOS 显示器热插拔透明窗重建事件。
+/// Lets deterministic cross-platform unit tests simulate a macOS display hot plug transparent
+/// window rebuild event with a real change in the physical screen set.
 ///
-/// 设计意图：复现「已有屏幕 A 幕布 -> 热插拔接入扩展屏 B 后重建 `alpha=0` 新窗 [A', B'] 并将 [A] 设为待退役」
-/// 的完整换代拓扑上下文，使测试能够在 Windows/Linux 上严格验证覆盖守卫禁止缩回单屏覆盖。
+/// Design intent: reproduces the full generation change topology context of "an existing curtain on
+/// screen A -> after hot plugging extended screen B, new `alpha=0` windows [A', B'] are rebuilt and
+/// [A] is marked for retirement",
+/// so tests can strictly verify on Windows/Linux that the override guard forbids shrinking back to
+/// single-screen coverage.
 pub fn notify_mac_layout_topology_changed_for_test(
     new_displays: Vec<DisplayCoverageBounds>,
     new_window_ids: Vec<u32>,
@@ -444,7 +477,8 @@ pub fn notify_mac_layout_topology_changed_for_test(
     notify_mac_layout_changed_for_test(combined_ids);
 }
 
-/// 供跨平台确定性单测模拟触发 macOS 显示器热插拔透明窗重建事件。
+/// Lets deterministic cross-platform unit tests simulate a macOS display hot plug transparent
+/// window rebuild event.
 pub fn notify_mac_layout_changed_for_test(window_ids: Vec<u32>) {
     if let Some(cb) = MAC_LAYOUT_CB
         .get()
@@ -453,7 +487,8 @@ pub fn notify_mac_layout_changed_for_test(window_ids: Vec<u32>) {
         let current = current_mac_privacy_layout_epoch();
         MAC_SIMULATED_LAYOUT_EPOCH.store(true, Ordering::Release);
         MAC_LAYOUT_EPOCH.fetch_max(current.max(1), Ordering::AcqRel);
-        // 每次模拟热插拔都推进到新的非零代次，真实覆盖回调过期判定与生命周期换代隔离。
+        // Each simulated hot plug advances to a new non-zero generation, isolating the real
+        // coverage callback expiry decision from the lifecycle generation change.
         let epoch = MAC_LAYOUT_EPOCH
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
@@ -461,7 +496,8 @@ pub fn notify_mac_layout_changed_for_test(window_ids: Vec<u32>) {
     }
 }
 
-/// 第一阶段（零泄密准备）：以 `alphaValue = 0.0` 完全透明态创建遮罩窗并返回 `(CGWindowID 列表, layout_epoch)`。
+/// Phase one (zero-leak preparation): creates the curtain windows fully transparent with
+/// `alphaValue = 0.0` and returns `(list of CGWindowIDs, layout_epoch)`.
 pub fn prepare_mac_privacy_curtain_hidden(
     mode: PrivacyScreenMode,
 ) -> Result<(Vec<u32>, u64), InfraError> {
@@ -473,7 +509,7 @@ pub fn prepare_mac_privacy_curtain_hidden(
     {
         Err(InfraError::Unsupported {
             feature: "mac_privacy_screen",
-            reason: "当前非 macOS 平台，不支持 macOS CGShieldingWindowLevel 防窥幕布".to_owned(),
+            reason: "This is not macOS, so the macOS CGShieldingWindowLevel privacy curtain is not supported".to_owned(),
         })
     }
     #[cfg(target_os = "macos")]
@@ -483,7 +519,8 @@ pub fn prepare_mac_privacy_curtain_hidden(
         let mut raw_ids = [0u32; 32];
         let mut count = 0usize;
         let mut layout_epoch = 0u64;
-        // SAFETY: `raw_ids` 容量为 32，桥接层严格限制写入不超过 `max_window_ids`。
+        // SAFETY: `raw_ids` has capacity 32, and the bridge layer strictly limits writes to at most
+        // `max_window_ids`.
         let rc = unsafe {
             nndesk_mac_privacy_prepare_hidden(
                 show_notice,
@@ -501,13 +538,15 @@ pub fn prepare_mac_privacy_curtain_hidden(
         if rc != 0 {
             return Err(InfraError::Unsupported {
                 feature: "mac_privacy_screen",
-                reason: format!("当前 macOS 进程未激活 AppKit GUI 主循环（错误码 {rc}）"),
+                reason: format!(
+                    "This macOS process has not activated the AppKit GUI main loop (error code {rc})"
+                ),
             });
         }
         if layout_epoch == 0 {
             return Err(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "macOS 防窥布局未获得有效代次".to_owned(),
+                reason: "The macOS privacy layout did not get a valid generation".to_owned(),
             });
         }
         MAC_LAYOUT_EPOCH.fetch_max(layout_epoch, Ordering::AcqRel);
@@ -515,8 +554,11 @@ pub fn prepare_mac_privacy_curtain_hidden(
     }
 }
 
-/// 第二阶段（显影与真熄屏）：确认 `SCContentFilter` 代数生效后拉起看门狗、置 `alpha = 1.0`、隐藏本地光标并按需应用全黑 Gamma LUT。
-/// 返回实际生效模式（例如零真实显示器时全黑 Gamma 未生效，降级为 `BlackoutCurtain`）。
+/// Phase two (reveal and real screen-off): after confirming the `SCContentFilter` generation took
+/// effect it starts the watchdog, sets `alpha = 1.0`, hides the local cursor and applies the
+/// all-black Gamma LUT as needed.
+/// Returns the mode actually in effect (for example, with zero real displays the all-black Gamma
+/// does not take effect and it degrades to `BlackoutCurtain`).
 pub fn reveal_mac_privacy_curtain_effective(
     layout_epoch: u64,
     mode: PrivacyScreenMode,
@@ -530,18 +572,21 @@ struct MacRevealCancelContext<'a> {
     ticket: &'a nndesk_application::SecurityCommandTicket,
 }
 
-/// AppKit 主线程真正显影/藏光标/改 Gamma 前的取消回调：显式参数原子复核票据/归属。
+/// Cancel callback before the AppKit main thread really reveals/hides the cursor/changes Gamma:
+/// explicit parameters atomically recheck the ticket/ownership.
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn mac_reveal_should_proceed(context: *mut c_void) -> bool {
     if context.is_null() {
         return false;
     }
-    // SAFETY: 调用方在 `nndesk_mac_privacy_reveal` 同步返回前保持上下文栈帧存活。
+    // SAFETY: the caller keeps the context stack frame alive until `nndesk_mac_privacy_reveal`
+    // returns synchronously.
     let context = unsafe { &*(context as *const MacRevealCancelContext<'_>) };
     context.ticket.check().is_ok()
 }
 
-/// 带显式票据的显影入口：AppKit 主线程在产生任何显影/藏光标/Gamma 副作用前回调复核票据。
+/// Reveal entry with an explicit ticket: the AppKit main thread calls back to recheck the ticket
+/// before producing any reveal/cursor hiding/Gamma side effect.
 pub fn reveal_mac_privacy_curtain_effective_with_ticket(
     layout_epoch: u64,
     mode: PrivacyScreenMode,
@@ -565,7 +610,7 @@ pub fn reveal_mac_privacy_curtain_effective_with_ticket(
         let _ = (layout_epoch, hide_cursor, ticket);
         Err(InfraError::Unsupported {
             feature: "mac_privacy_screen",
-            reason: "当前非 macOS 平台，不支持显影 macOS 防窥保护幕".to_owned(),
+            reason: "This is not macOS, so revealing the macOS privacy protection curtain is not supported".to_owned(),
         })
     }
     #[cfg(target_os = "macos")]
@@ -584,10 +629,12 @@ pub fn reveal_mac_privacy_curtain_effective_with_ticket(
         let had_prior_watchdog_resources =
             is_global_state_watchdog_armed(WatchdogGuardReason::MacGammaOrCursorHidden)
                 || current_mac_privacy_mode() != PrivacyScreenMode::Off;
-        // 必须在真正进入 AppKit 显影/藏光标/改 Gamma 前布防：即使 FFI 返回后进程立即崩溃也有外部自愈。
+        // Must be armed before actually entering the AppKit reveal/cursor hiding/Gamma change: even
+        // if the process crashes right after the FFI returns there is external self-healing.
         arm_global_state_watchdog(WatchdogGuardReason::MacGammaOrCursorHidden)?;
-        // SAFETY: 仅在 `prepare_hidden` 建窗完成后在主线程切换窗口 alpha、光标与 Gamma 表；
-        // 取消上下文在同步 FFI 返回前保持栈帧有效。
+        // SAFETY: only switches window alpha, the cursor and the Gamma table on the main thread
+        // after `prepare_hidden` finishes creating windows;
+        // the cancel context keeps its stack frame valid until the synchronous FFI returns.
         let rc = unsafe {
             nndesk_mac_privacy_reveal(
                 layout_epoch,
@@ -605,19 +652,21 @@ pub fn reveal_mac_privacy_curtain_effective_with_ticket(
         if rc == MAC_PRIVACY_REVEAL_CANCELLED {
             return Err(InfraError::SystemControl {
                 action: "mac_privacy_reveal_cancelled",
-                reason: "显影前票据已撤销或被替代，AppKit 主线程零副作用取消".to_owned(),
+                reason: "The ticket was revoked or replaced before the reveal; cancelled on the AppKit main thread with no side effects".to_owned(),
             });
         }
         if rc != 0 {
             return Err(InfraError::SystemControl {
                 action: "mac_privacy_reveal",
-                reason: format!("显影 macOS 防窥保护幕失败（状态码 {rc}）"),
+                reason: format!(
+                    "Revealing the macOS privacy protection curtain failed (status code {rc})"
+                ),
             });
         }
         if hide_cursor && !cursor_hidden {
             return Err(InfraError::SystemControl {
                 action: "mac_privacy_reveal",
-                reason: "macOS 防窥隐藏物理光标失败，保留看门狗与恢复责任".to_owned(),
+                reason: "macOS privacy mode failed to hide the physical cursor; the watchdog and restore responsibility are kept".to_owned(),
             });
         }
         let actual = if enable_black_gamma && gamma_dark {
@@ -630,7 +679,7 @@ pub fn reveal_mac_privacy_curtain_effective_with_ticket(
     }
 }
 
-/// 兼容旧入口：显影防窥幕并忽略实际模式回传。
+/// Old compatible entry: reveals the privacy curtain and ignores the returned actual mode.
 pub fn reveal_mac_privacy_curtain(
     layout_epoch: u64,
     mode: PrivacyScreenMode,
@@ -639,7 +688,8 @@ pub fn reveal_mac_privacy_curtain(
     reveal_mac_privacy_curtain_effective(layout_epoch, mode, hide_cursor).map(|_| ())
 }
 
-/// 提交 macOS 屏幕拓扑换代事务（必须匹配当前 layout_epoch 且确认 SCK 排除并集同步成功）。
+/// Commits a macOS screen topology generation change transaction (it must match the current
+/// layout_epoch and confirm the SCK exclusion union synced successfully).
 pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraError> {
     #[cfg(target_os = "macos")]
     {
@@ -657,7 +707,7 @@ pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraEr
             }
             return Err(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: "macOS 防窥模拟布局代次已过期".to_owned(),
+                reason: "The macOS privacy simulated layout generation has expired".to_owned(),
             });
         }
         let rc = unsafe { nndesk_mac_privacy_commit_layout(layout_epoch) };
@@ -666,7 +716,9 @@ pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraEr
         } else {
             Err(InfraError::SystemControl {
                 action: "privacy_screen",
-                reason: format!("macOS 防窥幕布换代提交失败（状态码 {rc}）"),
+                reason: format!(
+                    "Committing the macOS privacy curtain generation swap failed (status code {rc})"
+                ),
             })
         }
     }
@@ -676,7 +728,7 @@ pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraEr
             if layout_epoch == 0 || layout_epoch != MAC_LAYOUT_EPOCH.load(Ordering::Acquire) {
                 return Err(InfraError::SystemControl {
                     action: "privacy_screen",
-                    reason: "macOS 防窥模拟布局代次已过期".to_owned(),
+                    reason: "The macOS privacy simulated layout generation has expired".to_owned(),
                 });
             }
             let mut sim = simulated_layout_slot()
@@ -692,7 +744,8 @@ pub(crate) fn commit_mac_privacy_layout(layout_epoch: u64) -> Result<(), InfraEr
     }
 }
 
-/// 在模拟布局状态中执行与 Objective-C 覆盖守卫等价的回滚决策。
+/// Runs a rollback decision on the simulated layout state equivalent to the Objective-C override
+/// guard.
 fn rollback_simulated_mac_privacy_layout(layout_epoch: u64) -> LayoutRollbackOutcome {
     let advanced = MAC_LAYOUT_EPOCH
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -717,8 +770,10 @@ fn rollback_simulated_mac_privacy_layout(layout_epoch: u64) -> LayoutRollbackOut
             LayoutRollbackOutcome::RolledBackToPrevious
         }
         LayoutSyncFailureAction::PreserveFullCoverageAndResync => {
-            // 禁止回滚缩回覆盖范围更小的旧集合：保留当前覆盖全屏的新窗口与屏幕集合，
-            // 立即置为已显影（alpha=1.0）防止旁人窥视新增屏幕，并清理旧窗口记录。
+            // Forbids rolling back to a smaller old set: keeps the new windows and screen set
+            // covering every screen now,
+            // revealing them immediately (alpha=1.0) so bystanders cannot peek at newly added
+            // screens, and cleans up old window records.
             sim.retiring_displays.clear();
             sim.retiring_window_ids.clear();
             sim.curtain_revealed = true;
@@ -728,8 +783,10 @@ fn rollback_simulated_mac_privacy_layout(layout_epoch: u64) -> LayoutRollbackOut
     }
 }
 
-/// 带屏幕覆盖守卫的 macOS 拓扑回滚：若旧幕布无法覆盖当前全部物理屏则禁止缩回旧集合，
-/// 改为保留全屏遮罩并显影，返回结果供上层安排有界重试同步 SCK 排除。
+/// macOS topology rollback with a screen coverage guard: if the old curtain cannot cover every
+/// current physical screen, shrinking back to the old set is forbidden,
+/// keeping and revealing the full-screen curtain instead, and returning the result for the upper
+/// layer to schedule a bounded SCK exclusion retry sync.
 pub(crate) fn rollback_mac_privacy_layout_guarded(layout_epoch: u64) -> LayoutRollbackOutcome {
     #[cfg(target_os = "macos")]
     {
@@ -751,12 +808,14 @@ pub(crate) fn rollback_mac_privacy_layout_guarded(layout_epoch: u64) -> LayoutRo
     }
 }
 
-/// 回滚 macOS 屏幕拓扑换代事务（仅匹配当前 layout_epoch 时生效，内部同样受覆盖守卫约束）。
+/// Rolls back a macOS screen topology generation change transaction (taking effect only when it
+/// matches the current layout_epoch, and likewise bound by the override guard).
 pub(crate) fn rollback_mac_privacy_layout(layout_epoch: u64) {
     let _ = rollback_mac_privacy_layout_guarded(layout_epoch);
 }
 
-/// 读取当前活跃防窥窗口 `CGWindowID` 列表；若当前处于跨平台模拟或尚未建立窗口则回退给定切片。
+/// Reads the list of currently active privacy window `CGWindowID`s; falls back to the given slice
+/// under cross-platform simulation or before any windows exist.
 pub(crate) fn current_mac_privacy_window_ids(fallback: &[u32]) -> Vec<u32> {
     #[cfg(target_os = "macos")]
     {
@@ -780,7 +839,9 @@ pub(crate) fn current_mac_privacy_window_ids(fallback: &[u32]) -> Vec<u32> {
     }
 }
 
-/// 幂等关闭 macOS 防窥保护幕、还原全黑 Gamma LUT 与物理光标，并只在确认关闭成功后解除 `--state-watchdog` 保护位。
+/// Idempotently closes the macOS privacy curtain, restores the all-black Gamma LUT and the physical
+/// cursor, and only clears the `--state-watchdog` protection bit after confirming the close
+/// succeeded.
 pub fn hide_mac_privacy_curtain() -> Result<(), InfraError> {
     #[cfg(target_os = "macos")]
     {
@@ -789,7 +850,9 @@ pub fn hide_mac_privacy_curtain() -> Result<(), InfraError> {
             restore_mac_cursor_and_gamma_idempotent();
             return Err(InfraError::SystemControl {
                 action: "mac_privacy_hide",
-                reason: format!("关闭 macOS 防窥保护幕失败（状态码 {rc}），保留恢复责任重试"),
+                reason: format!(
+                    "Closing the macOS privacy protection curtain failed (status code {rc}); restore responsibility is kept for retry"
+                ),
             });
         }
         set_global_mac_privacy_mode_tag(PrivacyScreenMode::Off);
@@ -812,7 +875,8 @@ pub fn hide_mac_privacy_curtain() -> Result<(), InfraError> {
     Ok(())
 }
 
-/// 供 `--state-watchdog` 强杀自愈与冷启动无条件幂等恢复 macOS ColorSync Gamma 与系统鼠标光标。
+/// Lets the `--state-watchdog` kill self-healing and cold start restore macOS ColorSync Gamma and
+/// the system mouse cursor unconditionally and idempotently.
 pub fn restore_mac_cursor_and_gamma_idempotent() {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -820,7 +884,8 @@ pub fn restore_mac_cursor_and_gamma_idempotent() {
     }
 }
 
-/// 确保 Objective-C 桥接层的热键与屏幕重排函数指针仅初始化注册一次。
+/// Makes sure the hotkey and screen rearrange function pointers of the Objective-C bridge layer are
+/// initialized and registered only once.
 #[cfg(target_os = "macos")]
 fn ensure_objc_callbacks_installed() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
@@ -833,26 +898,29 @@ fn ensure_objc_callbacks_installed() {
     });
 }
 
-/// Objective-C `CGEventTap` 捕获到物理 `⌃⌥P` 后的 C ABI 回调桥接入口（透传真实清理状态码）。
+/// C ABI callback bridge entry after the Objective-C `CGEventTap` captures a physical
+/// `Ctrl+Option+P` (passing through the real cleanup status code).
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn on_objc_emergency_hotkey(cleanup_status: i32) {
     handle_mac_emergency_hotkey_reset_with_cleanup_status(cleanup_status);
 }
 
-/// Objective-C 异步 Gamma 部分失败恢复 ColorSync 后的 C ABI 回调桥接入口。
+/// C ABI callback bridge entry after Objective-C async Gamma partly fails and restores ColorSync.
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn on_objc_gamma_downgraded() {
     handle_mac_gamma_downgraded();
 }
 
-/// Objective-C `NSApplicationDidChangeScreenParametersNotification` 重建透明窗后的 C ABI 回调桥接入口。
+/// C ABI callback bridge entry after Objective-C
+/// `NSApplicationDidChangeScreenParametersNotification` rebuilds the transparent windows.
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn on_objc_layout_changed(layout_epoch: u64, ptr: *const u32, count: usize) {
     if ptr.is_null() || count == 0 {
         return;
     }
     MAC_LAYOUT_EPOCH.fetch_max(layout_epoch, Ordering::AcqRel);
-    // SAFETY: `ptr` 指向堆缓冲内长度为 `count` 的有效 `uint32_t` 数组，立即拷贝为自有 `Vec<u32>`。
+    // SAFETY: `ptr` points to a valid `uint32_t` array of length `count` in a heap buffer, copied
+    // immediately into an owned `Vec<u32>`.
     let ids = unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec();
     if let Some(cb) = MAC_LAYOUT_CB
         .get()

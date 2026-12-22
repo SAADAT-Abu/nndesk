@@ -1,5 +1,7 @@
-//! 抗 Clash/Mihomo/Surge TUN Fake-IP 污染、macOS `utun0..3` 零误报、物理网卡优先排序、
-//! 本地代理 8ms 快检、Cloudflare 无 QAD 识别与四服异源 STUN 拓扑判定集成测试。
+//! Integration tests for resisting Clash/Mihomo/Surge TUN Fake-IP pollution, zero false positives
+//! on macOS `utun0..3`, physical NIC priority ordering,
+//! the 8ms local proxy quick check, Cloudflare no-QAD recognition and four-server distinct-source
+//! STUN topology classification.
 //!
 //! @author kongweiguang
 
@@ -25,7 +27,7 @@ use nndesk_transport::{
 };
 use tokio::net::UdpSocket;
 
-/// 固定接口归属，避免默认路由或本机 VPN 影响回归结果。
+/// Fixes interface ownership, so the default route or a local VPN cannot affect regression results.
 fn sample(name: &str, ip: impl Into<IpAddr>) -> InterfaceAddrSample {
     InterfaceAddrSample {
         name: name.to_owned(),
@@ -34,7 +36,8 @@ fn sample(name: &str, ip: impl Into<IpAddr>) -> InterfaceAddrSample {
     }
 }
 
-/// 交换机和网桥的自定义标签可以包含 VPN 名称，宿主地址归属应由接口本身决定。
+/// Custom labels of switches and bridges may contain VPN names; host address ownership should be
+/// decided by the interface itself.
 #[test]
 fn host_bridge_can_own_the_only_global_ipv6() {
     let global: Ipv6Addr = "240e:390:abcd::1".parse().expect("global IPv6");
@@ -64,7 +67,8 @@ fn host_bridge_can_own_the_only_global_ipv6() {
     }
 }
 
-/// 默认路由只能在同一层级内优先，重复枚举也不能使网桥地址挤占物理地址。
+/// The default route may only take priority within the same tier, and repeated enumeration cannot
+/// let a bridge address crowd out a physical one.
 #[test]
 fn route_prefers_an_ipv6_within_its_interface_tier() {
     let physical: Ipv6Addr = "240e::1".parse().expect("physical");
@@ -88,7 +92,8 @@ fn route_prefers_an_ipv6_within_its_interface_tier() {
     }
 }
 
-/// 仅有 IPv6 的隧道也应显示接口名，路由与网桥别名都不能把它重新变成直连候选。
+/// An IPv6-only tunnel should also show the interface name, and neither routes nor bridge aliases
+/// may turn it back into a direct candidate.
 #[test]
 fn tunnel_ipv6_cannot_reenter_through_alias_or_route() {
     for name in [
@@ -119,7 +124,8 @@ fn tunnel_ipv6_cannot_reenter_through_alias_or_route() {
     }
 }
 
-/// WARP 只按完整名称匹配，包含相同单词的用户网桥仍可承载宿主公网地址。
+/// WARP is matched only by full name, so a user bridge containing the same word can still carry the
+/// host's public address.
 #[test]
 fn warp_names_are_not_substring_matches() {
     let global: Ipv6Addr = "2606:4700::1".parse().expect("global");
@@ -139,7 +145,8 @@ fn warp_names_are_not_substring_matches() {
     }
 }
 
-/// 快缓存每次重采都须补全 IPv4 单栈或 Android 空样本，同时能反映路由消失和切换到 TUN。
+/// Each resample of the fast cache must fill in IPv4-only or empty Android samples, while still
+/// reflecting route disappearance and switches to TUN.
 #[test]
 fn route_fills_missing_ipv6_with_or_without_interface_samples() {
     let samples = [sample("en0", Ipv4Addr::new(192, 168, 1, 10))];
@@ -168,8 +175,9 @@ fn route_fills_missing_ipv6_with_or_without_interface_samples() {
     }
 }
 
-/// 验证 `198.18.0.0/15`（Fake-IP）与 `fdfe:dcba:9876::/48`（TUN IPv6）在路径分类、票据清洗与端点拨号转换中被全链路拦截，
-/// 彻底根治 `stats.rs` 将 `198.18.0.1` 误判为公网 `DirectWan` 的缺陷。
+/// Verifies that `198.18.0.0/15` (Fake-IP) and `fdfe:dcba:9876::/48` (TUN IPv6) are blocked across
+/// the whole chain in path classification, ticket cleaning and endpoint dial conversion,
+/// fully fixing the defect where `stats.rs` misjudged `198.18.0.1` as public `DirectWan`.
 #[test]
 fn fake_ip_and_tun_ipv6_are_filtered_across_stats_discovery_and_tickets() {
     let fake_v4_low = Ipv4Addr::new(198, 18, 0, 1);
@@ -188,7 +196,8 @@ fn fake_ip_and_tun_ipv6_are_filtered_across_stats_discovery_and_tickets() {
     assert!(is_unusable_direct_ip(IpAddr::V6(tun_v6)));
     assert!(is_native_global_ipv6(global_v6));
 
-    // 核心回归断言：198.18.0.1 绝不可再被判为公网 DirectWan，也绝不可被算作合法 LAN 直连候选。
+    // Core regression assertion: 198.18.0.1 must never again be judged as public DirectWan, nor
+    // counted as a valid LAN direct candidate.
     assert_eq!(
         classify_ip_path_kind(IpAddr::V4(fake_v4_low)),
         TransportPathKind::DirectLan
@@ -211,7 +220,8 @@ fn fake_ip_and_tun_ipv6_are_filtered_across_stats_discovery_and_tickets() {
     ]));
     assert!(has_lan_direct_addr(&["192.168.31.18:9000".to_owned()]));
 
-    // sanitize_direct_socket_addrs：剔除 Fake-IP / TUN IPv6 / 环回，并保证公网 IPv6 > 公网 IPv4 > 物理私网 IPv4。
+    // sanitize_direct_socket_addrs: removes Fake-IP / TUN IPv6 / loopback, and guarantees public
+    // IPv6 > public IPv4 > physical private IPv4.
     let cleaned = sanitize_direct_socket_addrs([
         SocketAddr::from_str("198.18.0.1:7000").expect("sa"),
         SocketAddr::from_str("[fdfe:dcba:9876::1]:7000").expect("sa"),
@@ -229,7 +239,7 @@ fn fake_ip_and_tun_ipv6_are_filtered_across_stats_discovery_and_tickets() {
         ]
     );
 
-    // 分享票据与 EndpointAddr 双向清洗 Fake-IP。
+    // Share tickets and EndpointAddr clean Fake-IPs in both directions.
     let dummy_id =
         EndpointIdentity::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
             .expect("valid id");
@@ -263,7 +273,8 @@ fn fake_ip_and_tun_ipv6_are_filtered_across_stats_discovery_and_tickets() {
     );
 }
 
-/// 验证 `select_local_display_ip_for_remote` 同子网最长前缀匹配与 `smooth_rtt_jitter_ms` RFC 3550 一阶平滑抖动计算。
+/// Verifies the same-subnet longest prefix match of `select_local_display_ip_for_remote` and the
+/// RFC 3550 first-order smoothed jitter computation of `smooth_rtt_jitter_ms`.
 #[test]
 fn select_local_display_ip_longest_prefix_and_rtt_jitter_smoothing() {
     let local_candidates = vec![
@@ -291,13 +302,14 @@ fn select_local_display_ip_longest_prefix_and_rtt_jitter_smoothing() {
         ),
         Some("2408:8207:bbbb::20".to_owned())
     );
-    // 无远端提示时同样严格跳过 127.0.0.1 与 198.18.0.1。
+    // With no remote hint it likewise strictly skips 127.0.0.1 and 198.18.0.1.
     let fallback = select_local_display_ip(TransportPathKind::DirectLan, &local_candidates)
         .expect("non-fake ip");
     assert_ne!(fallback, "198.18.0.1");
     assert_ne!(fallback, "127.0.0.1");
 
-    // RTT 抖动采样：首帧 prev_rtt=0 时保持 0，随后突发跳变至 52ms 时精准反映波动并按 RFC 3550 平滑收敛。
+    // RTT jitter sampling: stays 0 on the first frame when prev_rtt=0, then reflects a sudden jump
+    // to 52ms precisely and converges smoothly per RFC 3550.
     let j0 = smooth_rtt_jitter_ms(0.0, 0.0, 20.0);
     assert_eq!(j0, 0.0);
     let j1 = smooth_rtt_jitter_ms(j0, 20.0, 52.0);
@@ -306,8 +318,10 @@ fn select_local_display_ip_longest_prefix_and_rtt_jitter_smoothing() {
     assert!(j2 < j1, "stable samples must decay jitter smoothly");
 }
 
-/// 验证 OpenUU 核心准则：macOS 系统 `utun0..3` 仅挂载 `fe80::` Link-Local 时绝不误报为 TUN；
-/// 挂载 Fake-IP / 隧道 IPv4 / `fdfe:dcba:9876::/48` 时精准检出，且物理网卡排在所有虚拟网卡之前。
+/// Verifies the OpenUU core rule: macOS system `utun0..3` carrying only `fe80::` link-local
+/// addresses are never falsely reported as TUN;
+/// when carrying Fake-IP / tunnel IPv4 / `fdfe:dcba:9876::/48` they are detected precisely, and
+/// physical NICs sort before all virtual NICs.
 #[test]
 fn macos_utun_link_local_never_false_positives_and_physical_nics_rank_first() {
     let macos_clean = vec![
@@ -362,7 +376,8 @@ fn macos_utun_link_local_never_false_positives_and_physical_nics_rank_first() {
         Some("utun4 (198.18.0.1)")
     );
 
-    // 即使默认路由探测先命中了 WSL/Docker/Wintun 虚拟私网 IP，物理网卡 en0/WLAN 也必须排在最前面。
+    // Even if the default route probe first hit a WSL/Docker/Wintun virtual private IP, the
+    // physical NIC en0/WLAN must still come first.
     let mixed_nics = vec![
         InterfaceAddrSample {
             name: "vEthernet (WSL)".to_owned(),
@@ -396,7 +411,8 @@ fn macos_utun_link_local_never_false_positives_and_physical_nics_rank_first() {
     assert!(!ranked.contains(&Ipv4Addr::new(198, 18, 0, 1)));
 }
 
-/// 验证本地代理端口 8ms 快检与 Cloudflare 无 UDP 7842 QAD 中继自动关闭 QUIC QAD 配置。
+/// Verifies the 8ms local proxy port quick check and that Cloudflare relays without UDP 7842 QAD
+/// automatically turn off the QUIC QAD config.
 #[test]
 fn fast_local_proxy_probe_and_cloudflare_no_qad_relay_detection() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral proxy mock");
@@ -427,7 +443,8 @@ fn fast_local_proxy_probe_and_cloudflare_no_qad_relay_detection() {
     ));
     assert!(is_cloudflare_no_qad_relay(&custom_domain, None, true));
 
-    // Cloudflare 域名在默认 CustomRelayHint 下必须自动禁用 QAD（quic = None）。
+    // Cloudflare domains must disable QAD automatically under the default CustomRelayHint (quic =
+    // None).
     let cf_cfg = build_custom_relay_config(cf_tunnel, &CustomRelayHint::default(), false);
     assert!(
         cf_cfg.quic.is_none(),
@@ -441,7 +458,7 @@ fn fast_local_proxy_probe_and_cloudflare_no_qad_relay_detection() {
     );
 }
 
-/// 构造一条带标准 RFC 5389 `XOR-MAPPED-ADDRESS` 的 STUN Binding Success Response 报文。
+/// Builds a STUN Binding Success Response packet with a standard RFC 5389 `XOR-MAPPED-ADDRESS`.
 fn encode_mock_stun_xor_response(tx_id: [u8; 12], mapped: SocketAddrV4) -> Vec<u8> {
     let cookie: u32 = 0x2112_A442;
     let cookie_bytes = cookie.to_be_bytes();
@@ -466,8 +483,9 @@ fn encode_mock_stun_xor_response(tx_id: [u8; 12], mapped: SocketAddrV4) -> Vec<u
     pkt
 }
 
-/// 验证四服异源 STUN 拓扑判定矩阵（分流代理容忍 `Cone`、同 IP 异端口 `Symmetric`、同源去重、`UdpBlocked`）
-/// 以及 `probe_stun_on_socket` 零 `drop`/零重绑原位探测引擎。
+/// Verifies the four-server distinct-source STUN topology decision matrix (split proxies tolerated
+/// as `Cone`, different ports on the same IP as `Symmetric`, same-source dedup, `UdpBlocked`)
+/// and the `probe_stun_on_socket` zero-`drop`/zero-rebind in-place probe engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebinding_socket() {
     let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
@@ -480,7 +498,8 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
         Some(SocketAddr::from_str("114.114.114.1:54321").expect("sa"))
     );
 
-    // 1) 三台国内异源服务器一致返回 221.216.10.5:41234 + 一台海外分流返回代理出口 45.76.1.9:60001 -> Cone!
+    // 1) Three domestic distinct-source servers agree on 221.216.10.5:41234 + one overseas split
+    //    route returns the proxy exit 45.76.1.9:60001 -> Cone!
     let cone_obs = vec![
         StunServerObservation {
             server_ip: IpAddr::from_str("110.43.1.1").expect("s1"),
@@ -504,7 +523,8 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
         Some(SocketAddr::from_str("221.216.10.5:41234").expect("ext"))
     );
 
-    // 2) 同一公网出口 IP 出现两个不同端口 -> Symmetric，且绝不产出可注入的锥形候选。
+    // 2) Two different ports appear on the same public exit IP -> Symmetric, never producing an
+    //    injectable cone candidate.
     let sym_obs = vec![
         StunServerObservation {
             server_ip: IpAddr::from_str("110.43.1.1").expect("s1"),
@@ -519,9 +539,11 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
     assert_eq!(sym.topology, StunNatTopology::Symmetric);
     assert!(sym.to_cone_probe_result().is_none());
 
-    // 3) 同一 server_ip 重复两包不可伪造 confirmed_cone；
-    //    Fake-IP 回包、零发包或离线（公网 TCP 不可达）严禁误报 UdpBlocked，必须返回 Unknown；
-    //    仅当真实向公网发出 STUN 包全超时且公网 TCP 证实可达时才判 UdpBlocked。
+    // 3) Two packets repeated from the same server_ip cannot fake confirmed_cone;
+    //    Fake-IP replies, zero packets sent or offline (public TCP unreachable) must never be
+    //    reported falsely as UdpBlocked, and must return Unknown;
+    //    only when STUN packets really sent to the public internet all time out and public TCP is
+    //    confirmed reachable is it judged UdpBlocked.
     let dup_obs = vec![
         StunServerObservation {
             server_ip: IpAddr::from_str("110.43.1.1").expect("same"),
@@ -562,8 +584,10 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
         StunNatTopology::UdpBlocked
     );
 
-    // 4) 存活套接字原位探测（无 drop 再 bind）：端口在探测前后严格保持同一 fd/local_port；
-    //    目标为 Fake-IP 或非公网静默地址（无真实公网发包）时返回 Unknown，彻底消除离线/沙箱红点误报。
+    // 4) In-place probe on a live socket (no drop then bind): the port keeps the same fd/local_port
+    //    strictly before and after the probe;
+    //    when the target is a Fake-IP or a silent non-public address (no real public packets sent)
+    //    it returns Unknown, fully removing offline/sandbox red dot false alarms.
     let dead_srv = UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind silent stun");

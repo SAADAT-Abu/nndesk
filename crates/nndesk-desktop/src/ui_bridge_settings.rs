@@ -58,7 +58,7 @@ impl DesktopUiBridge {
                         .unwrap_or_else(|p| p.into_inner());
                     if cached.revision != expected_revision {
                         return Err(format!(
-                            "设置修订号冲突：期望 #{expected_revision}，当前 #{}",
+                            "Settings revision conflict: expected #{expected_revision}, current #{}",
                             cached.revision
                         ));
                     }
@@ -87,7 +87,9 @@ impl DesktopUiBridge {
                             false,
                         )
                     {
-                        warn!("GUI 乐观保存失败后恢复确认策略失败：{rollback_err}");
+                        warn!(
+                            "Failed to restore the confirmation policy after a GUI optimistic save failed: {rollback_err}"
+                        );
                     }
                     self.runtime
                         .host_orchestrator
@@ -133,7 +135,9 @@ impl DesktopUiBridge {
                     let next_auto = draft.launch_on_startup;
                     tokio::task::spawn_blocking(move || prefs.apply_auto_start(next_auto))
                         .await
-                        .map_err(|err| format!("后台执行开机自启同步任务异常：{err}"))??;
+                        .map_err(|err| {
+                            format!("The background start-at-login sync task failed: {err}")
+                        })??;
                 }
                 let saved = match rt
                     .settings_store
@@ -148,10 +152,14 @@ impl DesktopUiBridge {
                                 prefs.apply_auto_start(prev_auto_start)
                             })
                             .await
-                            .map_err(|e| format!("回滚开机自启同步任务异常：{e}"))
+                            .map_err(|e| {
+                                format!("The task rolling back the start-at-login sync failed: {e}")
+                            })
                             .and_then(|r| r)
                             {
-                                warn!("设置写盘失败后回滚开机自启状态失败：{rollback_err}");
+                                warn!(
+                                    "Failed to roll back the start-at-login state after the settings write failed: {rollback_err}"
+                                );
                             }
                         }
                         return Err(err.to_string());
@@ -189,7 +197,7 @@ impl DesktopUiBridge {
                     )
                     .await
                 {
-                    warn!("更新局域网 mDNS 广播状态失败：{err}");
+                    warn!("Failed to update the LAN mDNS broadcast state: {err}");
                 }
                 rt.notify_theme_changed(saved.theme, saved.reduce_motion);
                 Ok(saved)

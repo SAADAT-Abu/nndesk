@@ -1,10 +1,14 @@
-//! 跨平台系统环回音频采集器与工厂：
-//! - Windows 优先走原生 `WasapiLoopbackStream`（支持 Win10 20348+ 进程树排除环回、静默渲染保活、
-//!   `AUDCLNT_BUFFERFLAGS_SILENT` 清零与 10ms 超时主动补零静音帧）；
-//! - 彻底铲除无默认输出设备时回退打开 `default_input_device` 偷采物理麦克风的高危隐私缺陷，
-//!   无输出设备时仅尝试绑定已安装虚拟扬声器，否则明确返回无播放设备状态；
-//! - 输出统一经 `OpusAudioEncoder::new_system_stereo()` 编码为 48kHz 双声道 10ms 超低延迟真 Opus 帧，
-//!   并支持按设备 ID/名称精确选择与会话中免停机热切换。
+//! Cross-platform system loopback audio capturer and factory:
+//! - Windows prefers the native `WasapiLoopbackStream` (supporting Win10 20348+ process tree
+//!   exclusion loopback, silent render keepalive,
+//!   `AUDCLNT_BUFFERFLAGS_SILENT` zeroing and actively padding silent frames on a 10ms timeout);
+//! - fully removes the high-risk privacy defect of falling back to open `default_input_device` and
+//!   secretly capturing the physical microphone when there is no default output device;
+//!   with no output device it only tries to bind an installed virtual speaker, otherwise it
+//!   explicitly returns a no-playback-device state;
+//! - output is uniformly encoded by `OpusAudioEncoder::new_system_stereo()` into 48kHz stereo 10ms
+//!   ultra-low-latency real Opus frames,
+//!   supporting precise selection by device ID/name and hot switching mid-session without stopping.
 //!
 //! @author kongweiguang
 
@@ -43,16 +47,18 @@ use crate::audio::{
     samples_per_frame,
 };
 
-/// 跨平台系统环回与麦克风音频采集工厂。
+/// Cross-platform system loopback and microphone audio capture factory.
 pub struct AudioCapturerFactory;
 
 impl AudioCapturerFactory {
-    /// 创建当前平台默认的系统环回音频采集器（输出 48kHz 双声道 10ms 真 Opus 帧）。
+    /// Creates the current platform's default system loopback audio capturer (producing 48kHz
+    /// stereo 10ms real Opus frames).
     pub fn create_system_loopback() -> Result<Box<dyn AudioCapturer>, AppError> {
         Self::create_system_loopback_for_device(None)
     }
 
-    /// 按可选输出设备 ID/名称创建系统环回音频采集器（`None` 或 `"default"` 跟随默认输出设备）。
+    /// Creates a system loopback audio capturer for an optional output device ID/name (`None` or
+    /// `"default"` follows the default output device).
     pub fn create_system_loopback_for_device(
         device_selector: Option<&str>,
     ) -> Result<Box<dyn AudioCapturer>, AppError> {
@@ -81,17 +87,19 @@ impl AudioCapturerFactory {
         {
             let _ = device_selector;
             Err(AppError::Media(
-                "当前平台尚未实现系统环回音频采集器".to_owned(),
+                "This platform has no system loopback audio capturer yet".to_owned(),
             ))
         }
     }
 
-    /// 创建主控端默认麦克风输入采集器（自动挂接默认播放参考流启用 WebRTC AEC3 回声消除 + 10ms 单声道真 Opus）。
+    /// Creates the viewer's default microphone input capturer (automatically attaching the default
+    /// playback reference to enable WebRTC AEC3 echo cancellation + 10ms mono real Opus).
     pub fn create_microphone_input() -> Result<Box<dyn AudioCapturer>, AppError> {
         Ok(Box::new(CpalMicrophoneCapturer::new()?))
     }
 
-    /// 按指定麦克风设备 ID/名称创建输入采集器（保留默认播放参考流 AEC3 回声消除）。
+    /// Creates an input capturer for a given microphone device ID/name (keeping AEC3 echo
+    /// cancellation on the default playback reference).
     pub fn create_microphone_input_for_device(
         device_selector: Option<&str>,
     ) -> Result<Box<dyn AudioCapturer>, AppError> {
@@ -100,7 +108,8 @@ impl AudioCapturerFactory {
         )?))
     }
 
-    /// 按指定麦克风设备与显式远端播放参考流句柄创建带 AEC3 回声消除的麦克风采集器。
+    /// Creates a microphone capturer with AEC3 echo cancellation for a given microphone device and
+    /// explicit far-end playback reference handle.
     pub fn create_microphone_input_with_aec(
         device_selector: Option<&str>,
         reference_tap: Option<Arc<AudioRenderReferenceTap>>,
@@ -112,7 +121,7 @@ impl AudioCapturerFactory {
     }
 }
 
-/// 平台底层环回后端句柄枚举。
+/// Enum of the platform's underlying loopback backend handles.
 enum LoopbackBackend {
     #[cfg(windows)]
     Wasapi(crate::audio::win_wasapi_loopback::WasapiLoopbackStream),
@@ -123,7 +132,8 @@ enum LoopbackBackend {
     },
 }
 
-/// 系统输出音频环回采集器（支持热切换目标输出设备、设备失效自动重建与 10ms 真 Opus 超低延迟编码）。
+/// System output audio loopback capturer (supporting hot switching of the target output device,
+/// automatic rebuild on device failure and 10ms real Opus ultra-low-latency encoding).
 pub struct CpalAudioCapturer {
     backend: Option<LoopbackBackend>,
     encoder: OpusAudioEncoder,
@@ -138,16 +148,20 @@ pub struct CpalAudioCapturer {
     channels: u8,
 }
 
-// SAFETY: 底层 WASAPI 工作线程或已启动 `cpal::Stream` 均通过有界线程安全通道传输 PCM 块，析构时统一停止回收。
+// SAFETY: the underlying WASAPI worker thread or the started `cpal::Stream` both pass PCM blocks
+// over bounded thread-safe channels, and are stopped and reclaimed uniformly on drop.
 unsafe impl Send for CpalAudioCapturer {}
 
 impl CpalAudioCapturer {
-    /// 启动跟随系统默认输出设备的环回采集（无物理输出设备时仅绑定虚拟扬声器，绝不回退偷采物理麦克风）。
+    /// Starts loopback capture following the system default output device (with no physical output
+    /// device it only binds a virtual speaker, never falling back to secretly capturing the
+    /// physical microphone).
     pub fn new_system_loopback() -> Result<Self, AppError> {
         Self::new_with_device(None)
     }
 
-    /// 按指定输出设备 ID 或名称启动环回采集（传入 `None` 或 `"default"` 跟随系统默认输出设备）。
+    /// Starts loopback capture for a given output device ID or name (passing `None` or `"default"`
+    /// follows the system default output device).
     pub fn new_with_device(device_selector: Option<&str>) -> Result<Self, AppError> {
         let normalized = normalize_device_selector(device_selector);
         #[cfg(windows)]
@@ -185,15 +199,19 @@ impl CpalAudioCapturer {
         })
     }
 
-    /// 运行时热切换环回采集的目标输出设备（`None` 或 `"default"` 恢复跟随系统默认扬声器）：
-    /// 先只读校验目标输出端点存在（无效时不打断当前流），随后显式先释放旧流句柄再启动新流并触发 5ms 线性淡入防爆音。
+    /// Hot switches the loopback capture's target output device at runtime (`None` or `"default"`
+    /// goes back to following the system default speaker):
+    /// first only validates read-only that the target output endpoint exists (not interrupting the
+    /// current stream when invalid), then explicitly releases the old stream handle before starting
+    /// the new stream and triggers a 5ms linear fade-in against pops.
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         if let Some(target) = normalized.as_deref() {
             let host = cpal::default_host();
             let _ = resolve_output_device(&host, Some(target))?;
         }
-        // 先干净关闭旧流释放底层 WASAPI/CPAL 句柄，再在新端点上启动采集流。
+        // First closes the old stream cleanly to release the underlying WASAPI/CPAL handles, then
+        // starts the capture stream on the new endpoint.
         self.backend = None;
         let new_backend =
             open_loopback_backend(normalized.as_deref(), self.rebind.invalidated_flag())?;
@@ -204,17 +222,20 @@ impl CpalAudioCapturer {
         Ok(())
     }
 
-    /// 返回当前显式锁定的输出设备标识符（`None` 表示跟随系统默认输出设备）。
+    /// Returns the currently explicitly locked output device identifier (`None` means following the
+    /// system default output device).
     pub fn selected_device(&self) -> Option<&str> {
         self.selected_device.as_deref()
     }
 
-    /// 动态调整系统音频 Opus 目标比特率（自动钳位在 `96~128 kbps`）。
+    /// Dynamically adjusts the system audio Opus target bitrate (clamped automatically to
+    /// `96~128 kbps`).
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) {
         self.encoder.set_bitrate_bps(bitrate_bps);
     }
 
-    /// Windows 诊断辅助：返回当前生效的原生 WASAPI Loopback 模式（进程树排除环回或端点环回）。
+    /// Windows diagnostic helper: returns the currently effective native WASAPI loopback mode
+    /// (process tree exclusion loopback or endpoint loopback).
     #[cfg(windows)]
     pub fn wasapi_loopback_mode(
         &self,
@@ -225,7 +246,8 @@ impl CpalAudioCapturer {
         }
     }
 
-    /// Windows 诊断辅助：返回原生 WASAPI 采集队列因满载而丢弃的旧 PCM 块累计数。
+    /// Windows diagnostic helper: returns the cumulative count of old PCM blocks dropped because
+    /// the native WASAPI capture queue was full.
     #[cfg(windows)]
     pub fn wasapi_dropped_chunks(&self) -> Option<u64> {
         match &self.backend {
@@ -234,17 +256,19 @@ impl CpalAudioCapturer {
         }
     }
 
-    /// 主动触发一次默认音频设备重绑检查（供 UI 刷新或集成测试触发）。
+    /// Actively triggers one default audio device rebind check (for UI refreshes or integration
+    /// tests).
     pub fn trigger_device_rebind(&self) {
         self.rebind.bump_epoch();
     }
 
-    /// 返回自创建以来成功完成的热重绑次数。
+    /// Returns the number of hot rebinds completed successfully since creation.
     pub fn rebind_count(&self) -> u64 {
         self.rebind.rebind_count()
     }
 
-    /// 若检测到设备变更或旧流失效，释放旧流并按当前设备选择策略重建环回后端。
+    /// If a device change or failed old stream is detected, releases the old stream and rebuilds
+    /// the loopback backend per the current device selection policy.
     fn maybe_rebind_stream(&mut self) {
         let now = Instant::now();
         if !self
@@ -354,31 +378,32 @@ impl AudioCapturer for CpalAudioCapturer {
     }
 }
 
-/// 打开平台输出环回后端：严禁在无输出设备时回退物理麦克风！
+/// Opens the platform output loopback backend: falling back to the physical microphone when there
+/// is no output device is strictly forbidden!
 fn open_loopback_backend(
     device_selector: Option<&str>,
     invalidated: Arc<AtomicBool>,
 ) -> Result<LoopbackBackend, AppError> {
     #[cfg(windows)]
     {
-        // 解析目标输出设备 WASAPI Endpoint ID：
-        // - `None` 时检查系统默认输出设备；若无默认物理输出设备，仅尝试查找虚拟扬声器输出设备；
-        // - `Some(sel)` 时通过输出设备列表将友好名称或 ID 统一解析为精确 WASAPI Endpoint ID。
+        // Resolves the WASAPI Endpoint ID of the target output device:
+        // - with `None`, checks the system default output device; if there is no default physical
+        //   output device, only tries to find a virtual speaker output device;
+        // - with `Some(sel)`, resolves a friendly name or ID through the output device list into an
+        //   exact WASAPI Endpoint ID.
         let host = cpal::default_host();
         let resolved_endpoint_id = if let Some(sel) = device_selector {
             let dev = resolve_output_device(&host, Some(sel))?;
-            Some(
-                dev.id().map(|d| d.id().to_owned()).map_err(|err| {
-                    AppError::Media(format!("读取输出设备 WASAPI ID 失败：{err}"))
-                })?,
-            )
+            Some(dev.id().map(|d| d.id().to_owned()).map_err(|err| {
+                AppError::Media(format!("Failed to read the output device WASAPI ID: {err}"))
+            })?)
         } else if host.default_output_device().is_some() {
             None
         } else if let Some(virtual_spk) = probe_virtual_speaker_output_device() {
             Some(virtual_spk.id)
         } else {
             return Err(AppError::NotFound(
-                "本机未检测到任何音频输出设备或虚拟扬声器（已拒绝回退采集物理麦克风）".to_owned(),
+                "No audio output device or virtual speaker was detected on this computer (refused to fall back to capturing the physical microphone)".to_owned(),
             ));
         };
 
@@ -392,9 +417,11 @@ fn open_loopback_backend(
 
     let host = cpal::default_host();
     let device = resolve_output_device(&host, device_selector)?;
-    let supported = device
-        .default_output_config()
-        .map_err(|err| AppError::Media(format!("获取音频输出设备配置失败：{err}")))?;
+    let supported = device.default_output_config().map_err(|err| {
+        AppError::Media(format!(
+            "Failed to get the audio output device config: {err}"
+        ))
+    })?;
     let frame_samples = samples_per_frame(
         STREAM_AUDIO_SAMPLE_RATE,
         STREAM_AUDIO_CHANNELS,
@@ -406,7 +433,7 @@ fn open_loopback_backend(
         usize::from(STREAM_AUDIO_CHANNELS),
         frame_samples,
         invalidated,
-        "环回音频",
+        "loopback audio",
     )?;
     Ok(LoopbackBackend::Cpal {
         _stream: stream,

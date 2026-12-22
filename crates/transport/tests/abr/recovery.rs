@@ -1,11 +1,12 @@
-//! 局域网抖动、拥塞恢复与画质档位切换的回归用例。
+//! Regression cases for LAN jitter, congestion recovery and quality profile switches.
 //!
 //! @author kongweiguang
 
 use super::*;
 
-/// 回归测试：局域网直连（1ms 基线）偶发 Wi-Fi 25~45ms RTT 毛刺或单拍轻度抖动时，
-/// 绝不误降码率造成画面忽糊忽清。
+/// Regression test: when a LAN direct link (1ms baseline) has occasional Wi-Fi 25~45ms RTT spikes
+/// or a single tick of light jitter,
+/// the bitrate is never lowered wrongly, making the picture flicker between blurry and sharp.
 #[test]
 fn lan_transient_wifi_jitter_never_cuts_bitrate() {
     let mut abr = AbrController::new(AbrConfig {
@@ -18,14 +19,15 @@ fn lan_transient_wifi_jitter_never_cuts_bitrate() {
     });
     let mut now = Instant::now();
 
-    // 先在干净 1ms 局域网稳住码率。
+    // First stabilize the bitrate on a clean 1ms LAN.
     for _ in 0..5 {
         let _ = abr.observe(&sample(TransportPathKind::DirectLan, 1, 0.0, 0, now));
         now += Duration::from_millis(300);
     }
     let baseline_bitrate = abr.current_bitrate_kbps();
 
-    // 注入周期性 Wi-Fi 信标 42ms 单拍毛刺与偶尔单帧丢包，局域网码率必须稳如磐石不跌落。
+    // Inject periodic 42ms single-tick Wi-Fi beacon spikes and occasional single-frame loss; the
+    // LAN bitrate must stay rock steady and not drop.
     for round in 0..12 {
         let rtt = if round % 3 == 0 { 42 } else { 2 };
         let d = abr.observe(&sample(TransportPathKind::DirectLan, rtt, 0.0, 0, now));
@@ -38,7 +40,8 @@ fn lan_transient_wifi_jitter_never_cuts_bitrate() {
     }
 }
 
-/// 回归测试：在同一带宽上限附近反复撞墙触发拥塞时，冷却保持期按指数退避拉长以消除锯齿震荡。
+/// Regression test: when congestion triggers repeatedly by hitting the wall near the same bandwidth
+/// cap, the cooldown hold period lengthens with exponential backoff to remove sawtooth oscillation.
 #[test]
 fn repeated_congestion_near_ceiling_applies_exponential_backoff() {
     let mut abr = AbrController::new(AbrConfig {
@@ -52,7 +55,8 @@ fn repeated_congestion_near_ceiling_applies_exponential_backoff() {
     let _ = abr.observe(&sample(TransportPathKind::DirectWan, 20, 0.0, 0, now));
     now += Duration::from_millis(300);
 
-    // 第一次在 20 Mbps 撞墙（10% 丢包）：之后统计从首次健康恢复到首次 AdditiveRecovery 间隔的 Steady 拍数。
+    // First hit the wall at 20 Mbps (10% loss): then count the Steady ticks between the first
+    // healthy recovery and the first AdditiveRecovery.
     let _ = abr.observe(&sample(TransportPathKind::DirectWan, 150, 10.0, 0, now));
     let mut first_steady_ticks = 0u32;
     for _ in 0..15 {
@@ -67,7 +71,8 @@ fn repeated_congestion_near_ceiling_applies_exponential_backoff() {
         }
     }
 
-    // 15 秒内再次在相近码率撞墙：指数退避后 Steady 保持期必须明显长于首次。
+    // Hit the wall again at a similar bitrate within 15 seconds: after exponential backoff the
+    // Steady hold period must be clearly longer than the first.
     now += Duration::from_millis(300);
     let _ = abr.observe(&sample(TransportPathKind::DirectWan, 150, 10.0, 0, now));
     let mut second_steady_ticks = 0u32;
@@ -88,17 +93,20 @@ fn repeated_congestion_near_ceiling_applies_exponential_backoff() {
     );
 }
 
-/// 回归测试：1.5 秒滑动窗口丢包聚合器可滤除小样本 1/5=20% 伪尖刺，同时对大样本真实突发丢包即时直通。
+/// Regression test: the 1.5-second sliding window loss aggregator filters out the 1/5=20% false
+/// spikes of small samples, while passing real bursts of loss in large samples straight through.
 #[test]
 fn sliding_window_loss_filters_micro_spikes_and_preserves_real_bursts() {
-    // 静态桌面窗口仅发 5 包丢 1 包（旧 50ms 算法会直接报 20% 严重丢包）：滑动聚合应显著抑制至 < 3%。
+    // A static desktop window sends only 5 packets and loses 1 (the old 50ms algorithm would report
+    // 20% severe loss straight away): the sliding aggregation should suppress it well below 3%.
     let micro_spike = aggregate_sliding_loss_pct(5, 1, 5, 1, 0.0);
     assert!(
         micro_spike < 3.0,
         "5 包丢 1 包小样本伪尖刺不应触发严重拥塞，实际={micro_spike}%"
     );
 
-    // 真实突发丢包（单周期发 40 包丢 6 包 = 15%）：必须绕过长窗惯性立即报出 15%。
+    // A real loss burst (40 sent, 6 lost in a single period = 15%): it must bypass the long-window
+    // inertia and report 15% immediately.
     let real_burst = aggregate_sliding_loss_pct(400, 6, 40, 6, 0.0);
     assert!(
         (real_burst - 15.0).abs() < 0.05,
@@ -106,14 +114,17 @@ fn sliding_window_loss_filters_micro_spikes_and_preserves_real_bursts() {
     );
 }
 
-/// 回归测试：还原真实 `host_pumps` 启动路径——当建链瞬间位于 `Connecting` 且将 `abr_cfg.initial_bitrate_kbps`
-/// 压低至 2500 kbps 时，一旦 Iroh 完成打洞/发现切至 `DirectLan`，ABR 必须按档位中点（23.5 Mbps）立即跃迁，
-/// 绝不能被低初始码率锁死在 2.5 Mbps 慢爬糊屏。
+/// Regression test: reproduces the real `host_pumps` startup path; when the connection is
+/// `Connecting` at setup and `abr_cfg.initial_bitrate_kbps` is pressed
+/// down to 2500 kbps, once Iroh finishes hole punching/discovery and switches to `DirectLan`, ABR
+/// must jump immediately to the profile midpoint (23.5 Mbps),
+/// never being locked by the low initial bitrate into a blurry slow climb at 2.5 Mbps.
 #[test]
 fn connecting_low_initial_bitrate_still_jumps_to_profile_midpoint_on_lan_upgrade() {
     let balanced = StreamProfile::balanced();
     let mut cfg = AbrConfig::from_profile(&balanced);
-    // 精确复现 `host_pumps.rs` 在 Connecting 瞬间写入 2500 kbps 初始码率的真实场景。
+    // Reproduces exactly the real case where `host_pumps.rs` writes a 2500 kbps initial bitrate at
+    // the Connecting moment.
     cfg.initial_bitrate_kbps =
         initial_bitrate_for_path(&balanced, TransportPathKind::Connecting, 0);
     assert_eq!(cfg.initial_bitrate_kbps, 2_500);
@@ -123,7 +134,8 @@ fn connecting_low_initial_bitrate_still_jumps_to_profile_midpoint_on_lan_upgrade
     let first = abr.observe(&sample(TransportPathKind::Connecting, 25, 0.0, 0, t0));
     assert_eq!(first.recommended_bitrate_kbps, 2_500);
 
-    // 250ms 后升级为 DirectLan：首拍必须跃迁至 balanced 中点 23_500 kbps & 60fps！
+    // Upgrade to DirectLan after 250ms: the first tick must jump to the balanced midpoint of 23_500
+    // kbps & 60fps!
     let upgraded = abr.observe(&sample(
         TransportPathKind::DirectLan,
         2,
@@ -136,8 +148,10 @@ fn connecting_low_initial_bitrate_still_jumps_to_profile_midpoint_on_lan_upgrade
     assert_eq!(upgraded.recommended_fps, 60);
 }
 
-/// 回归测试：在局域网健康态下用户手动在控制中心上调画质/帧率（如从 8M/60fps 切到 120M/144fps），
-/// `reconfigure_from_profile` 必须立刻响应提速而不让用户傻等数秒慢爬。
+/// Regression test: when the user manually raises quality/frame rate in the control center on a
+/// healthy LAN (e.g. from 8M/60fps to 120M/144fps),
+/// `reconfigure_from_profile` must respond with a speedup immediately instead of making the user
+/// wait several seconds for a slow climb.
 #[test]
 fn manual_profile_upgrade_on_healthy_lan_boosts_immediately() {
     let mut low = StreamProfile::balanced();
@@ -151,7 +165,8 @@ fn manual_profile_upgrade_on_healthy_lan_boosts_immediately() {
     assert!(abr.current_bitrate_kbps() <= 8_000);
     assert_eq!(abr.current_fps(), 60);
 
-    // 用户手动切至高刷游戏档位（144fps / 8..120 Mbps）：健康态下立即跃迁至新档位清晰码率与 144fps。
+    // The user manually switches to the high refresh gaming profile (144fps / 8..120 Mbps): on a
+    // healthy link it jumps immediately to the new profile's clear bitrate and 144fps.
     let high = StreamProfile::high_refresh_game();
     abr.reconfigure_from_profile(&high);
     assert!(
@@ -162,8 +177,10 @@ fn manual_profile_upgrade_on_healthy_lan_boosts_immediately() {
     assert_eq!(abr.current_fps(), 144);
 }
 
-/// 回归测试：启动时绑定慢速 Relay（1200ms）与 500 kbps 首帧码率，若首拍即切到直连
-/// 局域网（2ms），必须识别路径变化、重置旧 RTT/抖动基线并立即应用直连跃迁 boost。
+/// Regression test: when startup binds a slow Relay (1200ms) and a 500 kbps first frame bitrate, if
+/// the first tick switches to a direct
+/// LAN (2ms), it must recognize the path change, reset the old RTT/jitter baselines and apply the
+/// direct jump boost immediately.
 #[test]
 fn first_direct_sample_after_slow_relay_startup_resets_stale_rtt_and_boosts_immediately() {
     let balanced = StreamProfile::balanced();
@@ -192,8 +209,9 @@ fn first_direct_sample_after_slow_relay_startup_resets_stale_rtt_and_boosts_imme
         upgraded.recommended_bitrate_kbps
     );
 
-    // 同一启动路径的首拍不视为路径切换，保留启动 RTT 基线而不人为抖动；
-    // 从 Connecting 首拍升级到 DirectLan 同样应重置并跃迁。
+    // The first tick on the same startup path does not count as a path switch, keeping the startup
+    // RTT baseline without artificial jitter;
+    // upgrading from Connecting to DirectLan on the first tick should likewise reset and jump.
     let mut same_cfg = AbrConfig::from_profile(&balanced);
     same_cfg.initial_bitrate_kbps = 500;
     let mut relay_same =
@@ -210,8 +228,10 @@ fn first_direct_sample_after_slow_relay_startup_resets_stale_rtt_and_boosts_imme
     assert!(connecting_upgrade.recommended_bitrate_kbps >= 23_500);
 }
 
-/// 回归测试：所有画质档位在慢速 Relay/Connecting（1000ms）被压至 500 kbps 后，
-/// 一旦真实直连打通（DirectLan / DirectWan），首拍即恢复至不低于档位下限并明显高于中继码率。
+/// Regression test: after every quality profile is pressed down to 500 kbps on a slow
+/// Relay/Connecting (1000ms),
+/// once a real direct link opens (DirectLan / DirectWan), the first tick recovers to at least the
+/// profile floor and clearly above the relay bitrate.
 #[test]
 fn relay_or_connecting_high_floor_profiles_recover_immediately_on_direct_upgrade() {
     let profiles = [

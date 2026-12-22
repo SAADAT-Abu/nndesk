@@ -1,6 +1,8 @@
-//! Windows GPU 真机验证子模块（挂载于 `win_hevc_d3d11va_and_lifecycle.rs`）：
-//! 覆盖 MF 8-bit 4:2:0 `NV12` 精确优选、4 槽环形采集纹理池轮转、HLSL `AYUV -> BGRA8` 1px 红蓝细线往返、
-//! 编码器热重配「先拆旧后同设备建新」、以及原生 D3D11VA HEVC 4:2:0 / 4:4:4 RExt 解码与设备丢失恢复。
+//! Windows GPU real device verification submodule (mounted in `win_hevc_d3d11va_and_lifecycle.rs`):
+//! covers exact MF 8-bit 4:2:0 `NV12` preference, 4-slot ring capture texture pool rotation, HLSL
+//! `AYUV -> BGRA8` 1px red/blue thin line round trips,
+//! encoder hot reconfiguration "tear down the old before building the new on the same device", and
+//! native D3D11VA HEVC 4:2:0 / 4:4:4 RExt decoding with device loss recovery.
 //!
 //! @author kongweiguang
 
@@ -32,7 +34,8 @@ use windows::{
     core::{HRESULT, Interface},
 };
 
-/// 构造 HEVC 测试压缩帧包装，携带单调时间戳与指定关键帧标志。
+/// Builds an HEVC test compressed frame wrapper with a monotonic timestamp and the given keyframe
+/// flag.
 fn make_hevc_packet(seq: u64, is_key: bool, payload: Vec<u8>) -> EncodedFrame {
     let flags = FrameFlags::from_bits(if is_key { FrameFlags::KEY_FRAME } else { 0 }).unwrap();
     EncodedFrame {
@@ -49,11 +52,12 @@ fn make_hevc_packet(seq: u64, is_key: bool, payload: Vec<u8>) -> EncodedFrame {
     }
 }
 
-/// 创建支持视频加速的硬件 D3D11 测试设备（无硬件显卡环境返回 `None` 优雅跳过）。
+/// Creates a hardware D3D11 test device supporting video acceleration (returning `None` to skip
+/// gracefully without a hardware graphics card).
 fn create_test_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut dev, mut ctx) = (None, None);
     let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    // SAFETY: 测试辅助创建支持视频加速的硬件 D3D11 设备。
+    // SAFETY: test helper creating a hardware D3D11 device supporting video acceleration.
     unsafe {
         D3D11CreateDevice(
             None,
@@ -71,7 +75,8 @@ fn create_test_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
     Some((dev?, ctx?))
 }
 
-/// 生成 1px 交替红蓝竖条纹 BGRA8 图像，用于精确检验 4:4:4 色彩不串色。
+/// Generates a BGRA8 image of 1px alternating red/blue vertical stripes, for precisely checking
+/// 4:4:4 colors do not bleed.
 fn make_1px_stripes_bgra(width: u32, height: u32) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let mut bgra = vec![0u8; w * h * 4];
@@ -89,14 +94,15 @@ fn make_1px_stripes_bgra(width: u32, height: u32) -> Vec<u8> {
     bgra
 }
 
-/// 复制纹理描述符并替换为指定宽高。
+/// Copies the texture descriptor and replaces it with the given width and height.
 fn desc_with_size(base: &D3D11_TEXTURE2D_DESC, w: u32, h: u32) -> D3D11_TEXTURE2D_DESC {
     let mut d = *base;
     (d.Width, d.Height) = (w, h);
     d
 }
 
-/// 验证 MF 解码输出格式严格按流真实位深与色度优选，8-bit 4:2:0 跳过首位的 `P010` 命中 `NV12`。
+/// Verifies the MF decode output format is preferred strictly by the stream's real bit depth and
+/// chroma, with 8-bit 4:2:0 skipping the first `P010` to hit `NV12`.
 #[test]
 fn mf_decoder_output_format_prefers_nv12_for_8bit_420_even_when_p010_enumerated_first() {
     let driver_order = [
@@ -143,7 +149,8 @@ fn mf_decoder_output_format_prefers_nv12_for_8bit_420_even_when_p010_enumerated_
     }
 }
 
-/// 验证 4 槽环形 GPU 采集纹理池不别名轮转与 HLSL `BGRA -> AYUV -> BGRA` 1px 细线往返保真。
+/// Verifies non-aliasing rotation of the 4-slot ring GPU capture texture pool and the fidelity of
+/// HLSL `BGRA -> AYUV -> BGRA` 1px thin line round trips.
 #[test]
 fn gpu_copy_texture_cache_rotates_4_distinct_slots_and_ayuv_hlsl_roundtrips_1px_stripes() {
     let Some((device, context)) = create_test_d3d11_device() else {
@@ -221,7 +228,8 @@ fn gpu_copy_texture_cache_rotates_4_distinct_slots_and_ayuv_hlsl_roundtrips_1px_
     );
 }
 
-/// 验证探测与硬解闭环、编码器先拆旧再复用设备重建、D3D11VA HEVC 4:2:0/4:4:4 回环与设备丢失自愈。
+/// Verifies the probe and hardware decode closed loop, the encoder tearing down the old before
+/// reusing the device to rebuild, D3D11VA HEVC 4:2:0/4:4:4 loopback and device loss self-healing.
 #[test]
 fn d3d11va_hevc_420_444_loopback_device_lost_recovery_and_encoder_teardown_order() {
     let va_probe = probe_d3d11va_hevc_support();
@@ -364,7 +372,9 @@ fn d3d11va_hevc_420_444_loopback_device_lost_recovery_and_encoder_teardown_order
     }
 }
 
-/// 构造非 128 对齐分辨率的上下色块图（上半纯红、下半纯蓝），验证 NV12 `aligned_h * RowPitch` UV 偏移无垂直错位。
+/// Builds a top/bottom color block image at a non-128-aligned resolution (top half pure red, bottom
+/// half pure blue), verifying the NV12 `aligned_h * RowPitch` UV offset has no vertical
+/// misalignment.
 fn make_red_top_blue_bottom_bgra(width: u32, height: u32) -> Vec<u8> {
     let mut bgra = vec![0u8; (width * height * 4) as usize];
     let split_y = height / 2;
@@ -386,8 +396,10 @@ fn make_red_top_blue_bottom_bgra(width: u32, height: u32) -> Vec<u8> {
     bgra
 }
 
-/// 验证非 128 对齐分辨率（`320x180`，`coded_h=184`、`aligned=384x256`）下原生 D3D11VA HEVC
-/// 4:2:0（`NV12` UV 步长偏移与裁剪）与 4:4:4（`AYUV` 裁剪与 1px 红蓝细线保真）真机闭环零错位。
+/// Verifies the native D3D11VA HEVC real device closed loop at a non-128-aligned resolution
+/// (`320x180`, `coded_h=184`, `aligned=384x256`)
+/// has zero misalignment for 4:2:0 (`NV12` UV stride offset and cropping) and 4:4:4 (`AYUV`
+/// cropping and 1px red/blue thin line fidelity).
 #[test]
 fn gpu_d3d11va_hevc_non_128_aligned_resolution_420_and_444_loopback() {
     let va_probe = probe_d3d11va_hevc_support();

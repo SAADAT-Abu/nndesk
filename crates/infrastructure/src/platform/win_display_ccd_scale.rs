@@ -100,7 +100,7 @@ pub(crate) fn read_current_saved_resolution(
     if !ok.as_bool() || dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0 {
         return Err(InfraError::SystemControl {
             action: "set_display_mode",
-            reason: format!("无法读取显示器 {device_name} 的当前原始分辨率"),
+            reason: format!("Cannot read the current native resolution of display {device_name}"),
         });
     }
     Ok(SavedResolution {
@@ -226,7 +226,9 @@ pub(crate) fn write_ccd_dpi_scale_raw(
     if set_rc != ERROR_SUCCESS.0 as i32 {
         return Err(InfraError::SystemControl {
             action: "set_display_scale",
-            reason: format!("设置显示器 {device_name} 系统 DPI 缩放失败（错误码 {set_rc}）"),
+            reason: format!(
+                "Failed to set the system DPI scaling of display {device_name} (error code {set_rc})"
+            ),
         });
     }
     Ok(())
@@ -244,7 +246,10 @@ fn query_active_ccd_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, InfraError> 
         if size_err != ERROR_SUCCESS {
             return Err(InfraError::SystemControl {
                 action: "set_display_scale",
-                reason: format!("GetDisplayConfigBufferSizes 失败（错误码 {}）", size_err.0),
+                reason: format!(
+                    "GetDisplayConfigBufferSizes failed (error code {})",
+                    size_err.0
+                ),
             });
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
@@ -269,12 +274,12 @@ fn query_active_ccd_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, InfraError> 
         }
         return Err(InfraError::SystemControl {
             action: "set_display_scale",
-            reason: format!("QueryDisplayConfig 失败（错误码 {}）", query_err.0),
+            reason: format!("QueryDisplayConfig failed (error code {})", query_err.0),
         });
     }
     Err(InfraError::SystemControl {
         action: "set_display_scale",
-        reason: "QueryDisplayConfig 多次重试后缓冲区仍不足".to_owned(),
+        reason: "The QueryDisplayConfig buffer is still too small after several retries".to_owned(),
     })
 }
 
@@ -299,7 +304,7 @@ fn find_ccd_source_for_device(device_name: &str) -> Result<(LUID, u32), InfraErr
     }
     Err(InfraError::SystemControl {
         action: "set_display_scale",
-        reason: format!("未能在 Windows CCD 活跃路径中找到显示器 {device_name}"),
+        reason: format!("Display {device_name} was not found in the active Windows CCD paths"),
     })
 }
 
@@ -323,7 +328,9 @@ fn read_ccd_dpi_info(
     if get_rc != ERROR_SUCCESS.0 as i32 {
         return Err(InfraError::SystemControl {
             action: "get_display_scale",
-            reason: format!("读取显示器 {device_name} 当前 DPI 缩放失败（错误码 {get_rc}）"),
+            reason: format!(
+                "Failed to read the current DPI scaling of display {device_name} (error code {get_rc})"
+            ),
         });
     }
     Ok((adapter_id, source_id, dpi_get))

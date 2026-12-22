@@ -1,33 +1,41 @@
-//! 静态拼音查表数据：覆盖 CJK 统一汉字基本区（U+4E00..=U+9FFF）的全部常用汉字读音。
+//! Static pinyin lookup data: covers the readings of all common characters in the CJK Unified
+//! Ideographs basic block (U+4E00..=U+9FFF).
 //!
-//! 采用“去重音节表 + 码点偏移 u16 主索引表 + 有序多音字附加表”的紧凑二进制布局，
-//! 通过 `include_bytes!` 在编译期静态嵌入，运行时按码点 O(1) 查询主读音、O(log N) 查询多音字读音，
-//! 零外部依赖、零运行时堆分配。数据来源与离线生成脚本见 `pinyin_data/README.md`。
+//! Uses a compact binary layout of "deduplicated syllable table + per-code-point u16 main index +
+//! sorted polyphone extra table",
+//! embedded statically at compile time via `include_bytes!`; at runtime the main reading is O(1) by
+//! code point and polyphone readings are O(log N),
+//! with zero external dependencies and zero runtime heap allocation. See `pinyin_data/README.md`
+//! for the data source and offline generator script.
 //!
 //! @author kongweiguang
 
-/// CJK 统一汉字基本区起始码点（含）。
+/// First code point (inclusive) of the CJK Unified Ideographs basic block.
 const CJK_BASE: u32 = 0x4E00;
 
-/// CJK 统一汉字基本区结束码点（含）。
+/// Last code point (inclusive) of the CJK Unified Ideographs basic block.
 const CJK_END: u32 = 0x9FFF;
 
-/// 码点表覆盖的槽位总数（20992 个码点）。
+/// Total slots covered by the code point table (20992 code points).
 const CJK_LEN: usize = (CJK_END - CJK_BASE + 1) as usize;
 
-/// 单个汉字最多返回的读音数量（1 个最常用读音 + 最多 3 个多音字备选读音）。
+/// Maximum readings returned for one character (1 most common reading + up to 3 polyphone
+/// alternatives).
 pub(crate) const MAX_READINGS_PER_CHAR: usize = 4;
 
-/// 主读音索引表：每个码点占 2 字节（小端 u16），0 表示无读音，非 0 为 `SYLLABLES` 下标加 1。
+/// Main reading index table: 2 bytes per code point (little-endian u16); 0 means no reading,
+/// non-zero is the `SYLLABLES` index plus 1.
 const PRIMARY_INDEX: &[u8] = include_bytes!("pinyin_data/pinyin_index.bin");
 
-/// 多音字附加读音表：每条记录占 4 字节（小端 `(offset: u16, syllable_idx: u16)`），按 `offset` 升序排列。
+/// Polyphone extra reading table: 4 bytes per record (little-endian `(offset: u16, syllable_idx:
+/// u16)`), sorted ascending by `offset`.
 const EXTRA_RECORDS: &[u8] = include_bytes!("pinyin_data/pinyin_extra.bin");
 
-/// 单条多音字附加记录的字节宽度。
+/// Byte width of a single polyphone extra record.
 const EXTRA_RECORD_BYTES: usize = 4;
 
-/// 去重并按字典序排列的无声调小写拼音音节表（共 419 项）。
+/// Deduplicated, lexicographically sorted table of toneless lowercase pinyin syllables (419
+/// entries).
 const SYLLABLES: [&str; 419] = [
     "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi",
     "bian", "biao", "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao", "ce",
@@ -64,23 +72,31 @@ const SYLLABLES: [&str; 419] = [
     "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
 ];
 
-/// 按 Unicode 码点 O(1) 查询单个字符的最常用无声调小写拼音。
+/// Looks up the most common toneless lowercase pinyin of a character by Unicode code point in O(1).
 ///
-/// 设计原因：直接用 `cp - 0x4E00` 计算偏移查主索引表，避免构建哈希表或运行时初始化。
-/// 约束：仅覆盖 `U+4E00..=U+9FFF` 范围内在数据表中有读音的字符；超出范围或索引为 0 返回 `None`。
-/// 取舍：多音字在此接口只返回主读音，以保证 `to_pinyin_full` / `to_pinyin_initials` 输出唯一确定。
+/// Design: computes the offset directly as `cp - 0x4E00` into the main index, avoiding a hash table
+/// or runtime initialization.
+/// Constraint: only covers characters in `U+4E00..=U+9FFF` that have a reading in the table;
+/// out-of-range or index 0 returns `None`.
+/// Trade-off: this interface returns only the main reading for polyphones, so `to_pinyin_full` /
+/// `to_pinyin_initials` output is unique and deterministic.
 pub(crate) fn lookup(ch: char) -> Option<&'static str> {
     let offset = cjk_offset(ch)?;
     let idx = read_u16_le(PRIMARY_INDEX, usize::from(offset) * 2)?;
     syllable_by_index(idx)
 }
 
-/// 查询单个字符的全部可用读音（主读音排在首位，后跟多音字备选读音）。
+/// Looks up all available readings of a character (main reading first, then polyphone
+/// alternatives).
 ///
-/// 设计原因：应用搜索场景下用户常按词组读音输入（例如“音乐”搜 `yinyue`、“重庆”搜 `chongqing`），
-/// 仅靠主读音会漏匹配；该方法返回定长数组与有效长度，避免堆分配。
-/// 约束：非汉字或无读音字符返回 `(_, 0)`；单字最多返回 `MAX_READINGS_PER_CHAR` 个去重读音。
-/// 取舍：通过二分查找有序附加表换取极小的二进制体积（仅 25 KiB），查询复杂度 O(log N)。
+/// Design: in app search, users often type the phrase reading (e.g. "音乐" as `yinyue`, "重庆" as
+/// `chongqing`),
+/// which the main reading alone would miss; this returns a fixed-length array plus valid length,
+/// avoiding heap allocation.
+/// Constraint: non-Chinese characters or characters without a reading return `(_, 0)`; at most
+/// `MAX_READINGS_PER_CHAR` deduplicated readings per character.
+/// Trade-off: binary search over the sorted extra table buys a tiny binary size (only 25 KiB) at
+/// O(log N) lookup cost.
 pub(crate) fn lookup_all(ch: char) -> ([&'static str; MAX_READINGS_PER_CHAR], usize) {
     let mut out = [""; MAX_READINGS_PER_CHAR];
     let Some(offset) = cjk_offset(ch) else {
@@ -118,10 +134,11 @@ pub(crate) fn lookup_all(ch: char) -> ([&'static str; MAX_READINGS_PER_CHAR], us
     (out, count)
 }
 
-/// 计算字符在 CJK 基本区（U+4E00..=U+9FFF）中的相对偏移。
+/// Computes a character's relative offset within the CJK basic block (U+4E00..=U+9FFF).
 ///
-/// 设计原因：集中处理码点区间裁剪，保证后续表偏移一定落在 `u16` 与 `CJK_LEN` 合法范围内。
-/// 约束：区外字符返回 `None`。
+/// Design: centralizes code point range clipping, so later table offsets always fall within `u16`
+/// and `CJK_LEN`.
+/// Constraint: characters outside the block return `None`.
 fn cjk_offset(ch: char) -> Option<u16> {
     let cp = u32::from(ch);
     let offset = cp.checked_sub(CJK_BASE)?;
@@ -132,28 +149,32 @@ fn cjk_offset(ch: char) -> Option<u16> {
     u16::try_from(offset_usize).ok()
 }
 
-/// 从字节切片的指定偏移安全读取一个小端 `u16`。
+/// Safely reads a little-endian `u16` at the given offset of a byte slice.
 ///
-/// 设计原因：封装边界检查与字节序解码，杜绝越界 panic 与 `unsafe` 指针强转。
-/// 约束：剩余不足 2 字节时返回 `None`。
+/// Design: wraps bounds checking and byte-order decoding, eliminating out-of-bounds panics and
+/// `unsafe` pointer casts.
+/// Constraint: returns `None` when fewer than 2 bytes remain.
 fn read_u16_le(bytes: &[u8], byte_offset: usize) -> Option<u16> {
     let slice = bytes.get(byte_offset..byte_offset + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-/// 将 1-based 音节索引映射回静态音节切片。
+/// Maps a 1-based syllable index back to the static syllable slice.
 ///
-/// 设计原因：以 0 作为“无读音”哨兵，避免为缺失槽位单独维护位图。
-/// 约束：索引为 0 或越界时返回 `None`。
+/// Design: uses 0 as the "no reading" sentinel, avoiding a separate bitmap for missing slots.
+/// Constraint: index 0 or out of range returns `None`.
 fn syllable_by_index(index: u16) -> Option<&'static str> {
     let pos = usize::from(index).checked_sub(1)?;
     SYLLABLES.get(pos).copied()
 }
 
-/// 在按 `offset` 升序排列的多音字附加表中，二分定位首个 `rec_offset >= target_offset` 的记录下标。
+/// In the polyphone extra table sorted by `offset`, binary-searches the index of the first record
+/// with `rec_offset >= target_offset`.
 ///
-/// 设计原因：附加表只存有多音字的少数汉字，直接二分检索避免为全部 20992 个汉字维护二级偏移索引。
-/// 约束：要求 `EXTRA_RECORDS` 严格按前 2 字节小端 `offset` 非降序排列。
+/// Design: the extra table only stores the few characters with multiple readings, so a direct
+/// binary search avoids a secondary offset index for all 20992 characters.
+/// Constraint: `EXTRA_RECORDS` must be sorted non-decreasing by the little-endian `offset` in its
+/// first 2 bytes.
 fn first_extra_record_index(target_offset: u16, record_count: usize) -> usize {
     let mut lo = 0usize;
     let mut hi = record_count;

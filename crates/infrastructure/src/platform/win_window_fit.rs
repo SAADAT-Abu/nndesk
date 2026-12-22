@@ -52,19 +52,21 @@ fn guarded_window_operation(
     if before.0 == 0 || before.1 == 0 || before.0 == current_thread {
         return Err(InfraError::SystemControl {
             action,
-            reason: "目标窗口不存在或与当前线程相同，无法安全限时探测".into(),
+            reason: "The target window does not exist or is on the current thread, so it cannot be probed safely with a time limit".into(),
         });
     }
     if !probe() {
         return Err(InfraError::SystemControl {
             action,
-            reason: format!("目标窗口在 {WINDOW_RESPONSE_TIMEOUT_MS} 毫秒内未响应或已退出"),
+            reason: format!(
+                "The target window did not respond within {WINDOW_RESPONSE_TIMEOUT_MS} ms or has exited"
+            ),
         });
     }
     if identity() != before {
         return Err(InfraError::SystemControl {
             action,
-            reason: "探测期间目标窗口的线程或进程已改变".into(),
+            reason: "The target window's thread or process changed during the probe".into(),
         });
     }
     operation()
@@ -89,11 +91,15 @@ pub fn validate_hwnd_id(window_id: u64) -> Result<usize, InfraError> {
     if window_id == 0 {
         return Err(InfraError::invalid_input(
             "window_id",
-            "Windows 窗口句柄不能为 0",
+            "The Windows window handle cannot be 0",
         ));
     }
-    usize::try_from(window_id)
-        .map_err(|_| InfraError::invalid_input("window_id", "Windows 窗口句柄超出当前平台指针宽度"))
+    usize::try_from(window_id).map_err(|_| {
+        InfraError::invalid_input(
+            "window_id",
+            "The Windows window handle exceeds this platform's pointer width",
+        )
+    })
 }
 
 /// Windows Win32 窗口就地自适应后端。
@@ -117,7 +123,9 @@ impl WindowsWindowFitBackend {
         if !alive {
             return Err(InfraError::SystemControl {
                 action,
-                reason: format!("目标窗口句柄 0x{window_id:x} 已不存在或已关闭"),
+                reason: format!(
+                    "Target window handle 0x{window_id:x} no longer exists or is closed"
+                ),
             });
         }
         Ok(hwnd)
@@ -185,7 +193,7 @@ impl WindowsWindowFitBackend {
     fn unsupported() -> InfraError {
         InfraError::Unsupported {
             feature: "win_window_fit",
-            reason: "WindowsWindowFitBackend 仅在 Windows 平台可用".to_owned(),
+            reason: "WindowsWindowFitBackend is only available on Windows".to_owned(),
         }
     }
 }
@@ -235,7 +243,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
             }
             return Err(InfraError::SystemControl {
                 action: "win_window_state",
-                reason: format!("读取窗口矩形失败：{err}"),
+                reason: format!("Failed to read the window rectangle: {err}"),
             });
         }
         // SAFETY: `IsZoomed`/`IsIconic` 对已校验句柄只读查询窗口样式位。
@@ -275,7 +283,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
             }
             .map_err(|err| InfraError::SystemControl {
                 action: "win_set_rect",
-                reason: format!("SetWindowPos 失败：{err}"),
+                reason: format!("SetWindowPos failed: {err}"),
             })
         })
     }
@@ -331,7 +339,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
             Self::make_key_input(VK_CONTROL, true),
         ];
         let stride = i32::try_from(size_of::<INPUT>()).map_err(|_| {
-            InfraError::invalid_input("INPUT", "INPUT 结构体大小超出 Win32 i32 范围")
+            InfraError::invalid_input("INPUT", "The INPUT struct size exceeds the Win32 i32 range")
         })?;
 
         for _ in 0..count {
@@ -358,7 +366,7 @@ fn normal_bounds(hwnd: HWND) -> Result<WindowRect, InfraError> {
     unsafe { GetWindowPlacement(hwnd, &mut placement) }.map_err(|err| {
         InfraError::SystemControl {
             action: "win_window_state",
-            reason: format!("读取正常窗口位置失败：{err}"),
+            reason: format!("Failed to read the normal window placement: {err}"),
         }
     })?;
     let rect = placement.rcNormalPosition;
@@ -372,7 +380,7 @@ fn normal_bounds(hwnd: HWND) -> Result<WindowRect, InfraError> {
         if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
             return Err(InfraError::SystemControl {
                 action: "win_window_state",
-                reason: "无法读取目标屏幕工作区".into(),
+                reason: "Cannot read the target screen work area".into(),
             });
         }
         bounds.x += info.rcWork.left - info.rcMonitor.left;
@@ -396,7 +404,7 @@ fn dispatch_zoom(
     Err(InfraError::SystemControl {
         action: "win_send_zoom_steps",
         reason: format!(
-            "SendInput 仅注入 {sent}/4 个事件，缩放键释放={key_up}，Ctrl 释放={ctrl_up}"
+            "SendInput only injected {sent}/4 events, zoom key released={key_up}, Ctrl released={ctrl_up}"
         ),
     })
 }

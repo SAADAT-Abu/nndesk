@@ -76,7 +76,7 @@ fn ack_tracker_expires_stale_pending_after_eight_seconds_without_inverting_state
     let expired = tracker.expire_stale_pending(t0 + Duration::from_secs(8));
     assert_eq!(expired.len(), 6);
     assert!(expired.iter().all(|o| o.tone == BannerTone::Error));
-    assert!(expired.iter().all(|o| o.message.contains("超时")));
+    assert!(expired.iter().all(|o| o.message.contains("timed out")));
     assert!(!tracker.has_any_pending());
     assert!(!tracker.privacy_screen_enabled);
     assert!(!tracker.host_muted);
@@ -492,8 +492,16 @@ fn detach_virtual_display_ack_formats_destroy_message_without_affecting_attach_a
         detail: Some("未找到已激活的虚拟显示器 #1".to_owned()),
     });
     assert_eq!(detach_err.tone, BannerTone::Error);
-    assert!(detach_err.message.contains("销毁虚拟显示器失败"));
-    assert!(!detach_err.message.contains("启用虚拟屏失败"));
+    assert!(
+        detach_err
+            .message
+            .contains("Failed to remove the virtual display")
+    );
+    assert!(
+        !detach_err
+            .message
+            .contains("Failed to enable the virtual display")
+    );
     assert!(!tracker.has_any_pending());
 
     tracker.begin_virtual_display_at(t0);
@@ -503,7 +511,7 @@ fn detach_virtual_display_ack_formats_destroy_message_without_affecting_attach_a
         detail: None,
     });
     assert_eq!(detach_ok.tone, BannerTone::Success);
-    assert_eq!(detach_ok.message, "已单独销毁选中的虚拟显示器");
+    assert_eq!(detach_ok.message, "Removed the selected virtual display");
     assert!(!detach_ok.virtual_display_accepted);
 
     tracker.begin_virtual_display_at(t0);
@@ -513,7 +521,7 @@ fn detach_virtual_display_ack_formats_destroy_message_without_affecting_attach_a
         detail: None,
     });
     assert_eq!(attach_ok.tone, BannerTone::Success);
-    assert_eq!(attach_ok.message, "虚拟显示器已启用");
+    assert_eq!(attach_ok.message, "Virtual display enabled");
     assert!(attach_ok.virtual_display_accepted);
 }
 
@@ -605,7 +613,11 @@ fn rejected_privacy_off_preserves_active_committed_mode() {
         detail: Some("恢复失败".to_owned()),
     });
     assert_eq!(rejected.tone, BannerTone::Error);
-    assert!(rejected.message.contains("恢复失败"));
+    assert!(
+        rejected.message.contains("恢复失败"),
+        "{}",
+        rejected.message
+    );
     assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
     assert!(tracker.privacy_screen_enabled);
     assert!(tracker.pending_privacy_screen.is_none());
@@ -677,11 +689,11 @@ fn macos_blackout_hint_never_promises_workstation_locking() {
     );
     assert!(hint.contains("⌃⌥P"), "必须保留 macOS 物理紧急退出键提示");
     assert!(
-        hint.contains("紧急退出防窥"),
+        hint.contains("exit privacy mode in an emergency"),
         "应准确描述仅紧急退出防窥状态"
     );
     assert!(
-        !hint.contains("锁屏"),
+        !hint.contains("Lock screen"),
         "macOS ⌃⌥P 不锁定远端桌面，文案不得虚假承诺锁屏"
     );
 }
@@ -735,11 +747,11 @@ fn tracked_ack_matches_request_sequence_and_commits_actual_effective_mode() {
     });
     assert_eq!(applied.tone, BannerTone::Success);
     assert!(
-        applied.message.contains("隐私黑屏"),
+        applied.message.contains("Privacy black screen"),
         "成功文案必须写明真实生效模式：{}",
         applied.message
     );
-    assert!(!applied.message.contains("关闭远端物理屏"));
+    assert!(!applied.message.contains("Turn off remote physical screen"));
     assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
     assert!(tracker.privacy_screen_enabled);
     assert!(!tracker.privacy_recovery_pending);
@@ -759,7 +771,7 @@ fn tracked_ack_matches_request_sequence_and_commits_actual_effective_mode() {
         detail: None,
     });
     assert_eq!(pending_recovery.tone, BannerTone::Error);
-    assert!(pending_recovery.message.contains("恢复责任"));
+    assert!(pending_recovery.message.contains("restore responsibility"));
     assert_eq!(tracker.privacy_mode, PrivacyScreenMode::BlackoutCurtain);
     assert!(tracker.privacy_recovery_pending);
 }
@@ -825,7 +837,7 @@ fn legacy_peer_timeout_marks_uncertain_and_late_ack_never_commits_new_request() 
     });
     assert_eq!(late.tone, BannerTone::Error);
     assert!(
-        late.message.contains("不确定"),
+        late.message.contains("uncertain"),
         "迟到旧 ACK 必须提示需要对账，而不是提交新请求"
     );
     assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
@@ -866,7 +878,7 @@ fn tracked_timeout_allows_explicit_safe_recovery_and_late_ack_reconciles() {
         detail: None,
     });
     assert_eq!(late.tone, BannerTone::Info);
-    assert!(late.message.contains("对账"));
+    assert!(late.message.contains("reconciled"), "{}", late.message);
     assert!(!tracker.privacy_outcome_unknown);
     assert!(!tracker.privacy_reconcile_required());
     assert_eq!(tracker.privacy_mode, PrivacyScreenMode::MonitorPowerOff);
@@ -923,7 +935,11 @@ fn proactive_authoritative_status_does_not_consume_pending_requests() {
         detail: Some("被控端紧急退出防窥".to_owned()),
     });
     assert_eq!(proactive.tone, BannerTone::Info);
-    assert!(proactive.message.contains("紧急退出"));
+    assert!(
+        proactive.message.contains("紧急退出"),
+        "{}",
+        proactive.message
+    );
     assert_eq!(tracker.privacy_mode, PrivacyScreenMode::Off);
     assert!(tracker.privacy_recovery_pending);
     assert_eq!(
@@ -1095,9 +1111,13 @@ fn security_shield_and_quick_popover_honor_reconcile_and_recovery_pending_states
     let reconcile_status = resolve_security_status_from_tracker(&tracker, true, true);
     assert_eq!(reconcile_status.level, SecurityStatusLevel::Attention);
     assert_eq!(reconcile_status.icon, IconName::ShieldAlert);
-    assert_eq!(reconcile_status.badge_label, "状态待确认");
-    assert!(reconcile_status.tooltip.contains("待确认"));
-    assert_ne!(reconcile_status.badge_label, "已防护");
+    assert_eq!(reconcile_status.badge_label, "State unconfirmed");
+    assert!(
+        reconcile_status.tooltip.contains("unconfirmed"),
+        "{}",
+        reconcile_status.tooltip
+    );
+    assert_ne!(reconcile_status.badge_label, "Protected");
 
     // 待对账态下点击快捷弹层防窥开关（即使传入 checked=true），必须强制收敛为 Off 恢复。
     assert_eq!(
@@ -1118,8 +1138,8 @@ fn security_shield_and_quick_popover_honor_reconcile_and_recovery_pending_states
         vd_supported: true,
         disabled_reason: None,
     });
-    assert!(reconcile_sub.contains("状态待确认"));
-    assert!(reconcile_sub.contains("关闭恢复"));
+    assert!(reconcile_sub.contains("State unconfirmed"));
+    assert!(reconcile_sub.contains("turning off to recover"));
 
     // 2. 被控端声明防窥 recovery_pending（即使本地仍记录有防护项）-> 最高优先级警示「恢复未完成」。
     let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::Off, t0 + Duration::from_secs(11));
@@ -1137,8 +1157,8 @@ fn security_shield_and_quick_popover_honor_reconcile_and_recovery_pending_states
     let recovery_status = resolve_security_status_from_tracker(&tracker, true, true);
     assert_eq!(recovery_status.level, SecurityStatusLevel::Attention);
     assert_eq!(recovery_status.icon, IconName::ShieldAlert);
-    assert_eq!(recovery_status.badge_label, "恢复未完成");
-    assert!(recovery_status.tooltip.contains("恢复未完成"));
+    assert_eq!(recovery_status.badge_label, "Recovery not finished");
+    assert!(recovery_status.tooltip.contains("recovery did not finish"));
     assert_eq!(
         resolve_privacy_popover_click_target(true, false, tracker.privacy_recovery_pending),
         PrivacyScreenMode::Off
@@ -1153,7 +1173,7 @@ fn security_shield_and_quick_popover_honor_reconcile_and_recovery_pending_states
         vd_supported: true,
         disabled_reason: None,
     });
-    assert!(recovery_sub.contains("恢复未完成"));
+    assert!(recovery_sub.contains("Recovery not finished"));
 
     // 3. 键鼠锁定处于待对账或恢复未完成时同样最高优先级警示，且点击始终收敛为 false 解锁。
     tracker.reset_for_new_session();
@@ -1161,21 +1181,21 @@ fn security_shield_and_quick_popover_honor_reconcile_and_recovery_pending_states
     let _ = tracker.expire_stale_pending(t0 + Duration::from_secs(8));
     let lock_reconcile = resolve_security_status_from_tracker(&tracker, true, false);
     assert_eq!(lock_reconcile.level, SecurityStatusLevel::Attention);
-    assert_eq!(lock_reconcile.badge_label, "状态待确认");
+    assert_eq!(lock_reconcile.badge_label, "State unconfirmed");
     assert!(!next_input_lock_toggle_target(false, true, false));
     assert!(
         format_input_lock_popover_subtitle(true, false, true, false, false, None)
-            .contains("状态待确认")
+            .contains("State unconfirmed")
     );
 
     tracker.reset_for_new_session();
     tracker.input_lock_recovery_pending = true;
     let lock_recovery = resolve_security_status_from_tracker(&tracker, true, false);
     assert_eq!(lock_recovery.level, SecurityStatusLevel::Attention);
-    assert_eq!(lock_recovery.badge_label, "恢复未完成");
+    assert_eq!(lock_recovery.badge_label, "Recovery not finished");
     assert!(!next_input_lock_toggle_target(false, false, true));
     assert!(
         format_input_lock_popover_subtitle(true, false, false, true, false, None)
-            .contains("恢复未完成")
+            .contains("Recovery not finished")
     );
 }

@@ -1,6 +1,8 @@
-//! `nndesk-infrastructure` 构建脚本：仅在 macOS 目标且启用 `desktop` 特性时，
-//! 调用系统 `clang -fobjc-arc` 自动编译 `src/platform/` 下存在的 `.m` 桥接源码并链接系统框架；
-//! Windows / Linux / 移动端目标下零外部命令调用、零副作用。
+//! `nndesk-infrastructure` build script: only for macOS targets with the `desktop` feature enabled,
+//! it calls the system `clang -fobjc-arc` to compile the `.m` bridge sources present under
+//! `src/platform/` and links system frameworks;
+//! on Windows / Linux / mobile targets it makes zero external command calls and has zero side
+//! effects.
 //!
 //! @author kongweiguang
 
@@ -10,14 +12,16 @@ use std::{
     process::Command,
 };
 
-/// 候选的 macOS Objective-C 平台桥接文件列表（含虚拟屏、防窥幕布及可选剪贴板延迟承诺桥接）。
+/// List of candidate macOS Objective-C platform bridge files (including virtual displays, the
+/// privacy curtain and the optional clipboard deferred promise bridge).
 const MACOS_OBJC_SOURCES: &[&str] = &[
     "src/platform/mac_virtual_display.m",
     "src/platform/mac_privacy_curtain.m",
     "src/platform/mac_pasteboard_promise.m",
 ];
 
-/// 构建入口：注册 `.m` 源文件变更追踪，并按目标平台条件编译 Objective-C 静态库。
+/// Build entry: registers change tracking for `.m` source files and conditionally compiles the
+/// Objective-C static library per target platform.
 fn main() {
     for rel_path in MACOS_OBJC_SOURCES {
         println!("cargo:rerun-if-changed={rel_path}");
@@ -25,12 +29,14 @@ fn main() {
     compile_macos_objc_bridges_if_needed();
 }
 
-/// 当目标操作系统为 `macos` 且启用 `desktop` 特性时，使用系统 `clang` 编译现存 `.m` 文件并打包静态库。
+/// When the target OS is `macos` and the `desktop` feature is enabled, compiles the existing `.m`
+/// files with the system `clang` and packs a static library.
 ///
-/// 设计原因与约束：
-/// - 直接驱动 macOS 系统自带 `clang` 与 `ar`，无需为 `nndesk-infrastructure` 引入额外构建期 crate 依赖，
-///   确保工作区 `Cargo.lock` 在 `--locked` 架构门禁下零变更；
-/// - 非 macOS 目标（如 Windows / Linux）立即早退，不执行任何外部进程。
+/// Design and constraints:
+/// - drives the macOS built-in `clang` and `ar` directly, with no extra build-time crate dependency
+///   for `nndesk-infrastructure`,
+///   so the workspace `Cargo.lock` stays unchanged under the `--locked` architecture gate;
+/// - non-macOS targets (such as Windows / Linux) return early without running any external process.
 fn compile_macos_objc_bridges_if_needed() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
         || env::var_os("CARGO_FEATURE_DESKTOP").is_none()
@@ -101,7 +107,8 @@ fn compile_macos_objc_bridges_if_needed() {
     }
 }
 
-/// 调用 `clang -c -fobjc-arc` 编译单个 Objective-C 源文件至目标 `.o` 文件。
+/// Calls `clang -c -fobjc-arc` to compile a single Objective-C source file into the target `.o`
+/// file.
 fn compile_single_objc_file(
     clang: &str,
     src: &Path,

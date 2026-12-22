@@ -62,7 +62,7 @@ pub fn query_windows_service_status(
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .map_err(|err| InfraError::InvalidInput {
             field: "scm",
-            reason: format!("连接 Windows 服务管理器查询状态失败：{err}"),
+            reason: format!("Failed to connect to the Windows Service Control Manager to query the status: {err}"),
         })?;
     let _scm_guard = ScHandleGuard(scm);
 
@@ -79,7 +79,7 @@ pub fn query_windows_service_status(
             }
             return Err(InfraError::InvalidInput {
                 field: "service",
-                reason: format!("查询 Windows 服务 {service_name} 失败：{err}"),
+                reason: format!("Failed to query Windows service {service_name}: {err}"),
             });
         }
     };
@@ -90,7 +90,7 @@ pub fn query_windows_service_status(
     unsafe { QueryServiceStatus(service, &mut status) }.map_err(|err| {
         InfraError::InvalidInput {
             field: "service_status",
-            reason: format!("读取 Windows 服务 {service_name} 状态失败：{err}"),
+            reason: format!("Failed to read the status of Windows service {service_name}: {err}"),
         }
     })?;
 
@@ -123,7 +123,7 @@ pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
     const ADMINS_SID_ACL: &str = "*S-1-5-32-544:(OI)(CI)F";
 
     std::fs::create_dir_all(dir)
-        .map_err(|err| InfraError::storage_io("创建系统服务数据目录", err))?;
+        .map_err(|err| InfraError::storage_io("Creating the system service data directory", err))?;
 
     let system_root = std::env::var_os("SystemRoot")
         .filter(|v| !v.is_empty())
@@ -138,7 +138,7 @@ pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
         .map_err(|err| InfraError::SystemControl {
             action: "service_dir_acl",
             reason: format!(
-                "调用 {} 锁定服务数据目录权限失败：{err}",
+                "Calling {} to lock the service data directory permissions failed: {err}",
                 icacls_path.display()
             ),
         })?;
@@ -148,7 +148,7 @@ pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
         return Err(InfraError::SystemControl {
             action: "service_dir_acl",
             reason: format!(
-                "配置服务数据目录 {} ACL 失败（exit={:?}）：{} {}",
+                "Configuring the ACL of service data directory {} failed (exit={:?}): {} {}",
                 dir.display(),
                 output.status.code(),
                 stdout.trim(),
@@ -162,7 +162,8 @@ pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
 /// 非 Windows 平台按常规目录创建处理。
 #[cfg(not(windows))]
 pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
-    std::fs::create_dir_all(dir).map_err(|err| InfraError::storage_io("创建系统服务数据目录", err))
+    std::fs::create_dir_all(dir)
+        .map_err(|err| InfraError::storage_io("Creating the system service data directory", err))
 }
 
 /// 等待 Windows 服务退出过渡态的轮询步长（250ms）。
@@ -236,7 +237,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     }
     .map_err(|err| InfraError::InvalidInput {
         field: "scm",
-        reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
+        reason: format!("Failed to open the Windows Service Control Manager (run with administrator rights): {err}"),
     })?;
     let _scm_guard = ScHandleGuard(scm);
 
@@ -280,7 +281,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                         .map_err(|open_err| InfraError::InvalidInput {
                             field: "service",
                             reason: format!(
-                                "打开既有 Windows 服务 {} 失败：{open_err}",
+                                "Failed to open the existing Windows service {}: {open_err}",
                                 config.service_name
                             ),
                         })?,
@@ -304,7 +305,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                     .map_err(|cfg_err| InfraError::InvalidInput {
                         field: "service",
                         reason: format!(
-                            "更新 Windows 服务 {} 启动配置失败：{cfg_err}",
+                            "Failed to update the startup config of Windows service {}: {cfg_err}",
                             config.service_name
                         ),
                     })?;
@@ -312,7 +313,10 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                 }
                 return Err(InfraError::InvalidInput {
                     field: "service",
-                    reason: format!("注册 Windows 服务 {} 失败：{err}", config.service_name),
+                    reason: format!(
+                        "Failed to register Windows service {}: {err}",
+                        config.service_name
+                    ),
                 });
             }
         }
@@ -376,7 +380,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
             if status.dwCurrentState == SERVICE_STOP_PENDING {
                 return Err(InfraError::InvalidInput {
                     field: "service_start",
-                    reason: "Windows 服务正在停止中，超时未完成停机，请稍后重试".to_owned(),
+                    reason: "The Windows service is stopping and did not finish within the timeout. Try again later".to_owned(),
                 });
             }
         }
@@ -399,7 +403,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                         if !wait_service_stopped_bounded(service.0) {
                             return Err(InfraError::InvalidInput {
                                 field: "service_start",
-                                reason: "Windows 服务正在停止中，超时未完成停机，请稍后重试"
+                                reason: "The Windows service is stopping and did not finish within the timeout. Try again later"
                                     .to_owned(),
                             });
                         }
@@ -418,7 +422,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                         return Err(InfraError::InvalidInput {
                             field: "service_start",
                             reason: format!(
-                                "启动 Windows 服务 {} 失败：{retry_err}",
+                                "Failed to start Windows service {}: {retry_err}",
                                 config.service_name
                             ),
                         });
@@ -428,7 +432,10 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
         } else {
             return Err(InfraError::InvalidInput {
                 field: "service_start",
-                reason: format!("启动 Windows 服务 {} 失败：{err}", config.service_name),
+                reason: format!(
+                    "Failed to start Windows service {}: {err}",
+                    config.service_name
+                ),
             });
         }
     }
@@ -450,7 +457,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
                 return Err(InfraError::InvalidInput {
                     field: "service_start",
                     reason: format!(
-                        "Windows 服务 {} 启动后意外停止（win32_exit={}）",
+                        "Windows service {} stopped unexpectedly after starting (win32_exit={})",
                         config.service_name, status.dwWin32ExitCode
                     ),
                 });
@@ -461,7 +468,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     Err(InfraError::InvalidInput {
         field: "service_start",
         reason: format!(
-            "等待 Windows 服务 {} 进入运行态超时（最后状态码：{:?}）",
+            "Timed out waiting for Windows service {} to reach the running state (last state code: {:?})",
             config.service_name, last_state
         ),
     })
@@ -473,7 +480,7 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     let _ = config.build_service_command_line()?;
     Err(InfraError::invalid_input(
         "platform",
-        "当前平台非 Windows，不支持 SCM 服务安装",
+        "This is not Windows, so SCM service installation is not supported",
     ))
 }
 

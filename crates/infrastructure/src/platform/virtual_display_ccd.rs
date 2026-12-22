@@ -110,7 +110,7 @@ pub(crate) fn detach_windows_virtual_adapter(device_name: &str) -> Result<(), In
     }
     if !is_virtual_topology_entry(target_entry) {
         return Err(ccd_err(format!(
-            "拒绝分离物理显示器 {}",
+            "Refused to detach physical display {}",
             target_entry.device_name
         )));
     }
@@ -120,7 +120,7 @@ pub(crate) fn detach_windows_virtual_adapter(device_name: &str) -> Result<(), In
         .any(|entry| entry.active && !entry.device_name.eq_ignore_ascii_case(device_name));
     if !has_other_active {
         return Err(InfraError::WouldBlackout {
-            reason: format!("拒绝分离唯一活跃显示器 {device_name}"),
+            reason: format!("Refused to detach the only active display {device_name}"),
         });
     }
 
@@ -143,7 +143,7 @@ pub(crate) fn detach_windows_virtual_adapter(device_name: &str) -> Result<(), In
     {
         set_source_mode_position(&mut modes, promote_path, 0, 0);
     }
-    apply_ccd_with_active_only_fallback(&mut paths, &modes, "分离虚拟显示器路径")
+    apply_ccd_with_active_only_fallback(&mut paths, &modes, "Detaching the virtual display path")
 }
 
 /// 按之前保存的 `DisplayTopologySnapshot` 在内存态安全还原物理/虚拟显示拓扑与分辨率。
@@ -233,7 +233,11 @@ pub(crate) fn restore_host_topology_with_ccd(
             }
         }
         if touched {
-            apply_ccd_with_active_only_fallback(&mut paths, &modes, "还原在线显示器布局")?;
+            apply_ccd_with_active_only_fallback(
+                &mut paths,
+                &modes,
+                "Restoring the online display layout",
+            )?;
         }
     }
 
@@ -243,10 +247,12 @@ pub(crate) fn restore_host_topology_with_ccd(
             mode_errors.push(format!("{dev_name}: {err}"));
         }
     }
-    mode_errors
-        .is_empty()
-        .then_some(())
-        .ok_or_else(|| ccd_err(format!("还原分辨率部分异常：{}", mode_errors.join("；"))))
+    mode_errors.is_empty().then_some(()).ok_or_else(|| {
+        ccd_err(format!(
+            "Restoring the resolution partly failed: {}",
+            mode_errors.join("; ")
+        ))
+    })
 }
 
 /// 查询 Windows CCD 路径与模式表（内置 `ERROR_INSUFFICIENT_BUFFER` 重试）。
@@ -261,7 +267,7 @@ pub(crate) fn query_ccd_buffers(
         let rc = unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
         if rc != ERROR_SUCCESS {
             return Err(ccd_err(format!(
-                "GetDisplayConfigBufferSizes 失败（{}）",
+                "GetDisplayConfigBufferSizes failed ({})",
                 rc.0
             )));
         }
@@ -285,9 +291,11 @@ pub(crate) fn query_ccd_buffers(
         if qrc == ERROR_INSUFFICIENT_BUFFER && attempt + 1 < MAX_ATTEMPTS {
             continue;
         }
-        return Err(ccd_err(format!("QueryDisplayConfig 失败（{}）", qrc.0)));
+        return Err(ccd_err(format!("QueryDisplayConfig failed ({})", qrc.0)));
     }
-    Err(ccd_err("QueryDisplayConfig 多次重试后缓冲区仍不足"))
+    Err(ccd_err(
+        "The QueryDisplayConfig buffer is still too small after several retries",
+    ))
 }
 
 /// 尝试在内存态激活刚通过 IddCx 握手但尚未附着桌面的虚拟屏路径（过滤无效目标与已占用 `sourceId`，重置 `INVALID` 索引交内核分配）。
@@ -321,9 +329,11 @@ fn attach_path_in_memory_ccd(device_name: &str) -> Result<(), InfraError> {
     paths.retain(|p| (p.flags & CCD_PATH_ACTIVE_BIT) != 0);
     let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
     let rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
-    (rc == ERROR_SUCCESS.0 as i32)
-        .then_some(())
-        .ok_or_else(|| ccd_err(format!("内存态激活虚拟显示输出路径失败（错误码 {rc}）")))
+    (rc == ERROR_SUCCESS.0 as i32).then_some(()).ok_or_else(|| {
+        ccd_err(format!(
+            "In-memory activation of the virtual display output path failed (error code {rc})"
+        ))
+    })
 }
 
 /// 查询单条 CCD 路径源端对应的 GDI 设备名（如 `\\.\DISPLAY1`）。
@@ -375,7 +385,9 @@ pub(crate) fn activate_windows_virtual_adapter(
     _: u16,
     _: VirtualDisplayMountMode,
 ) -> Result<(), InfraError> {
-    Err(ccd_err("非 Windows 不支持 CCD/IddCx 激活"))
+    Err(ccd_err(
+        "CCD/IddCx activation is not supported on non-Windows platforms",
+    ))
 }
 /// 非 Windows 平台占位：拒绝调用 Windows CCD 物理屏信号关断。
 #[cfg(not(windows))]
@@ -384,7 +396,9 @@ pub(crate) fn blank_physical_displays_keep_virtual_ccd(
     _: u32,
     _: &[String],
 ) -> Result<(), InfraError> {
-    Err(ccd_err("非 Windows 不支持 CCD 熄屏"))
+    Err(ccd_err(
+        "CCD screen-off is not supported on non-Windows platforms",
+    ))
 }
 /// 非 Windows 平台空操作：虚拟屏分离在非 Windows 宿主无需执行 CCD 调用。
 #[cfg(not(windows))]

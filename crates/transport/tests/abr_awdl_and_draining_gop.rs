@@ -1,4 +1,5 @@
-//! Wave 1 传输流控（单流排空、`draining_gop` 防 IDR 雪崩、多订阅者编码背压）与抗 Wi-Fi AWDL 抖动 ABR 回归测试集。
+//! Wave 1 transport flow control (single stream drain, `draining_gop` against IDR avalanches,
+//! multi-subscriber encode backpressure) and Wi-Fi AWDL jitter-resistant ABR regression tests.
 //!
 //! @author kongweiguang
 
@@ -30,7 +31,7 @@ use nndesk_transport::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// 构造测试用 `VideoFrameHeader`。
+/// Builds a `VideoFrameHeader` for tests.
 fn make_header(seq: u64, display_id: u16, keyframe: bool, payload_len: usize) -> VideoFrameHeader {
     let flags = if keyframe {
         FrameFlags::empty()
@@ -49,7 +50,7 @@ fn make_header(seq: u64, display_id: u16, keyframe: bool, payload_len: usize) ->
     )
 }
 
-/// 构造测试用 `AbrSample`。
+/// Builds an `AbrSample` for tests.
 fn make_abr_sample(
     path_kind: TransportPathKind,
     rtt_ms: u32,
@@ -76,7 +77,8 @@ struct LoopbackPair {
 }
 
 impl LoopbackPair {
-    /// 建立一对环回 `IrohTransportEndpoint` 与已连接的 `(viewer, host)` 对端句柄。
+    /// Sets up a pair of loopback `IrohTransportEndpoint`s and connected `(viewer, host)` peer
+    /// handles.
     async fn connect(cfg: VideoQueueConfig) -> Result<Self, Box<dyn std::error::Error>> {
         let host_ep =
             IrohTransportEndpoint::bind(EndpointConfig::loopback().with_video_queue(cfg)).await?;
@@ -96,7 +98,7 @@ impl LoopbackPair {
         })
     }
 
-    /// 有界优雅关闭环回连接与双端点。
+    /// Gracefully closes the loopback connection and both endpoints within a bound.
     async fn close(self) -> Result<(), Box<dyn std::error::Error>> {
         let at = Instant::now() + Duration::from_secs(3);
         self.viewer.close("done", at).await?;
@@ -107,9 +109,12 @@ impl LoopbackPair {
     }
 }
 
-/// 验证 Relay 统一速率耦合策略：350/500/1000/2000 kbps 精确产出 80ms 字节预算，
-/// 多屏聚合预算只均分一次（不被 256 kbps 单屏编码下限抬高），`cwnd/srtt` 参与取小，
-/// 且 `GopStreamEstimator` 在 350 kbps 慢速排空下不再被旧 64 KiB/s 地板高估。
+/// Verifies the unified Relay rate coupling policy: 350/500/1000/2000 kbps produce exactly the 80ms
+/// byte budget,
+/// the multi-display aggregate budget is split only once (not raised by the 256 kbps per-display
+/// encode floor), `cwnd/srtt` takes part in the minimum,
+/// and `GopStreamEstimator` is no longer overestimated by the old 64 KiB/s floor when draining
+/// slowly at 350 kbps.
 #[test]
 fn relay_rate_coupled_pacing_and_slow_drain_use_real_slot_bps() {
     let rtt = Duration::from_millis(600);
@@ -127,7 +132,8 @@ fn relay_rate_coupled_pacing_and_slow_drain_use_real_slot_bps() {
         assert_eq!(quad.budget_bytes, (quad.slot_bps * 80).div_ceil(1_000));
     }
 
-    // 5 屏共享 350 kbps 时每屏真实 70 kbps（8750 B/s），绝不被 256 kbps 单屏编码下限抬到 32 KiB/s。
+    // With 5 displays sharing 350 kbps each display really gets 70 kbps (8750 B/s), never raised to
+    // 32 KiB/s by the 256 kbps per-display encode floor.
     let five_display = compute_relay_link_pacing(
         TransportPathKind::Relay,
         Duration::from_millis(600),
@@ -138,7 +144,8 @@ fn relay_rate_coupled_pacing_and_slow_drain_use_real_slot_bps() {
     assert_eq!(five_display.slot_bps, 8_750);
     assert!(five_display.slot_bps < 32_000);
 
-    // cwnd/srtt = 37500 / 0.4s = 93750 B/s，低于目标 2000 kbps (250000 B/s) 时必须取小。
+    // cwnd/srtt = 37500 / 0.4s = 93750 B/s, which is lower than the 2000 kbps target (250000 B/s),
+    // so the minimum must be taken.
     let cwnd_bound = compute_relay_link_pacing(
         TransportPathKind::Relay,
         Duration::from_millis(400),
@@ -160,7 +167,8 @@ fn relay_rate_coupled_pacing_and_slow_drain_use_real_slot_bps() {
     );
 }
 
-/// 验证速率中途跃升时，已流逝时间必须按上一时刻速率结算，绝不追溯按高速率少计在途字节。
+/// Verifies that when the rate jumps midway, elapsed time must be settled at the previous rate,
+/// never retroactively at the higher rate undercounting in-flight bytes.
 #[test]
 fn gop_estimator_rate_change_never_retroactively_reaccounts_past_interval() {
     let t0 = Instant::now();
@@ -182,8 +190,10 @@ fn gop_estimator_rate_change_never_retroactively_reaccounts_past_interval() {
     );
 }
 
-/// 验证增量准入严格执行 `unsent + frame <= budget`，等待时长由超额字节/速率直接计算并受截止时间约束，
-/// 同时保留 GoP 完全排空时单帧超大 P 帧在剩余截止时间内的一次性放行例外。
+/// Verifies that delta admission strictly enforces `unsent + frame <= budget`, with the wait
+/// computed directly from excess bytes/rate and bound by the deadline,
+/// while keeping the one-off exception letting a single oversized P-frame through within the
+/// remaining deadline when the GoP has fully drained.
 #[test]
 fn delta_admission_enforces_80ms_budget_with_single_oversized_exception() {
     let budget = 5_000;
@@ -202,7 +212,8 @@ fn delta_admission_enforces_80ms_budget_with_single_oversized_exception() {
         DeltaAdmission::Wait(Duration::from_millis(100)),
         "等待时长必须被剩余截止时间封顶"
     );
-    // 单帧 10000B 于 62500 B/s 下需 160ms：恰好等于剩余截止时间可放行，少 1ms 必须丢弃。
+    // A single 10000B frame at 62500 B/s needs 160ms: exactly equal to the remaining deadline it
+    // passes, and 1ms less it must be dropped.
     assert_eq!(
         evaluate_delta_admission(0, 10_000, budget, slot_bps, deadline),
         DeltaAdmission::Admit
@@ -218,8 +229,10 @@ fn delta_admission_enforces_80ms_budget_with_single_oversized_exception() {
     );
 }
 
-/// 验证首个完整 IDR 流仍在排空时，不再凭 `sent_frames > 0` 误判首帧已送达：
-/// 新 IDR 不可抢占/等待 ACK 抢占，首帧关键帧预算维持 6000ms 保护，排空确认后才恢复常规抢占。
+/// Verifies that while the first complete IDR stream is still draining, `sent_frames > 0` no longer
+/// wrongly implies the first frame was delivered:
+/// new IDRs cannot preempt/preempt during the ACK wait, the first keyframe budget keeps its 6000ms
+/// protection, and normal preemption resumes only after the drain is confirmed.
 #[test]
 fn first_intact_idr_drain_blocks_redundant_idr_preemption_and_preserves_keyframe_budget() {
     let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
@@ -276,8 +289,10 @@ fn first_intact_idr_drain_blocks_redundant_idr_preemption_and_preserves_keyframe
     assert!(backlog.should_preempt_awaiting_ack());
 }
 
-/// 验证单流 `GopStreamEstimator` 累计字节严格单调递增、亚毫秒高频轮询零截断死锁、
-/// 链路降速下未发字节仍严格单调递减归零，且 `decide_gop_termination` 精确区分半帧损坏与排空状态。
+/// Verifies that a single stream's `GopStreamEstimator` cumulative bytes increase strictly
+/// monotonically, sub-millisecond high-frequency polling has zero truncation deadlock,
+/// unsent bytes still decrease strictly monotonically to zero when the link slows, and
+/// `decide_gop_termination` precisely tells a corrupted half frame from the drain state.
 #[test]
 fn gop_estimator_monotonic_drain_immune_to_loss_regression_and_crosstalk() {
     let t0 = Instant::now();
@@ -324,9 +339,12 @@ fn gop_estimator_monotonic_drain_immune_to_loss_regression_and_crosstalk() {
     );
 }
 
-/// 真实双 Iroh QUIC 环回测试：发送大体积 4K IDR（512 KiB）后瞬间涌入 8 帧高刷 P 帧挤满队列淘汰未入流 P 帧，
-/// 在途首帧 4K IDR 必须通过 `draining_gop` 完整送达出画面（严禁被 `reset(0x1002)` 误杀成黑屏），并在新 IDR 后恢复。
-/// 仅主屏回调满足恢复条件；单个观察者可直接消费回调提前留下的许可。
+/// Real dual Iroh QUIC loopback test: after sending a large 4K IDR (512 KiB), 8 high refresh
+/// P-frames flood in at once, filling the queue and evicting P-frames not yet in the stream;
+/// the in-flight first frame 4K IDR must be fully delivered and displayed through `draining_gop`
+/// (never killed into a black screen by `reset(0x1002)`), recovering after a new IDR.
+/// Only the primary display callback meets the recovery condition; a single observer can consume
+/// the permit the callback left earlier directly.
 #[tokio::test]
 async fn loopback_unwritten_delta_overflow_preserves_inflight_4k_idr_in_draining_gop()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -396,7 +414,8 @@ async fn loopback_unwritten_delta_overflow_preserves_inflight_4k_idr_in_draining
     pair.close().await
 }
 
-/// 验证大体积 4K IDR 动态预算及 `IrohPeerTransport::set_video_target_bitrate_kbps` 在生产发送槽位（含已有与新建槽位）全链路生效。
+/// Verifies the large 4K IDR dynamic budget and `IrohPeerTransport::set_video_target_bitrate_kbps`
+/// take effect across the whole chain of production send slots (both existing and new slots).
 #[tokio::test]
 async fn large_4k_keyframe_dynamically_extends_budget_and_syncs_through_peer_slots()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -420,7 +439,8 @@ async fn large_4k_keyframe_dynamically_extends_budget_and_syncs_through_peer_slo
     let before_sync = host
         .display_video_frame_budget(0, &large_4k_idr)
         .ok_or("主屏槽位应已激活")?;
-    // 通过生产公开入口将目标码率压低至 1.5 Mbps：既有主屏槽位与后续新建副屏槽位均必须实时放宽 4K IDR 预算！
+    // Press the target bitrate down to 1.5 Mbps through the production public entry: both the
+    // existing primary slot and a secondary slot created later must relax the 4K IDR budget live!
     host.set_video_target_bitrate_kbps(1_500);
     assert_eq!(host.video_target_bitrate_kbps(), 1_500);
     let after_sync_d0 = host
@@ -449,8 +469,11 @@ async fn large_4k_keyframe_dynamically_extends_budget_and_syncs_through_peer_slo
     pair.close().await
 }
 
-/// 验证接收端丢弃 `draining_gop` 旧流迟到帧、过滤陈旧 `StreamReset`，并在半截 22B 帧头或预注册 0B Reset 下精确归因屏幕。
-/// 先用同屏关键帧解除截断后的周期性 IDR 催促，使下一次事件只可能来自零字节流。
+/// Verifies that the receiver drops late frames of old `draining_gop` streams, filters stale
+/// `StreamReset`s, and attributes the display precisely for a 22B half frame header or a
+/// pre-registered 0B Reset.
+/// First lift the periodic IDR nag after truncation with a keyframe of the same display, so the
+/// next event can only come from the zero-byte stream.
 #[tokio::test]
 async fn receiver_drops_late_draining_gop_frames_and_salvages_partial_header_display_id()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -478,9 +501,11 @@ async fn receiver_drops_late_draining_gop_frames_and_salvages_partial_header_dis
 
     let pair = LoopbackPair::connect(VideoQueueConfig::default()).await?;
     let (viewer, host) = (&pair.viewer, &pair.host);
-    // 写入 22 字节半截帧头后以 finish() 正常截断流：QUIC 保证前 22 字节可靠有序送达后再以 EOF 触发
-    // `HeaderReadResult::ResetOrTruncated`，避免 `sleep(15ms) + reset()` 在高负载 CI 上因 RFC 9000 允许
-    // `RESET_STREAM` 丢弃未确认前缀而偶发丢失 `display_id` 归因。
+    // After writing a 22-byte half frame header, truncate the stream normally with finish(): QUIC
+    // guarantees the first 22 bytes arrive reliably in order before EOF triggers
+    // `HeaderReadResult::ResetOrTruncated`, avoiding `sleep(15ms) + reset()` occasionally losing
+    // the `display_id` attribution on heavily loaded CI because RFC 9000 allows
+    // `RESET_STREAM` to drop the unacknowledged prefix.
     let mut raw_uni = host.connection().open_uni().await?;
     raw_uni.write_all(&full_hdr[..22]).await?;
     raw_uni.finish()?;
@@ -514,7 +539,8 @@ async fn receiver_drops_late_draining_gop_frames_and_salvages_partial_header_dis
     pair.close().await
 }
 
-/// 验证多订阅者按 `display_id` 聚合编码背压：**仅当该屏幕全部活跃订阅槽位均滞留 > 25ms** 时才置位背压。
+/// Verifies that multi-subscriber encode backpressure is aggregated per `display_id`: backpressure
+/// is set **only when every active subscription slot of the display lags > 25ms**.
 #[test]
 fn multi_subscriber_backpressure_triggers_only_when_all_active_slots_lag_over_25ms() {
     let hub = VideoDisplayBackpressureHub::new();
@@ -541,8 +567,10 @@ fn multi_subscriber_backpressure_triggers_only_when_all_active_slots_lag_over_25
     assert!(!token_d0.is_backpressured());
 }
 
-/// 验证非混叠 `290ms` 采样步长下（真实覆盖 `>= 8` 次 AWDL 90ms 离信道脉冲）全程保持 `Healthy` 0 次误砍码率，
-/// 且持续 `> 1s` 的真实 Bufferbloat 精准降码率且不发自残式 IDR。
+/// Verifies that at a non-aliasing `290ms` sample step (really covering `>= 8` AWDL 90ms
+/// off-channel pulses) it stays `Healthy` throughout with 0 wrong bitrate cuts,
+/// and that real Bufferbloat lasting `> 1s` lowers the bitrate precisely without sending
+/// self-harming IDRs.
 #[test]
 fn awdl_524ms_90ms_pulses_keep_healthy_while_standing_bufferbloat_cuts_without_idr() {
     let mut abr = AbrController::new(AbrConfig {
@@ -604,8 +632,11 @@ fn awdl_524ms_90ms_pulses_keep_healthy_while_standing_bufferbloat_cuts_without_i
     assert!(saw_delay_backoff && abr.current_bitrate_kbps() < before_bloat);
 }
 
-/// 回归测试：还原组合根 `WebRtcSessionSlot::sample_abr_inputs` 先取空闲 Iroh 连接 `ext_windows(20ms)`、
-/// 再仅覆写 `activity.rtt_ms_f32 = Some(150.0)` 的场景，验证 `windows_source_rtt_ms` 校验生效、绝不致盲 P2P Bufferbloat。
+/// Regression test: reproduces the composition root case where
+/// `WebRtcSessionSlot::sample_abr_inputs` first takes the idle Iroh connection's
+/// `ext_windows(20ms)`,
+/// then only overwrites `activity.rtt_ms_f32 = Some(150.0)`, verifying the `windows_source_rtt_ms`
+/// check works and P2P Bufferbloat is never blinded.
 #[test]
 fn webrtc_p2p_rtt_override_ignores_stale_iroh_ext_windows_and_detects_bufferbloat() {
     let mut abr = AbrController::new(AbrConfig {
@@ -625,7 +656,8 @@ fn webrtc_p2p_rtt_override_ignores_stale_iroh_ext_windows_and_detects_bufferbloa
     let mut detected_bloat = false;
     for _ in 0..6 {
         now += Duration::from_millis(290);
-        // 模拟 host_ext_handlers：保留空闲 Iroh 的 ext_windows=(20,20) 与 windows_source_rtt_ms=Some(20)，仅覆写 P2P rtt=150ms。
+        // Simulates host_ext_handlers: keeps the idle Iroh's ext_windows=(20,20) and
+        // windows_source_rtt_ms=Some(20), only overwriting the P2P rtt=150ms.
         let mut p2p_overridden = base_iroh_act;
         p2p_overridden.rtt_ms_f32 = Some(150.0);
         let d = abr.observe_with_activity(
@@ -643,7 +675,8 @@ fn webrtc_p2p_rtt_override_ignores_stale_iroh_ext_windows_and_detects_bufferbloa
     );
 }
 
-/// 验证同为 `DirectLan` 的有线网卡（`PathId(0)`，`0.4ms`）热切换至 Wi-Fi（`PathId(1)`，`58.0ms`）时立即重置基线。
+/// Verifies that a hot switch from a wired NIC (`PathId(0)`, `0.4ms`) to Wi-Fi (`PathId(1)`,
+/// `58.0ms`), both `DirectLan`, resets the baseline immediately.
 #[test]
 fn wired_to_wifi_same_direct_lan_path_id_change_resets_rtt_baseline_immediately() {
     let mut tracker = SlidingMinRttTracker::new();
@@ -690,9 +723,12 @@ fn wired_to_wifi_same_direct_lan_path_id_change_resets_rtt_baseline_immediately(
     assert!((abr.baseline_rtt_ms().unwrap_or(0.0) - 58.0).abs() < 0.05);
 }
 
-/// 验证 DirectLan / DirectWan 保持原有宽松增量准入：仅按 `unsent <= max_bytes` 判定，
-/// 不因单帧 400 KiB 大于预算或剩余截止时间为 0 而误触发 Relay 严格准入与 IDR 恢复；
-/// 同时验证多屏 Direct 字节预算与 Relay 严格行为互不串联。
+/// Verifies that DirectLan / DirectWan keep the original relaxed delta admission: judged only by
+/// `unsent <= max_bytes`,
+/// never wrongly triggering strict Relay admission and IDR recovery because a single 400 KiB frame
+/// exceeds the budget or the remaining deadline is 0;
+/// also verifies that the multi-display Direct byte budget and strict Relay behaviour do not bleed
+/// into each other.
 #[test]
 fn direct_paths_keep_large_delta_admission_and_multi_display_budgets() {
     let rtt = Duration::from_millis(100);
@@ -783,7 +819,8 @@ fn direct_paths_keep_large_delta_admission_and_multi_display_budgets() {
     );
 }
 
-/// 验证估算器在速率下调时按段结算，并完全忽略倒退的乱序时间戳（不得改写 last_rate_bps）。
+/// Verifies that the estimator settles by segment when the rate drops, and fully ignores backwards
+/// out-of-order timestamps (must not rewrite last_rate_bps).
 #[test]
 fn gop_estimator_handles_rate_decrease_and_ignores_out_of_order_timestamps() {
     let t0 = Instant::now();
@@ -818,8 +855,10 @@ fn gop_estimator_handles_rate_decrease_and_ignores_out_of_order_timestamps() {
     );
 }
 
-/// 验证预算等待返回最新重采样速率：多屏缩减、速率变化或路径换代期间不会把旧 `slot_bps`
-/// 带回后续写盘/疏散记录，且等待可被抢占与取消令牌即时中断。
+/// Verifies that the budget wait returns the latest resampled rate: during multi-display shrinking,
+/// rate changes or path generation changes the old `slot_bps`
+/// is not carried back into later write/evacuation records, and the wait can be interrupted
+/// instantly by preemption and the cancel token.
 #[tokio::test]
 async fn wait_result_carries_latest_rate_across_slot_and_rate_changes() {
     let now = Instant::now();

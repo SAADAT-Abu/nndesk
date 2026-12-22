@@ -7,7 +7,7 @@ use nndesk_domain::{DeviceOs, EndpointIdentity};
 /// 使用真实领域设备，确保默认页签来自持久化模型。
 fn device() -> Device {
     Device::new(
-        "远端",
+        "Remote",
         EndpointIdentity::parse("test-remote-12345678").unwrap(),
         DeviceOs::Windows,
         Utc::now(),
@@ -36,21 +36,21 @@ fn multilingual_filter_and_selection_survive_search_refresh_and_failed_save() {
     let mut chat = entry("微信");
     chat.english_name = Some("WeChat".into());
     chat.window_titles.push("项目讨论".into());
-    picker.loaded(Ok(vec![chat.clone(), entry("音乐")]), "");
+    picker.loaded(Ok(vec![chat.clone(), entry("Music")]), "");
     picker.toggle(0);
     for query in ["微信", "weixin", "wx", "wEchAt", "讨论"] {
         picker.filter(query);
         assert_eq!(picker.visible, [0], "{query}");
     }
-    picker.filter("音乐");
+    picker.filter("Music");
     picker.toggle(0);
     picker.filter("没有匹配");
     assert!(picker.visible.is_empty());
     assert_eq!(picker.batch().len(), 2);
     assert_eq!(picker.remaining(), MAX_QUICK_LAUNCH_APPS - 2);
-    picker.loaded(Err("连接失败".into()), "");
+    picker.loaded(Err("Connection failed".into()), "");
     assert_eq!(picker.selected.len(), 2);
-    picker.loaded(Ok(vec![entry("音乐"), chat]), "");
+    picker.loaded(Ok(vec![entry("Music"), chat]), "");
     picker.saving = true;
     picker.toggle(0);
     assert!(!picker.finish(Err("写入失败".into())));

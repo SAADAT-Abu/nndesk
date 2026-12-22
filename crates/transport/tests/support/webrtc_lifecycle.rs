@@ -1,10 +1,12 @@
-//! 用真实 SCTP 通道核对浏览器和宿主的升级与终止条件。@author kongweiguang
+//! Uses real SCTP channels to check the browser and host upgrade and termination conditions.
+//! @author kongweiguang
 
 use super::*;
 use nndesk_protocol::WEBRTC_DC_CTRL;
 use nndesk_transport::ordered_reliable_channel_config;
 
-/// 仅改变浏览器创建的通道集合，复用真实 UDP、SDP 与宿主事件循环。
+/// Changes only the set of channels the browser creates, reusing the real UDP, SDP and host event
+/// loop.
 async fn negotiate(
     with_bulk: bool,
 ) -> (
@@ -88,7 +90,8 @@ async fn negotiate(
     (bridge, signal_rx, event_rx, driver)
 }
 
-/// 两条真实通道已开，第一条后续信令必须是硬超时，并应关闭信令发送端。
+/// Two real channels are open; the first later signal must be the hard timeout, and the signalling
+/// sender should be closed.
 #[tokio::test]
 async fn missing_bulk_keeps_hard_deadline_armed() {
     let (bridge, mut signals, _events, driver) = negotiate(false).await;
@@ -99,7 +102,8 @@ async fn missing_bulk_keeps_hard_deadline_armed() {
     driver.abort();
 }
 
-/// 单线程运行时在填满队列与提交回退之间不会调度消费者，精确覆盖满载竞态。
+/// A single-threaded runtime does not schedule the consumer between filling the queue and
+/// submitting the fallback, precisely covering the full-queue race.
 #[tokio::test]
 async fn hard_fallback_preempts_full_reliable_queue() {
     let (bridge, mut signals, mut events, driver) = negotiate(true).await;

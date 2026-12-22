@@ -42,15 +42,18 @@ pub fn verifying_key_from_base64(encoded: &str) -> Result<VerifyingKey, InfraErr
     let bytes = STANDARD
         .decode(trimmed)
         .map_err(|error| InfraError::Update {
-            reason: format!("更新公钥 Base64 编码无效：{error}"),
+            reason: format!("Invalid update public key Base64 encoding: {error}"),
         })?;
     let bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|raw: Vec<u8>| InfraError::Update {
-            reason: format!("Ed25519 更新公钥必须为 32 字节，实际为 {} 字节", raw.len()),
+            reason: format!(
+                "The Ed25519 update public key must be 32 bytes, actual {} bytes",
+                raw.len()
+            ),
         })?;
     VerifyingKey::from_bytes(&bytes).map_err(|error| InfraError::Update {
-        reason: format!("Ed25519 更新公钥格式无效：{error}"),
+        reason: format!("Invalid Ed25519 update public key format: {error}"),
     })
 }
 
@@ -61,53 +64,63 @@ pub fn parse_and_verify_envelope(
 ) -> Result<VerifiedEnvelope, InfraError> {
     if envelope_bytes.is_empty() {
         return Err(InfraError::Update {
-            reason: "更新签名信封为空".to_owned(),
+            reason: "The update signature envelope is empty".to_owned(),
         });
     }
     if envelope_bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(InfraError::Update {
-            reason: format!("更新签名信封超出安全上限（{MAX_ENVELOPE_BYTES} 字节）"),
+            reason: format!(
+                "The update signature envelope exceeds the safety limit ({MAX_ENVELOPE_BYTES} bytes)"
+            ),
         });
     }
 
     let envelope: SignedEnvelopeV1 =
         serde_json::from_slice(envelope_bytes).map_err(|error| InfraError::Update {
-            reason: format!("更新签名信封 JSON 解析失败：{error}"),
+            reason: format!("Failed to parse the update signature envelope JSON: {error}"),
         })?;
     if envelope.schema_version != 1 {
         return Err(InfraError::Update {
-            reason: format!("不支持的更新签名信封版本：v{}", envelope.schema_version),
+            reason: format!(
+                "Unsupported update signature envelope version: v{}",
+                envelope.schema_version
+            ),
         });
     }
     if envelope.algorithm != "Ed25519" {
         return Err(InfraError::Update {
-            reason: format!("不支持的更新签名算法：{}", envelope.algorithm),
+            reason: format!(
+                "Unsupported update signature algorithm: {}",
+                envelope.algorithm
+            ),
         });
     }
 
     let payload = STANDARD
         .decode(envelope.payload)
         .map_err(|error| InfraError::Update {
-            reason: format!("更新清单载荷 Base64 解码失败：{error}"),
+            reason: format!("Failed to decode the update manifest payload Base64: {error}"),
         })?;
     if payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES {
         return Err(InfraError::Update {
-            reason: format!("更新清单载荷长度异常（允许 1..={MAX_PAYLOAD_BYTES} 字节）"),
+            reason: format!(
+                "Abnormal update manifest payload length (allowed 1..={MAX_PAYLOAD_BYTES} bytes)"
+            ),
         });
     }
 
     let sig_bytes = STANDARD
         .decode(envelope.signature)
         .map_err(|error| InfraError::Update {
-            reason: format!("更新清单签名 Base64 解码失败：{error}"),
+            reason: format!("Failed to decode the update manifest signature Base64: {error}"),
         })?;
     let signature = Signature::from_slice(&sig_bytes).map_err(|error| InfraError::Update {
-        reason: format!("Ed25519 签名字节无效：{error}"),
+        reason: format!("Invalid Ed25519 signature bytes: {error}"),
     })?;
 
     key.verify_strict(&payload, &signature)
         .map_err(|_| InfraError::Update {
-            reason: "更新清单 Ed25519 签名校验失败，已拒绝不受信任的发布元数据".to_owned(),
+            reason: "The update manifest Ed25519 signature verification failed; untrusted release metadata was rejected".to_owned(),
         })?;
 
     Ok(VerifiedEnvelope {

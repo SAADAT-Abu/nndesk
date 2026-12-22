@@ -1,21 +1,25 @@
-//! 跨平台光标形状像素转换（COLOR / MONOCHROME / MASKED_COLOR → RGBA32）、
-//! Win11 反色 XOR 光标高对比白边 Halo 合成、系统 `GetCursorInfo` 可见性交叉校验与内容指纹去重器。
+//! Cross-platform cursor shape pixel conversion (COLOR / MONOCHROME / MASKED_COLOR -> RGBA32),
+//! Win11 inverted XOR cursor high-contrast white halo composition, system `GetCursorInfo`
+//! visibility cross-check and content fingerprint deduplication.
 //!
 //! @author kongweiguang
 
 use nndesk_protocol::CursorShapeUpdate;
 
-/// FNV-1a 64 位偏移基值，用于无外部依赖计算光标形状内容哈希。
+/// FNV-1a 64-bit offset basis, for computing the cursor shape content hash without external
+/// dependencies.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-/// FNV-1a 64 位素数。
+/// FNV-1a 64-bit prime.
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// 反色 XOR 光标核心填充像素（不透明深炭色核心，与外圈 1px 白色高对比描边配对，深浅背景通吃）。
+/// Core fill pixel of inverted XOR cursors (an opaque dark charcoal core, paired with a 1px white
+/// high-contrast outer outline, working on both dark and light backgrounds).
 pub const XOR_CORE_RGBA: [u8; 4] = [20, 20, 20, 255];
-/// 反色 XOR 光标 1px 外发光描边像素（不透明纯白高对比 Halo）。
+/// 1px outer glow outline pixel of inverted XOR cursors (an opaque pure white high-contrast halo).
 pub const XOR_HALO_RGBA: [u8; 4] = [255, 255, 255, 255];
 
-/// 计算光标形状（尺寸、热点、RGBA32 像素）的稳定 64 位指纹，供主控端按 `shape_id` 缓存。
+/// Computes a stable 64-bit fingerprint of the cursor shape (size, hotspot, RGBA32 pixels), for the
+/// viewer to cache by `shape_id`.
 pub fn compute_cursor_shape_id(
     width: u16,
     height: u16,
@@ -41,10 +45,14 @@ pub fn compute_cursor_shape_id(
     hash
 }
 
-/// 将 DXGI `COLOR`（BGRA32）光标原始缓冲区转换为协议要求的紧凑 RGBA32 `CursorShapeUpdate`。
+/// Converts a DXGI `COLOR` (BGRA32) cursor raw buffer into the compact RGBA32 `CursorShapeUpdate`
+/// the protocol requires.
 ///
-/// 兼容兜底：当部分 Windows 11 / 虚拟屏驱动把反色文本光标以 `COLOR` 类型上报但整幅图像 `Alpha` 全为 `0`
-/// 且存在非零 RGB 像素时，自动按反色 XOR 掩码转换为「不透明深色核心 + 1px 白色描边 Halo」，防止暗色编辑器下光标全透明消失。
+/// Compatibility fallback: when some Windows 11 / virtual display drivers report an inverted text
+/// cursor as type `COLOR` with `Alpha` all `0` across the image
+/// and non-zero RGB pixels present, it is automatically converted by the inverted XOR mask into "an
+/// opaque dark core + a 1px white outline halo", so the cursor does not vanish fully transparent in
+/// dark editors.
 pub fn convert_color_pointer_to_rgba(
     raw: &[u8],
     width: u32,
@@ -118,11 +126,15 @@ pub fn convert_color_pointer_to_rgba(
     })
 }
 
-/// 将 DXGI `MONOCHROME`（上半 AND 掩码 + 下半 XOR 掩码）转换为「不透明深色核心 + 1px 白色高对比描边 Halo」RGBA32 光标。
+/// Converts DXGI `MONOCHROME` (top half AND mask + bottom half XOR mask) into an RGBA32 cursor of
+/// "an opaque dark core + a 1px white high-contrast outline halo".
 ///
-/// 设计原因：Windows 11 I-Beam 竖线选字光标通常采用单色反色 XOR（`AND=1, XOR=1`），若直接按暗色或透明渲染，
-/// 在暗色代码编辑器（如 `#1E1E1E`）背景下会完全融于背景看不见；通过深色实心核 + 完整 8 邻域 1px 白边 Halo（触边自动外扩 1px 透明画布并同步修正热点），
-/// 无论深色 IDE 还是纯白文档均清晰锐利且热点 0 像素偏移。
+/// Design: the Windows 11 I-Beam text selection cursor usually uses monochrome inverted XOR
+/// (`AND=1, XOR=1`); rendered directly as dark or transparent,
+/// it blends completely into dark code editor backgrounds (such as `#1E1E1E`) and becomes
+/// invisible; with a solid dark core + a full 8-neighbour 1px white halo (expanding the transparent
+/// canvas by 1px at the edges and correcting the hotspot to match),
+/// it stays crisp on both dark IDEs and pure white documents with 0 pixels of hotspot offset.
 pub fn convert_monochrome_pointer_to_rgba(
     raw: &[u8],
     width: u32,
@@ -187,8 +199,10 @@ pub fn convert_monochrome_pointer_to_rgba(
     })
 }
 
-/// 将 DXGI `MASKED_COLOR` 光标（Windows 11 彩色带反色掩码 I-Beam 文本光标等）转换为 RGBA32，
-/// 将所有反色 XOR 像素转换为「不透明深色核心 + 1px 白色高对比描边 Halo」。
+/// Converts DXGI `MASKED_COLOR` cursors (such as Windows 11 colour I-Beam text cursors with
+/// inverted masks) into RGBA32,
+/// turning every inverted XOR pixel into "an opaque dark core + a 1px white high-contrast outline
+/// halo".
 pub fn convert_masked_color_pointer_to_rgba(
     raw: &[u8],
     width: u32,
@@ -251,7 +265,8 @@ pub fn convert_masked_color_pointer_to_rgba(
     })
 }
 
-/// 合并同一采集周期的旧版光标增量；新事件没有形状时保留尚未派发的位图，并同步最新可见标志。
+/// Merges legacy cursor deltas from the same capture cycle; when the new event has no shape, the
+/// not-yet-dispatched bitmap is kept and the latest visibility flag synced.
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn merge_cursor_info_updates(
     previous: Option<nndesk_application::ports::media::CursorInfo>,
@@ -268,8 +283,10 @@ pub(crate) fn merge_cursor_info_updates(
     latest
 }
 
-/// 将 DXGI 的光标位图左上角原点转换为与 Win32 `GetCursorInfo` 一致的热点坐标。
-/// 两个坐标都已处于显示器局部像素系；加法使用饱和运算避免畸形驱动数据溢出。
+/// Converts the top-left origin of DXGI's cursor bitmap into hotspot coordinates consistent with
+/// Win32 `GetCursorInfo`.
+/// Both coordinates are already in the display's local pixel space; the addition uses saturating
+/// arithmetic so malformed driver data cannot overflow.
 pub fn pointer_origin_to_hotspot(pointer_origin: (i32, i32), hotspot: (i32, i32)) -> (i32, i32) {
     (
         pointer_origin.0.saturating_add(hotspot.0),
@@ -277,13 +294,18 @@ pub fn pointer_origin_to_hotspot(pointer_origin: (i32, i32), hotspot: (i32, i32)
     )
 }
 
-/// 综合 DXGI `PointerPosition` 与 Win32 `GetCursorInfo(CURSOR_SHOWING)` 进行光标可见性与坐标二次交叉校验。
+/// Combines DXGI `PointerPosition` with Win32 `GetCursorInfo(CURSOR_SHOWING)` to cross-check cursor
+/// visibility and coordinates a second time.
 ///
-/// 根因修复（NVIDIA 驱动拖拽窗口鼠标消失 / 瞬移左上角 Bug）：
-/// 1. 拖拽窗口进入 Win32 模态移动循环时，NVIDIA 驱动常误报 `PointerPosition.Visible = false` 且将 `Position` 清零为 `(0, 0)`，
-///    甚至在后续桌面帧不再置位 `LastMouseUpdateTime`；
-/// 2. 移除旧版 `last_cursor_visible` 短路锁死条件，只要 `os_showing == true` 且系统全局坐标落在本显示器矩形内，
-///    即判定光标仍在本屏显示，并使用系统相对坐标更新位置（彻底避免被假 `(0, 0)` 污染）。
+/// Root-cause fix (the NVIDIA driver bug where the mouse disappears / teleports to the top-left
+/// while dragging windows):
+/// 1. when dragging a window enters the Win32 modal move loop, the NVIDIA driver often wrongly
+///    reports `PointerPosition.Visible = false` and zeroes `Position` to `(0, 0)`,
+///    and may even stop setting `LastMouseUpdateTime` in later desktop frames;
+/// 2. the old `last_cursor_visible` short-circuit lock condition is removed: as long as
+///    `os_showing == true` and the system global coordinates fall within this display's rectangle,
+///    the cursor is judged to still be on this display, and the position is updated with system
+///    relative coordinates (fully avoiding pollution by a fake `(0, 0)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CursorVisibilityCheckInput {
     pub mouse_updated: bool,
@@ -296,7 +318,8 @@ pub struct CursorVisibilityCheckInput {
     pub prev_pos: (i32, i32),
 }
 
-/// 执行 DXGI 与操作系统 `GetCursorInfo` 光标状态交叉校验；当可见性或坐标发生变化时返回 `Some((visible, rel_pos))`。
+/// Cross-checks the cursor state between DXGI and the OS `GetCursorInfo`; returns
+/// `Some((visible, rel_pos))` when visibility or coordinates change.
 pub fn resolve_cursor_visibility_with_os_check(
     input: CursorVisibilityCheckInput,
 ) -> Option<(bool, (i32, i32))> {
@@ -311,22 +334,27 @@ pub fn resolve_cursor_visibility_with_os_check(
 
     if input.mouse_updated {
         if input.dxgi_visible {
-            // Win32 位点本身就是热点；优先采用它可消除 DXGI 左上角原点与热点之间的偏移。
+            // The Win32 position is itself the hotspot; preferring it removes the offset between
+            // DXGI's top-left origin and the hotspot.
             if let Some((true, true, rel_pos)) = os_local {
                 return Some((true, rel_pos));
             }
             return Some((true, input.dxgi_pos));
         }
-        // DXGI 报告隐藏时二次核验 GetCursorInfo(CURSOR_SHOWING)：若系统光标正显示在本屏内，
-        // 说明属于驱动拖拽误报隐藏，保留显示并采用系统屏幕相对坐标而非 DXGI 未定义的 (0, 0)。
+        // When DXGI reports hidden, GetCursorInfo(CURSOR_SHOWING) is verified a second time: if the
+        // system cursor is showing on this display,
+        // it is a driver misreport during dragging, so it stays shown and uses system screen
+        // relative coordinates instead of DXGI's undefined (0, 0).
         if let Some((true, true, rel_pos)) = os_local {
             return Some((true, rel_pos));
         }
         return Some((false, input.prev_pos));
     }
 
-    // 当 DXGI 未上报鼠标更新时利用系统光标兜底；移出当前显示器同样属于隐藏迁移。
-    // 此处不能直接信任 PointerPosition.Visible，因为它仅在 LastMouseUpdateTime 非零时有效。
+    // When DXGI reports no mouse update the system cursor serves as a fallback; moving off the
+    // current display also counts as a hidden migration.
+    // PointerPosition.Visible cannot be trusted directly here, because it is only valid when
+    // LastMouseUpdateTime is non-zero.
     if let Some((_showing, inside, rel_pos)) = os_local {
         if inside {
             if !input.prev_visible || rel_pos != input.prev_pos {
@@ -339,8 +367,9 @@ pub fn resolve_cursor_visibility_with_os_check(
     None
 }
 
-/// 为包含反色 XOR 像素的光标生成完整 8 邻域 1px 白色描边 Halo；
-/// 若任何 XOR 像素位于图像外边缘，则自动外扩 1px 透明边框并将 `hotspot_x/y` 同步 +1，杜绝边缘白边被裁剪。
+/// Generates a full 8-neighbour 1px white outline halo for cursors containing inverted XOR pixels;
+/// if any XOR pixel sits on the image's outer edge, a 1px transparent border is added automatically
+/// and `hotspot_x/y` shifted +1 to match, so the edge outline is never clipped.
 fn finalize_xor_cursor_with_halo(
     mut rgba: Vec<u8>,
     xor_mask: &[u8],
@@ -409,7 +438,8 @@ fn finalize_xor_cursor_with_halo(
     }
 }
 
-/// 检测是否存在紧贴位图上下左右外边缘的反色 XOR 像素。
+/// Detects whether any inverted XOR pixel touches the top, bottom, left or right outer edge of the
+/// bitmap.
 fn xor_touches_canvas_border(xor_mask: &[u8], w: usize, h: usize) -> bool {
     if w == 0 || h == 0 || xor_mask.len() != w * h {
         return false;
@@ -424,7 +454,8 @@ fn xor_touches_canvas_border(xor_mask: &[u8], w: usize, h: usize) -> bool {
     false
 }
 
-/// 为反色 XOR 像素的 8 邻域透明像素补充 1px 白色描边，保证深色 IDE 与浅色文档下光标均清晰可见。
+/// Adds a 1px white outline to the transparent 8-neighbour pixels of inverted XOR pixels, so the
+/// cursor stays clearly visible on both dark IDEs and light documents.
 fn apply_white_outline_to_xor_rgba(rgba: &mut [u8], xor_mask: &[u8], w: usize, h: usize) {
     if w == 0 || h == 0 || xor_mask.len() != w * h {
         return;

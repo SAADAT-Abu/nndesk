@@ -1,11 +1,17 @@
-//! Windows Media Foundation / D3D11VA 硬件编解码 10-bit P010（HDR10）与 4:4:4 AYUV 真实能力探针。
+//! Windows Media Foundation / D3D11VA hardware codec probe for the real 10-bit P010 (HDR10) and
+//! 4:4:4 AYUV capabilities.
 //!
-//! 设计原因与约束：
-//! - 过去仅读取 MFT 注册表静态属性 `MFT_INPUT_TYPES_Attributes` / `MFT_OUTPUT_TYPES_Attributes`，
-//!   然而 Intel QSV、AMD AMF 与 Windows HEVC D3D11VA 解码器常在静态注册属性中只列出 `NV12`，
-//!   造成实机明明支持 HEVC Main10 HDR10 却被漏报，或个别驱动在输入端挂了软降采样伪装接受 `AYUV`；
-//! - 本模块结合「静态注册属性 + 短暂激活 MFT 实测媒体类型协商 + `ID3D11VideoDevice` 硬件解码 Profile GUID 核验」，
-//!   通过 `OnceLock` 进程级缓存，确保 NVENC / QSV / AMF 的 `supports_hdr10` 与 `supports_yuv444` 零漏报、零虚报。
+//! Design and constraints:
+//! - it used to only read the static MFT registry attributes `MFT_INPUT_TYPES_Attributes` /
+//!   `MFT_OUTPUT_TYPES_Attributes`,
+//!   but Intel QSV, AMD AMF and the Windows HEVC D3D11VA decoder often list only `NV12` in their
+//!   static registration attributes,
+//!   so real support for HEVC Main10 HDR10 went unreported, or individual drivers attached software
+//!   downsampling on the input side to pretend to accept `AYUV`;
+//! - this module combines "static registration attributes + a measured media type negotiation with
+//!   a briefly activated MFT + `ID3D11VideoDevice` hardware decode Profile GUID checks",
+//!   with a process-wide `OnceLock` cache, so `supports_hdr10` and `supports_yuv444` for NVENC /
+//!   QSV / AMF are neither missed nor falsely reported.
 //!
 //! @author kongweiguang
 
@@ -47,7 +53,8 @@ use crate::codec::{
     win_mf_tuning::try_set_hevc_p010,
 };
 
-/// D3D11 硬件解码标准 GUID：`D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10` (`107af0e0-ef1a-4d19-aba8-67a163073d13`)。
+/// D3D11 hardware decode standard GUID: `D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10`
+/// (`107af0e0-ef1a-4d19-aba8-67a163073d13`).
 const D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_GUID: GUID = GUID::from_values(
     0x107a_f0e0,
     0xef1a,
@@ -55,7 +62,7 @@ const D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_GUID: GUID = GUID::from_values(
     [0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13],
 );
 
-/// 硬件编解码器支持的高保真像素格式探测结果（进程内缓存）。
+/// Probe result of the high-fidelity pixel formats a hardware codec supports (cached in process).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HardwareFormatSupport {
     pub supports_p010: bool,
@@ -65,13 +72,16 @@ pub struct HardwareFormatSupport {
 type EncoderFormatCacheKey = (VideoCodecKind, Option<CodecBackendKind>);
 type EncoderFormatCache = Mutex<Vec<(EncoderFormatCacheKey, HardwareFormatSupport)>>;
 
-/// 汇总探测指定视频标准下本机最高优先级硬件编码器 MFT 真实可协商的 P010（10-bit）与 AYUV（4:4:4）能力。
+/// Aggregates the P010 (10-bit) and AYUV (4:4:4) capabilities really negotiable by the local
+/// highest priority hardware encoder MFT for the given video codec.
 pub fn probe_hardware_encoder_format_support(codec: VideoCodecKind) -> HardwareFormatSupport {
     probe_hardware_encoder_format_support_for_backend(codec, None)
 }
 
-/// 按真实准入的 MF 后端定向探测编码器高保真格式能力并按 `(codec, preferred_backend)` 缓存：
-/// 多 GPU 宿主机上避免把 NVIDIA/AMD 不同 GPU 的 HDR10/4:4:4 能力混写进另一个已准入后端。
+/// Probes the encoder's high-fidelity format capabilities targeted at the really admitted MF
+/// backend and caches them by `(codec, preferred_backend)`:
+/// on multi-GPU hosts this avoids writing the HDR10/4:4:4 capabilities of different NVIDIA/AMD GPUs
+/// into another admitted backend.
 pub fn probe_hardware_encoder_format_support_for_backend(
     codec: VideoCodecKind,
     preferred_backend: Option<CodecBackendKind>,
@@ -94,7 +104,8 @@ pub fn probe_hardware_encoder_format_support_for_backend(
     support
 }
 
-/// 汇总探测指定视频标准下本机硬件解码器 MFT 与 D3D11VA 真实可输出的 P010（10-bit）与 AYUV（4:4:4）能力。
+/// Aggregates the P010 (10-bit) and AYUV (4:4:4) capabilities the local hardware decoder MFT and
+/// D3D11VA can really output for the given video codec.
 pub fn probe_hardware_decoder_format_support(codec: VideoCodecKind) -> HardwareFormatSupport {
     static H264_DEC_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
     static HEVC_DEC_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
@@ -105,13 +116,15 @@ pub fn probe_hardware_decoder_format_support(codec: VideoCodecKind) -> HardwareF
     }
 }
 
-/// 在不激活 MFT 实例的前提下读取 `MFT_INPUT_TYPES_Attributes` 静态声明。
+/// Reads the static `MFT_INPUT_TYPES_Attributes` declaration without activating an MFT instance.
 pub fn probe_mft_input_format_support(activate: &IMFActivate) -> HardwareFormatSupport {
     probe_mft_format_support_attr(activate, &MFT_INPUT_TYPES_Attributes)
 }
 
-/// 对硬件编码 MFT 候选执行短暂媒体类型协商实测，验证真实 Main10/P010 与 4:4:4 AYUV 支持并立即释放会话；
-/// 指定 `preferred_backend` 时仅实测已准入后端的 MFT，缺失则返回默认能力而不混用其他 GPU 证据。
+/// Runs a brief measured media type negotiation on hardware encode MFT candidates, verifying real
+/// Main10/P010 and 4:4:4 AYUV support and releasing the session immediately;
+/// with `preferred_backend` given it only tests the MFT of the admitted backend, returning default
+/// capabilities when missing rather than mixing in evidence from another GPU.
 fn probe_encoder_mfts_live(
     codec: VideoCodecKind,
     preferred_backend: Option<CodecBackendKind>,
@@ -149,16 +162,21 @@ fn probe_encoder_mfts_live(
                 VideoCodecKind::Hevc => nv.hevc_yuv444,
                 VideoCodecKind::Av1 => false,
             };
-            // 候选已按厂商优先级降序排列；命中最高优先级 NVENC 后直接采纳，绝不继续激活用不到的次级核显 MFT。
+            // Candidates are already sorted descending by vendor priority; once the highest
+            // priority NVENC hits it is adopted directly, never going on to activate an unneeded
+            // secondary iGPU MFT.
             break;
         }
 
-        // SAFETY: 激活 MFT 仅做轻量 SetOutputType/SetInputType 验证；退出前严格按
-        // `SET_D3D_MANAGER(0)` -> `drop(transform)` -> `ShutdownObject` -> `drop(d3d)` 逆序安全释放，
-        // 避免先销毁 D3D11 设备管理器再关闭 MFT 导致驱动 UAF 或异常。
+        // SAFETY: the activated MFT only does lightweight SetOutputType/SetInputType validation;
+        // before exit it releases safely in strict reverse order
+        // `SET_D3D_MANAGER(0)` -> `drop(transform)` -> `ShutdownObject` -> `drop(d3d)`,
+        // avoiding driver UAF or faults from destroying the D3D11 device manager before shutting
+        // down the MFT.
         let live_sup = unsafe {
             let Ok(transform) = cand.activate.ActivateObject::<IMFTransform>() else {
-                // 激活失败即证明该候选不可用，不能把静态注册属性当作高保真能力依据。
+                // An activation failure proves the candidate unusable, and static registration
+                // attributes must not be taken as evidence of high-fidelity capability.
                 continue;
             };
             let guard = ActivatedMftGuard::new(cand.activate);
@@ -179,7 +197,8 @@ fn probe_encoder_mfts_live(
                 p010_ok = try_set_hevc_p010(&transform, &subtype, &test_cfg, 60, 8_000_000).is_ok();
             }
 
-            // AMD AMF 消费级硬件编码引擎（VCE/VCN）物理上不支持 4:4:4 比特流编码（仅支持 4:2:0），绝不虚报。
+            // AMD AMF consumer hardware encode engines (VCE/VCN) physically do not support 4:4:4
+            // bitstream encoding (only 4:2:0), so it is never falsely reported.
             let mut ayuv_ok = false;
             if backend != CodecBackendKind::MfAmf
                 && let Ok(out_type) =
@@ -206,17 +225,21 @@ fn probe_encoder_mfts_live(
 
         agg.supports_p010 |= live_sup.supports_p010;
         agg.supports_ayuv |= live_sup.supports_ayuv;
-        // 主选硬件编码 MFT 已成功激活实测，直接采用该主编码器真值，避免混入或误激活次要核显驱动。
+        // The primary hardware encode MFT was activated and tested successfully, so its true values
+        // are adopted directly, avoiding mixing in or wrongly activating secondary iGPU drivers.
         break;
     }
     agg
 }
 
-/// 对硬件解码 MFT 结合静态注册属性、Main10 输入媒体类型输出枚举与 D3D11VideoDevice Profile/Config 核验解码能力。
+/// Checks the decode capability of hardware decode MFTs by combining static registration
+/// attributes, output enumeration for a Main10 input media type and D3D11VideoDevice Profile/Config
+/// checks.
 fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
     let mut agg = HardwareFormatSupport::default();
     if codec == VideoCodecKind::Hevc {
-        // 原生 `WinD3d11vaHevcDecoder` + HLSL `D3d11AyuvToBgraConverter` 无需系统 HEVC MFT 即可硬解 4:4:4 AYUV。
+        // Native `WinD3d11vaHevcDecoder` + HLSL `D3d11AyuvToBgraConverter` can hardware decode
+        // 4:4:4 AYUV without a system HEVC MFT.
         agg.supports_ayuv |= probe_d3d11va_hevc_support().main_444_ayuv;
     }
     let Ok(_rt) = MfRuntimeGuard::acquire() else {
@@ -240,8 +263,10 @@ fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
         }
 
         let backend = cand.descriptor.backend;
-        // SAFETY: 短暂激活解码 MFT 检查输出媒体类型及底层 D3D11VideoDevice 解码 Profile；
-        // 退出前严格按 `SET_D3D_MANAGER(0)` -> `drop(transform)` -> `ShutdownObject` -> `drop(d3d)` 顺序释放。
+        // SAFETY: briefly activates the decode MFT to check output media types and the underlying
+        // D3D11VideoDevice decode Profiles;
+        // before exit it releases strictly in the order `SET_D3D_MANAGER(0)` -> `drop(transform)`
+        // -> `ShutdownObject` -> `drop(d3d)`.
         unsafe {
             let Ok(transform) = cand.activate.ActivateObject::<IMFTransform>() else {
                 continue;
@@ -250,7 +275,8 @@ fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
             let _ = unlock_and_query_async(&transform);
             let d3d = try_attach_d3d11_manager(&transform, backend);
 
-            // 1. 测试标准输入与 Main10 Profile 输入下解码器枚举出的可用输出子类型。
+            // 1. tests the available output subtypes the decoder enumerates for standard input and
+            //    Main10 Profile input.
             for profile in [None, Some(eAVEncH265VProfile_Main_420_10.0 as u32)] {
                 if profile.is_some() && codec != VideoCodecKind::Hevc {
                     continue;
@@ -262,8 +288,10 @@ fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
                 }
             }
 
-            // 2. D3D11VA 解码 MFT 在未喂入真实 10-bit SPS 触发 STREAM_CHANGE 前常隐藏 P010 输出类型；
-            //    直接查询所属 GPU 的 `ID3D11VideoDevice` 硬件解码 Profile 与 `CheckFormatSupport` 获取内核驱动真值。
+            // 2. D3D11VA decode MFTs often hide the P010 output type until a real 10-bit SPS is fed
+            //    and triggers STREAM_CHANGE;
+            //    so the owning GPU's `ID3D11VideoDevice` hardware decode Profiles and
+            //    `CheckFormatSupport` are queried directly for the kernel driver's true values.
             if let Some(ref ctx) = d3d {
                 let d3d_sup = query_d3d11_video_decoder_support(&ctx.device, codec);
                 agg.supports_p010 |= d3d_sup.supports_p010;
@@ -281,13 +309,13 @@ fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
     agg
 }
 
-/// 为解码能力探针构建并设置压缩输入 `IMFMediaType`。
+/// Builds and sets the compressed input `IMFMediaType` for the decode capability probe.
 unsafe fn configure_probe_decoder_input(
     transform: &IMFTransform,
     subtype: &GUID,
     mpeg2_profile: Option<u32>,
 ) -> Result<(), ()> {
-    // SAFETY: 仅构造内存 `IMFMediaType` 并调用 `SetInputType`。
+    // SAFETY: only builds an in-memory `IMFMediaType` and calls `SetInputType`.
     unsafe {
         let in_type: IMFMediaType = MFCreateMediaType().map_err(|_| ())?;
         in_type
@@ -305,11 +333,12 @@ unsafe fn configure_probe_decoder_input(
     }
 }
 
-/// 扫描解码 MFT 当前公开的全部可用输出子类型是否包含 `P010` / `AYUV`。
+/// Scans whether all the available output subtypes the decode MFT currently exposes include `P010`
+/// / `AYUV`.
 unsafe fn scan_decoder_output_subtypes(transform: &IMFTransform) -> HardwareFormatSupport {
     let mut sup = HardwareFormatSupport::default();
     let mut idx = 0u32;
-    // SAFETY: 只读遍历 `GetOutputAvailableType`。
+    // SAFETY: walks `GetOutputAvailableType` read-only.
     unsafe {
         while let Ok(candidate) = transform.GetOutputAvailableType(0, idx) {
             idx += 1;
@@ -325,13 +354,15 @@ unsafe fn scan_decoder_output_subtypes(transform: &IMFTransform) -> HardwareForm
     sup
 }
 
-/// 通过 `ID3D11VideoDevice` 查询 GPU 硬件解码器是否原生支持 HEVC Main10 (`P010`) 与 4:4:4 (`AYUV`)。
+/// Queries through `ID3D11VideoDevice` whether the GPU hardware decoder natively supports HEVC
+/// Main10 (`P010`) and 4:4:4 (`AYUV`).
 unsafe fn query_d3d11_video_decoder_support(
     device: &ID3D11Device,
     codec: VideoCodecKind,
 ) -> HardwareFormatSupport {
     let mut sup = HardwareFormatSupport::default();
-    // SAFETY: 只读查询 D3D11 格式支持位与 VideoDecoder Profile GUID 列表。
+    // SAFETY: read-only queries of D3D11 format support bits and the VideoDecoder Profile GUID
+    // list.
     unsafe {
         let p010_fmt_ok = device
             .CheckFormatSupport(DXGI_FORMAT_P010)
@@ -373,9 +404,11 @@ unsafe fn query_d3d11_video_decoder_support(
     sup
 }
 
-/// 在不激活 MFT 实例的前提下读取指定注册类型数组属性，检测是否包含 P010 / AYUV 子类型。
+/// Reads the given registered type array attribute without activating an MFT instance, checking
+/// whether it contains P010 / AYUV subtypes.
 fn probe_mft_format_support_attr(activate: &IMFActivate, attr_key: &GUID) -> HardwareFormatSupport {
-    // SAFETY: 只读查询 `IMFActivate` 注册属性中的 `MFT_REGISTER_TYPE_INFO` 数组。
+    // SAFETY: a read-only query of the `MFT_REGISTER_TYPE_INFO` array in the `IMFActivate`
+    // registration attributes.
     unsafe {
         let Ok(byte_len) = activate.GetBlobSize(attr_key) else {
             return HardwareFormatSupport::default();

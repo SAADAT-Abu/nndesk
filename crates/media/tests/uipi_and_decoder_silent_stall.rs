@@ -1,4 +1,5 @@
-//! Windows UIPI 静默拦截判定矩阵与主控端解码器 post-IDR 静默 `Ok(None)` 卡死自愈回归测试。
+//! Regression tests for the Windows UIPI silent block decision matrix and self-healing of
+//! controller decoder post-IDR silent `Ok(None)` hangs.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -35,7 +36,8 @@ fn make_packet(seq: u64, keyframe: bool) -> EncodedFrame {
         FrameFlags::empty().with(FrameFlags::END_OF_ACCESS_UNIT)
     };
     let payload = if keyframe {
-        // 最小 H.264 Annex-B IDR NALU 占位，确保 `ParameterSetCache` 识别为有效非空 IDR。
+        // Minimal H.264 Annex-B IDR NALU placeholder, making sure `ParameterSetCache` recognizes it
+        // as a valid non-empty IDR.
         vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21]
     } else {
         vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11]
@@ -66,7 +68,9 @@ fn make_decoded(seq: u64) -> DecodedFrame {
     }
 }
 
-/// 可编程解码器替身：首帧成功解码（使 `saw_idr_since_reset == true`），随后永久返回 `Ok(None)` 模拟硬件 MFT 静默假死。
+/// Programmable decoder double: the first frame decodes successfully (making
+/// `saw_idr_since_reset == true`), then it returns `Ok(None)` forever, simulating a silent hardware
+/// MFT hang.
 struct WedgingDecoder {
     is_hw: bool,
     healthy_frames_remaining: usize,
@@ -92,7 +96,7 @@ impl VideoDecoder for WedgingDecoder {
     fn flush(&mut self) {}
 }
 
-/// 始终健康产帧的重建后解码器替身。
+/// Rebuilt decoder double that always produces frames healthily.
 struct HealthyDecoder {
     is_hw: bool,
 }
@@ -137,17 +141,17 @@ fn uipi_privilege_decision_matrix_covers_il_uiaccess_and_access_denied() {
         ui_access: false,
     };
 
-    // Medium -> High（管理员任务管理器等提权窗口）必须判定为 UIPI 拦截。
+    // Medium -> High (elevated windows such as an admin Task Manager) must be judged a UIPI block.
     assert!(is_uipi_target_blocked(
         medium,
         TargetPrivilegeProbe::Resolved(high)
     ));
-    // Medium(非 uiAccess) -> Medium(uiAccess) 必须判定为拦截。
+    // Medium (non-uiAccess) -> Medium (uiAccess) must be judged a block.
     assert!(is_uipi_target_blocked(
         medium,
         TargetPrivilegeProbe::Resolved(medium_uiaccess)
     ));
-    // Medium -> 同级或低级普通窗口不拦截。
+    // Medium -> ordinary windows at the same or lower level are not blocked.
     assert!(!is_uipi_target_blocked(
         medium,
         TargetPrivilegeProbe::Resolved(medium)
@@ -156,17 +160,19 @@ fn uipi_privilege_decision_matrix_covers_il_uiaccess_and_access_denied() {
         medium,
         TargetPrivilegeProbe::Resolved(low)
     ));
-    // Medium 最小权限探测目标进程返回 AccessDenied（PPL/提权进程）按拦截处理。
+    // A Medium minimal rights probe returning AccessDenied for the target process (PPL/elevated
+    // processes) is treated as blocked.
     assert!(is_uipi_target_blocked(
         medium,
         TargetPrivilegeProbe::AccessDenied
     ));
-    // 目标不可用（窗口已关闭等）严禁误报。
+    // An unavailable target (window already closed and so on) must never be falsely reported.
     assert!(!is_uipi_target_blocked(
         medium,
         TargetPrivilegeProbe::Unavailable
     ));
-    // 管理员被控端（High）操作管理员窗口（High）不拦截，操作 SYSTEM 窗口仍提示拦截。
+    // An admin host (High) operating an admin window (High) is not blocked, while operating a
+    // SYSTEM window still reports a block.
     assert!(!is_uipi_target_blocked(
         high,
         TargetPrivilegeProbe::Resolved(high)
@@ -175,12 +181,13 @@ fn uipi_privilege_decision_matrix_covers_il_uiaccess_and_access_denied() {
         high,
         TargetPrivilegeProbe::Resolved(system)
     ));
-    // Medium(uiAccess=true) 受签名无障碍提权进程在默认桌面上可穿透高完整性窗口 UIPI。
+    // A signed accessibility elevated Medium (uiAccess=true) process can pass through UIPI of high
+    // integrity windows on the default desktop.
     assert!(!is_uipi_target_blocked(
         medium_uiaccess,
         TargetPrivilegeProbe::Resolved(high)
     ));
-    // SYSTEM 系统服务被控端绝不被桌面 UIPI 拦截。
+    // A SYSTEM system service host is never blocked by desktop UIPI.
     assert!(!is_uipi_target_blocked(
         system,
         TargetPrivilegeProbe::Resolved(high)
@@ -230,7 +237,7 @@ fn viewer_runner_recovers_from_post_idr_silent_none_decoder_wedge() {
     }));
     let slot = runner.latest_frame_slot();
 
-    // 1. 首帧 IDR 正常解出，进入 `saw_idr_since_reset == true` 状态。
+    // 1. The first frame IDR decodes normally, entering the `saw_idr_since_reset == true` state.
     assert!(runner.try_submit_encoded(make_packet(1, true)));
     let deadline = Instant::now() + Duration::from_secs(2);
     while slot.take_latest().is_none() && Instant::now() < deadline {
@@ -238,7 +245,8 @@ fn viewer_runner_recovers_from_post_idr_silent_none_decoder_wedge() {
     }
     assert_eq!(runner.stats().decoded_frames, 1);
 
-    // 2. 解码器随后静默卡死（返回 Ok(None)）：送入后续包（含 IDR）必须触发 IDR 回调与解码器重建并恢复出帧。
+    // 2. The decoder then hangs silently (returning Ok(None)): sending later packets (including
+    //    IDRs) must trigger the IDR callback and a decoder rebuild, recovering frame output.
     for seq in 2..=15 {
         let is_idr = seq == 5 || seq == 10 || seq == 15;
         assert!(runner.try_submit_encoded(make_packet(seq, is_idr)));
@@ -294,13 +302,14 @@ fn viewer_runner_falls_back_to_software_when_rebuilt_hw_decoder_still_stalls() {
                 .unwrap_or_else(|p| p.into_inner())
                 .push(prefer_hw);
             if prefer_hw {
-                // 模拟硬件解码器即使原地重建一次仍持续静默卡死。
+                // Simulates a hardware decoder that keeps hanging silently even after one in-place
+                // rebuild.
                 Ok(Box::new(WedgingDecoder {
                     is_hw: true,
                     healthy_frames_remaining: 0,
                 }))
             } else {
-                // 回退软件解码器后立即恢复正常出帧。
+                // Falling back to the software decoder recovers normal frame output immediately.
                 Ok(Box::new(HealthyDecoder { is_hw: false }))
             }
         }),
@@ -315,7 +324,9 @@ fn viewer_runner_falls_back_to_software_when_rebuilt_hw_decoder_still_stalls() {
     }
     assert_eq!(runner.stats().decoded_frames, 1);
 
-    // 连续投递两轮 IDR 静默卡死：第 1 次尝试硬件原地重建，第 2 次必须自动回退软件解码器（prefer_hw=false）并恢复出帧。
+    // Delivers two consecutive rounds of IDR silent hangs: the 1st tries a hardware in-place
+    // rebuild, and the 2nd must fall back automatically to the software decoder (prefer_hw=false)
+    // and recover frame output.
     for seq in 2..=8 {
         assert!(runner.try_submit_encoded(make_packet(seq, true)));
         std::thread::sleep(Duration::from_millis(15));
@@ -347,7 +358,8 @@ fn viewer_runner_falls_back_to_software_when_rebuilt_hw_decoder_still_stalls() {
         .expect("应正常关闭主控端解码线程");
 }
 
-/// 模拟健康硬件解码器：收到 IDR 前对孤立 P 帧返回 `Ok(None)`，一旦收到 IDR 立即正常出帧。
+/// Simulates a healthy hardware decoder: before an IDR arrives it returns `Ok(None)` for orphan P
+/// frames, and decodes normally as soon as an IDR arrives.
 struct WaitingForIdrHwDecoder {
     saw_idr: bool,
 }
@@ -402,12 +414,15 @@ fn viewer_runner_does_not_rebuild_or_downgrade_hw_on_pre_idr_orphan_p_frames() {
     }));
     let slot = runner.latest_frame_slot();
 
-    // 模拟高 RTT 广域网下首帧 IDR 尚未回程前连续抵达 20 帧孤立 P 帧：必须仅触发 IDR 催促，零误拆/降级健康硬解。
+    // Simulates 20 orphan P frames arriving in a row before the first frame IDR returns on a high
+    // RTT WAN: only IDR nudges may be triggered, with zero false teardown/degradation of healthy
+    // hardware decode.
     for seq in 1..=20 {
         assert!(runner.try_submit_encoded(make_packet(seq, false)));
         std::thread::sleep(Duration::from_millis(5));
     }
-    // 随后真正 IDR 到达，原硬件解码器立即正常解出画面。
+    // Then the real IDR arrives, and the original hardware decoder decodes the picture normally
+    // right away.
     assert!(runner.try_submit_encoded(make_packet(21, true)));
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut got_idr = false;

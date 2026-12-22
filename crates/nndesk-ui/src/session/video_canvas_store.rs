@@ -76,7 +76,9 @@ impl CursorOverlayStore {
         }
         let buffer =
             image::RgbaImage::from_raw(u32::from(update.width), u32::from(update.height), bgra)
-                .ok_or_else(|| "无法从光标 RGBA 载荷构造图像缓冲".to_owned())?;
+                .ok_or_else(|| {
+                    "Unable to build an image buffer from the cursor RGBA payload".to_owned()
+                })?;
         let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         let painted_flag = Arc::new(AtomicBool::new(false));
         if let Some((previous, was_painted)) = self.current.replace((next, painted_flag))
@@ -168,7 +170,9 @@ impl CursorOverlayStore {
         }
         let buffer =
             image::RgbaImage::from_raw(u32::from(bitmap.width), u32::from(bitmap.height), bgra)
-                .ok_or_else(|| "无法从光标 RGBA 载荷构造图像缓冲".to_owned())?;
+                .ok_or_else(|| {
+                    "Unable to build an image buffer from the cursor RGBA payload".to_owned()
+                })?;
         let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         let painted_flag = Arc::new(AtomicBool::new(false));
         if let Some((previous, was_painted)) = self.current.replace((next, painted_flag))
@@ -314,7 +318,7 @@ impl VideoFrameStore {
         packed: Vec<u8>,
     ) -> Result<Arc<RenderImage>, String> {
         let buffer = image::RgbaImage::from_raw(width, height, packed)
-            .ok_or_else(|| "无法从 BGRA 缓冲构造图像帧".to_owned())?;
+            .ok_or_else(|| "Unable to build an image frame from the BGRA buffer".to_owned())?;
         let next = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         let painted_flag = Arc::new(AtomicBool::new(false));
         if let Some((previous, was_painted)) =
@@ -397,28 +401,28 @@ impl VideoFrameStore {
 fn validate_bgra_frame_layout(frame: &DecodedFrame) -> Result<(usize, usize, usize), String> {
     if frame.pixel_format != PixelFormat::Bgra8 {
         return Err(format!(
-            "Phase 1 画布仅接收 BGRA8 像素帧，收到 {:?}",
+            "The Phase 1 canvas only accepts BGRA8 pixel frames, got {:?}",
             frame.pixel_format
         ));
     }
     if frame.width == 0 || frame.height == 0 {
-        return Err("解码帧分辨率不能为 0".to_owned());
+        return Err("The decoded frame resolution cannot be 0".to_owned());
     }
     let row_bytes = (frame.width as usize)
         .checked_mul(4)
-        .ok_or_else(|| "视频帧行字节数计算溢出".to_owned())?;
+        .ok_or_else(|| "Video frame row byte count overflowed".to_owned())?;
     let stride = (frame.stride as usize).max(row_bytes);
     let required_src = stride
         .checked_mul(frame.height as usize)
-        .ok_or_else(|| "视频帧总字节数计算溢出".to_owned())?;
+        .ok_or_else(|| "Video frame total byte count overflowed".to_owned())?;
     if frame.data.len() < required_src {
         return Err(format!(
-            "BGRA 帧数据不足：期望至少 {required_src} 字节，实际 {} 字节",
+            "Not enough BGRA frame data: expected at least {required_src} bytes, got {} bytes",
             frame.data.len()
         ));
     }
     let compact_len = row_bytes
         .checked_mul(frame.height as usize)
-        .ok_or_else(|| "紧致帧字节数计算溢出".to_owned())?;
+        .ok_or_else(|| "Compact frame byte count overflowed".to_owned())?;
     Ok((row_bytes, stride, compact_len))
 }

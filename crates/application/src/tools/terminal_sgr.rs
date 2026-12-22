@@ -1,6 +1,8 @@
-//! SGR（Select Graphic Rendition，`CSI ... m`）样式与颜色解析器：
-//! 同时兼容 ECMA-48 分号序列（`38;2;r;g;b`）与 ITU-T T.416 冒号子参数序列（`38:2::r:g:b`、`4:3`、`4:0`），
-//! 并安全吞掉 `58;...` 下划线颜色参数以防污染粗体/斜体/下划线状态位。
+//! SGR (Select Graphic Rendition, `CSI ... m`) style and color parser:
+//! compatible with both ECMA-48 semicolon sequences (`38;2;r;g;b`) and ITU-T T.416 colon
+//! sub-parameter sequences (`38:2::r:g:b`, `4:3`, `4:0`),
+//! and safely swallows `58;...` underline color parameters so they cannot corrupt the
+//! bold/italic/underline state bits.
 //!
 //! @author kongweiguang
 
@@ -12,7 +14,8 @@ use crate::tools::{
 };
 
 impl GridPerformer<'_> {
-    /// 处理 SGR（`CSI ... m`）样式、16 色、256 色、24-bit RGB 真彩与冒号子参数属性变更。
+    /// Handles SGR (`CSI ... m`) style, 16-color, 256-color, 24-bit RGB true color and colon
+    /// sub-parameter attribute changes.
     pub(crate) fn apply_sgr(&mut self, params: &Params) {
         if params.is_empty() {
             self.reset_pen();
@@ -84,7 +87,8 @@ impl GridPerformer<'_> {
         }
     }
 
-    /// 解析 ITU-T T.416 冒号分隔的 SGR 子参数组（如 `4:0`、`4:3`、`38:5:208`、`38:2::r:g:b`、`38:2:r:g:b`）。
+    /// Parses ITU-T T.416 colon-separated SGR sub-parameter groups (such as `4:0`, `4:3`,
+    /// `38:5:208`, `38:2::r:g:b`, `38:2:r:g:b`).
     fn apply_colon_sgr(&mut self, sub: &[u16]) {
         match sub[0] {
             4 => {
@@ -119,7 +123,7 @@ impl GridPerformer<'_> {
         }
     }
 
-    /// 重置当前画笔前景、背景与全部字形修饰位。
+    /// Resets the current pen's foreground, background and every glyph modifier bit.
     pub(crate) fn reset_pen(&mut self) {
         self.state.pen_fg = TerminalColor::Default;
         self.state.pen_bg = TerminalColor::Default;

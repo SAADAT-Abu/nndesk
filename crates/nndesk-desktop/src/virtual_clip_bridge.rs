@@ -196,7 +196,7 @@ impl WindowedVirtualFileChunkSource {
         let transport =
             (self.transport_provider)().ok_or_else(|| VirtualFileError::Disconnected {
                 file_index,
-                reason: "远控会话已断开".to_owned(),
+                reason: "The remote control session disconnected".to_owned(),
             })?;
         let (reader, handle) = WindowedVirtualStreamReader::for_transport(
             transport,
@@ -296,12 +296,12 @@ impl VirtualFileChunkSource for WindowedVirtualFileChunkSource {
                 self.cancel_registered_readers(file_index);
                 Err(VirtualFileError::TimedOut {
                     file_index,
-                    reason: "等待远端 Plane 3 窗口流分块超过 15 秒，已中止子流".to_owned(),
+                    reason: "Waited more than 15 seconds for a remote Plane 3 window stream chunk; aborted the substream".to_owned(),
                 })
             }
             Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(VirtualFileError::Disconnected {
                 file_index,
-                reason: "本地异步运行时已退出".to_owned(),
+                reason: "The local async runtime has exited".to_owned(),
             }),
         }
     }
@@ -333,7 +333,9 @@ pub fn submit_virtual_tree_for_owner(
     system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
 ) -> Option<Arc<WindowedVirtualFileChunkSource>> {
     if !is_interactive_desktop_session() {
-        debug!("当前处于非交互式 Session 0 会话，已拒绝挂载 OLE 虚拟文件剪贴板");
+        debug!(
+            "This is a non-interactive Session 0 session; refused to mount the OLE virtual file clipboard"
+        );
         return None;
     }
     let (descriptors, files) = build_tree_virtual_descriptors(entries);
@@ -367,12 +369,12 @@ pub async fn handle_viewer_virtual_file_stream(
     cancel: CancellationToken,
 ) -> Result<u64, AppError> {
     let first = tokio::select! {
-        _ = cancel.cancelled() => return Err(AppError::Cancelled("主控端会话已关闭".to_owned())),
+        _ = cancel.cancelled() => return Err(AppError::Cancelled("The controller session is closed".to_owned())),
         res = stream.recv_frame() => res?,
     };
     let Some(BulkFrame::FileTransfer(frame)) = first else {
         return Err(AppError::Transport(
-            "主控端虚拟文件流期望 FileTransferFrame".to_owned(),
+            "The controller virtual file stream expected a FileTransferFrame".to_owned(),
         ));
     };
     let cancel_rx = bridge_cancel_token_to_watch(cancel);
@@ -395,7 +397,9 @@ pub async fn handle_viewer_virtual_file_stream(
                 .await
         }
         other => {
-            let reason = format!("主控端仅响应剪贴板虚拟文件窗口拉流，拒绝非预期帧：{other:?}");
+            let reason = format!(
+                "The controller only responds to clipboard virtual file window pulls; refusing an unexpected frame: {other:?}"
+            );
             let _ = stream.close().await;
             Err(AppError::PermissionDenied(reason))
         }
@@ -428,10 +432,10 @@ pub(crate) fn spawn_viewer_virtual_file_bulk_rx_task(
             let c = cancel.child_token();
             tokio::spawn(async move {
                 if let Err(err) = handle_viewer_virtual_file_stream(&*stream, &ft, &sh, c).await {
-                    debug!("主控端响应 C→H 虚拟文件拉流结束：{err}");
+                    debug!("The controller response to the C→H virtual file pull ended: {err}");
                 }
                 if let Err(err) = stream.close().await {
-                    warn!("关闭主控端 C→H 虚拟文件子流失败：{err}");
+                    warn!("Failed to close the controller C→H virtual file substream: {err}");
                 }
             });
         }

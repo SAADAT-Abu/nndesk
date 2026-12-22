@@ -66,7 +66,7 @@ impl VirtualFileDragHandle {
             Err(mpsc::TryRecvError::Disconnected) => {
                 *rx_guard = None;
                 Some(Err(InfraError::Clipboard {
-                    reason: "独立 STA 拖出线程意外退出".to_owned(),
+                    reason: "The dedicated STA drag-out thread exited unexpectedly".to_owned(),
                 }))
             }
         }
@@ -80,10 +80,10 @@ impl VirtualFileDragHandle {
             .ok()
             .and_then(|mut guard| guard.take())
             .ok_or_else(|| InfraError::Clipboard {
-                reason: "拖出结果已被消费".to_owned(),
+                reason: "The drag-out result was already consumed".to_owned(),
             })?;
         let outcome = rx.recv().map_err(|_| InfraError::Clipboard {
-            reason: "等待独立 STA 拖出线程结果失败".to_owned(),
+            reason: "Failed to wait for the dedicated STA drag-out thread result".to_owned(),
         })?;
         if let Ok(mut thread_guard) = self.thread.lock()
             && let Some(handle) = thread_guard.take()
@@ -154,7 +154,9 @@ pub fn spawn_virtual_file_drag_out(
         let _ = (source, owner_thread_id, on_complete);
         Err(InfraError::Unsupported {
             feature: "win_virtual_file_drag_out",
-            reason: "仅 Windows 平台支持独立 STA 线程 DoDragDrop 虚拟文件拖出".to_owned(),
+            reason:
+                "Only Windows supports DoDragDrop virtual file drag-out on a dedicated STA thread"
+                    .to_owned(),
         })
     }
 }
@@ -225,7 +227,9 @@ where
             let _ = tx.send(outcome);
         })
         .map_err(|err| InfraError::Clipboard {
-            reason: format!("启动独立 STA 虚拟文件拖出线程失败：{err}"),
+            reason: format!(
+                "Failed to start the dedicated STA virtual file drag-out thread: {err}"
+            ),
         })?;
 
     Ok(VirtualFileDragHandle {

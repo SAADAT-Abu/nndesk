@@ -1,4 +1,4 @@
-//! Linux PipeWire/PulseAudio/ALSA 宿主机静音基线与事务控制。
+//! Linux PipeWire/PulseAudio/ALSA host mute baseline and transaction control.
 //!
 //! @author kongweiguang
 
@@ -11,7 +11,8 @@ use nndesk_application::AppError;
 use super::linux_dbus::run_command_checked;
 use crate::error::InfraError;
 
-/// 解析 `wpctl get-volume @DEFAULT_AUDIO_SINK@` 输出中的 `[MUTED]` 标记（PipeWire WirePlumber）。
+/// Parses the `[MUTED]` marker in the output of `wpctl get-volume @DEFAULT_AUDIO_SINK@` (PipeWire
+/// WirePlumber).
 pub fn parse_wpctl_muted_output(stdout: &str) -> Option<bool> {
     let trimmed = stdout.trim();
     if !trimmed.starts_with("Volume:") {
@@ -20,8 +21,10 @@ pub fn parse_wpctl_muted_output(stdout: &str) -> Option<bool> {
     Some(trimmed.contains("[MUTED]"))
 }
 
-/// 从 `wpctl inspect @DEFAULT_AUDIO_SINK@` 中严格提取数值型对象 ID，供后续按同一 sink 恢复。
-/// WirePlumber 版本同时存在 `id 42, type ...` 与 `id: 42` 两种输出，冒号可能出现在后续 type 字段中。
+/// Strictly extracts the numeric object ID from `wpctl inspect @DEFAULT_AUDIO_SINK@`, for later
+/// restoring the same sink.
+/// WirePlumber versions output both `id 42, type ...` and `id: 42`, and a colon may appear in the
+/// later type field.
 pub fn parse_wpctl_inspect_id(stdout: &str) -> Option<String> {
     for line in stdout.lines() {
         let trimmed = line.trim().trim_start_matches('*').trim_start();
@@ -45,7 +48,8 @@ pub fn parse_wpctl_inspect_id(stdout: &str) -> Option<String> {
     None
 }
 
-/// ALSA `amixer sget` 的声道静音基线；混合左右声道必须显式拒绝，不能用单个 bool 覆盖。
+/// Per-channel mute baseline of ALSA `amixer sget`; mixed left/right channels must be rejected
+/// explicitly, never overwritten with a single bool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AlsaMuteBaseline {
     Uniform(bool),
@@ -53,7 +57,8 @@ pub enum AlsaMuteBaseline {
     Invalid,
 }
 
-/// 解析 `amixer sget Master` 中每个 Playback 声道的 `[on]` / `[off]`，不把任意子串当作状态。
+/// Parses `[on]` / `[off]` of each Playback channel in `amixer sget Master`, without treating
+/// arbitrary substrings as state.
 pub fn parse_amixer_mute_baseline(stdout: &str) -> AlsaMuteBaseline {
     let mut states = Vec::new();
     for line in stdout.lines() {
@@ -63,7 +68,8 @@ pub fn parse_amixer_mute_baseline(stdout: &str) -> AlsaMuteBaseline {
         if channel.trim().is_empty() {
             return AlsaMuteBaseline::Invalid;
         }
-        // 每个 Playback 声道都必须恰好提供一个明确状态；缺失状态不能被其他声道的可读值掩盖。
+        // Every Playback channel must provide exactly one explicit state; a missing state cannot be
+        // masked by readable values of other channels.
         let mut line_states = Vec::new();
         let mut rest = line;
         while let Some(start) = rest.find('[') {
@@ -93,7 +99,8 @@ pub fn parse_amixer_mute_baseline(stdout: &str) -> AlsaMuteBaseline {
     }
 }
 
-/// 解析 `pactl get-sink-mute @DEFAULT_SINK@` 输出中的静音状态（PulseAudio / PipeWire-Pulse）。
+/// Parses the mute state in the output of `pactl get-sink-mute @DEFAULT_SINK@` (PulseAudio /
+/// PipeWire-Pulse).
 pub fn parse_pactl_muted_output(stdout: &str) -> Option<bool> {
     for line in stdout.lines() {
         let Some((key, value)) = line.trim().split_once(':') else {
@@ -111,7 +118,7 @@ pub fn parse_pactl_muted_output(stdout: &str) -> Option<bool> {
     None
 }
 
-/// Linux 默认输出静音使用的命令行后端。
+/// Command line backend used for Linux default output mute.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinuxAudioBackend {
     Wpctl,
@@ -119,8 +126,10 @@ pub enum LinuxAudioBackend {
     Amixer,
 }
 
-/// 首次接管前记录的 Linux 音频基线：保存后端、目标 sink 标识与精确解析的原静音态，
-/// 恢复时按同一后端与 sink 写回，不依赖之后可能变化的默认设备。
+/// Linux audio baseline recorded before first taking over: saves the backend, target sink
+/// identifier and the exactly parsed original mute state,
+/// writing back through the same backend and sink on restore, without relying on a default device
+/// that may change later.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinuxAudioBaseline {
     pub backend: LinuxAudioBackend,
@@ -128,17 +137,20 @@ pub struct LinuxAudioBaseline {
     pub original_muted: bool,
 }
 
-/// 追踪 Linux 宿主机外放静音接管前的原始状态，供 `Drop` 时自动还原。
+/// Tracks the original state before taking over Linux host speaker mute, for automatic restoration
+/// on `Drop`.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct LinuxMuteState {
     baseline: Option<LinuxAudioBaseline>,
     active: bool,
-    /// 命令可能已部分生效；失败后必须保留基线并允许重试，不能按旧 active 状态短路。
+    /// A command may have partly taken effect; after failure the baseline must be kept and retries
+    /// allowed, never short circuiting on the old active state.
     recovery_pending: bool,
 }
 
-/// 将 Linux 音频基线、命令行事务与 Drop 恢复封装为独立控制器，避免电源适配器堆叠音频职责。
+/// Wraps the Linux audio baseline, command line transactions and Drop restoration in a separate
+/// controller, so the power adapter does not pile up audio duties.
 #[derive(Default)]
 pub(super) struct AudioMuteController {
     #[cfg(target_os = "linux")]
@@ -146,7 +158,8 @@ pub(super) struct AudioMuteController {
 }
 
 impl AudioMuteController {
-    /// 先只读捕获完整基线并保存，再写同一后端/sink；任何失败都保留挂起恢复责任。
+    /// First captures and saves the full baseline read-only, then writes the same backend/sink; any
+    /// failure keeps the pending restore responsibility.
     pub(super) fn set_muted(&self, muted: bool) -> Result<(), AppError> {
         #[cfg(target_os = "linux")]
         {
@@ -162,7 +175,7 @@ impl AudioMuteController {
                 if !muted {
                     return Err(AppError::from(InfraError::SystemControl {
                         action: "host_audio_mute",
-                        reason: "Linux 音频恢复基线缺失，无法安全取消静音".to_owned(),
+                        reason: "The Linux audio restore baseline is missing, so unmuting cannot be done safely".to_owned(),
                     }));
                 }
                 let baseline = capture_default_sink_baseline().map_err(AppError::from)?;
@@ -171,7 +184,9 @@ impl AudioMuteController {
             let baseline = state.baseline.clone().ok_or_else(|| {
                 AppError::from(InfraError::SystemControl {
                     action: "host_audio_mute",
-                    reason: "Linux 音频基线缺失，无法安全重试".to_owned(),
+                    reason:
+                        "The Linux audio baseline is missing, so retrying cannot be done safely"
+                            .to_owned(),
                 })
             })?;
             match set_sink_muted(&baseline.backend, &baseline.sink, muted) {
@@ -195,22 +210,24 @@ impl AudioMuteController {
             let _ = muted;
             Err(AppError::from(InfraError::Unsupported {
                 feature: "host_audio_mute",
-                reason: "当前非 Linux 平台，无法控制 PulseAudio/PipeWire 默认输出静音".to_owned(),
+                reason: "This is not Linux, so the PulseAudio/PipeWire default output mute cannot be controlled".to_owned(),
             }))
         }
     }
 
-    /// 按保存身份恢复基线；失败保留快照并标记挂起恢复供重试。
+    /// Restores the baseline by the saved identity; on failure the snapshot is kept and marked
+    /// pending restore for retries.
     pub(super) fn restore(&self) -> Result<(), AppError> {
         #[cfg(target_os = "linux")]
         {
-            // 与 set_muted/discard 共用同一把状态锁，恢复期间的并发切换不能覆盖基线。
+            // Shares the same state lock with set_muted/discard, so a concurrent toggle during
+            // restore cannot overwrite the baseline.
             let mut state = self.state.lock().map_err(|_| poisoned_error())?;
             let Some(baseline) = state.baseline.clone() else {
                 if state.recovery_pending {
                     return Err(AppError::from(InfraError::SystemControl {
                         action: "host_audio_mute",
-                        reason: "Linux 音频恢复基线缺失，无法完成挂起恢复".to_owned(),
+                        reason: "The Linux audio restore baseline is missing, so the suspend restore cannot finish".to_owned(),
                     }));
                 }
                 return Ok(());
@@ -234,7 +251,7 @@ impl AudioMuteController {
         }
     }
 
-    /// 用户选择断开后不恢复时显式释放基线。
+    /// Explicitly releases the baseline when the user chooses not to restore after disconnecting.
     pub(super) fn discard(&self) -> Result<(), AppError> {
         #[cfg(target_os = "linux")]
         {
@@ -255,12 +272,13 @@ impl AudioMuteController {
 fn poisoned_error() -> AppError {
     AppError::from(InfraError::SystemControl {
         action: "host_audio_mute",
-        reason: "Linux 静音状态锁已中毒".to_owned(),
+        reason: "The Linux mute state lock is poisoned".to_owned(),
     })
 }
 
 impl Drop for AudioMuteController {
-    /// 控制器销毁时按保存身份恢复；已 discard 的基线不会反向取消静音。
+    /// Restores by the saved identity when the controller is destroyed; a discarded baseline does
+    /// not reverse-unmute.
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
@@ -275,8 +293,10 @@ impl Drop for AudioMuteController {
     }
 }
 
-/// 只读发现默认输出后端与稳定 sink 基线，优先 `wpctl`、其次 `pactl`、最后 `amixer`。
-/// 所有返回 `Ok(None)` 的分支都尚未执行写操作，因此可以干净回退；写入由控制器在基线落盘后单独执行。
+/// Discovers the default output backend and stable sink baseline read-only, preferring `wpctl`,
+/// then `pactl`, and finally `amixer`.
+/// Every branch returning `Ok(None)` has not run any write yet, so it can fall back cleanly; writes
+/// run separately in the controller after the baseline is saved.
 #[cfg(target_os = "linux")]
 fn capture_default_sink_baseline() -> Result<LinuxAudioBaseline, InfraError> {
     if let Some(baseline) = try_wpctl_baseline()? {
@@ -288,7 +308,8 @@ fn capture_default_sink_baseline() -> Result<LinuxAudioBaseline, InfraError> {
     try_amixer_baseline()
 }
 
-/// 按已记录的精确后端与 sink 标识切换静音目标态，供恢复、解静音与丢弃后的重试使用。
+/// Toggles the mute target state by the recorded exact backend and sink identifier, for restore,
+/// unmute and retries after discard.
 #[cfg(target_os = "linux")]
 pub(super) fn set_sink_muted(
     backend: &LinuxAudioBackend,
@@ -314,7 +335,8 @@ pub(super) fn set_sink_muted(
     }
 }
 
-/// 使用 WirePlumber `wpctl` 先把默认别名解析为数值型对象 ID，再只读获取同一 sink 静音态。
+/// Uses WirePlumber `wpctl` to first resolve the default alias to a numeric object ID, then reads
+/// the same sink's mute state read-only.
 #[cfg(target_os = "linux")]
 fn try_wpctl_baseline() -> Result<Option<LinuxAudioBaseline>, InfraError> {
     let inspect = match Command::new("wpctl")
@@ -343,7 +365,8 @@ fn try_wpctl_baseline() -> Result<Option<LinuxAudioBaseline>, InfraError> {
     }))
 }
 
-/// 使用 PulseAudio / PipeWire-Pulse `pactl` 将默认 sink 解析为稳定名称后只读获取静音态。
+/// Uses PulseAudio / PipeWire-Pulse `pactl` to resolve the default sink to a stable name, then
+/// reads the mute state read-only.
 #[cfg(target_os = "linux")]
 fn try_pactl_baseline() -> Result<Option<LinuxAudioBaseline>, InfraError> {
     let default_sink = match Command::new("pactl").args(["get-default-sink"]).output() {
@@ -373,7 +396,8 @@ fn try_pactl_baseline() -> Result<Option<LinuxAudioBaseline>, InfraError> {
     }))
 }
 
-/// 最终兜底：使用 ALSA `amixer` 严格解析 `[off]/[on]`，混合或不完整声道基线在写入前拒绝。
+/// Final fallback: uses ALSA `amixer` and strictly parses `[off]/[on]`, rejecting mixed or
+/// incomplete channel baselines before writing.
 #[cfg(target_os = "linux")]
 fn try_amixer_baseline() -> Result<LinuxAudioBaseline, InfraError> {
     let sink = "Master";
@@ -382,12 +406,12 @@ fn try_amixer_baseline() -> Result<LinuxAudioBaseline, InfraError> {
         .output()
         .map_err(|err| InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: format!("PipeWire/PulseAudio 与 amixer 均不可用：{err}"),
+            reason: format!("Neither PipeWire/PulseAudio nor amixer is available: {err}"),
         })?;
     if !query.status.success() {
         return Err(InfraError::SystemControl {
             action: "host_audio_mute",
-            reason: "amixer 查询默认音频输出失败".to_owned(),
+            reason: "amixer failed to query the default audio output".to_owned(),
         });
     }
     let output = String::from_utf8_lossy(&query.stdout);
@@ -396,13 +420,13 @@ fn try_amixer_baseline() -> Result<LinuxAudioBaseline, InfraError> {
         AlsaMuteBaseline::Mixed => {
             return Err(InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: "amixer 左右声道静音状态不一致，拒绝用单一开关覆盖混合基线".to_owned(),
+                reason: "amixer left and right channel mute states differ; refusing to overwrite a mixed baseline with a single switch".to_owned(),
             });
         }
         AlsaMuteBaseline::Invalid => {
             return Err(InfraError::SystemControl {
                 action: "host_audio_mute",
-                reason: "amixer 输出未包含完整可解析的 Playback [on]/[off] 声道状态".to_owned(),
+                reason: "The amixer output does not contain complete parseable Playback [on]/[off] channel states".to_owned(),
             });
         }
     };

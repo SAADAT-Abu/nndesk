@@ -75,13 +75,13 @@ pub fn render(
                     div()
                         .text_size(theme.text_title)
                         .font_weight(FontWeight::BOLD)
-                        .child("账号与同步"),
+                        .child("Account & Sync"),
                 )
                 .child(
                     div()
                         .text_size(theme.text_sm)
                         .text_color(theme.muted)
-                        .child("登录自建 nnDesk 服务器以跨设备同步设备簿；不登录也可纯局域网 / P2P 票据直接使用。"),
+                        .child("Sign in to a self-hosted nnDesk server to sync your device list across devices; without signing in you can still use LAN / P2P tickets directly."),
                 ),
         )
         .child(body)
@@ -129,13 +129,13 @@ fn render_signed_out_card(
                                 .text_size(theme.text_xs)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted)
-                                .child("自建服务器地址（提交登录/注册时自动保存）"),
+                                .child("Self-hosted server address (saved automatically on sign in/registration)"),
                         )
                         .child(
                             Button::new("account-goto-network-server")
                                 .ghost()
                                 .xsmall()
-                                .label("网络设置 →")
+                                .label("Network settings →")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.settings_tab = SettingsTab::Network;
                                     view.select_nav(ConsoleNav::Settings, cx);
@@ -159,9 +159,9 @@ fn render_signed_out_card(
                                 .text_size(theme.text_body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(if register_mode {
-                                    "注册新账号"
+                                    "Register a new account"
                                 } else {
-                                    "登录自建账号"
+                                    "Sign in to self-hosted account"
                                 }),
                         )
                         .when_some(status_badge, |row, badge| {
@@ -172,7 +172,7 @@ fn render_signed_out_card(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("自建 nndesk-server 同时支持「账号密码同步设备簿」与「内置 P2P 中继」。"),
+                        .child("A self-hosted nndesk-server supports both “account sync of the device list” and a “built-in P2P relay”."),
                 )
                 .child(
                     div()
@@ -194,9 +194,9 @@ fn render_signed_out_card(
                 )
                 .when(register_mode && policy.show_invite_code, |col| {
                     let label = if policy.invite_code_required {
-                        "邀请码（必填）"
+                        "Invite code (required)"
                     } else {
-                        "邀请码（选填）"
+                        "Invite code (optional)"
                     };
                     col.child(
                         div()
@@ -278,16 +278,16 @@ fn render_signed_out_card(
                                         .disabled(busy || submit_blocked)
                                         .label(if busy {
                                             if register_mode {
-                                                "正在注册…"
+                                                "Registering…"
                                             } else {
-                                                "正在登录…"
+                                                "Signing in…"
                                             }
                                         } else if submit_blocked {
-                                            "注册已关闭"
+                                            "Registration closed"
                                         } else if register_mode {
-                                            "注册并登录"
+                                            "Register and sign in"
                                         } else {
-                                            "登录"
+                                            "Sign in"
                                         })
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             submit_account_auth(view, window, cx);
@@ -299,9 +299,9 @@ fn render_signed_out_card(
                                         .small()
                                         .disabled(busy)
                                         .label(if register_mode {
-                                            "已有账号？返回登录"
+                                            "Already have an account? Back to sign in"
                                         } else {
-                                            "注册新账号"
+                                            "Register a new account"
                                         })
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             toggle_register_mode(view, window, cx);
@@ -312,7 +312,7 @@ fn render_signed_out_card(
                             div()
                                 .text_size(theme.text_xs)
                                 .text_color(theme.subtle)
-                                .child("不登录也可纯局域网 / P2P 票据使用"),
+                                .child("You can use LAN / P2P tickets without signing in"),
                         ),
                 ),
         )
@@ -333,10 +333,10 @@ fn render_signed_in_card(
     let username = account
         .username
         .clone()
-        .unwrap_or_else(|| "已登录用户".to_owned());
+        .unwrap_or_else(|| "Signed-in user".to_owned());
     let server = account.server_url.clone();
     let sync_line = match &account.last_synced_at {
-        Some(ts) => format!("{} · 最近同步 {}", account.sync_summary, ts),
+        Some(ts) => format!("{} · Last synced {}", account.sync_summary, ts),
         None => account.sync_summary.clone(),
     };
     let advertised_relay = account
@@ -393,7 +393,7 @@ fn render_signed_in_card(
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(username),
                                         )
-                                        .child(soft_tag(theme, "已登录")),
+                                        .child(soft_tag(theme, "Signed in")),
                                 )
                                 .child(
                                     div()
@@ -411,9 +411,9 @@ fn render_signed_in_card(
                         .small()
                         .disabled(busy)
                         .label(if signing_out {
-                            "退出中…"
+                            "Signing out…"
                         } else {
-                            "退出登录"
+                            "Sign out"
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.account_busy.is_busy() {
@@ -435,7 +435,7 @@ fn render_signed_in_card(
                                             view.account_error = None;
                                             view.show_notice(
                                                 NoticeKind::Info,
-                                                "已退出自建服务器账号",
+                                                "Signed out of the self-hosted server account",
                                                 cx,
                                             );
                                         }
@@ -469,9 +469,9 @@ fn render_signed_in_card(
                         .disabled(busy)
                         .icon(IconName::RefreshCw)
                         .label(if syncing {
-                            "同步中…"
+                            "Syncing…"
                         } else {
-                            "立即同步设备"
+                            "Sync devices now"
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.account_busy.is_busy() {
@@ -493,7 +493,9 @@ fn render_signed_in_card(
                                             view.refresh_snapshots(cx);
                                             view.show_notice(
                                                 NoticeKind::Success,
-                                                format!("设备簿同步完成，共 {count} 台设备"),
+                                                format!(
+                                                    "Device list synced, {count} devices in total"
+                                                ),
                                                 cx,
                                             );
                                         }
@@ -529,8 +531,8 @@ fn render_advertised_relay_banner(
 ) -> AnyElement {
     if relay_active {
         let message = match relay_quic_port {
-            Some(port) => format!("已启用自建中继（UDP {port} P2P 打洞就绪）"),
-            None => format!("已启用自建中继（{relay_url}）"),
+            Some(port) => format!("Self-hosted relay enabled (UDP {port} P2P hole punching ready)"),
+            None => format!("Self-hosted relay enabled ({relay_url})"),
         };
         return div()
             .mt(px(2.0))
@@ -560,7 +562,7 @@ fn render_advertised_relay_banner(
 
     let relay_for_click = relay_url.clone();
     let detail = match relay_quic_port {
-        Some(port) => format!("{relay_url}（UDP {port}）"),
+        Some(port) => format!("{relay_url} (UDP {port})"),
         None => relay_url,
     };
 
@@ -587,7 +589,9 @@ fn render_advertised_relay_banner(
                         .text_size(theme.text_xs)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("检测到服务器内置自建中继，当前尚未启用"),
+                        .child(
+                            "The server has a built-in self-hosted relay that is not enabled yet",
+                        ),
                 )
                 .child(
                     div()
@@ -604,9 +608,9 @@ fn render_advertised_relay_banner(
                 .xsmall()
                 .disabled(relay_busy)
                 .label(if relay_busy {
-                    "切换中…"
+                    "Switching…"
                 } else {
-                    "一键切换自建中继"
+                    "Switch to self-hosted relay"
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply_custom_relay_async(relay_for_click.clone(), window, cx);
@@ -641,7 +645,7 @@ fn render_local_node_identity_card(
                     div()
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("本机 P2P 节点标识"),
+                        .child("This computer's P2P node ID"),
                 )
                 .child(
                     div()
@@ -680,11 +684,11 @@ fn render_local_node_identity_card(
                         .ghost()
                         .xsmall()
                         .icon(IconName::Copy)
-                        .label("复制")
+                        .label("Copy")
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.copy_text(
                                 &endpoint_copy,
-                                format!("已复制本机 EndpointId：{endpoint_short}"),
+                                format!("Copied this computer's EndpointId: {endpoint_short}"),
                                 cx,
                             );
                         })),

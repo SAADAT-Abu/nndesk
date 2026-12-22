@@ -1,4 +1,6 @@
-//! 纯 Rust 终端网格（分片 UTF-8、ITU-T 冒号 SGR、重连两阶段 resize 保底行）与被控端软编钳制/切屏一致性回归测试。
+//! Regression tests for the pure Rust terminal grid (fragmented UTF-8, ITU-T colon SGR, minimum
+//! lines kept across the two-phase reconnect resize) and host software encoding clamping/display
+//! switch consistency.
 //!
 //! @author kongweiguang
 
@@ -224,7 +226,8 @@ fn terminal_screen_grid_handles_split_utf8_cjk_sgr_scrollback_alt_screen_and_por
 fn terminal_sgr_colon_subparams_underline_color_cjk_erase_and_two_phase_resize() {
     let mut grid = TerminalScreenGrid::new(4, 16, DEFAULT_SCROLLBACK_LINES);
 
-    // 1. ITU-T T.416 冒号子参数 SGR（38:2::r:g:b、4:3 波浪下划线、38:5:208、4:0 关闭下划线）及 58;2;1;2;4 下划线颜色不误开 bold/dim/underline
+    // 1. ITU-T T.416 colon sub-parameter SGR (38:2::r:g:b, 4:3 curly underline, 38:5:208, 4:0
+    //    underline off) and the 58;2;1;2;4 underline color do not wrongly enable bold/dim/underline
     grid.feed_bytes(b"\x1b[38:2::37:99:235;4:3mA\x1b[38:5:208;4:0;58;2;1;2;4mB\x1b[0m\r\n");
     let row0 = grid.visible_row(0).expect("row0");
     assert_eq!(row0[0].ch, 'A');
@@ -236,14 +239,16 @@ fn terminal_sgr_colon_subparams_underline_color_cjk_erase_and_two_phase_resize()
     assert!(!row0[1].flags.bold);
     assert!(!row0[1].flags.dim);
 
-    // 2. CJK 双宽字符右半格被 CSI K 擦除时，左半格必须自动清空不留残影
+    // 2. When the right half of a CJK double-width character is erased by CSI K, the left half must
+    //    be cleared automatically without ghosting
     grid.feed_bytes("中文\x1b[2G\x1b[K!\r\nLine3\r\nPS C:\\> ".as_bytes());
     let row1 = grid.visible_row(1).expect("row1");
     assert_eq!(row1[0].ch, ' ');
     assert!(!row1[0].flags.wide);
     assert_eq!(row1[1].ch, '!');
 
-    // 3. 模拟 ConPTY 重连两阶段 resize(rows - 1) -> resize(rows)：底部活动提示符行绝不可被截断丢失
+    // 3. Simulate the ConPTY two-phase reconnect resize(rows - 1) -> resize(rows): the bottom
+    //    active prompt line must never be cut off and lost
     assert_eq!(grid.cursor().row, 3);
     grid.resize(3, 16);
     grid.resize(4, 16);
@@ -335,7 +340,8 @@ async fn host_software_codec_clamp_and_virtual_display_switch_keep_negotiated_in
 
     let mut injector = NoopInjector;
 
-    // 1. 挂载虚拟屏（此时 orchestrator.displays 尚未刷新该新屏 id=200）：negotiated.display_id 必须同步为 200 绝不闪回 0
+    // 1. Attach a virtual display (orchestrator.displays has not yet refreshed the new display
+    //    id=200): negotiated.display_id must sync to 200 and never flash back to 0
     host.handle_control_message(
         record.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -349,7 +355,8 @@ async fn host_software_codec_clamp_and_virtual_display_switch_keep_negotiated_in
     )
     .expect("attach vdd");
 
-    // 2. 关闭硬件编解码（强制软编）后再发送 UpdateProfile(Hevc + Yuv444)：必须持续钳制在 H264 + Yuv420 + Bit8 且保持 display_id = 200
+    // 2. After turning off hardware codecs (forced software encoding), send UpdateProfile(Hevc +
+    //    Yuv444): it must stay clamped to H264 + Yuv420 + Bit8 and keep display_id = 200
     host.handle_control_message(
         record.session_id,
         &ControlMessage::SetHardwareCodec { enabled: false },
@@ -380,10 +387,11 @@ async fn host_software_codec_clamp_and_virtual_display_switch_keep_negotiated_in
         sw_neg
             .adjustment_reasons
             .iter()
-            .any(|r| r.contains("软编解码"))
+            .any(|r| r.contains("Software codec"))
     );
 
-    // 3. 重新开启硬件编解码：自动按 current_profile 恢复 Hevc + Yuv444
+    // 3. Turn hardware codecs back on: Hevc + Yuv444 are restored automatically from
+    //    current_profile
     host.handle_control_message(
         record.session_id,
         &ControlMessage::SetHardwareCodec { enabled: true },

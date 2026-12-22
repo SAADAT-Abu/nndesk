@@ -229,17 +229,19 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
     } else if inputs.online_interfaces.mtt_vdd_pipe_access_denied {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
-            detail: "虚拟显示器驱动拒绝访问，请以管理员身份运行并修复驱动权限".to_owned(),
+            detail: "The virtual display driver denied access. Run as administrator and fix the driver permissions".to_owned(),
         }
     } else if mtt_online && !inputs.mtt_config_dir_writable {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
-            detail: format!("{MTT_VDD_CONFIG_DIR} 目录不可写，请修复目录权限后重试"),
+            detail: format!(
+                "The {MTT_VDD_CONFIG_DIR} directory is not writable. Fix the directory permissions and try again"
+            ),
         }
     } else if inputs.online_interfaces.mtt_vdd_pnp_query_failed {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
-            detail: "虚拟显示器驱动状态查询失败，请检查系统权限或设备管理器".to_owned(),
+            detail: "Querying the virtual display driver state failed. Check the system permissions or Device Manager".to_owned(),
         }
     } else {
         VirtualDisplayDriverHealth::NotInstalled
@@ -259,28 +261,35 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: true,
-            detail: Some("支持动态插拔与高刷虚拟屏".to_owned()),
+            detail: Some("Supports hot-plugging and high-refresh virtual displays".to_owned()),
         });
     } else if inputs.online_interfaces.mtt_vdd_pipe_access_denied {
         push_display(DetectedVirtualDisplayDriver {
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: false,
-            detail: Some("驱动拒绝访问，请以管理员身份修复权限".to_owned()),
+            detail: Some(
+                "The driver denied access. Fix the permissions as administrator".to_owned(),
+            ),
         });
     } else if mtt_online && !inputs.mtt_config_dir_writable {
         push_display(DetectedVirtualDisplayDriver {
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: false,
-            detail: Some(format!("{MTT_VDD_CONFIG_DIR} 目录不可写，请修复目录权限")),
+            detail: Some(format!(
+                "The {MTT_VDD_CONFIG_DIR} directory is not writable. Fix the directory permissions"
+            )),
         });
     } else if inputs.online_interfaces.mtt_vdd_pnp_query_failed {
         push_display(DetectedVirtualDisplayDriver {
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
             ready: false,
-            detail: Some("驱动状态查询失败，请检查系统权限或设备管理器".to_owned()),
+            detail: Some(
+                "Querying the driver state failed. Check the system permissions or Device Manager"
+                    .to_owned(),
+            ),
         });
     }
     if inputs.online_interfaces.parsec_vdd_online {
@@ -288,7 +297,7 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             id: "parsec_vdd".to_owned(),
             display_name: "Parsec Virtual Display Adapter".to_owned(),
             ready: true,
-            detail: Some("支持动态插拔与保活心跳".to_owned()),
+            detail: Some("Supports hot-plugging and a keep-alive heartbeat".to_owned()),
         });
     }
     if inputs.online_interfaces.amyuni_vdd_online {
@@ -296,7 +305,7 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             id: "amyuni_usbmmidd_v2".to_owned(),
             display_name: "Amyuni Virtual Display (usbmmidd_v2)".to_owned(),
             ready: true,
-            detail: Some("支持槽位插拔虚拟屏".to_owned()),
+            detail: Some("Supports slot-based virtual display hot-plugging".to_owned()),
         });
     }
     for (id, name) in &inputs.usable_display_drivers {
@@ -307,7 +316,7 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
                 id: trimmed_id.to_owned(),
                 display_name: trimmed_name.to_owned(),
                 ready: true,
-                detail: Some("已挂载可用虚拟显示适配器".to_owned()),
+                detail: Some("A usable virtual display adapter is mounted".to_owned()),
             });
         }
     }
@@ -317,7 +326,7 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             id: inferred_id.to_owned(),
             display_name: name.clone(),
             ready: true,
-            detail: Some("已挂载可用虚拟显示适配器".to_owned()),
+            detail: Some("A usable virtual display adapter is mounted".to_owned()),
         });
     }
 
@@ -766,10 +775,10 @@ pub fn probe_driver_health() -> DriverHealthReport {
     {
         DriverHealthReport {
             virtual_display: VirtualDisplayDriverHealth::UnsupportedPlatform {
-                detail: "当前操作系统不支持 Windows 虚拟显示器驱动管理".to_owned(),
+                detail: "This operating system does not support Windows virtual display driver management".to_owned(),
             },
             virtual_audio: VirtualAudioDriverHealth::UnsupportedPlatform {
-                detail: "当前操作系统不支持 Windows 虚拟音频驱动自动启用".to_owned(),
+                detail: "This operating system does not support enabling the Windows virtual audio driver automatically".to_owned(),
             },
             bundled_vdd_available: false,
             bundled_vdd_dir: None,
@@ -789,7 +798,10 @@ pub fn setup_bundled_vdd_driver(driver_dir: &Path) -> Result<String, InfraError>
     if !driver_dir.is_dir() {
         return Err(InfraError::invalid_input(
             "driver_dir",
-            format!("随包虚拟显示器驱动目录不存在：{}", driver_dir.display()),
+            format!(
+                "The bundled virtual display driver directory does not exist: {}",
+                driver_dir.display()
+            ),
         ));
     }
     let infs = find_inf_files_in_dir(driver_dir);
@@ -797,7 +809,7 @@ pub fn setup_bundled_vdd_driver(driver_dir: &Path) -> Result<String, InfraError>
         InfraError::invalid_input(
             "driver_dir",
             format!(
-                "虚拟显示器驱动目录中未找到 .inf 安装文件：{}",
+                "No .inf install file was found in the virtual display driver directory: {}",
                 driver_dir.display()
             ),
         )
@@ -812,7 +824,7 @@ pub fn setup_bundled_vdd_driver(driver_dir: &Path) -> Result<String, InfraError>
         let _ = primary_inf;
         Err(InfraError::Unsupported {
             feature: "windows_vdd_setup",
-            reason: "当前非 Windows 平台，不支持安装 Windows 虚拟显示器驱动".to_owned(),
+            reason: "This is not Windows, so installing the Windows virtual display driver is not supported".to_owned(),
         })
     }
 }
@@ -830,7 +842,7 @@ pub fn uninstall_managed_vdd_driver() -> Result<String, InfraError> {
     {
         Err(InfraError::Unsupported {
             feature: "windows_vdd_uninstall",
-            reason: "当前非 Windows 平台，不支持卸载 Windows 虚拟显示器驱动".to_owned(),
+            reason: "This is not Windows, so uninstalling the Windows virtual display driver is not supported".to_owned(),
         })
     }
 }
@@ -845,7 +857,7 @@ pub fn setup_steam_virtual_audio() -> Result<String, InfraError> {
     {
         Err(InfraError::Unsupported {
             feature: "windows_steam_audio_setup",
-            reason: "当前非 Windows 平台，不支持启用 Steam WHQL 虚拟音频驱动".to_owned(),
+            reason: "This is not Windows, so enabling the Steam WHQL virtual audio driver is not supported".to_owned(),
         })
     }
 }
@@ -862,7 +874,8 @@ pub fn launch_elevated_host_driver_setup(action: DriverSetupAction) -> Result<()
         let _ = action;
         Err(InfraError::Unsupported {
             feature: "windows_elevated_driver_setup",
-            reason: "当前非 Windows 平台，不支持 UAC 提权驱动运维".to_owned(),
+            reason: "This is not Windows, so UAC-elevated driver maintenance is not supported"
+                .to_owned(),
         })
     }
 }
@@ -992,7 +1005,7 @@ mod win_ops {
     pub(super) fn setup_bundled_vdd_driver_win(inf_path: &Path) -> Result<String, InfraError> {
         ensure_elevated(
             "setup_bundled_vdd_driver",
-            "安装虚拟显示器驱动与配置目录权限需要管理员权限",
+            "Installing the virtual display driver and configuring directory permissions requires administrator rights",
         )?;
 
         let inf_text = fs::read_to_string(inf_path).unwrap_or_default();
@@ -1003,7 +1016,7 @@ mod win_ops {
         // 确保 Root\MttVDD 首次加载时立即读到合法配置并启动控制管道，同时绝不覆盖用户既有配置。
         let config_dir = Path::new(MTT_VDD_CONFIG_DIR);
         fs::create_dir_all(config_dir)
-            .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
+            .map_err(|err| InfraError::storage_io("Creating the MttVDD config directory", err))?;
 
         let xml_path = config_dir.join("vdd_settings.xml");
         let bundled_template = inf_path
@@ -1025,7 +1038,10 @@ mod win_ops {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("执行 {} 配置目录权限失败：{err}", icacls_path.display()),
+                reason: format!(
+                    "Running {} to configure directory permissions failed: {err}",
+                    icacls_path.display()
+                ),
             })?;
         if !acl_output.status.success() {
             let acl_diag = format!(
@@ -1035,7 +1051,7 @@ mod win_ops {
             );
             return Err(InfraError::VirtualDisplay {
                 reason: format!(
-                    "配置 {MTT_VDD_CONFIG_DIR} Users 修改权限失败（退出码 {:?}）：{}",
+                    "Configuring Users modify permission for {MTT_VDD_CONFIG_DIR} failed (exit code {:?}): {}",
                     acl_output.status.code(),
                     acl_diag.trim()
                 ),
@@ -1060,7 +1076,10 @@ mod win_ops {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("执行 {} 安装驱动失败：{err}", pnputil_path.display()),
+                reason: format!(
+                    "Running {} to install the driver failed: {err}",
+                    pnputil_path.display()
+                ),
             })?;
 
         let exit_code = output.status.code().unwrap_or(-1);
@@ -1072,7 +1091,7 @@ mod win_ops {
         if exit_code != 0 && exit_code != EXIT_REBOOT_REQUIRED && exit_code != EXIT_NO_MORE_ITEMS {
             return Err(InfraError::VirtualDisplay {
                 reason: format!(
-                    "pnputil 安装虚拟显示器驱动失败（退出码 {exit_code}）：{}",
+                    "pnputil failed to install the virtual display driver (exit code {exit_code}): {}",
                     combined.trim()
                 ),
             });
@@ -1099,7 +1118,7 @@ mod win_ops {
         };
         let marker_bytes =
             serde_json::to_vec_pretty(&marker).map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("序列化虚拟屏托管标记失败：{err}"),
+                reason: format!("Failed to serialize the virtual display managed marker: {err}"),
             })?;
         let marker_path = config_dir.join(NNDESK_MANAGED_VDD_MARKER_FILENAME);
         atomic_write_file(&marker_path, &marker_bytes)?;
@@ -1108,7 +1127,9 @@ mod win_ops {
         // 将安装刚启用的 Root\MttVDD 置于 DICS_DISABLE，首次使用由 PnP 事务按需唤醒。
         let adapters = crate::platform::virtual_display_win::enumerate_host_display_adapters()
             .map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("枚举宿主机显示输出以回收空闲 MttVDD 失败：{err}"),
+                reason: format!(
+                    "Enumerating host display outputs to reclaim idle MttVDD failed: {err}"
+                ),
             })?;
         if should_disable_idle_mtt_for_setup(&adapters) {
             let pnp = WindowsMttVddPnpPort;
@@ -1123,21 +1144,21 @@ mod win_ops {
         }
 
         let reboot_hint = if exit_code == EXIT_REBOOT_REQUIRED || pnp_reboot_required {
-            "（系统提示可能需要重启后生效）"
+            " (the system says a restart may be needed to take effect)"
         } else {
             ""
         };
         let oem_hint = published_oem_inf
             .as_deref()
-            .map(|oem| format!("（发布名 {oem}）"))
+            .map(|oem| format!(" (published name {oem})"))
             .unwrap_or_default();
         let node_hint = if created_devnode {
-            format!("、已创建 {hardware_id} 设备节点")
+            format!(", created the {hardware_id} device node")
         } else {
-            format!("、已更新 {hardware_id} 设备节点")
+            format!(", updated the {hardware_id} device node")
         };
         Ok(format!(
-            "已安装虚拟显示器驱动 {source_inf_name}{oem_hint}{node_hint} 并配置 {MTT_VDD_CONFIG_DIR} 目录权限{reboot_hint}"
+            "Installed virtual display driver {source_inf_name}{oem_hint}{node_hint} and configured {MTT_VDD_CONFIG_DIR} directory permissions{reboot_hint}"
         ))
     }
 
@@ -1147,18 +1168,21 @@ mod win_ops {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(
-                    "未检测到 NNDesk 托管安装的虚拟显示器驱动标记，已跳过卸载以保护用户自有驱动"
+                    "No marker of an NNDesk-managed virtual display driver install was detected; uninstall was skipped to protect the user's own driver"
                         .to_owned(),
                 );
             }
             Err(err) => {
-                return Err(InfraError::storage_io("检查 MttVDD 配置目录元数据", err));
+                return Err(InfraError::storage_io(
+                    "Checking the MttVDD config directory metadata",
+                    err,
+                ));
             }
         };
         if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
             return Err(InfraError::CorruptConfiguration {
                 path: config_dir.display().to_string(),
-                reason: "检测到 MttVDD 配置目录为符号链接或非常规目录，已拒绝执行卸载".to_owned(),
+                reason: "The MttVDD config directory is a symbolic link or irregular directory; uninstall refused".to_owned(),
             });
         }
 
@@ -1167,38 +1191,42 @@ mod win_ops {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(
-                    "未检测到 NNDesk 托管安装的虚拟显示器驱动标记，已跳过卸载以保护用户自有驱动"
+                    "No marker of an NNDesk-managed virtual display driver install was detected; uninstall was skipped to protect the user's own driver"
                         .to_owned(),
                 );
             }
             Err(err) => {
-                return Err(InfraError::storage_io("读取虚拟屏托管标记元数据", err));
+                return Err(InfraError::storage_io(
+                    "Reading the virtual display managed marker metadata",
+                    err,
+                ));
             }
         };
         if marker_meta.file_type().is_symlink() || !marker_meta.file_type().is_file() {
             return Err(InfraError::CorruptConfiguration {
                 path: marker_path.display().to_string(),
-                reason: "检测到虚拟屏托管标记为符号链接或非常规文件，已拒绝执行卸载".to_owned(),
+                reason: "The virtual display managed marker is a symbolic link or irregular file; uninstall refused".to_owned(),
             });
         }
 
         ensure_elevated(
             "uninstall_managed_vdd_driver",
-            "卸载托管虚拟显示器驱动需要管理员权限",
+            "Uninstalling the managed virtual display driver requires administrator rights",
         )?;
 
-        let raw = fs::read_to_string(&marker_path)
-            .map_err(|err| InfraError::storage_io("读取虚拟屏托管标记文件", err))?;
+        let raw = fs::read_to_string(&marker_path).map_err(|err| {
+            InfraError::storage_io("Reading the virtual display managed marker file", err)
+        })?;
         let marker: ManagedVddMarker =
             serde_json::from_str(&raw).map_err(|err| InfraError::CorruptConfiguration {
                 path: marker_path.display().to_string(),
-                reason: format!("解析虚拟屏托管标记失败：{err}"),
+                reason: format!("Failed to parse the virtual display managed marker: {err}"),
             })?;
         if !is_valid_inf_filename(&marker.source_inf_name) {
             return Err(InfraError::CorruptConfiguration {
                 path: marker_path.display().to_string(),
                 reason: format!(
-                    "虚拟屏托管标记中的源驱动文件名非法（{}），已拒绝卸载以保护系统驱动",
+                    "The source driver file name in the virtual display managed marker is invalid ({}); uninstall refused to protect system drivers",
                     marker.source_inf_name
                 ),
             });
@@ -1217,9 +1245,11 @@ mod win_ops {
             .or_else(|| find_oem_inf_by_original_name(&marker.source_inf_name));
 
         let mut detail = if removed_devices > 0 {
-            format!("已移除 {removed_devices} 个托管虚拟显示设备节点并清理标记")
+            format!(
+                "Removed {removed_devices} managed virtual display device nodes and cleaned up the marker"
+            )
         } else {
-            String::from("已清理 NNDesk 虚拟屏托管标记")
+            String::from("Cleaned up the NNDesk virtual display managed marker")
         };
         if let Some(oem_inf) = target_oem {
             let pnputil_path = system32_tool_path("pnputil.exe");
@@ -1229,7 +1259,7 @@ mod win_ops {
                 .output()
                 .map_err(|err| InfraError::VirtualDisplay {
                     reason: format!(
-                        "执行 {} 卸载驱动 {oem_inf} 失败：{err}",
+                        "Running {} to uninstall driver {oem_inf} failed: {err}",
                         pnputil_path.display()
                     ),
                 })?;
@@ -1242,20 +1272,25 @@ mod win_ops {
                 );
                 return Err(InfraError::VirtualDisplay {
                     reason: format!(
-                        "卸载托管虚拟显示器驱动 {oem_inf} 失败（退出码 {exit_code}）：{}",
+                        "Uninstalling managed virtual display driver {oem_inf} failed (exit code {exit_code}): {}",
                         diag.trim()
                     ),
                 });
             }
             detail = format!(
-                "已卸载 NNDesk 托管虚拟显示器驱动 {oem_inf}（移除 {removed_devices} 个设备节点）"
+                "Uninstalled the NNDesk-managed virtual display driver {oem_inf} (removed {removed_devices} device nodes)"
             );
         }
 
         match fs::remove_file(&marker_path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(InfraError::storage_io("清理虚拟屏托管标记文件", err)),
+            Err(err) => {
+                return Err(InfraError::storage_io(
+                    "Cleaning up the virtual display managed marker file",
+                    err,
+                ));
+            }
         }
         Ok(detail)
     }
@@ -1272,13 +1307,13 @@ mod win_ops {
         if infs.is_empty() {
             return Err(InfraError::Unsupported {
                 feature: "steam_virtual_audio_missing",
-                reason: "未在本机检测到完整的 Steam 官方 WHQL 虚拟音频驱动（需包含 SteamStreamingMicrophone.inf，请先安装 Steam 或前往获取 VB-Cable）"
+                reason: "The complete official Steam WHQL virtual audio driver was not detected on this computer (SteamStreamingMicrophone.inf is required). Install Steam first or get VB-Cable"
                     .to_owned(),
             });
         }
         ensure_elevated(
             "setup_steam_virtual_audio",
-            "启用 Steam WHQL 虚拟音频驱动需要管理员权限",
+            "Enabling the Steam WHQL virtual audio driver requires administrator rights",
         )?;
 
         let dll_wide = to_wide_null("newdev.dll");
@@ -1292,7 +1327,7 @@ mod win_ops {
         }
         .map_err(|err| InfraError::SystemControl {
             action: "setup_steam_virtual_audio",
-            reason: format!("加载系统 newdev.dll 失败：{err}"),
+            reason: format!("Failed to load the system newdev.dll: {err}"),
         })?;
         let _lib_guard = OwnedHModule(module);
 
@@ -1300,7 +1335,7 @@ mod win_ops {
         let proc_addr = unsafe { GetProcAddress(module, windows::core::s!("DiInstallDriverW")) }
             .ok_or_else(|| InfraError::SystemControl {
                 action: "setup_steam_virtual_audio",
-                reason: "系统 newdev.dll 缺少 DiInstallDriverW 导出函数".to_owned(),
+                reason: "The system newdev.dll is missing the DiInstallDriverW export".to_owned(),
             })?;
         // SAFETY: `DiInstallDriverW` Win32 ABI 签名为 `BOOL WINAPI DiInstallDriverW(HWND, LPCWSTR, DWORD, PBOOL)`。
         let di_install_driver: DiInstallDriverWFn =
@@ -1324,7 +1359,7 @@ mod win_ops {
                     InfraError::PermissionDenied {
                         action: "setup_steam_virtual_audio",
                         reason: format!(
-                            "安装 {} 被拒绝访问（ERROR_ACCESS_DENIED）：请以管理员身份运行",
+                            "Installing {} was denied access (ERROR_ACCESS_DENIED). Run as administrator",
                             inf.display()
                         ),
                     }
@@ -1332,7 +1367,7 @@ mod win_ops {
                     InfraError::SystemControl {
                         action: "setup_steam_virtual_audio",
                         reason: format!(
-                            "调用 DiInstallDriverW 安装 {} 失败（Win32 错误码 {}）",
+                            "Calling DiInstallDriverW to install {} failed (Win32 error code {})",
                             inf.display(),
                             err.0
                         ),
@@ -1381,18 +1416,18 @@ mod win_ops {
         }
 
         let reboot_note = if any_reboot {
-            "（系统提示可能需要重启后生效）"
+            " (the system says a restart may be needed to take effect)"
         } else {
             ""
         };
         let pnp_note = if paired_ready {
             ""
         } else {
-            "（驱动已注册，系统音频端点仍在初始化中，可稍后点击刷新）"
+            " (the driver is registered; the system audio endpoints are still initializing, click Refresh later)"
         };
         Ok(format!(
-            "已启用 Steam 官方 WHQL 虚拟音频驱动：{}{reboot_note}{pnp_note}",
-            installed_names.join("、")
+            "Enabled the official Steam WHQL virtual audio driver: {}{reboot_note}{pnp_note}",
+            installed_names.join(", ")
         ))
     }
 
@@ -1402,13 +1437,13 @@ mod win_ops {
     ) -> Result<(), InfraError> {
         let current_exe = std::env::current_exe().map_err(|err| InfraError::SystemControl {
             action: "launch_elevated_host_driver_setup",
-            reason: format!("无法定位当前可执行文件路径：{err}"),
+            reason: format!("Cannot locate the current executable path: {err}"),
         })?;
         let host_exe =
             resolve_host_exe_path_from(&current_exe).ok_or_else(|| InfraError::SystemControl {
                 action: "launch_elevated_host_driver_setup",
                 reason: format!(
-                    "未在 {} 同目录中找到 nndesk-host.exe，无法发起受控提权驱动安装",
+                    "nndesk-host.exe was not found in the same directory as {}, so the controlled elevated driver install cannot start",
                     current_exe.display()
                 ),
             })?;
@@ -1440,12 +1475,16 @@ mod win_ops {
             if err.code() == ERROR_CANCELLED.to_hresult() || last_err == ERROR_CANCELLED {
                 return Err(InfraError::PermissionDenied {
                     action: "launch_elevated_host_driver_setup",
-                    reason: "用户取消了管理员权限确认（UAC）".to_owned(),
+                    reason: "The user cancelled the administrator permission prompt (UAC)"
+                        .to_owned(),
                 });
             }
             return Err(InfraError::SystemControl {
                 action: "launch_elevated_host_driver_setup",
-                reason: format!("提权启动 nndesk-host.exe {} 失败：{err}", action.cli_arg()),
+                reason: format!(
+                    "Elevated launch of nndesk-host.exe {} failed: {err}",
+                    action.cli_arg()
+                ),
             });
         }
 
@@ -1459,7 +1498,7 @@ mod win_ops {
             return Err(InfraError::SystemControl {
                 action: "launch_elevated_host_driver_setup",
                 reason: format!(
-                    "等待提权驱动维护子进程（{}）完成超时或异常（状态 {:?}）",
+                    "Waiting for the elevated driver maintenance child process ({}) timed out or failed (status {:?})",
                     action.cli_arg(),
                     wait_rc
                 ),
@@ -1469,14 +1508,16 @@ mod win_ops {
         if let Err(err) = unsafe { GetExitCodeProcess(proc_guard.0, &mut exit_code) } {
             return Err(InfraError::SystemControl {
                 action: "launch_elevated_host_driver_setup",
-                reason: format!("读取驱动维护子进程退出码失败：{err}"),
+                reason: format!(
+                    "Failed to read the driver maintenance child process exit code: {err}"
+                ),
             });
         }
         if exit_code != 0 {
             return Err(InfraError::SystemControl {
                 action: "launch_elevated_host_driver_setup",
                 reason: format!(
-                    "驱动维护子进程（nndesk-host.exe {}）执行失败，退出码 {exit_code}",
+                    "The driver maintenance child process (nndesk-host.exe {}) failed with exit code {exit_code}",
                     action.cli_arg()
                 ),
             });

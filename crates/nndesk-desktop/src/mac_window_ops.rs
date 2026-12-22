@@ -170,12 +170,15 @@ unsafe fn query_ns_rect(obj: *mut c_void, sel_name: &'static std::ffi::CStr) -> 
 /// 设置 `NSWindow` 层级（`NSFloatingWindowLevel` / `NSNormalWindowLevel`）。
 pub(crate) fn set_always_on_top(ns_view: Option<usize>, enabled: bool) -> Result<(), String> {
     let Some(view_addr) = ns_view.filter(|&v| v != 0) else {
-        return Err("未能获取 macOS 会话窗口句柄，请先聚焦该会话窗口".to_owned());
+        return Err(
+            "Could not get the macOS session window handle. Please focus that session window first"
+                .to_owned(),
+        );
     };
     // SAFETY: `view_addr` 为会话打开时从 GPUI `Window` 采集的 AppKit `NSView*`。
     unsafe {
         let Some(ns_win) = ns_window_from_view(view_addr as *mut c_void) else {
-            return Err("当前 macOS 会话窗口已关闭".to_owned());
+            return Err("The current macOS session window is closed".to_owned());
         };
         type MsgSetLevel = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);
         let msg = mem::transmute::<*const (), MsgSetLevel>(objc_msg_send as *const ());
@@ -193,13 +196,16 @@ pub(crate) fn set_always_on_top(ns_view: Option<usize>, enabled: bool) -> Result
 /// 设置 `NSWindow` 不透明度（`0.30..=1.0`）。
 pub(crate) fn set_opacity(ns_view: Option<usize>, opacity: f32) -> Result<(), String> {
     let Some(view_addr) = ns_view.filter(|&v| v != 0) else {
-        return Err("未能获取 macOS 会话窗口句柄，请先聚焦该会话窗口".to_owned());
+        return Err(
+            "Could not get the macOS session window handle. Please focus that session window first"
+                .to_owned(),
+        );
     };
     let clamped = f64::from(opacity.clamp(0.30, 1.0));
     // SAFETY: `view_addr` 为有效 AppKit `NSView*`，`setAlphaValue:` 接收 `CGFloat`（64 位下为 `f64`）。
     unsafe {
         let Some(ns_win) = ns_window_from_view(view_addr as *mut c_void) else {
-            return Err("当前 macOS 会话窗口已关闭".to_owned());
+            return Err("The current macOS session window is closed".to_owned());
         };
         type MsgSetAlpha = unsafe extern "C" fn(*mut c_void, *mut c_void, f64);
         let msg = mem::transmute::<*const (), MsgSetAlpha>(objc_msg_send as *const ());
@@ -222,13 +228,16 @@ pub(crate) fn set_mini_mode(
     enabled: bool,
 ) -> Result<(), String> {
     let Some(view_addr) = ns_view.filter(|&v| v != 0) else {
-        return Err("未能获取 macOS 会话窗口句柄，请先聚焦该会话窗口".to_owned());
+        return Err(
+            "Could not get the macOS session window handle. Please focus that session window first"
+                .to_owned(),
+        );
     };
     let key = (session_id, secondary_display_id);
     // SAFETY: 仅在主线程经 AppKit 读写窗口 `frame` 与 `level`。
     unsafe {
         let Some(ns_win) = ns_window_from_view(view_addr as *mut c_void) else {
-            return Err("当前 macOS 会话窗口已关闭".to_owned());
+            return Err("The current macOS session window is closed".to_owned());
         };
         type Msg0Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
         type MsgSetLevel = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);

@@ -115,11 +115,13 @@ pub const fn format_hud_path_badge(
     phase: P2pUpgradePhase,
 ) -> (&'static str, Option<&'static str>) {
     match (path_kind, phase) {
-        (TransportPathKind::Relay, P2pUpgradePhase::Probing) => ("加密中转", Some("· 穿透中")),
-        (TransportPathKind::Relay, _) => ("加密中转", None),
-        (TransportPathKind::DirectLan, _) => ("P2P 局域网", None),
-        (TransportPathKind::DirectWan, _) => ("P2P 直连", None),
-        (TransportPathKind::Connecting, _) => ("连接中…", None),
+        (TransportPathKind::Relay, P2pUpgradePhase::Probing) => {
+            ("Encrypted relay", Some("· traversing"))
+        }
+        (TransportPathKind::Relay, _) => ("Encrypted relay", None),
+        (TransportPathKind::DirectLan, _) => ("P2P LAN", None),
+        (TransportPathKind::DirectWan, _) => ("P2P direct", None),
+        (TransportPathKind::Connecting, _) => ("Connecting…", None),
     }
 }
 
@@ -266,13 +268,13 @@ pub fn render(
                 .items_center()
                 .gap(px(10.0))
                 .child(hud_metric_cell(
-                    "帧率",
+                    "FPS",
                     fps_text,
                     label_color,
                     theme.hud_foreground,
                 ))
                 .child(hud_metric_cell(
-                    "码率",
+                    "Bitrate",
                     bitrate_text,
                     label_color,
                     theme.hud_foreground,
@@ -284,12 +286,17 @@ pub fn render(
                 .items_center()
                 .gap(px(10.0))
                 .child(hud_metric_cell(
-                    "延迟",
+                    "Latency",
                     rtt_text,
                     label_color,
                     theme.hud_foreground,
                 ))
-                .child(hud_metric_cell("帧耗时", frm_text, label_color, frm_color)),
+                .child(hud_metric_cell(
+                    "Frame time",
+                    frm_text,
+                    label_color,
+                    frm_color,
+                )),
         )
         .child(
             div()
@@ -308,7 +315,7 @@ pub fn render(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(label_color)
-                                .child("丢包"),
+                                .child("Loss"),
                         )
                         .child(
                             div()

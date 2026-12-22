@@ -1,4 +1,5 @@
-//! macOS CGEvent 鼠标生命周期、事件标志与修饰键状态的跨平台回归测试。
+//! Cross-platform regression tests for the macOS CGEvent mouse lifecycle, event flags and modifier
+//! state.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -15,7 +16,8 @@ use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
 
 const FLAGS: u64 = CG_EVENT_FLAG_SHIFT;
 
-/// 以“真实光标已到目标点”的方式按下，隔离按钮生命周期断言与前置位移断言。
+/// Presses as if "the real cursor is already at the target point", isolating button lifecycle
+/// assertions from the preceding motion assertions.
 fn press_at(
     state: &mut MacMouseLifecycle,
     button: MouseButton,
@@ -25,7 +27,8 @@ fn press_at(
     state.plan_mouse_press(button, Some(pos), pos, FLAGS, now)
 }
 
-/// 在指定位置抬起，返回完整计划以便同时检查可能存在的 Drag 和 Up。
+/// Releases at the given position, returning the full plan so a possible Drag and the Up can be
+/// checked together.
 fn release_at(
     state: &mut MacMouseLifecycle,
     button: MouseButton,
@@ -34,12 +37,14 @@ fn release_at(
     state.plan_mouse_release(button, Some(pos), FLAGS)
 }
 
-/// 提取事件类型序列，让测试直接表达用户可见的 CGEvent 生命循环。
+/// Extracts the event type sequence, letting tests express the user-visible CGEvent lifecycle
+/// directly.
 fn kinds(plans: &[MouseEventPlan]) -> Vec<MouseEventKind> {
     plans.iter().map(|plan| plan.kind).collect()
 }
 
-/// 断言一组 Down/Drag/Up 共用同一套点击身份，防止只检查事件类型而漏掉字段回归。
+/// Asserts a set of Down/Drag/Up share the same click identity, so checking only event types cannot
+/// miss field regressions.
 fn assert_identity(plans: &[MouseEventPlan], event_number: i64, click_state: i64) {
     for plan in plans {
         assert_eq!(plan.event_number, event_number);
@@ -47,7 +52,8 @@ fn assert_identity(plans: &[MouseEventPlan], event_number: i64, click_state: i64
     }
 }
 
-/// 静止点击及容差内的微小位移都不能产生 Dragged，且 Down/Up 编号一致。
+/// Neither a still click nor a tiny move within tolerance may produce Dragged, and the Down/Up
+/// numbers match.
 #[test]
 fn stationary_click_never_emits_dragged() {
     let now = Instant::now();
@@ -67,7 +73,8 @@ fn stationary_click_never_emits_dragged() {
     assert_eq!(up[0].pressure, 0.0);
 }
 
-/// 没有对应 Down 的异常 Up 使用回退身份，且即使坐标跳变也不能伪造 Drag。
+/// An abnormal Up without a matching Down uses the fallback identity, and cannot fake a Drag even
+/// if the coordinates jump.
 #[test]
 fn unmatched_release_uses_fallback_identity_without_drag() {
     let mut state = MacMouseLifecycle::new((0.0, 0.0));
@@ -81,7 +88,8 @@ fn unmatched_release_uses_fallback_identity_without_drag() {
     assert!(!state.button_lifecycle(MouseButton::Right).pressed);
 }
 
-/// 无坐标按下应使用真实光标位置，无坐标抬起则沿用同一追踪位置和点击身份。
+/// A press without coordinates should use the real cursor position, and a release without
+/// coordinates keeps the same tracked position and click identity.
 #[test]
 fn missing_positions_use_observed_press_cursor_and_tracked_release_cursor() {
     let now = Instant::now();
@@ -97,7 +105,7 @@ fn missing_positions_use_observed_press_cursor_and_tracked_release_cursor() {
     assert_identity(&up, down[0].event_number, down[0].click_state);
 }
 
-/// 超过容差的抬起位移产生且仅产生一条 Dragged，随后才是 Up。
+/// A release displacement beyond the tolerance produces exactly one Dragged, followed by the Up.
 #[test]
 fn moved_click_emits_down_dragged_up_with_shared_identity() {
     let now = Instant::now();
@@ -117,7 +125,8 @@ fn moved_click_emits_down_dragged_up_with_shared_identity() {
     assert_eq!(up[1].pressure, 0.0);
 }
 
-/// 按下位置与真实光标不同步时先补 Moved；容差内则只有 Down。
+/// When the press position is out of sync with the real cursor a Moved is added first; within
+/// tolerance there is only a Down.
 #[test]
 fn press_syncs_observed_cursor_with_epsilon_boundary() {
     let now = Instant::now();
@@ -152,7 +161,8 @@ fn press_syncs_observed_cursor_with_epsilon_boundary() {
     assert_eq!(boundary.cursor_pos(), (MAC_MOUSE_MOVE_EPSILON_PT, 0.0));
 }
 
-/// 另一个按键已按住时，按下前的位移补偿必须使用该按键的 Drag 身份。
+/// When another button is already held, the motion compensation before a press must use that
+/// button's Drag identity.
 #[test]
 fn press_while_chord_held_emits_existing_button_drag() {
     let now = Instant::now();
@@ -177,7 +187,8 @@ fn press_while_chord_held_emits_existing_button_drag() {
     assert_ne!(plans[1].event_number, left[0].event_number);
 }
 
-/// 编号从 1 单调递增，有符号回绕时跳过 0 并回到正数序列。
+/// Numbers increase monotonically from 1, and on signed wraparound 0 is skipped and the sequence
+/// returns to positive numbers.
 #[test]
 fn event_numbers_are_nonzero_monotonic_and_wrap_safely() {
     let now = Instant::now();
@@ -207,7 +218,8 @@ fn event_numbers_are_nonzero_monotonic_and_wrap_safely() {
     assert_ne!(wrapped[0].event_number, 0);
 }
 
-/// 重复 Pressed 按可靠重传处理：沿用原身份，不推进连击计数或事件编号。
+/// A repeated Pressed is handled as a reliable retransmission: it keeps the original identity
+/// without advancing the click count or event number.
 #[test]
 fn duplicate_press_reuses_identity_without_advancing_click_state() {
     let t0 = Instant::now();
@@ -238,7 +250,8 @@ fn duplicate_press_reuses_identity_without_advancing_click_state() {
     assert_eq!(next[0].click_state, 2);
 }
 
-/// Left+Right chord 中，运动优先级和 Right 自身抬起位移不能混用 Left 身份。
+/// In a Left+Right chord, the motion priority and Right's own release displacement must not mix in
+/// the Left identity.
 #[test]
 fn multi_button_chord_preserves_per_button_identity_and_priority() {
     let now = Instant::now();
@@ -274,7 +287,7 @@ fn multi_button_chord_preserves_per_button_identity_and_priority() {
     assert!(!state.button_lifecycle(MouseButton::Right).pressed);
 }
 
-/// 中键、后退键和前进键在 Down、Drag、Up 上分别携带 2/3/4。
+/// The middle, back and forward buttons carry 2/3/4 respectively on Down, Drag and Up.
 #[test]
 fn auxiliary_button_numbers_survive_all_mouse_phases() {
     let now = Instant::now();
@@ -305,7 +318,8 @@ fn auxiliary_button_numbers_survive_all_mouse_phases() {
     }
 }
 
-/// 单、双、三击以及双击后拖拽的 clickState 应在整组事件中保持一致。
+/// The clickState of single, double and triple clicks and of dragging after a double click should
+/// stay consistent across the whole set of events.
 #[test]
 fn click_state_tracks_single_double_triple_and_double_click_drag() {
     let t0 = Instant::now();
@@ -341,7 +355,7 @@ fn click_state_tracks_single_double_triple_and_double_click_drag() {
     assert_identity(&triple_up, triple[0].event_number, 3);
 }
 
-/// Moved/Down/Dragged/Up 的 pressure、delta 和空点击字段各有明确契约。
+/// Moved/Down/Dragged/Up each have a clear contract for pressure, delta and empty click fields.
 #[test]
 fn pressure_delta_and_empty_motion_fields_are_explicit() {
     let now = Instant::now();
@@ -364,7 +378,8 @@ fn pressure_delta_and_empty_motion_fields_are_explicit() {
     assert_eq!(up[0].pressure, 0.0);
 }
 
-/// 拓扑变更只清除连击历史，进行中按键仍按原身份抬起，后续新点击重新从单击开始。
+/// A topology change only clears the click history; buttons in progress still release with their
+/// original identity, and later new clicks start again from a single click.
 #[test]
 fn click_history_reset_preserves_active_button_identity() {
     let t0 = Instant::now();
@@ -384,7 +399,8 @@ fn click_history_reset_preserves_active_button_identity() {
     assert_eq!(next[0].event_number, down[0].event_number + 1);
 }
 
-/// 全释放按固定顺序使用每个键保存的身份，随后清空按键和连击状态但保留编号序列。
+/// Release-all uses each button's saved identity in a fixed order, then clears button and click
+/// state while keeping the number sequence.
 #[test]
 fn release_all_buttons_uses_saved_identity_then_resets_state() {
     let t0 = Instant::now();
@@ -422,7 +438,8 @@ fn release_all_buttons_uses_saved_identity_then_resets_state() {
     assert_eq!(next[0].event_number, 6);
 }
 
-/// flags 合成只保留 NonCoalesced，强制位开启时也不会带回本机修饰键污染。
+/// Flags composition only keeps NonCoalesced, and even with the forced bit on it does not bring
+/// back pollution from local modifiers.
 #[test]
 fn compose_cg_flags_preserves_only_non_coalesced_and_strips_pollution() {
     let polluted =
@@ -443,7 +460,7 @@ fn compose_cg_flags_preserves_only_non_coalesced_and_strips_pollution() {
     );
 }
 
-/// 滞后的普通键 KeyUp 不应把已经释放的 Command 重新带入后续输入。
+/// A late ordinary key KeyUp should not bring an already released Command back into later input.
 #[test]
 fn stale_non_modifier_key_up_does_not_resurrect_released_meta() {
     let mut tracker = MacModifierTracker::default();
@@ -468,7 +485,8 @@ fn stale_non_modifier_key_up_does_not_resurrect_released_meta() {
     assert_eq!(down[0].flags & CG_EVENT_FLAG_COMMAND, 0);
 }
 
-/// 没有独立修饰键事件的旧控制器仍可通过普通键 Down/Up 维护兜底修饰位。
+/// Old controllers without separate modifier events can still maintain fallback modifier bits
+/// through ordinary key Down/Up.
 #[test]
 fn legacy_non_modifier_fallback_still_tracks_press_and_release() {
     let mut tracker = MacModifierTracker::default();

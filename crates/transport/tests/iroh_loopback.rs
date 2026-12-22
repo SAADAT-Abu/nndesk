@@ -1,4 +1,5 @@
-//! 真实双 Iroh Endpoint 环回集成测试：覆盖四平面 QUIC 复用、持久/临时身份、并发隔离与有界关闭。
+//! Real dual Iroh Endpoint loopback integration tests: covers four-plane QUIC multiplexing,
+//! persistent/ephemeral identities, concurrency isolation and bounded close.
 //!
 //! @author kongweiguang
 
@@ -27,7 +28,8 @@ use nndesk_protocol::{
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, protocol_alpn};
 use uuid::Uuid;
 
-/// 辅助函数：构造一对仅绑定本机环回接口、禁用公网中继的真实 Iroh 端点并建立四平面连接。
+/// Helper: builds a pair of real Iroh endpoints bound only to the local loopback interface with the
+/// public relay disabled, and sets up a four-plane connection.
 async fn connect_loopback_pair() -> Result<
     (
         IrohTransportEndpoint,
@@ -49,7 +51,8 @@ async fn connect_loopback_pair() -> Result<
     Ok((host_ep, viewer_ep, host_conn, viewer_conn))
 }
 
-/// 验证持久化 Ed25519 私钥复现完全相同的 `EndpointIdentity`，而临时密钥每次启动生成全新身份。
+/// Verifies that a persisted Ed25519 private key reproduces exactly the same `EndpointIdentity`,
+/// while an ephemeral key generates a brand-new identity on every start.
 #[tokio::test]
 async fn persistent_and_ephemeral_secret_keys_behave_as_expected()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -84,7 +87,8 @@ async fn persistent_and_ephemeral_secret_keys_behave_as_expected()
     Ok(())
 }
 
-/// 验证 Plane 0 可靠控制流完整握手与双向控制消息收发，且对端 TLS 身份精确匹配。
+/// Verifies the full handshake of the Plane 0 reliable control stream and two-way control
+/// messaging, with the peer TLS identity matching exactly.
 #[tokio::test]
 async fn plane0_control_handshake_roundtrip_over_real_iroh()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -168,7 +172,8 @@ async fn plane0_control_handshake_roundtrip_over_real_iroh()
     Ok(())
 }
 
-/// 验证 Plane 1 QUIC Datagrams（鼠标移动、Opus 音频、RTT 探测）在真实环回连接上无阻塞收发。
+/// Verifies non-blocking send/receive of Plane 1 QUIC datagrams (mouse moves, Opus audio, RTT
+/// probes) on a real loopback connection.
 #[tokio::test]
 async fn plane1_datagrams_roundtrip_without_blocking_control()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -215,7 +220,8 @@ async fn plane1_datagrams_roundtrip_without_blocking_control()
         assert!(received.contains(pkt), "缺失预期 Datagram: {pkt:?}");
     }
 
-    // 验证同步发送的控制消息完全不被 Datagram 队列阻塞。
+    // Verifies that synchronously sent control messages are not blocked at all by the datagram
+    // queue.
     let profile_update = ControlMessage::UpdateProfile(StreamProfile::office_true_color());
     viewer_conn.send_control(&profile_update).await?;
     assert_eq!(host_conn.recv_control().await?, Some(profile_update));
@@ -228,7 +234,8 @@ async fn plane1_datagrams_roundtrip_without_blocking_control()
     Ok(())
 }
 
-/// 验证 Plane 2 视频帧每帧独立 Uni-Stream 收发，精确还原 24 字节头与大尺寸编码负载。
+/// Verifies that Plane 2 video frames are sent/received each on its own Uni-Stream, restoring the
+/// 24-byte header and large encoded payload exactly.
 #[tokio::test]
 async fn plane2_video_frames_roundtrip_with_exact_headers_and_payloads()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -286,7 +293,8 @@ async fn plane2_video_frames_roundtrip_with_exact_headers_and_payloads()
     Ok(())
 }
 
-/// 验证 Plane 3 并发多类 BulkStream（文件传输/端口映射/终端）与 Plane 0/1 隔离且互不阻塞。
+/// Verifies that concurrent mixed Plane 3 BulkStreams (file transfer/port mapping/terminal) are
+/// isolated from Planes 0/1 and do not block each other.
 #[tokio::test]
 async fn plane3_bulk_streams_concurrent_isolation_with_control_and_datagram()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -365,7 +373,8 @@ async fn plane3_bulk_streams_concurrent_isolation_with_control_and_datagram()
         Ok::<(), nndesk_application::AppError>(())
     });
 
-    // 在大文件流发送的同时，交错走端口映射、终端流以及 Plane 0 控制与 Plane 1 Datagram。
+    // While a large file stream is sending, port mapping, terminal streams, Plane 0 control and
+    // Plane 1 datagrams are interleaved.
     let port_open = BulkFrame::PortForward(PortForwardFrame::Open {
         stream_id: 7,
         rule_id: Uuid::new_v4(),
@@ -399,7 +408,7 @@ async fn plane3_bulk_streams_concurrent_isolation_with_control_and_datagram()
     viewer_conn.send_datagram(&mouse).await?;
     assert_eq!(host_conn.recv_datagram().await?, Some(mouse));
 
-    // 收完大文件并校验 BLAKE3。
+    // Receive the whole large file and check BLAKE3.
     let mut received_blob = Vec::new();
     let mut completed = false;
     while let Some(frame) = file_stream_host.recv_frame().await? {
@@ -428,7 +437,8 @@ async fn plane3_bulk_streams_concurrent_isolation_with_control_and_datagram()
     Ok(())
 }
 
-/// 验证连接与端点关闭严格遵守 `ShutdownDeadline`，且重复调用 `shutdown` 幂等不报错。
+/// Verifies that connection and endpoint close strictly honour `ShutdownDeadline`, and repeated
+/// `shutdown` calls are idempotent without errors.
 #[tokio::test]
 async fn bounded_shutdown_completes_within_deadline_and_is_idempotent()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -442,13 +452,13 @@ async fn bounded_shutdown_completes_within_deadline_and_is_idempotent()
     host_ep.shutdown(deadline).await?;
     assert!(start.elapsed() < Duration::from_secs(3));
 
-    // 重复 shutdown 必须幂等成功。
+    // Repeated shutdown must succeed idempotently.
     host_ep
         .shutdown(Instant::now() + Duration::from_secs(1))
         .await?;
     assert!(host_ep.is_closed());
 
-    // 关闭后的端点必须拒绝新连接。
+    // A closed endpoint must refuse new connections.
     let fake_target = nndesk_transport::PeerAddress::from_endpoint(EndpointIdentity::parse(
         host_ep.local_endpoint_id().as_str(),
     )?);
@@ -459,7 +469,9 @@ async fn bounded_shutdown_completes_within_deadline_and_is_idempotent()
     Ok(())
 }
 
-/// 端到端集成验证：真实 `ViewerSessionOrchestrator` 与 `HostSessionOrchestrator` 经由 `IrohTransportEndpoint` 完成临时 PIN 鉴权、流协商、热切画质与有界断开。
+/// End-to-end integration check: the real `ViewerSessionOrchestrator` and `HostSessionOrchestrator`
+/// complete temporary PIN auth, stream negotiation, hot quality switching and bounded disconnect
+/// through `IrohTransportEndpoint`.
 #[tokio::test]
 async fn orchestrators_complete_real_iroh_pin_handshake_and_bounded_disconnect()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -537,7 +549,7 @@ async fn orchestrators_complete_real_iroh_pin_handshake_and_bounded_disconnect()
     assert_eq!(host_record.peer_endpoint, viewer_ep.local_endpoint_id());
     assert_eq!(host_record.granted_mode, AccessMode::FullControl);
 
-    // 推流阶段热切画质与发送 Datagram 均须成功。
+    // Hot quality switching and sending datagrams during streaming must both succeed.
     viewer_orchestrator
         .update_profile_hot(StreamProfile::office_true_color())
         .await?;
@@ -554,7 +566,8 @@ async fn orchestrators_complete_real_iroh_pin_handshake_and_bounded_disconnect()
     Ok(())
 }
 
-/// 回归测试：当 Plane 3 批量子流队列满载且无人拉取时，`run_bi_stream_router` 仍受 `shutdown` 约束，绝不阻塞 `close()`。
+/// Regression test: when the Plane 3 bulk substream queue is full and nobody pulls from it,
+/// `run_bi_stream_router` is still bound by `shutdown` and never blocks `close()`.
 #[tokio::test]
 async fn saturated_bulk_queue_does_not_block_bounded_close()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -570,7 +583,8 @@ async fn saturated_bulk_queue_does_not_block_bounded_close()
     let viewer = viewer_res?;
     let host = host_res?;
 
-    // 连续打开 36 条批量子流（超过 32 槽位队列上限）且 host 不调用 `accept_bulk_stream`，制造路由器背压。
+    // Opens 36 bulk substreams back to back (beyond the 32-slot queue cap) without the host calling
+    // `accept_bulk_stream`, creating router backpressure.
     let mut opened = Vec::new();
     for _ in 0..36 {
         if let Ok(stream) = viewer.open_bulk_stream(BulkChannelKind::FileTransfer).await {
@@ -601,7 +615,8 @@ async fn saturated_bulk_queue_does_not_block_bounded_close()
     Ok(())
 }
 
-/// 回归测试：零预算调用 `IrohTransportEndpoint::shutdown` 时虽返回超时错误，但仍必须触发底层端点关闭绝不泄漏端口。
+/// Regression test: calling `IrohTransportEndpoint::shutdown` with a zero budget returns a timeout
+/// error, but must still trigger the underlying endpoint close and never leak the port.
 #[tokio::test]
 async fn zero_budget_shutdown_still_closes_underlying_endpoint()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -616,17 +631,19 @@ async fn zero_budget_shutdown_still_closes_underlying_endpoint()
     );
     assert!(ep.is_closed());
 
-    // 等待后台有界收尾任务关闭底层 Iroh Endpoint。
+    // Wait for the background bounded wrap-up task to close the underlying Iroh Endpoint.
     tokio::time::timeout(Duration::from_secs(3), raw_endpoint.closed()).await?;
     assert!(raw_endpoint.is_closed());
 
-    // 再次调用 shutdown 保持幂等返回 Ok。
+    // Calling shutdown again stays idempotent and returns Ok.
     ep.shutdown(Instant::now() + Duration::from_secs(1)).await?;
     Ok(())
 }
 
-/// 回归测试：`send_control` 紧接 `close()` 后，最后一条控制消息（`AuthResult` 拒绝原因、
-/// `ReleaseAllModifiers`、`SessionClosing`）必须 100% 稳定送达对端而不被 `CONNECTION_CLOSE` 截断。
+/// Regression test: after `send_control` followed immediately by `close()`, the last control
+/// message (an `AuthResult` rejection reason,
+/// `ReleaseAllModifiers`, `SessionClosing`) must reach the peer 100% reliably without being cut off
+/// by `CONNECTION_CLOSE`.
 #[tokio::test]
 async fn close_flushes_final_control_messages_reliably_before_connection_close()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -653,7 +670,8 @@ async fn close_flushes_final_control_messages_reliably_before_connection_close()
             host.close("auth failed", Instant::now() + Duration::from_secs(2))
                 .await?;
 
-            // 模拟对端应用层稍晚唤醒读取控制流，验证 FIN flush 后数据仍完整留在对端缓冲。
+            // Simulates the peer application waking up a little later to read the control stream,
+            // verifying the data stays intact in the peer's buffer after the FIN flush.
             if round % 4 == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -700,8 +718,10 @@ async fn close_flushes_final_control_messages_reliably_before_connection_close()
     Ok(())
 }
 
-/// 回归测试：真实双 Iroh Endpoint 下 `HostSessionOrchestrator` 拒绝错误 PIN 并立即关闭时，
-/// `ViewerSessionOrchestrator` 必须稳定收到可读中文 `AppError::AuthFailed` 而非裸断连错误。
+/// Regression test: with real dual Iroh Endpoints, when `HostSessionOrchestrator` rejects a wrong
+/// PIN and closes immediately,
+/// `ViewerSessionOrchestrator` must reliably receive a readable Chinese `AppError::AuthFailed`
+/// rather than a bare disconnect error.
 #[tokio::test]
 async fn orchestrators_deliver_auth_rejected_reason_over_real_iroh()
 -> Result<(), Box<dyn std::error::Error>> {

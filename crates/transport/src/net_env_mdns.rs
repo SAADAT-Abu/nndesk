@@ -1,7 +1,9 @@
-//! mDNS 多网卡接口分类与地址过滤。
+//! mDNS multi-NIC interface classification and address filtering.
 //!
-//! 设计约束：只把明确的物理 Ethernet/Wi-Fi 或受控 LAN 网桥交给组播层；
-//! 未知适配器失败关闭，隧道/VPN 标记优先于网桥别名，纯采样函数便于跨平台确定性测试。
+//! Design constraint: only explicit physical Ethernet/Wi-Fi or controlled LAN bridges are handed to
+//! the multicast layer;
+//! unknown adapters fail closed, tunnel/VPN markers take priority over bridge aliases, and pure
+//! sampling functions allow deterministic cross-platform tests.
 //!
 //! @author kongweiguang
 
@@ -21,13 +23,14 @@ enum MdnsInterfaceKind {
     Excluded,
 }
 
-/// 判断 IPv4 是否属于允许承载 LAN mDNS 的 RFC 1918 地址段。
+/// Returns whether an IPv4 address belongs to the RFC 1918 ranges allowed to carry LAN mDNS.
 const fn is_rfc1918_lan_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168)
 }
 
-/// 只接受明确的私网 LAN 地址，排除 CGNAT、Fake-IP、链路本地、环回、组播和公网地址。
+/// Only explicit private LAN addresses are accepted, excluding CGNAT, Fake-IP, link-local,
+/// loopback, multicast and public addresses.
 fn is_eligible_mdns_ipv4(ip: Ipv4Addr) -> bool {
     is_rfc1918_lan_ipv4(ip)
         && !ip.is_unspecified()
@@ -39,7 +42,8 @@ fn is_eligible_mdns_ipv4(ip: Ipv4Addr) -> bool {
         && !is_tun_fake_ipv4(ip)
 }
 
-/// 识别 mDNS 必须排除的隧道/代理接口；额外检查覆盖既有分类器故意放行的网桥别名。
+/// Recognizes tunnel/proxy interfaces that must be excluded from mDNS; the extra check covers
+/// bridge aliases the existing classifier deliberately lets through.
 fn is_mdns_tunnel_adapter_name(name: &str) -> bool {
     is_tun_adapter_name(name)
         || name.starts_with("optun")
@@ -87,7 +91,8 @@ fn is_mdns_tunnel_adapter_name(name: &str) -> bool {
         || name.contains("bluetooth")
 }
 
-/// 识别容器、虚拟机和 Hyper-V/WSL 等不应承载 mDNS 的适配器。
+/// Recognizes containers, virtual machines and adapters like Hyper-V/WSL that should not carry
+/// mDNS.
 fn is_additional_mdns_virtual_adapter_name(name: &str) -> bool {
     name.starts_with("podman")
         || name.contains("virtualbox")
@@ -110,7 +115,8 @@ fn is_additional_mdns_virtual_adapter_name(name: &str) -> bool {
         || name.contains("ipvlan")
 }
 
-/// 判断常见 Windows 物理网卡前缀是否后接编号或分隔符，避免 `EthernetVPN` 等名称误判。
+/// Returns whether a common Windows physical NIC prefix is followed by a number or separator, so
+/// names like `EthernetVPN` are not misjudged.
 fn has_windows_physical_prefix(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|suffix| {
         suffix.is_empty()
@@ -120,7 +126,8 @@ fn has_windows_physical_prefix(name: &str, prefix: &str) -> bool {
     })
 }
 
-/// 判断常见 POSIX 物理网卡前缀是否后接数字，保留 `eth0.100` 等物理 VLAN 子接口。
+/// Returns whether a common POSIX physical NIC prefix is followed by a digit, keeping physical VLAN
+/// subinterfaces like `eth0.100`.
 fn has_numbered_physical_prefix(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|suffix| {
         suffix
@@ -130,7 +137,8 @@ fn has_numbered_physical_prefix(name: &str, prefix: &str) -> bool {
     })
 }
 
-/// 只承认常见物理 Ethernet/Wi-Fi 命名；未知名称宁可不组播，避免把未建模虚拟网卡当物理 LAN。
+/// Only common physical Ethernet/Wi-Fi names are recognized; unknown names would rather not
+/// multicast than treat an unmodelled virtual adapter as a physical LAN.
 fn is_physical_mdns_adapter_name(name: &str) -> bool {
     let windows_physical = [
         "ethernet",
@@ -174,7 +182,8 @@ fn is_physical_mdns_adapter_name(name: &str) -> bool {
         && (name.contains("ethernet") || name.contains("wi-fi") || name.contains("wireless"))
 }
 
-/// 仅把显式命名的 LAN 网桥作为后备；通用 `br0`/`bridge0` 等数字别名仍按虚拟网桥排除。
+/// Only explicitly named LAN bridges are used as a fallback; generic numbered aliases like
+/// `br0`/`bridge0` are still excluded as virtual bridges.
 fn is_lan_bridge_adapter_name(name: &str) -> bool {
     matches!(name, "br-lan" | "bridge-lan")
         || name
@@ -185,7 +194,8 @@ fn is_lan_bridge_adapter_name(name: &str) -> bool {
             .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// 将接口分为物理、受控 LAN 网桥和排除项；隧道优先，只有显式 LAN 网桥可绕过通用虚拟网桥排除。
+/// Classifies interfaces as physical, controlled LAN bridge or excluded; tunnels take priority, and
+/// only explicit LAN bridges may bypass the generic virtual bridge exclusion.
 fn classify_mdns_interface(raw_name: &str) -> MdnsInterfaceKind {
     let name = raw_name.trim().to_ascii_lowercase();
     if is_mdns_tunnel_adapter_name(&name) {
@@ -207,17 +217,20 @@ fn classify_mdns_interface(raw_name: &str) -> MdnsInterfaceKind {
     }
 }
 
-/// 将地址按首次出现去重，保留调用方给定的物理网卡顺序。
+/// Dedupes addresses by first appearance, keeping the physical NIC order given by the caller.
 fn push_unique_mdns_ip(list: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) {
     if !list.contains(&ip) {
         list.push(ip);
     }
 }
 
-/// 从确定性接口采样中选择 mDNS IPv4：物理私网 LAN 优先，仅在无物理候选时使用受控网桥。
+/// Selects mDNS IPv4 from deterministic interface samples: physical private LAN first, using
+/// controlled bridges only when there is no physical candidate.
 ///
-/// 该纯函数不查询路由、不访问 OS，供全平台单测注入 Windows/macOS/Linux 拓扑；
-/// 同一地址若同时出现在排除接口上会整条剔除，避免多宿主别名绕过接口过滤。
+/// This pure function queries no routes and touches no OS, so unit tests on every platform can
+/// inject Windows/macOS/Linux topologies;
+/// an address that also appears on an excluded interface is removed entirely, so multi-homed
+/// aliases cannot bypass the interface filter.
 #[doc(hidden)]
 pub fn mdns_ipv4s_from_samples(samples: &[InterfaceAddrSample]) -> Vec<Ipv4Addr> {
     let mut physical = Vec::new();

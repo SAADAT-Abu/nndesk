@@ -1,4 +1,5 @@
-//! Plane 1 超低延迟 QUIC Datagram 紧凑二进制编解码：鼠标移动、真 Opus 双向音频与遥测 RTT/编码耗时探测。
+//! Compact binary codec for Plane 1 ultra-low-latency QUIC datagrams: mouse movement, real Opus
+//! bidirectional audio and telemetry RTT/encode time probes.
 //!
 //! @author kongweiguang
 
@@ -11,7 +12,8 @@ const TAG_TELEMETRY_PING: u8 = 0x04;
 const TAG_TELEMETRY_PONG: u8 = 0x05;
 const TAG_MIC_AUDIO: u8 = 0x06;
 
-/// Plane 1 超低延迟 QUIC Datagram 线缆包：承载合并鼠标移动、相对游戏位移、真 Opus 音频与 RTT/帧耗时探测。
+/// Plane 1 ultra-low-latency QUIC datagram wire packet: carries coalesced mouse moves, relative
+/// game deltas, real Opus audio and RTT/frame time probes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DatagramPacket {
     MouseMove {
@@ -36,14 +38,16 @@ pub enum DatagramPacket {
         seq: u64,
         client_ts_us: u64,
     },
-    /// v3 遥测响应包：除 RTT 时间戳外，同步捎带被控端最新单帧编码耗时 `host_encode_us` 以兜底刷新 HUD `ms frm.`。
+    /// v3 telemetry response packet: besides the RTT timestamps, also piggybacks the host's latest
+    /// per-frame encode time `host_encode_us` as a fallback to refresh the HUD `ms frm.`.
     TelemetryPong {
         seq: u64,
         client_ts_us: u64,
         host_rx_us: u64,
         host_encode_us: u32,
     },
-    /// 控制端采集（经 AEC3 回声消除 + 真 Opus 编码）推送至被控端的低延迟麦克风音频包。
+    /// Low-latency microphone audio packet captured on the viewer (with AEC3 echo cancellation +
+    /// real Opus encoding) and pushed to the host.
     MicAudio {
         seq: u32,
         timestamp_us: u64,
@@ -54,7 +58,8 @@ pub enum DatagramPacket {
 }
 
 impl DatagramPacket {
-    /// 将 Datagram 以定长紧凑大端二进制格式写入复用缓冲区，避免高频音频与鼠标移动产生额外分配。
+    /// Writes the datagram into a reusable buffer in fixed-length compact big-endian binary,
+    /// avoiding extra allocations for high-frequency audio and mouse moves.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
         out.clear();
         match self {
@@ -135,14 +140,15 @@ impl DatagramPacket {
         Ok(())
     }
 
-    /// 便捷编码为新字节向量，适用于测试与非极端热路径。
+    /// Convenience encoding into a new byte vector, for tests and non-extreme hot paths.
     pub fn to_bytes(&self) -> Result<Vec<u8>, ProtocolError> {
         let mut out = Vec::new();
         self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    /// 解析单个 QUIC Datagram 字节切片，严格校验包长、标签与音频负载边界。
+    /// Parses a single QUIC datagram byte slice, strictly validating packet length, tag and audio
+    /// payload bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         if bytes.is_empty() {
             return Err(ProtocolError::BufferTooShort {
@@ -220,7 +226,8 @@ impl DatagramPacket {
     }
 }
 
-/// 将系统音频或麦克风音频 Datagram 编码至复用缓冲，共享声道与帧长上限校验（支持 2.5ms 整数倍及标准 5/10/20/40/60ms）。
+/// Encodes a system audio or microphone audio datagram into a reusable buffer, sharing the channel
+/// and frame length checks (multiples of 2.5ms plus the standard 5/10/20/40/60ms).
 fn encode_audio_datagram(
     out: &mut Vec<u8>,
     tag: u8,
@@ -232,12 +239,12 @@ fn encode_audio_datagram(
 ) -> Result<(), ProtocolError> {
     if channels == 0 || channels > 8 {
         return Err(ProtocolError::InvalidPayload {
-            reason: "音频声道数必须在 1 到 8 之间".to_owned(),
+            reason: "The audio channel count must be between 1 and 8".to_owned(),
         });
     }
     if !matches!(frame_ms, 5 | 10 | 20 | 40 | 60) {
         return Err(ProtocolError::InvalidPayload {
-            reason: "音频帧长仅支持 5/10/20/40/60ms".to_owned(),
+            reason: "Only 5/10/20/40/60ms audio frame durations are supported".to_owned(),
         });
     }
     let total_len = 17 + payload.len();
@@ -262,7 +269,8 @@ fn encode_audio_datagram(
     Ok(())
 }
 
-/// 解码系统音频或麦克风音频 Datagram，严格校验头长、声道、帧长与载荷精确边界。
+/// Decodes a system audio or microphone audio datagram, strictly validating header length,
+/// channels, frame length and exact payload bounds.
 fn decode_audio_datagram(bytes: &[u8]) -> Result<(u32, u64, u8, u8, Vec<u8>), ProtocolError> {
     if bytes.len() < 17 {
         return Err(ProtocolError::BufferTooShort {
@@ -277,19 +285,20 @@ fn decode_audio_datagram(bytes: &[u8]) -> Result<(u32, u64, u8, u8, Vec<u8>), Pr
     let payload_len = u16::from_be_bytes(bytes[15..17].try_into().expect("2 bytes")) as usize;
     if channels == 0 || channels > 8 {
         return Err(ProtocolError::InvalidPayload {
-            reason: "音频声道数必须在 1 到 8 之间".to_owned(),
+            reason: "The audio channel count must be between 1 and 8".to_owned(),
         });
     }
     if !matches!(frame_ms, 5 | 10 | 20 | 40 | 60) {
         return Err(ProtocolError::InvalidPayload {
-            reason: "音频帧长仅支持 5/10/20/40/60ms".to_owned(),
+            reason: "Only 5/10/20/40/60ms audio frame durations are supported".to_owned(),
         });
     }
     require_exact_len(bytes, 17 + payload_len)?;
     Ok((seq, timestamp_us, channels, frame_ms, bytes[17..].to_vec()))
 }
 
-/// 强制校验定长 Datagram 精确长度，防止尾随垃圾字节隐藏协议错误。
+/// Enforces the exact length of a fixed-length datagram, so trailing garbage bytes cannot hide
+/// protocol errors.
 fn require_exact_len(bytes: &[u8], expected: usize) -> Result<(), ProtocolError> {
     if bytes.len() < expected {
         return Err(ProtocolError::BufferTooShort {
@@ -300,7 +309,7 @@ fn require_exact_len(bytes: &[u8], expected: usize) -> Result<(), ProtocolError>
     if bytes.len() > expected {
         return Err(ProtocolError::InvalidPayload {
             reason: format!(
-                "Datagram 包含多余尾随字节：期望 {expected}，实际 {}",
+                "The datagram contains extra trailing bytes: expected {expected}, actual {}",
                 bytes.len()
             ),
         });

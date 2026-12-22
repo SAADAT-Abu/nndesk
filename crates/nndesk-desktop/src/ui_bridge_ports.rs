@@ -235,13 +235,13 @@ impl DesktopUiBridge {
             .list_rules()
             .into_iter()
             .find(|r| r.id == rule_id)
-            .ok_or_else(|| "未找到指定的端口映射规则".to_owned())?;
+            .ok_or_else(|| "The given port forwarding rule was not found".to_owned())?;
 
         if enabled {
             let transport = self
                 .try_resolve_port_forward_transport(device_id, true)
                 .ok_or_else(|| {
-                    "无法连接目标设备建立端口映射通道（设备离线或尚未信任），请先连接设备后重试"
+                    "Cannot connect to the target device to set up the port forwarding channel (the device is offline or not trusted yet). Please connect to the device first and retry"
                         .to_owned()
                 })?;
             let next_rule = PortMappingRule {
@@ -319,7 +319,7 @@ impl DesktopUiBridge {
             self.notify_port_forward_changed();
             Ok(())
         } else {
-            Err("未找到指定的端口映射规则".to_owned())
+            Err("The given port forwarding rule was not found".to_owned())
         }
     }
 
@@ -340,7 +340,9 @@ impl DesktopUiBridge {
         self.runtime
             .window_command_sender()
             .send(crate::runtime::WindowCommand::OpenTerminalWindow { device_id })
-            .map_err(|err| format!("发送打开远程终端窗口指令失败：{err}"))
+            .map_err(|err| {
+                format!("Failed to send the command to open the remote terminal window: {err}")
+            })
     }
 
     /// 保存普通 UI 扩展偏好并同步被控端鉴权模式、文件传输开关、同账号策略与首选驱动偏好。
@@ -399,7 +401,7 @@ impl DesktopUiBridge {
                     let svc = Arc::clone(svc);
                     async move { svc.update_config(patch).await }
                 })
-                .map_err(|err| format!("同步「断开远控后保留虚拟显示器」至系统服务失败：{err}"))?;
+                .map_err(|err| format!("Failed to sync “Keep virtual displays after remote control disconnects” to the system service: {err}"))?;
             }
         }
         Ok(())

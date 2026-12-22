@@ -1,18 +1,20 @@
-//! 非 Windows 平台键鼠输入注入占位实现，保持工作区跨平台干净编译。
+//! Placeholder keyboard/mouse input injection for non-Windows platforms, keeping the workspace
+//! compiling cleanly across platforms.
 //!
 //! @author kongweiguang
 
 use nndesk_application::{AppError, ports::media::InputInjector};
 use nndesk_protocol::ReliableInputEvent;
 
-/// 非 Windows 平台输入注入占位器，所有注入请求返回明确错误。
+/// Placeholder input injector for non-Windows platforms; every injection request returns an
+/// explicit error.
 #[derive(Clone, Debug)]
 pub struct StubInputInjector {
     reason: String,
 }
 
 impl StubInputInjector {
-    /// 使用指定原因构造占位输入注入器。
+    /// Builds the placeholder input injector with the given reason.
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),

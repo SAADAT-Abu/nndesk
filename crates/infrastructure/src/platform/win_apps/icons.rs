@@ -54,7 +54,7 @@ pub fn extract_app_icon_png(executable_path: &str) -> Result<Option<Vec<u8>>, Ap
     let mut png = Vec::new();
     PngEncoder::new(&mut png)
         .write_image(&image, 32, 32, ExtendedColorType::Rgba8)
-        .map_err(|err| AppError::Internal(format!("编码应用图标失败：{err}")))?;
+        .map_err(|err| AppError::Internal(format!("Failed to encode the app icon: {err}")))?;
     if png.len() > PNG_LIMIT {
         return Ok(None);
     }

@@ -1,6 +1,7 @@
-//! 逐中继 QAD 状态、DNS 预算保留与站点归并顺序稳定性的确定性单元回归。
+//! Deterministic unit regressions of per-relay QAD state, DNS budget preservation and stable site
+//! merge order.
 //!
-//! 覆盖 pre-release 审计 P0-03 / P1-03 / P1-04 / P1-10。
+//! Covers pre-release audits P0-03 / P1-03 / P1-04 / P1-10.
 //!
 //! @author kongweiguang
 
@@ -20,7 +21,8 @@ fn relay(raw: &str) -> RelayUrl {
     RelayUrl::from_str(raw).expect("合法 RelayUrl")
 }
 
-/// 一个挂起的解析器不得丢弃其余已完成结果，且总预算仍然生效。
+/// One hanging resolver must not discard the other completed results, and the total budget still
+/// applies.
 #[tokio::test]
 async fn dns_budget_keeps_completed_sites_when_one_resolver_hangs() {
     let entries = vec![
@@ -50,7 +52,8 @@ async fn dns_budget_keeps_completed_sites_when_one_resolver_hangs() {
     );
 }
 
-/// 站点归并必须与 DNS 完成顺序无关：排序 + 去重保证端点复用比较稳定。
+/// Site merging must not depend on DNS completion order: sorting + dedup keep the endpoint reuse
+/// comparison stable.
 #[test]
 fn stun_site_merge_is_order_independent_and_deduplicated() {
     let site_a = (vec![ip("203.0.113.9")], [3478_u16, 3479]);
@@ -76,7 +79,8 @@ fn stun_site_merge_is_order_independent_and_deduplicated() {
     );
 }
 
-/// 逐中继 QAD：端口只作用于匹配的中继，其它中继继续沿用 Iroh 默认端口。
+/// Per-relay QAD: the port applies only to the matching relay, and other relays keep the Iroh
+/// default port.
 #[test]
 fn qad_override_applies_only_to_its_own_relay() {
     let mut hint = CustomRelayHint::default();
@@ -104,7 +108,8 @@ fn qad_override_applies_only_to_its_own_relay() {
     );
 }
 
-/// 服务器显式关闭 QAD 时，Iroh 默认端口绝不能把它重新打开（审计 P1-10）。
+/// When a server explicitly turns QAD off, the Iroh default port must never turn it back on (audit
+/// P1-10).
 #[test]
 fn explicitly_disabled_qad_is_never_reenabled_by_iroh_defaults() {
     let relay_a = relay("https://relay.example/relay");
@@ -116,7 +121,8 @@ fn explicitly_disabled_qad_is_never_reenabled_by_iroh_defaults() {
         "显式 Disabled 必须映射为 RelayConfig::new(url, None)"
     );
 
-    // 端口 0 是服务器「不使用 QAD」的另一种表达，同样归一到显式关闭。
+    // Port 0 is another way for a server to say "no QAD", and is likewise normalized to explicitly
+    // off.
     let mut zero_port = CustomRelayHint::default();
     zero_port.set_qad_configured("https://relay.example/relay", "relay.example", 0);
     assert_eq!(
@@ -130,7 +136,8 @@ fn explicitly_disabled_qad_is_never_reenabled_by_iroh_defaults() {
     );
 }
 
-/// 拆分子域 QAD（HTTP 中继主机与 UDP 发现主机不同）不得把探针打到错误主机。
+/// Split subdomain QAD (HTTP relay host different from the UDP discovery host) must not send probes
+/// to the wrong host.
 #[test]
 fn split_host_qad_is_disabled_instead_of_misrouted() {
     let relay_a = relay("https://relay.example/relay");
@@ -143,7 +150,8 @@ fn split_host_qad_is_disabled_instead_of_misrouted() {
     );
 }
 
-/// 只有 `Unknown` 的中继需要 Cloudflare 无 QAD 嗅探，显式状态不再被探测结果覆盖。
+/// Only relays in `Unknown` need the Cloudflare no-QAD sniffing; explicit states are no longer
+/// overwritten by probe results.
 #[test]
 fn only_unknown_qad_relays_are_probed() {
     let relay_a = relay("https://relay-a.example/relay");

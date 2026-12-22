@@ -1,4 +1,5 @@
-//! 领域层串流 500Mbps 上限、端到端帧耗时计算与持久化终端不变量外置单元测试。
+//! External unit tests for the domain 500Mbps stream cap, end-to-end frame time calculation and
+//! persistent terminal invariants.
 //!
 //! @author kongweiguang
 

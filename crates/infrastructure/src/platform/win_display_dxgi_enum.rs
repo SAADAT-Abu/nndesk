@@ -92,7 +92,7 @@ pub(crate) fn enumerate_dxgi_active_devices() -> Result<Vec<(String, bool)>, Inf
         let factory: IDXGIFactory1 =
             CreateDXGIFactory1().map_err(|err| InfraError::SystemControl {
                 action: "display_mode_switch",
-                reason: format!("CreateDXGIFactory1 失败：{err}"),
+                reason: format!("CreateDXGIFactory1 failed: {err}"),
             })?;
         let mut adapter_index = 0u32;
         loop {
@@ -102,7 +102,7 @@ pub(crate) fn enumerate_dxgi_active_devices() -> Result<Vec<(String, bool)>, Inf
                 Err(err) => {
                     return Err(InfraError::SystemControl {
                         action: "display_mode_switch",
-                        reason: format!("EnumAdapters1 失败：{err}"),
+                        reason: format!("EnumAdapters1 failed: {err}"),
                     });
                 }
             };
@@ -110,7 +110,7 @@ pub(crate) fn enumerate_dxgi_active_devices() -> Result<Vec<(String, bool)>, Inf
                 .GetDesc1()
                 .map_err(|err| InfraError::SystemControl {
                     action: "display_mode_switch",
-                    reason: format!("IDXGIAdapter1::GetDesc1 失败：{err}"),
+                    reason: format!("IDXGIAdapter1::GetDesc1 failed: {err}"),
                 })?;
             let is_software = (adesc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
             let adapter_desc = utf16_null_terminated(&adesc.Description);
@@ -123,7 +123,7 @@ pub(crate) fn enumerate_dxgi_active_devices() -> Result<Vec<(String, bool)>, Inf
                     Err(err) => {
                         return Err(InfraError::SystemControl {
                             action: "display_mode_switch",
-                            reason: format!("EnumOutputs 失败：{err}"),
+                            reason: format!("EnumOutputs failed: {err}"),
                         });
                     }
                 };
@@ -159,7 +159,7 @@ pub(crate) fn enumerate_dxgi_active_devices() -> Result<Vec<(String, bool)>, Inf
     if names.is_empty() {
         return Err(InfraError::SystemControl {
             action: "display_mode_switch",
-            reason: "DXGI 未枚举到任何附着桌面的显示输出".to_owned(),
+            reason: "DXGI did not enumerate any display output attached to the desktop".to_owned(),
         });
     }
     Ok(names

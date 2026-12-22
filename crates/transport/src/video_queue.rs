@@ -1,5 +1,7 @@
-//! Plane 2 视频零积压调度队列：待发超限或超时即时淘汰旧帧、保护关键帧（IDR）、
-//! 区分静态保活脉冲帧与常规运动帧，并追踪队列侧丢帧断链信号防止 bufferbloat 与死锁。
+//! Plane 2 video zero-backlog scheduling queue: evicts old frames immediately when pending frames
+//! overflow or time out, protects keyframes (IDR),
+//! distinguishes static keepalive pulse frames from regular motion frames, and tracks queue-side
+//! drop break signals to prevent bufferbloat and deadlock.
 //!
 //! @author kongweiguang
 
@@ -14,9 +16,11 @@ use nndesk_protocol::{FrameFlags, VideoFrameHeader};
 
 use crate::video_idr_demand::relay_delta_deadline;
 
-/// 默认视频待发队列上限：最多保留 4 帧（容忍 30fps 下约 130ms 瞬时抖动，避免误丢 P 帧破坏参考链）。
+/// Default video pending queue cap: keep at most 4 frames (tolerating about 130ms of momentary
+/// jitter at 30fps, so P-frames are not dropped wrongly and the reference chain broken).
 pub const DEFAULT_MAX_PENDING_VIDEO_FRAMES: usize = 4;
-/// 默认单帧视频发送超时预算（毫秒），超时触发流 `reset()` 防止陈旧帧阻塞新帧。
+/// Default per-frame video send timeout budget (milliseconds); a timeout triggers a stream
+/// `reset()` so stale frames cannot block new ones.
 pub const DEFAULT_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 
 const MAX_DELTA_BUDGET: Duration = Duration::from_millis(2_500);
@@ -24,14 +28,15 @@ const RELAY_MIN_KEYFRAME_BUDGET: Duration = Duration::from_millis(2_500);
 const FIRST_FRAME_SLOW_LINK_MIN_BUDGET: Duration = Duration::from_millis(6_000);
 const MAX_KEYFRAME_BUDGET: Duration = Duration::from_secs(8);
 const SLOW_LINK_RTT_THRESHOLD: Duration = Duration::from_millis(40);
-/// 触发按帧字节体积动态放宽传输预算的大关键帧门槛（64 KiB），保护 4K / 高纹理 IDR 不被窄预算腰斩。
+/// Large keyframe threshold (64 KiB) that triggers dynamically relaxing the transport budget by
+/// frame byte size, so 4K / high-texture IDRs are not cut in half by a narrow budget.
 const LARGE_KEYFRAME_THRESHOLD_BYTES: usize = 64 * 1024;
 const LAN_CONSERVATIVE_IDR_KBPS: u64 = 8_000;
 const WAN_CONSERVATIVE_IDR_KBPS: u64 = 4_000;
 const RELAY_CONSERVATIVE_IDR_KBPS: u64 = 1_500;
 const LAN_AWDL_KEYFRAME_MARGIN: Duration = Duration::from_millis(180);
 
-/// Plane 2 视频零积压队列配置。
+/// Plane 2 video zero-backlog queue config.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VideoQueueConfig {
     pub max_pending_frames: usize,
@@ -40,7 +45,8 @@ pub struct VideoQueueConfig {
 }
 
 impl Default for VideoQueueConfig {
-    /// 返回面向低延迟桌面串流的默认配置（深度 4 帧、120ms 超时、关键帧 2 倍保护预算）。
+    /// Returns the default config for low-latency desktop streaming (depth of 4 frames, 120ms
+    /// timeout, 2x protection budget for keyframes).
     fn default() -> Self {
         Self {
             max_pending_frames: DEFAULT_MAX_PENDING_VIDEO_FRAMES,
@@ -50,10 +56,13 @@ impl Default for VideoQueueConfig {
     }
 }
 
-/// Plane 2 视频队列运行期可观测指标，供 ABR 反馈与拥塞测试精确断言。
+/// Plane 2 video queue runtime observable metrics, for ABR feedback and precise assertions in
+/// congestion tests.
 ///
-/// 严格区分真实拥塞丢帧（积压溢出、超时过期、慢流中止）、新 IDR 主动替换旧参考链的正常清理
-/// （`superseded_by_keyframe_frames`）与 1~2fps 静态保活脉冲帧（`sent_keepalive_frames`）。
+/// Strictly distinguishes real congestion drops (backlog overflow, timeout expiry, slow stream
+/// aborts), normal cleanup when a new IDR actively replaces the old reference chain
+/// (`superseded_by_keyframe_frames`) and 1~2fps static keepalive pulse frames
+/// (`sent_keepalive_frames`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VideoQueueMetrics {
     pub enqueued_frames: u64,
@@ -67,21 +76,25 @@ pub struct VideoQueueMetrics {
 }
 
 impl VideoQueueMetrics {
-    /// 返回发送侧因真实拥塞（队列溢出、超时过期或慢流中断）丢弃的视频帧总数，供 ABR 感知拥塞背压；
-    /// 刻意不包含新 IDR 主动淘汰旧 P 帧的正常参考链刷新计数。
+    /// Returns the total video frames the send side dropped due to real congestion (queue overflow,
+    /// timeout expiry or slow stream interruption), for ABR to sense congestion backpressure;
+    /// it deliberately excludes the normal reference chain refresh count of a new IDR evicting old
+    /// P-frames.
     pub fn total_send_drops(&self) -> u64 {
         self.dropped_backlog_frames
             .saturating_add(self.dropped_expired_frames)
             .saturating_add(self.reset_in_flight_streams)
     }
 
-    /// 返回累计发送成功的常规运动视频帧数（总已发帧扣除静态保活脉冲帧）。
+    /// Returns the cumulative regular motion video frames sent successfully (total frames sent
+    /// minus static keepalive pulse frames).
     pub fn regular_sent_frames(&self) -> u64 {
         self.sent_frames.saturating_sub(self.sent_keepalive_frames)
     }
 
-    /// 饱和累加另一组指标：多屏分槽发送时把各屏幕（含已退役屏幕）计数聚合成连接级单调指标，
-    /// 保证 ABR 游标增量永不因槽位回收而倒退。
+    /// Saturating add of another set of metrics: with multi-display slotted sending, per-display
+    /// counts (including retired displays) are aggregated into connection-level monotonic metrics,
+    /// so ABR cursor deltas never go backwards because of slot reclamation.
     pub fn accumulate(&mut self, other: &VideoQueueMetrics) {
         self.enqueued_frames = self.enqueued_frames.saturating_add(other.enqueued_frames);
         self.sent_frames = self.sent_frames.saturating_add(other.sent_frames);
@@ -106,31 +119,37 @@ impl VideoQueueMetrics {
     }
 }
 
-/// 发送循环周期维护结果：单次队列锁内完成过期修剪、断链需求消费与调度快照采集。
+/// Result of the send loop's periodic maintenance: expiry pruning, break demand consumption and
+/// scheduling snapshot collection within a single queue lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SenderQueueMaintenance {
-    /// 本次维护后是否存在需要驱动恢复回调的参考链断裂需求。
+    /// Whether, after this maintenance, there is a reference chain break demand that needs to drive
+    /// the recovery callback.
     pub chain_broken: bool,
     pub is_empty: bool,
     pub oldest_pending_lag: Duration,
     pub first_idr_stream_draining: bool,
 }
 
-/// 发送侧一次原子出队的结果：同时给出帧、断链恢复裁决与最新排队滞留快照。
+/// Result of one atomic dequeue on the send side: gives the frame, the break recovery verdict and
+/// the latest queue lag snapshot together.
 #[derive(Clone, Debug)]
 pub struct SenderDequeueOutcome {
-    /// 本次弹出的待发帧（队列为空或全部过期时为 `None`）。
+    /// The pending frame popped this time (`None` when the queue is empty or everything expired).
     pub frame: Option<(QueuedVideoFrame, bool)>,
-    /// 本次出队或过期修剪产生了新的断链需求且弹出的关键帧不足以修复链时为 `true`；
-    /// 调用方必须疏散在途 GoP 并向发送端 IDR 需求状态机报告断链。
+    /// `true` when this dequeue or expiry pruning produced a new break demand and the popped
+    /// keyframe is not enough to repair the chain;
+    /// the caller must evacuate the in-flight GoP and report the break to the sender IDR demand
+    /// state machine.
     pub chain_broken: bool,
-    /// 弹出的关键帧是否真正满足修复阈值并已确认清除队列断链状态。
+    /// Whether the popped keyframe really meets the repair threshold and has been confirmed to
+    /// clear the queue break state.
     pub keyframe_repairs_chain: bool,
-    /// 出队完成后队首最旧待发帧的当前滞留时长。
+    /// Current lag of the oldest pending frame at the queue head after the dequeue.
     pub oldest_pending_lag: Duration,
 }
 
-/// 队列中等待发送的单帧编码视频数据。
+/// A single encoded video frame waiting in the queue to be sent.
 #[derive(Clone, Debug)]
 pub struct QueuedVideoFrame {
     pub header: VideoFrameHeader,
@@ -139,12 +158,13 @@ pub struct QueuedVideoFrame {
 }
 
 impl QueuedVideoFrame {
-    /// 判断该待发帧是否为需要优先保护的 IDR 关键帧。
+    /// Returns whether this pending frame is an IDR keyframe that needs priority protection.
     pub fn is_keyframe(&self) -> bool {
         (self.header.flags & FrameFlags::KEY_FRAME) != 0
     }
 
-    /// 判断该待发帧是否携带协议层 `FrameFlags::STILL_KEEPALIVE` 静态保活重复 P 帧标志。
+    /// Returns whether this pending frame carries the protocol layer's
+    /// `FrameFlags::STILL_KEEPALIVE` static keepalive repeated P-frame flag.
     pub fn is_still_keepalive(&self) -> bool {
         (self.header.flags & FrameFlags::STILL_KEEPALIVE) != 0
     }
@@ -154,11 +174,13 @@ impl QueuedVideoFrame {
 struct PendingVideoEntry {
     frame: QueuedVideoFrame,
     is_keepalive: bool,
-    /// 入队时所属的路由代次，供路由切换时精准淘汰旧 epoch 待发帧。
+    /// Route generation at enqueue time, used to evict pending frames of the old epoch precisely on
+    /// route switches.
     route_epoch: u64,
 }
 
-/// 严格零积压的视频帧调度队列（纯内存状态机，可在单元与集成测试中确定性验证）。
+/// Strictly zero-backlog video frame scheduling queue (a pure in-memory state machine,
+/// deterministically verifiable in unit and integration tests).
 #[derive(Debug)]
 pub struct VideoFrameBacklog {
     config: VideoQueueConfig,
@@ -167,33 +189,45 @@ pub struct VideoFrameBacklog {
     current_rtt: Duration,
     current_path: TransportPathKind,
     target_bitrate_kbps: Option<u32>,
-    /// 当队列因满队或超时主动丢弃了帧时置 `true`，驱动发送循环立即请求 IDR。
+    /// Set to `true` when the queue actively dropped frames because it was full or timed out,
+    /// driving the send loop to request an IDR immediately.
     drop_broke_reference_chain: bool,
-    /// 参考链已断裂且尚未遇到足够新的修复 IDR：后续到达的增量 P 帧仍依赖已丢失帧。
+    /// The reference chain is broken and no new enough repairing IDR has arrived yet: later
+    /// incremental P-frames still depend on lost frames.
     reference_chain_broken: bool,
-    /// 断链后修复 IDR 必须严格超过的丢失帧序号（`frame_seq > broken_after_seq`）。
+    /// The lost frame number a repairing IDR after a break must strictly exceed
+    /// (`frame_seq > broken_after_seq`).
     broken_after_seq: Option<u64>,
-    /// 发送侧是否已接管首帧交付追踪（启用后不再以 `sent_frames > 0` 误判首帧已送达）。
+    /// Whether the send side has taken over first frame delivery tracking (once on,
+    /// `sent_frames > 0` no longer wrongly implies the first frame was delivered).
     first_idr_armed: bool,
-    /// 首个完整 IDR 已写入 GoP 流但该流仍在排空出网中（此时禁止新 IDR 抢占/重置首帧流）。
+    /// The first complete IDR has been written to the GoP stream but that stream is still draining
+    /// onto the network (new IDRs may not preempt/reset the first frame stream meanwhile).
     first_idr_stream_draining: bool,
-    /// 首个完整 IDR 流已完全排空（或经确认交付）。
+    /// The first complete IDR stream has fully drained (or delivery was confirmed).
     first_idr_confirmed: bool,
-    /// 当前队列所属的路由代次，初始为 0，随路由切换单调递增。
+    /// Route generation the queue currently belongs to; starts at 0 and increases monotonically
+    /// with route switches.
     route_epoch: u64,
-    /// 队列曾接收过的最大 `frame_seq`，确保路由切换后的修复 IDR 必须严格超过旧代次已见序号。
+    /// The largest `frame_seq` the queue has ever received, so a repairing IDR after a route switch
+    /// must strictly exceed numbers already seen in the old generation.
     max_seen_seq: Option<u64>,
-    /// 暂停边界锁定的历史最大序号；恢复武装前不得用恢复后新到帧抬高自己。
+    /// The historical maximum sequence number locked at the pause boundary; frames arriving after
+    /// resume may not raise it before the resume is armed.
     paused_watermark_seq: Option<u64>,
-    /// 队列当前所属的预算代次，由 hub 或直接 sender 的清理目标单调推进。
+    /// Budget generation the queue currently belongs to, advanced monotonically by the cleanup
+    /// target of the hub or a direct sender.
     budget_generation: u64,
-    /// 等待发送协程处理的恢复清理代次；只有完全匹配才能消费，防止旧代次清理新代次状态。
+    /// Recovery cleanup generation waiting for the send task to process; it can only be consumed on
+    /// an exact match, so an old generation cleanup cannot clear new generation state.
     resume_cleanup_generation: Option<u64>,
 }
 
 impl VideoFrameBacklog {
-    /// 按给定配置创建空视频待发队列，强制上限至少为 1 避免队列失效。
-    /// 暂停水印与恢复清理标记初始化为未武装，避免空队列继承任何历史暂停状态。
+    /// Creates an empty video pending queue with the given config, forcing the cap to be at least 1
+    /// so the queue never becomes useless.
+    /// The pause watermark and resume cleanup marker start unarmed, so an empty queue never
+    /// inherits any historical pause state.
     pub fn new(mut config: VideoQueueConfig) -> Self {
         config.max_pending_frames = config.max_pending_frames.max(1);
         config.keyframe_timeout_multiplier = config.keyframe_timeout_multiplier.max(1);
@@ -218,32 +252,38 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 返回队列当前所属的路由代次，供显示槽位入队时标记帧所属 epoch。
+    /// Returns the route generation the queue currently belongs to, so display slots can tag a
+    /// frame's epoch when enqueueing.
     pub fn route_epoch(&self) -> u64 {
         self.route_epoch
     }
 
-    /// 刷新当前传输链路的实时微秒级 RTT 与路径类型，驱动单帧发送预算自适应伸缩。
+    /// Refreshes the current transport link's live microsecond RTT and path type, driving adaptive
+    /// scaling of the per-frame send budget.
     pub fn update_link_state(&mut self, rtt: Duration, path: TransportPathKind) {
         self.current_rtt = rtt;
         self.current_path = path;
     }
 
-    /// 刷新当前目标编码码率（kbps），用于在大体积 4K IDR 遭遇低码率链路时按真实序列化耗时动态放宽传输预算。
+    /// Refreshes the current target encoding bitrate (kbps), used to relax the transport budget
+    /// dynamically by real serialization time when a large 4K IDR meets a low bitrate link.
     pub fn update_target_bitrate(&mut self, bitrate_kbps: u32) {
         self.target_bitrate_kbps = (bitrate_kbps > 0).then_some(bitrate_kbps);
     }
 
-    /// 返回队首最旧待发帧的当前排队滞留时长（队列为空时返回 `Duration::ZERO`），供多订阅者编码背压聚合采样。
+    /// Returns the current queue lag of the oldest pending frame at the head (`Duration::ZERO` when
+    /// empty), for multi-subscriber encode backpressure aggregation sampling.
     pub fn oldest_pending_lag(&self, now: Instant) -> Duration {
         self.pending.front().map_or(Duration::ZERO, |entry| {
             now.saturating_duration_since(entry.frame.enqueued_at)
         })
     }
 
-    /// 返回是否已成功送达至少一帧视频画面（用于首帧 IDR 慢启动保护）。
-    /// 一旦发送侧接管追踪，不再仅凭 `sent_frames > 0` 推断首帧交付，
-    /// 而是等待首个完整 IDR 流排空/确认后才返回 `true`。
+    /// Returns whether at least one video frame has been delivered successfully (used for first
+    /// frame IDR slow-start protection).
+    /// Once the send side takes over tracking, first frame delivery is no longer inferred from
+    /// `sent_frames > 0` alone;
+    /// it returns `true` only after the first complete IDR stream has drained/been confirmed.
     pub fn has_delivered_first_frame(&self) -> bool {
         if self.first_idr_armed {
             self.first_idr_confirmed
@@ -252,7 +292,8 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 标记首个完整 IDR 已写入 GoP 流并进入排空期（后续新 IDR 必须延迟/合并而不重置该流）。
+    /// Marks that the first complete IDR has been written to the GoP stream and entered the drain
+    /// period (later new IDRs must be delayed/merged without resetting that stream).
     pub fn begin_first_idr_stream_drain(&mut self) {
         if !self.first_idr_confirmed {
             self.first_idr_armed = true;
@@ -260,7 +301,8 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 标记首个完整 IDR 流已完全排空，首帧交付正式确认。
+    /// Marks that the first complete IDR stream has fully drained, formally confirming first frame
+    /// delivery.
     pub fn mark_first_idr_stream_drained(&mut self) {
         if !self.first_idr_confirmed {
             self.first_idr_armed = true;
@@ -269,7 +311,8 @@ impl VideoFrameBacklog {
         self.first_idr_stream_draining = false;
     }
 
-    /// 首个完整 IDR 所在流在确认交付前被 reset 损坏时调用：解除排空等待但仍保持未确认态。
+    /// Called when the stream holding the first complete IDR is corrupted by a reset before
+    /// delivery is confirmed: lifts the drain wait but stays unconfirmed.
     pub fn abort_first_idr_stream_drain(&mut self) {
         if !self.first_idr_confirmed {
             self.first_idr_armed = true;
@@ -277,27 +320,29 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 返回首个完整 IDR 流是否仍在排空等待交付（用于延迟冗余新 IDR）。
+    /// Returns whether the first complete IDR stream is still draining awaiting delivery (used to
+    /// delay redundant new IDRs).
     pub fn is_first_idr_stream_draining(&self) -> bool {
         self.first_idr_armed && !self.first_idr_confirmed && self.first_idr_stream_draining
     }
 
-    /// 返回当前队列中是否存在待发送的 IDR 关键帧。
+    /// Returns whether the queue currently has a pending IDR keyframe.
     pub fn has_pending_keyframe(&self) -> bool {
         self.pending.iter().any(|entry| entry.frame.is_keyframe())
     }
 
-    /// 返回当前参考链是否仍处于断裂待修复状态。
+    /// Returns whether the reference chain is still broken awaiting repair.
     pub fn is_reference_chain_broken(&self) -> bool {
         self.reference_chain_broken
     }
 
-    /// 返回断链修复 IDR 必须严格超过的丢失帧序号；未断链时返回 `None`。
+    /// Returns the lost frame number a repairing IDR must strictly exceed; `None` when not broken.
     pub fn broken_after_seq(&self) -> Option<u64> {
         self.broken_after_seq
     }
 
-    /// 判断给定关键帧是否足以修复当前断链：无断链或 `frame_seq > broken_after_seq`。
+    /// Returns whether a given keyframe is enough to repair the current break: no break, or
+    /// `frame_seq > broken_after_seq`.
     pub fn keyframe_repairs_reference_chain(&self, frame: &QueuedVideoFrame) -> bool {
         !self.reference_chain_broken
             || self
@@ -305,8 +350,9 @@ impl VideoFrameBacklog {
                 .is_none_or(|after| frame.header.frame_seq > after)
     }
 
-    /// 当关键帧被发送侧正式出队接收时确认修复：仅在关键帧足够新时清除断链需求并返回 `true`。
-    /// 旧保留/延迟 IDR 不得清除后续丢帧产生的新断链需求。
+    /// Confirms the repair when the keyframe is formally dequeued by the send side: clears the
+    /// break demand and returns `true` only when the keyframe is new enough.
+    /// Old retained/delayed IDRs must not clear new break demands produced by later drops.
     pub fn acknowledge_reference_chain_keyframe(&mut self, frame: &QueuedVideoFrame) -> bool {
         if !self.keyframe_repairs_reference_chain(frame) {
             return false;
@@ -317,7 +363,8 @@ impl VideoFrameBacklog {
         true
     }
 
-    /// 标记参考链因丢失指定序号帧而断裂，记录修复阈值并置即时 IDR 需求。
+    /// Marks the reference chain broken because a given frame number was lost, recording the repair
+    /// threshold and setting an immediate IDR demand.
     fn mark_reference_chain_broken(&mut self, dropped_seq: u64) {
         self.reference_chain_broken = true;
         self.broken_after_seq = Some(
@@ -327,7 +374,8 @@ impl VideoFrameBacklog {
         self.drop_broke_reference_chain = true;
     }
 
-    /// 判断队列中是否已存在足以修复当前断链的关键帧（允许其后继增量正常入队）。
+    /// Returns whether the queue already holds a keyframe enough to repair the current break
+    /// (allowing the deltas after it to enqueue normally).
     fn has_pending_repair_keyframe(&self) -> bool {
         self.reference_chain_broken
             && self.pending.iter().any(|entry| {
@@ -335,37 +383,39 @@ impl VideoFrameBacklog {
             })
     }
 
-    /// 原子消费一次因队列溢出或超时丢帧导致的参考链断裂标记。
+    /// Atomically consumes one reference chain break marker caused by queue overflow or timeout
+    /// drops.
     pub fn take_drop_idr_demand(&mut self) -> bool {
         std::mem::replace(&mut self.drop_broke_reference_chain, false)
     }
 
-    /// 返回当前队列配置快照。
+    /// Returns a snapshot of the current queue config.
     pub fn config(&self) -> VideoQueueConfig {
         self.config
     }
 
-    /// 返回当前待发帧数量。
+    /// Returns the current number of pending frames.
     pub fn len(&self) -> usize {
         self.pending.len()
     }
 
-    /// 判断当前是否无待发帧。
+    /// Returns whether there are currently no pending frames.
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
 
-    /// 返回累计调度与丢弃指标快照。
+    /// Returns a snapshot of the cumulative scheduling and drop metrics.
     pub fn metrics(&self) -> VideoQueueMetrics {
         self.metrics
     }
 
-    /// 记录一次成功通过 QUIC Uni-Stream 发送完成的常规视频帧。
+    /// Records one regular video frame sent successfully over a QUIC Uni-Stream.
     pub fn record_sent(&mut self) {
         self.record_sent_with_kind(false);
     }
 
-    /// 记录一次成功通过 QUIC Uni-Stream 发送完成的视频帧（区分是否为静态保活脉冲帧）。
+    /// Records one video frame sent successfully over a QUIC Uni-Stream (distinguishing static
+    /// keepalive pulse frames).
     pub fn record_sent_with_kind(&mut self, is_keepalive: bool) {
         self.metrics.sent_frames = self.metrics.sent_frames.saturating_add(1);
         if is_keepalive {
@@ -374,34 +424,40 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 记录一次已出队但尚未写入流的帧因超过时效预算被丢弃的事件（不误计为在途流 `RESET_STREAM`）。
+    /// Records one frame that was dequeued but not yet written to the stream being dropped for
+    /// exceeding its timeliness budget (not miscounted as an in-flight stream `RESET_STREAM`).
     pub fn record_dropped_expired(&mut self) {
         self.metrics.dropped_expired_frames = self.metrics.dropped_expired_frames.saturating_add(1);
     }
 
-    /// 记录一次在途慢流因拥塞超时被 `reset()` 强行中止的事件（计入 ABR 拥塞反馈）。
+    /// Records one in-flight slow stream forcibly aborted with `reset()` due to a congestion
+    /// timeout (counted in ABR congestion feedback).
     pub fn record_in_flight_reset(&mut self) {
         self.metrics.reset_in_flight_streams =
             self.metrics.reset_in_flight_streams.saturating_add(1);
     }
 
-    /// 记录一次新 IDR 到达主动结束旧 GoP 流/旧增量帧的正常替换（不计入 ABR 拥塞丢帧）。
+    /// Records one normal replacement where a new IDR arriving actively ended an old GoP stream/old
+    /// delta frames (not counted as ABR congestion drops).
     pub fn record_superseded_by_keyframe(&mut self) {
         self.metrics.superseded_by_keyframe_frames =
             self.metrics.superseded_by_keyframe_frames.saturating_add(1);
     }
 
-    /// 记录一次接收端观察到对端 `reset()` 丢弃旧视频流的事件。
+    /// Records one event where the receiver observed the peer `reset()` and drop an old video
+    /// stream.
     pub fn record_received_reset(&mut self) {
         self.metrics.received_reset_streams = self.metrics.received_reset_streams.saturating_add(1);
     }
 
-    /// 推入常规视频帧并立即执行零积压修剪，返回本次入队被淘汰的旧帧序号列表。
+    /// Pushes a regular video frame and runs zero-backlog pruning immediately, returning the frame
+    /// numbers of old frames evicted by this enqueue.
     pub fn push(&mut self, frame: QueuedVideoFrame, now: Instant) -> Vec<u64> {
         self.push_with_kind(frame, false, now)
     }
 
-    /// 推入视频帧（可显式标记是否为静态保活重复脉冲 P 帧）并执行零积压修剪。
+    /// Pushes a video frame (optionally marked explicitly as a static keepalive repeated pulse
+    /// P-frame) and runs zero-backlog pruning.
     pub fn push_with_kind(
         &mut self,
         frame: QueuedVideoFrame,
@@ -412,8 +468,9 @@ impl VideoFrameBacklog {
         self.push_for_epoch(frame, is_keepalive, epoch, now)
     }
 
-    /// 按指定路由代次推入视频帧并执行零积压修剪：
-    /// 早于当前队列代次的迟到旧帧直接按淘汰返回，避免旧链路帧在代次切换后重新污染新链路。
+    /// Pushes a video frame with the given route generation and runs zero-backlog pruning:
+    /// late old frames earlier than the queue's current generation are returned as evicted
+    /// directly, so old link frames cannot pollute the new link again after a generation switch.
     pub fn push_for_epoch(
         &mut self,
         frame: QueuedVideoFrame,
@@ -433,8 +490,10 @@ impl VideoFrameBacklog {
         let mut evicted = self.prune_expired(now);
         self.metrics.enqueued_frames = self.metrics.enqueued_frames.saturating_add(1);
 
-        // 新 IDR 到达：旧待发关键帧同样被更新 IDR 取代，连同其后旧参考链增量一并清理，
-        // 避免慢速首帧排空期间积压多个冗余 IDR 形成雪崩。
+        // A new IDR arrives: older pending keyframes are also superseded by the newer IDR and
+        // cleaned up together with the old reference chain deltas after them,
+        // so multiple redundant IDRs cannot pile up into an avalanche while a slow first frame
+        // drains.
         if frame.is_keyframe() {
             if self.keyframe_repairs_reference_chain(&frame) {
                 self.drop_broke_reference_chain = false;
@@ -449,7 +508,8 @@ impl VideoFrameBacklog {
                 .broken_after_seq
                 .is_none_or(|after| frame.header.frame_seq > after);
             if !(frame_after_break && self.has_pending_repair_keyframe()) {
-                // 已丢失的参考帧不会自行恢复：除已有足够新修复 IDR 之后的增量外，其余后续 P 帧均直接丢弃。
+                // A lost reference frame never comes back by itself: apart from deltas after a new
+                // enough repairing IDR, every later P-frame is dropped directly.
                 evicted.push(frame.header.frame_seq);
                 self.metrics.dropped_backlog_frames =
                     self.metrics.dropped_backlog_frames.saturating_add(1);
@@ -481,8 +541,10 @@ impl VideoFrameBacklog {
                     dropped_overflow = true;
                     self.mark_reference_chain_broken(removed_seq);
                 }
-                // 被淘汰的 P 帧之后的同链 P 帧均失去参考，需一并丢弃直到下一个关键帧；
-                // 绝不再因队列前部仍有 IDR 而掩盖该断链标记。
+                // The P-frames of the same chain after an evicted P-frame have all lost their
+                // reference and must be dropped too until the next keyframe;
+                // the break marker is never hidden because an IDR still sits further forward in the
+                // queue.
                 while pos < self.pending.len() && !self.pending[pos].frame.is_keyframe() {
                     if let Some(removed) = self.pending.remove(pos) {
                         let removed_seq = removed.frame.header.frame_seq;
@@ -506,7 +568,8 @@ impl VideoFrameBacklog {
         evicted
     }
 
-    /// 在暂停边界锁定历史水印，供完整清理与 hub 暂停共用，避免两处水印算法漂移。
+    /// Locks the historical watermark at the pause boundary, shared by full cleanup and hub pause,
+    /// so the two watermark algorithms cannot drift.
     fn lock_pause_watermark(&mut self) {
         let watermark = self
             .paused_watermark_seq
@@ -517,9 +580,11 @@ impl VideoFrameBacklog {
         self.paused_watermark_seq = Some(watermark);
     }
 
-    /// 完整清空预算暂停积压并解除首帧排空保护，同时使旧的延迟清理标记失效。
+    /// Fully clears the budget pause backlog and lifts the first frame drain protection, while
+    /// invalidating old delayed cleanup markers.
     ///
-    /// 设计约束：在清理任何恢复帧之前锁定历史水印；空队列使用序号 0，保持首个正序号 IDR 可修复。
+    /// Design constraint: the historical watermark is locked before any recovery frame is cleared;
+    /// an empty queue uses sequence 0, keeping the first positive-sequence IDR able to repair.
     pub fn clear_for_budget_pause(&mut self) {
         self.lock_pause_watermark();
         self.resume_cleanup_generation = None;
@@ -528,9 +593,11 @@ impl VideoFrameBacklog {
         self.drop_broke_reference_chain = false;
     }
 
-    /// hub 进入暂停时推进队列代次、锁定水印并清空旧积压。
+    /// When the hub enters a pause it advances the queue generation, locks the watermark and clears
+    /// the old backlog.
     ///
-    /// 设计约束：只清理严格早于本次 generation 的恢复标记；相同或更新标记不得被旧暂停误删。
+    /// Design constraint: only recovery markers strictly earlier than this generation are cleared;
+    /// same or newer markers must not be deleted by an old pause.
     pub fn on_hub_budget_pause(&mut self, generation: u64) {
         self.budget_generation = self.budget_generation.max(generation);
         self.lock_pause_watermark();
@@ -545,17 +612,21 @@ impl VideoFrameBacklog {
         self.drop_broke_reference_chain = false;
     }
 
-    /// hub 恢复时沿用暂停边界武装参考链，并把延迟清理标记绑定到本次 generation。
+    /// When the hub resumes, the reference chain is armed with the pause boundary and the delayed
+    /// cleanup marker is bound to this generation.
     pub fn on_hub_budget_resume(&mut self, generation: u64) {
         self.budget_generation = self.budget_generation.max(generation);
         self.arm_resume_reference_chain();
         self.resume_cleanup_generation = Some(generation);
     }
 
-    /// 在暂停边界固定参考链水位并武装恢复，避免先到的恢复 IDR 把自己的修复门槛抬高。
+    /// Pins the reference chain watermark at the pause boundary and arms the resume, so an early
+    /// recovery IDR cannot raise its own repair threshold.
     ///
-    /// 设计约束：水印只消费一次；已有更严格的断链阈值仍取最大值，首帧排空保护必须解除。
-    /// 延迟清理归属由 `on_hub_budget_resume` 显式绑定，不在通用武装中隐式修改。
+    /// Design constraint: the watermark is consumed only once; an existing stricter break threshold
+    /// still wins by maximum, and the first frame drain protection must be lifted.
+    /// Ownership of delayed cleanup is bound explicitly by `on_hub_budget_resume`, not modified
+    /// implicitly in general arming.
     pub fn arm_resume_reference_chain(&mut self) {
         let watermark = self
             .paused_watermark_seq
@@ -571,18 +642,24 @@ impl VideoFrameBacklog {
         self.abort_first_idr_stream_drain();
     }
 
-    /// 记录预算打断导致的活跃流 reset，确保刚出队但未完整送出的修复 IDR 不会丢失恢复需求。
+    /// Records the active stream reset caused by a budget interruption, so a repairing IDR just
+    /// dequeued but not fully sent does not lose its recovery demand.
     ///
-    /// 设计约束：这里只记录一次性需求，不提前改变参考链入队门禁；阈值统一在 prepare 阶段武装，
-    /// 已有 hub 固定阈值必须原样保留，避免恢复后新帧抬高自己的修复门槛。
+    /// Design constraint: this only records a one-shot demand and does not change the reference
+    /// chain enqueue gate early; the threshold is armed uniformly in the prepare stage,
+    /// and an existing hub-pinned threshold must be kept as-is, so new frames after resume cannot
+    /// raise their own repair threshold.
     pub(crate) fn mark_budget_pause_reset(&mut self) {
         self.drop_broke_reference_chain = true;
     }
 
-    /// 将 reset 需求武装为参考链断链，但严格保留已有修复阈值。
+    /// Arms the reset demand as a reference chain break while strictly keeping the existing repair
+    /// threshold.
     ///
-    /// 与普通恢复武装的取舍不同：此路径不读取新到帧抬高已有阈值；仅当阈值完全缺失时才使用
-    /// 暂停水印或当前最大序号，确保早到的待发修复 IDR 不会被二次武装误杀。
+    /// A different trade-off from ordinary resume arming: this path does not read new frames to
+    /// raise the existing threshold; only when the threshold is entirely missing does it use
+    /// the pause watermark or the current maximum sequence, so an early pending repairing IDR is
+    /// not killed by a second arming.
     pub(crate) fn arm_budget_reset_reference_chain(&mut self) {
         if self.broken_after_seq.is_none() {
             self.broken_after_seq =
@@ -592,20 +669,24 @@ impl VideoFrameBacklog {
         self.drop_broke_reference_chain = true;
     }
 
-    /// 返回暂停水印是否尚未被 hub 或 sender 武装消费，用于避免重复武装抬高已经固定的修复阈值。
+    /// Returns whether the pause watermark has not yet been consumed by hub or sender arming, used
+    /// to avoid repeated arming raising an already pinned repair threshold.
     pub(crate) fn has_paused_watermark(&self) -> bool {
         self.paused_watermark_seq.is_some()
     }
 
-    /// 返回恢复后是否仍缺少可修复参考链的待发 IDR，供 sender 避免重复请求。
+    /// Returns whether, after resuming, the queue still lacks a pending IDR able to repair the
+    /// reference chain, so the sender avoids repeated requests.
     pub(crate) fn needs_resume_keyframe(&self) -> bool {
         self.reference_chain_broken && !self.has_pending_repair_keyframe()
     }
 
-    /// 仅在队列代次与发送循环期望值完全一致时出队，禁止旧循环消费新代次修复帧。
+    /// Dequeues only when the queue generation exactly matches what the send loop expects, so an
+    /// old loop cannot consume a new generation's repair frames.
     ///
-    /// 设计约束：代次检查与 `dequeue_for_sender` 处于同一个 backlog 临界区，失败时不得弹出帧、
-    /// 修剪过期帧或提前确认参考链恢复。
+    /// Design constraint: the generation check and `dequeue_for_sender` are in the same backlog
+    /// critical section; on failure no frame may be popped,
+    /// expired frames pruned, or reference chain recovery confirmed early.
     pub fn dequeue_for_sender_if_generation(
         &mut self,
         now: Instant,
@@ -617,17 +698,21 @@ impl VideoFrameBacklog {
         Some(self.dequeue_for_sender(now))
     }
 
-    /// 按目标 generation 执行延迟清理，拒绝 stale sender 消费更新代次的恢复标记或帧。
+    /// Runs delayed cleanup for the target generation, refusing a stale sender consuming recovery
+    /// markers or frames of a newer generation.
     ///
-    /// 设计取舍：队列已推进到更新代次时直接无操作；恢复标记完全匹配时仅删除固定阈值及以前的
-    /// 旧帧并保留参考链阈值，其他情况回退完整清理。直接 sender 可通过此入口推进队列代次。
+    /// Trade-off: when the queue has already advanced to a newer generation it is a no-op; when the
+    /// recovery marker matches exactly, only old frames up to the pinned threshold
+    /// are deleted and the reference chain threshold kept, and anything else falls back to full
+    /// cleanup. A direct sender can advance the queue generation through this entry.
     pub fn cleanup_budget_pause_for_generation(&mut self, generation: u64) {
         if self.budget_generation > generation {
             return;
         }
         self.budget_generation = self.budget_generation.max(generation);
         if self.resume_cleanup_generation == Some(generation) {
-            // arm_resume_reference_chain 已把暂停水印转化为固定参考链阈值，此处使用该阈值。
+            // arm_resume_reference_chain has already turned the pause watermark into a pinned
+            // reference chain threshold, which is used here.
             let watermark = self
                 .broken_after_seq
                 .or(self.paused_watermark_seq)
@@ -641,9 +726,14 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 路由代次切换时隔离队列：单调更新当前代次，精准淘汰旧 epoch 待发帧并解除旧首帧排空保护。
-    /// 若保留下来的新 epoch 帧中没有关键帧，则标记参考链断裂并抬高修复阈值，确保新链路不会放行无参考链约束的旧帧；
-    /// 同时保留既有 `broken_after_seq` 的严格 `frame_seq >` 判定，待新 epoch 关键帧入队/出队时恢复。
+    /// Isolates the queue on a route generation switch: updates the current generation
+    /// monotonically, precisely evicts pending frames of the old epoch and lifts the old first
+    /// frame drain protection.
+    /// If the kept frames of the new epoch contain no keyframe, the reference chain is marked
+    /// broken and the repair threshold raised, so the new link never lets through old frames
+    /// without a reference chain constraint;
+    /// the existing strict `frame_seq >` check on `broken_after_seq` is kept too, recovering when a
+    /// new epoch keyframe is enqueued/dequeued.
     pub fn reset_for_route_epoch(&mut self, new_epoch: u64) {
         if new_epoch <= self.route_epoch {
             return;
@@ -675,8 +765,10 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 剔除所有超过发送时效预算的陈旧帧，返回被剔除帧的序号集合。
-    /// 任一关键帧或 P 帧被淘汰后，其后同链 P 帧同样不可解码，需连续清理直到下一个关键帧。
+    /// Removes every stale frame beyond the send timeliness budget, returning the set of removed
+    /// frame numbers.
+    /// Once any keyframe or P-frame is evicted, the following P-frames of the same chain cannot be
+    /// decoded either and must be cleared continuously until the next keyframe.
     pub fn prune_expired(&mut self, now: Instant) -> Vec<u64> {
         let mut expired_seqs = Vec::new();
         let mut retained = VecDeque::with_capacity(self.pending.len());
@@ -708,12 +800,13 @@ impl VideoFrameBacklog {
         expired_seqs
     }
 
-    /// 弹出下一帧应当发送的有效视频帧（弹出前自动清理过期帧）。
+    /// Pops the next valid video frame that should be sent (expired frames are cleaned up
+    /// automatically before popping).
     pub fn pop_next(&mut self, now: Instant) -> Option<QueuedVideoFrame> {
         self.pop_next_with_kind(now).map(|(frame, _)| frame)
     }
 
-    /// 弹出下一帧有效视频帧及其 `is_keepalive` 标记。
+    /// Pops the next valid video frame together with its `is_keepalive` marker.
     pub fn pop_next_with_kind(&mut self, now: Instant) -> Option<(QueuedVideoFrame, bool)> {
         let _ = self.prune_expired(now);
         self.pending
@@ -721,7 +814,8 @@ impl VideoFrameBacklog {
             .map(|entry| (entry.frame, entry.is_keepalive))
     }
 
-    /// 发送循环周期维护入口：在单次临界区内完成过期修剪、断链需求消费与队列快照采集。
+    /// Entry for the send loop's periodic maintenance: expiry pruning, break demand consumption and
+    /// queue snapshot collection in a single critical section.
     pub fn maintain_for_sender(&mut self, now: Instant) -> SenderQueueMaintenance {
         let _ = self.prune_expired(now);
         SenderQueueMaintenance {
@@ -732,11 +826,15 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 发送侧原子出队与恢复裁决：在**同一个队列锁**内完成过期清理、取帧与断链需求归属判定。
+    /// Atomic send-side dequeue and recovery verdict: expiry cleanup, frame retrieval and break
+    /// demand ownership are decided within **the same queue lock**.
     ///
-    /// 仅当弹出的关键帧真正满足 `frame_seq > broken_after_seq` 并修复参考链时，才抑制并清除
-    /// 待触发断链需求；否则必须保留/消费 `take_drop_idr_demand()` 并在结果中报告 `chain_broken = true`，
-    /// 防止出队时刚过期的尾随增量因前面恰好存在旧 IDR 而永久丢失恢复需求。
+    /// Only when the popped keyframe really satisfies `frame_seq > broken_after_seq` and repairs
+    /// the reference chain is the pending break demand suppressed and cleared;
+    /// otherwise `take_drop_idr_demand()` must be kept/consumed and `chain_broken = true` reported
+    /// in the result,
+    /// so trailing deltas that expire right at dequeue time never lose their recovery demand
+    /// permanently just because an old IDR happens to be ahead of them.
     pub fn dequeue_for_sender(&mut self, now: Instant) -> SenderDequeueOutcome {
         let frame = self.pop_next_with_kind(now);
         let popped_keyframe_repairs = frame.as_ref().is_some_and(|(popped, _)| {
@@ -762,8 +860,10 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 判断当前待发队列是否已经饱和（需要抢占并 `reset()` 正在慢速发送的旧流）。
-    /// 首帧完整 IDR 流在慢速链路排空期间，任何入队增量或新 IDR 都不得抢占该首帧流。
+    /// Returns whether the pending queue is already saturated (needing to preempt and `reset()` the
+    /// old stream being sent slowly).
+    /// While the first complete IDR stream drains on a slow link, no enqueued delta or new IDR may
+    /// preempt that first frame stream.
     pub fn should_preempt_in_flight(&self, in_flight_is_keyframe: bool) -> bool {
         if self.pending.is_empty() {
             return false;
@@ -778,7 +878,8 @@ impl VideoFrameBacklog {
         self.has_pending_keyframe()
     }
 
-    /// 判断在等待发送窗口或 ACK 阶段是否出现更新的 IDR 关键帧可合法接替当前流。
+    /// Returns whether a newer IDR keyframe appeared during the send window or ACK wait that may
+    /// legitimately take over the current stream.
     pub fn should_preempt_awaiting_ack(&self) -> bool {
         if !self.has_delivered_first_frame() && self.is_slow_or_relay_link() {
             return false;
@@ -786,7 +887,8 @@ impl VideoFrameBacklog {
         self.has_pending_keyframe()
     }
 
-    /// 计算单帧允许的最大滞留与传输时长预算（按微秒级实时 RTT、路径类型、帧字节体积与首帧保护动态伸缩）。
+    /// Computes the maximum lag and transmission time budget allowed per frame (scaled dynamically
+    /// by live microsecond RTT, path type, frame byte size and first frame protection).
     pub fn frame_budget(&self, frame: &QueuedVideoFrame) -> Duration {
         let base_delta = self.config.frame_timeout;
         let base_kf = self
@@ -826,7 +928,8 @@ impl VideoFrameBacklog {
             }
             budget.min(MAX_KEYFRAME_BUDGET)
         } else if is_relay_like {
-            // Relay / Connecting 增量帧严格采用 160ms 耦合截止时间，绝不随高 RTT 膨胀到 1~2.5 秒。
+            // Relay / Connecting delta frames strictly use the 160ms coupled deadline, never
+            // inflating to 1~2.5 seconds with high RTT.
             relay_delta_deadline()
         } else {
             let rtt_budget = self
@@ -837,9 +940,12 @@ impl VideoFrameBacklog {
         }
     }
 
-    /// 按大体积关键帧字节数与保守链路吞吐下限估算序列化 + Wi-Fi AWDL 重传宽限预算，
-    /// 防止 4K / Retina 高细节 IDR（数百 KiB 至数 MiB）在首拍无线离信道期间被固定短预算腰斩；
-    /// 有效码率底线与 `MIN_ENCODER_BITRATE_KBPS` 对齐，避免多屏低码率分摊时高估吞吐、低估序列化耗时。
+    /// Estimates the serialization + Wi-Fi AWDL retransmission grace budget from the large
+    /// keyframe's byte size and a conservative link throughput floor,
+    /// so 4K / Retina high-detail IDRs (hundreds of KiB to several MiB) are not cut in half by a
+    /// fixed short budget during the first wireless off-channel period;
+    /// the effective bitrate floor matches `MIN_ENCODER_BITRATE_KBPS`, so splitting a low bitrate
+    /// across displays does not overestimate throughput and underestimate serialization time.
     fn large_keyframe_size_budget(&self, frame: &QueuedVideoFrame) -> Duration {
         let frame_bytes = (frame.header.payload_len as usize).max(frame.payload.len());
         if frame_bytes < LARGE_KEYFRAME_THRESHOLD_BYTES {
@@ -870,7 +976,8 @@ impl VideoFrameBacklog {
         Duration::from_millis(serialization_ms).saturating_add(margin)
     }
 
-    /// 判断当前链路是否处于中继、建链中或较高跨网 RTT（`>= 40ms`）状态。
+    /// Returns whether the current link is relayed, still connecting, or has a high cross-network
+    /// RTT (`>= 40ms`).
     fn is_slow_or_relay_link(&self) -> bool {
         matches!(
             self.current_path,

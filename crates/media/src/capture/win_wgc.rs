@@ -1,4 +1,4 @@
-//! 仅限宿主授权的单窗口采集，不持有任何桌面采集能力。
+//! Only host-authorized single-window capture, holding no desktop capture capability.
 //! @author kongweiguang
 
 mod session;
@@ -29,7 +29,8 @@ pub struct WinWgcWindowCapturer {
 }
 
 impl WinWgcWindowCapturer {
-    /// 发现器与宿主共享同一份应用快照，由组合根注入而非跨适配层依赖。
+    /// The discoverer shares the same app snapshot with the host, injected by the composition root
+    /// rather than through a cross-adapter dependency.
     pub fn new(discovery: Arc<dyn WindowDiscoveryPort>, shared: Option<ID3D11Device>) -> Self {
         Self {
             discovery,
@@ -40,14 +41,16 @@ impl WinWgcWindowCapturer {
         }
     }
 
-    /// 身份核验独立于后端选择，失效实例绝不能触发重试打印。
+    /// Identity verification is independent of backend choice, and a stale instance must never
+    /// trigger a retried print.
     fn valid(&self, token: &WindowInstanceToken) -> bool {
         token.matches(token)
             && self.discovery.validate(token)
             && unsafe { IsWindow(Some(hwnd(token))) }.as_bool()
     }
 
-    /// 硬件路径返回租约而非裸指针，调用方应在编码完成后释放。
+    /// The hardware path returns a lease rather than a raw pointer, and the caller should release
+    /// it once encoding finishes.
     pub fn capture_next_gpu(&mut self, timeout_ms: u32) -> Result<Outcome<WgcGpuFrame>, Error> {
         let target = self.target.as_ref().ok_or(Error::InvalidTarget)?;
         let token = &target.token;
@@ -91,7 +94,8 @@ impl WinWgcWindowCapturer {
         Ok(outcome)
     }
 
-    /// 初始化失败后的唯一通路是打印原 HWND，目标与弹窗均不能读桌面像素。
+    /// After an initialization failure the only path is printing the original HWND; neither the
+    /// target nor popups may read desktop pixels.
     fn printed(&mut self) -> Result<Outcome, Error> {
         let target = self.target.as_ref().ok_or(Error::InvalidTarget)?;
         let token = &target.token;
@@ -120,7 +124,7 @@ impl WinWgcWindowCapturer {
     }
 }
 
-/// display_id 不承载任何本机句柄，协议层由会话另行映射 window_id。
+/// display_id carries no local handle; the protocol layer maps window_id separately per session.
 fn cpu_frame(width: u32, height: u32, capture_timestamp_us: u64, data: Vec<u8>) -> Outcome {
     Outcome::Frame(CapturedFrame {
         display_id: 0,
@@ -136,7 +140,8 @@ fn cpu_frame(width: u32, height: u32, capture_timestamp_us: u64, data: Vec<u8>) 
 }
 
 impl WindowCapturer for WinWgcWindowCapturer {
-    /// 重新绑定先撤销旧目标，初始化失败只保留已验证目标的单窗打印能力。
+    /// Rebinding revokes the old target first, and an initialization failure keeps only the
+    /// single-window print capability for the verified target.
     fn attach(&mut self, target: WindowCaptureTarget) -> Result<(), Error> {
         self.detach();
         let token = &target.token;
@@ -159,7 +164,8 @@ impl WindowCapturer for WinWgcWindowCapturer {
         Ok(())
     }
 
-    /// 软件编码与显存编码共享同一合成结果，运行期设备错误不得改变捕获目标。
+    /// Software encoding and VRAM encoding share the same composite result, and runtime device
+    /// errors must not change the capture target.
     fn capture_next(&mut self, timeout_ms: u32) -> Result<Outcome, Error> {
         if self.session.is_none() {
             return self.printed();
@@ -181,7 +187,8 @@ impl WindowCapturer for WinWgcWindowCapturer {
         })
     }
 
-    /// 帧池重配完成才发布新尺寸，避免编码器提前切换。
+    /// The new size is only published after the frame pool reconfiguration finishes, so the encoder
+    /// cannot switch early.
     fn current_dimensions(&self) -> Option<(u32, u32)> {
         self.session
             .as_ref()
@@ -189,12 +196,12 @@ impl WindowCapturer for WinWgcWindowCapturer {
             .or(self.printed_size)
     }
 
-    /// 单窗口打印不宣称具有显存共享能力。
+    /// Single-window printing does not claim a VRAM sharing capability.
     fn supports_gpu_sharing(&self) -> bool {
         self.session.is_some()
     }
 
-    /// 释放会话及事件回调，同时清空旧目标的回退状态。
+    /// Releases the session and event callbacks, also clearing the old target's fallback state.
     fn detach(&mut self) {
         self.session = None;
         self.target = None;

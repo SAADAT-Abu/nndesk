@@ -1,11 +1,12 @@
-//! 直连候选来源与重试策略的确定性回归。@author kongweiguang
+//! Deterministic regression of direct candidate sources and retry policy. @author kongweiguang
 
 use nndesk_transport::{
     StunNatTopology, StunTopologyProbe, net_env::*, oob_punch_wire::round_punch_mode,
 };
 use std::net::SocketAddr;
 
-/// 使用可路由的企业 VPN 地址，避免只根据保留地址段使测试误通过。
+/// Uses a routable corporate VPN address, so the test does not pass wrongly just because of
+/// reserved address ranges.
 #[test]
 fn enterprise_tunnel_is_excluded_by_interface() {
     let samples = [
@@ -27,7 +28,8 @@ fn enterprise_tunnel_is_excluded_by_interface() {
     );
 }
 
-/// 单回复仅允许试一次锥形策略，即使双端均报告锥形也必须在第二次失败后升级。
+/// A single reply allows only one try of the cone strategy; even if both sides report cone it must
+/// escalate after the second failure.
 #[test]
 fn single_reply_cannot_pin_retries_to_cone() {
     use nndesk_domain::NatTopologyKind::{Cone, Unknown};

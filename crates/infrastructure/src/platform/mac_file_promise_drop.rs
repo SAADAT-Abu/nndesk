@@ -1,13 +1,19 @@
-//! macOS 文件承诺（`NSFilePromiseProvider`）对等按需流式落盘桥接模块。
+//! macOS file promise (`NSFilePromiseProvider`) peer on-demand streaming write bridge module.
 //!
-//! 设计架构：
-//! - 跨平台核心：`write_promised_file` / `write_promised_file_to_path` 通过 `SequentialVirtualFileStream`
-//!   按 64 KiB 循环拉流写入同目录隐藏 `.part` 临时文件，完整落盘后原子 `rename` 为最终文件；
-//!   任意取消、超时、断链、长度异常或本地 I/O 故障都会在关闭句柄后自动删除 `.part` 残留并通知上游 `cancel`；
-//! - 上层 AppKit 接入点：`MacFilePromiseSession` 为 `NSFilePromiseProviderDelegate` 的
-//!   `-filePromiseProvider:fileNameForType:` 与 `-filePromiseProvider:writePromiseToURL:completionHandler:`
-//!   提供线程安全、无额外 crate 依赖的桥接会话与 UTI 推导；
-//! - `#[cfg(target_os = "macos")]` 仅依赖系统 `libobjc` 提供 `NSFilePromiseProvider` 运行时探测。
+//! Design architecture:
+//! - cross-platform core: `write_promised_file` / `write_promised_file_to_path` pull the stream
+//!   through `SequentialVirtualFileStream`
+//!   in 64 KiB loops into a hidden `.part` temp file in the same directory, renaming it atomically
+//!   to the final file once fully written;
+//!   any cancellation, timeout, broken link, length anomaly or local I/O failure automatically
+//!   deletes the leftover `.part` after closing the handle and notifies the upstream `cancel`;
+//! - upper AppKit integration point: `MacFilePromiseSession` provides, for the
+//!   `NSFilePromiseProviderDelegate` methods
+//!   `-filePromiseProvider:fileNameForType:` and
+//!   `-filePromiseProvider:writePromiseToURL:completionHandler:`,
+//!   a thread-safe bridge session and UTI derivation without extra crate dependencies;
+//! - `#[cfg(target_os = "macos")]` only depends on the system `libobjc` for `NSFilePromiseProvider`
+//!   runtime probing.
 //!
 //! @author kongweiguang
 
@@ -29,31 +35,34 @@ use crate::platform::virtual_file_source::{
     validate_virtual_file_descriptors,
 };
 
-/// 单次文件承诺流式落盘完成后的结构化结果报告。
+/// Structured result report after a single file promise finishes its streaming write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromisedFileWriteReport {
-    /// 原子重命名后的最终目标文件路径。
+    /// Final target file path after the atomic rename.
     pub final_path: PathBuf,
-    /// 实际写入并校验通过的字节总数（恒等于描述符声明的 `size`）。
+    /// Total bytes actually written and verified (always equal to the `size` the descriptor
+    /// declares).
     pub bytes_written: u64,
-    /// 流式写入过程中执行的 64 KiB 分块写入次数。
+    /// Number of 64 KiB chunk writes performed during the streaming write.
     pub chunk_count: usize,
 }
 
-/// 面向 macOS `NSFilePromiseProvider` 的单个虚拟文件承诺规格。
+/// Spec of a single virtual file promise for macOS `NSFilePromiseProvider`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacFilePromiseSpec {
-    /// 在当前批次中的 0 基文件索引，用于回传给 `MacFilePromiseSession::fulfill_*`。
+    /// 0-based file index within the current batch, passed back to
+    /// `MacFilePromiseSession::fulfill_*`.
     pub file_index: usize,
-    /// 经过防路径穿越净化后的安全单级文件名。
+    /// Safe single-level file name after path traversal sanitization.
     pub file_name: String,
-    /// 供 `NSFilePromiseProvider(fileType:delegate:)` 使用的 Uniform Type Identifier（UTI）。
+    /// Uniform Type Identifier (UTI) used by `NSFilePromiseProvider(fileType:delegate:)`.
     pub uti: &'static str,
-    /// 元数据声明的精确文件大小（字节）。
+    /// Exact file size (bytes) declared by the metadata.
     pub size: u64,
 }
 
-/// 根据虚拟文件的 MIME 提示或扩展名推导 macOS Uniform Type Identifier（UTI），兜底为 `public.data`。
+/// Derives the macOS Uniform Type Identifier (UTI) from the virtual file's MIME hint or extension,
+/// falling back to `public.data`.
 pub fn infer_macos_uti(descriptor: &VirtualFileDescriptor) -> &'static str {
     if let Some(mime) = descriptor.mime_type.as_deref() {
         let lower = mime.trim().to_ascii_lowercase();
@@ -75,7 +84,8 @@ pub fn infer_macos_uti(descriptor: &VirtualFileDescriptor) -> &'static str {
     "public.data"
 }
 
-/// 校验并构造一批虚拟文件对应的 macOS `NSFilePromiseProvider` 承诺规格清单。
+/// Validates and builds the list of macOS `NSFilePromiseProvider` promise specs for a batch of
+/// virtual files.
 pub fn build_mac_file_promise_specs(
     files: &[VirtualFileDescriptor],
 ) -> Result<Vec<MacFilePromiseSpec>, VirtualFileError> {
@@ -95,12 +105,16 @@ pub fn build_mac_file_promise_specs(
         .collect())
 }
 
-/// 按 64 KiB 分块将远端虚拟文件流式写入 `dest_dir` 下的隐藏 `.part` 文件并原子重命名为目标文件名。
+/// Streams a remote virtual file in 64 KiB chunks into a hidden `.part` file under `dest_dir` and
+/// renames it atomically to the target file name.
 ///
-/// 约束与安全保证：
-/// - 再次对 `descriptor.name` 执行 `sanitize_virtual_file_name` 防路径穿越，纵深防御绕过构造器的结构体；
-/// - 中途出错或被取消时自动关闭文件并删除 `.part` 残留，同时通过状态机向 `source` 发送 `cancel(file_index)`；
-/// - `.part` 与目标文件位于同一目录 `dest_dir`，保证 `fs::rename` 处于同一文件系统实现原子落盘。
+/// Constraints and safety guarantees:
+/// - runs `sanitize_virtual_file_name` on `descriptor.name` again against path traversal, defending
+///   in depth against structs that bypass the constructor;
+/// - on a mid-way error or cancellation it closes the file and deletes the leftover `.part`
+///   automatically, sending `cancel(file_index)` to `source` through the state machine;
+/// - the `.part` and target files are in the same directory `dest_dir`, so `fs::rename` stays on
+///   the same file system for an atomic write.
 pub fn write_promised_file(
     dest_dir: &Path,
     file_index: usize,
@@ -110,7 +124,8 @@ pub fn write_promised_file(
     write_promised_file_with_cancel(dest_dir, file_index, descriptor, source, None)
 }
 
-/// 与 `write_promised_file` 相同，额外支持外部取消信号（例如 macOS `NSOperation` 取消或会话断开）。
+/// Same as `write_promised_file`, additionally supporting an external cancel signal (such as a
+/// macOS `NSOperation` cancel or session disconnect).
 pub fn write_promised_file_with_cancel(
     dest_dir: &Path,
     file_index: usize,
@@ -125,7 +140,7 @@ pub fn write_promised_file_with_cancel(
     if final_path.parent() != Some(dest_dir) {
         return Err(VirtualFileError::InvalidFileName {
             raw: descriptor.name.clone(),
-            reason: "拼接目标路径后脱离落盘目录".to_string(),
+            reason: "The joined target path escapes the output directory".to_string(),
         });
     }
 
@@ -145,9 +160,11 @@ pub fn write_promised_file_with_cancel(
     )
 }
 
-/// 直接向 Finder / AppKit `writePromiseToURL` 指定的目标文件路径流式落盘（同目录 `.part` -> 原子 `rename`）。
+/// Streams directly to the target file path Finder / AppKit `writePromiseToURL` specifies
+/// (same-directory `.part` -> atomic `rename`).
 ///
-/// 约束：`dest_path` 必须携带合法父目录和合法最终文件名，父目录必须已存在。
+/// Constraint: `dest_path` must carry a legal parent directory and legal final file name, and the
+/// parent directory must exist.
 pub fn write_promised_file_to_path(
     dest_path: &Path,
     file_index: usize,
@@ -159,7 +176,10 @@ pub fn write_promised_file_to_path(
         .parent()
         .ok_or_else(|| VirtualFileError::LocalIo {
             context: "validate_promise_dest_parent",
-            reason: format!("目标路径缺少父目录：{}", dest_path.display()),
+            reason: format!(
+                "The target path has no parent directory: {}",
+                dest_path.display()
+            ),
         })?;
     ensure_existing_dir(parent_dir)?;
 
@@ -168,7 +188,7 @@ pub fn write_promised_file_to_path(
         .and_then(|n| n.to_str())
         .ok_or_else(|| VirtualFileError::InvalidFileName {
             raw: dest_path.display().to_string(),
-            reason: "目标文件路径缺少合法 UTF-8 文件名".to_string(),
+            reason: "The target file path has no valid UTF-8 file name".to_string(),
         })?;
     let safe_name = sanitize_virtual_file_name(file_name)?;
     let safe_descriptor = VirtualFileDescriptor {
@@ -188,13 +208,16 @@ pub fn write_promised_file_to_path(
     )
 }
 
-/// 面向 macOS `NSFilePromiseProviderDelegate` 的有状态桥接会话。
+/// Stateful bridge session for macOS `NSFilePromiseProviderDelegate`.
 ///
-/// 上层（GPUI / AppKit 窗口委托）典型接入顺序：
-/// 1. 构造 `MacFilePromiseSession::new(files, source)`；
-/// 2. 遍历 `session.specs()`，按每项的 `uti` 与 `file_name` 创建 `NSFilePromiseProvider` 并绑定 `file_index`；
-/// 3. 在 `NSOperationQueue` 后台线程执行 `writePromiseToURL` 时调用 `session.fulfill_to_url(file_index, url_path)`；
-/// 4. 若用户取消拖拽或远控会话中断，调用 `session.cancel_all()` 立即中止进行中的 64 KiB 落盘循环并清理 `.part`。
+/// Typical integration order for the upper layer (GPUI / AppKit window delegate):
+/// 1. build `MacFilePromiseSession::new(files, source)`;
+/// 2. iterate `session.specs()`, creating an `NSFilePromiseProvider` from each item's `uti` and
+///    `file_name` and binding `file_index`;
+/// 3. when `writePromiseToURL` runs on an `NSOperationQueue` background thread, call
+///    `session.fulfill_to_url(file_index, url_path)`;
+/// 4. if the user cancels the drag or the remote session breaks, call `session.cancel_all()` to
+///    stop the in-progress 64 KiB write loop immediately and clean up `.part`.
 pub struct MacFilePromiseSession {
     files: Vec<VirtualFileDescriptor>,
     specs: Vec<MacFilePromiseSpec>,
@@ -203,7 +226,7 @@ pub struct MacFilePromiseSession {
 }
 
 impl MacFilePromiseSession {
-    /// 校验文件清单并创建新的 macOS 文件承诺会话。
+    /// Validates the file list and creates a new macOS file promise session.
     pub fn new(
         files: Vec<VirtualFileDescriptor>,
         source: Arc<dyn VirtualFileChunkSource>,
@@ -218,17 +241,20 @@ impl MacFilePromiseSession {
         })
     }
 
-    /// 返回当前会话中每个虚拟文件对应的承诺规格（索引、净化文件名、UTI 与大小）。
+    /// Returns the promise spec (index, sanitized file name, UTI and size) of each virtual file in
+    /// the current session.
     pub fn specs(&self) -> &[MacFilePromiseSpec] {
         &self.specs
     }
 
-    /// 返回共享取消标记，便于上层与 `NSOperation` 或窗口生命周期联动。
+    /// Returns the shared cancel flag, so the upper layer can link it with `NSOperation` or the
+    /// window lifecycle.
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
     }
 
-    /// 取消当前会话的全部虚拟文件承诺并幂等通知上游数据源停止拉流。
+    /// Cancels every virtual file promise of the current session and idempotently tells the
+    /// upstream data source to stop pulling the stream.
     pub fn cancel_all(&self) {
         self.cancelled.store(true, Ordering::Release);
         for idx in 0..self.files.len() {
@@ -236,7 +262,8 @@ impl MacFilePromiseSession {
         }
     }
 
-    /// 将指定索引的虚拟文件流式落盘至目录 `dest_dir`（适用于粘贴目录或测试环境）。
+    /// Streams the virtual file at the given index into the directory `dest_dir` (for paste
+    /// directories or test environments).
     pub fn fulfill_into_dir(
         &self,
         file_index: usize,
@@ -252,7 +279,8 @@ impl MacFilePromiseSession {
         )
     }
 
-    /// 将指定索引的虚拟文件流式落盘至 Finder 传入的目标文件 URL 路径（`writePromiseToURL` 回调入口）。
+    /// Streams the virtual file at the given index to the target file URL path Finder passes (the
+    /// `writePromiseToURL` callback entry).
     pub fn fulfill_to_url(
         &self,
         file_index: usize,
@@ -268,7 +296,8 @@ impl MacFilePromiseSession {
         )
     }
 
-    /// 按索引查找虚拟文件描述符，越界时返回 `InvalidFileIndex`。
+    /// Looks up the virtual file descriptor by index, returning `InvalidFileIndex` when out of
+    /// bounds.
     fn descriptor_at(&self, file_index: usize) -> Result<&VirtualFileDescriptor, VirtualFileError> {
         self.files
             .get(file_index)
@@ -279,7 +308,8 @@ impl MacFilePromiseSession {
     }
 }
 
-/// 探测当前 macOS 运行时中 AppKit `NSFilePromiseProvider` 类是否可用（macOS 10.12+ 恒为 `true`）。
+/// Probes whether the AppKit `NSFilePromiseProvider` class is available in the current macOS
+/// runtime (always `true` on macOS 10.12+).
 #[cfg(target_os = "macos")]
 pub fn is_ns_file_promise_provider_available() -> bool {
     use std::ffi::{CStr, c_char, c_void};
@@ -290,30 +320,33 @@ pub fn is_ns_file_promise_provider_available() -> bool {
     }
 
     let class_name: &CStr = c"NSFilePromiseProvider";
-    // SAFETY: `class_name` 为合法静态 NUL 结尾 C 字符串，`objc_getClass` 仅只读查询类注册表。
+    // SAFETY: `class_name` is a legal static NUL-terminated C string, and `objc_getClass` only
+    // queries the class registry read-only.
     let cls = unsafe { objc_getClass(class_name.as_ptr()) };
     !cls.is_null()
 }
 
-/// RAII `.part` 残留清理守卫：只要未显式 `disarm`，释放时一律尝试删除未完成的临时文件。
+/// RAII guard for cleaning up leftover `.part` files: unless explicitly `disarm`ed, it always tries
+/// to delete the unfinished temp file on drop.
 struct PartFileCleanupGuard {
     path: Option<PathBuf>,
 }
 
 impl PartFileCleanupGuard {
-    /// 登记新建的 `.part` 临时文件路径。
+    /// Registers the path of a newly created `.part` temp file.
     fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    /// 在原子重命名成功后解除守卫，保留最终目标文件。
+    /// Disarms the guard after the atomic rename succeeds, keeping the final target file.
     fn disarm(&mut self) {
         self.path = None;
     }
 }
 
 impl Drop for PartFileCleanupGuard {
-    /// 若写入中途取消、报错或重命名失败，静默清理残留 `.part` 文件避免污染用户目录。
+    /// If the write is cancelled, fails or the rename fails, silently cleans up the leftover
+    /// `.part` file so the user's directory is not polluted.
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
             let _ = fs::remove_file(path);
@@ -321,22 +354,25 @@ impl Drop for PartFileCleanupGuard {
     }
 }
 
-/// 校验落盘目标目录已存在且为真实目录。
+/// Checks the write target directory exists and is a real directory.
 fn ensure_existing_dir(dir: &Path) -> Result<(), VirtualFileError> {
     let meta = fs::metadata(dir).map_err(|err| VirtualFileError::LocalIo {
         context: "stat_promise_dest_dir",
-        reason: format!("无法访问目标目录 {}：{err}", dir.display()),
+        reason: format!(
+            "Cannot access the target directory {}: {err}",
+            dir.display()
+        ),
     })?;
     if !meta.is_dir() {
         return Err(VirtualFileError::LocalIo {
             context: "validate_promise_dest_dir",
-            reason: format!("目标路径不是目录：{}", dir.display()),
+            reason: format!("The target path is not a directory: {}", dir.display()),
         });
     }
     Ok(())
 }
 
-/// 核心 64 KiB 流式写 `.part` -> 关闭句柄 -> 原子 `rename` 执行器。
+/// Core executor of 64 KiB streaming writes to `.part` -> closing the handle -> atomic `rename`.
 fn stream_to_part_and_rename(
     parent_dir: &Path,
     final_path: &Path,
@@ -362,7 +398,10 @@ fn stream_to_part_and_rename(
         .open(&part_path)
         .map_err(|err| VirtualFileError::LocalIo {
             context: "create_promise_part_file",
-            reason: format!("创建临时文件 {} 失败：{err}", part_path.display()),
+            reason: format!(
+                "Failed to create the temporary file {}: {err}",
+                part_path.display()
+            ),
         })?;
 
     let mut buf = vec![0u8; DEFAULT_VIRTUAL_FILE_CHUNK_BYTES];
@@ -393,7 +432,7 @@ fn stream_to_part_and_rename(
             drop(part_file);
             return Err(VirtualFileError::LocalIo {
                 context: "write_promise_part_chunk",
-                reason: format!("写入临时文件分块失败：{err}"),
+                reason: format!("Failed to write a temporary file chunk: {err}"),
             });
         }
         bytes_written = bytes_written.saturating_add(read_len as u64);
@@ -404,11 +443,12 @@ fn stream_to_part_and_rename(
         drop(part_file);
         return Err(VirtualFileError::LocalIo {
             context: "flush_promise_part_file",
-            reason: format!("刷新临时文件缓冲区失败：{err}"),
+            reason: format!("Failed to flush the temporary file buffer: {err}"),
         });
     }
 
-    // 必须先关闭 `.part` 句柄再执行重命名，确保 Windows 跨平台测试与文件系统语义一致。
+    // The `.part` handle must be closed before renaming, keeping Windows cross-platform tests
+    // consistent with file system semantics.
     drop(part_file);
 
     if is_cancelled(cancel_flag) {
@@ -418,7 +458,7 @@ fn stream_to_part_and_rename(
     fs::rename(&part_path, final_path).map_err(|err| VirtualFileError::LocalIo {
         context: "rename_promise_part_file",
         reason: format!(
-            "将临时文件 {} 原子重命名为 {} 失败：{err}",
+            "Failed to atomically rename the temporary file {} to {}: {err}",
             part_path.display(),
             final_path.display()
         ),
@@ -432,12 +472,12 @@ fn stream_to_part_and_rename(
     })
 }
 
-/// 检查可选外部原子取消标记是否已置位。
+/// Checks whether the optional external atomic cancel flag is set.
 fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
     cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
-/// 将常见 MIME 类型映射为标准 macOS UTI。
+/// Maps common MIME types to standard macOS UTIs.
 fn uti_from_mime(mime: &str) -> Option<&'static str> {
     match mime {
         "image/png" => Some("public.png"),
@@ -455,7 +495,7 @@ fn uti_from_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
-/// 将常见文件扩展名映射为标准 macOS UTI。
+/// Maps common file extensions to standard macOS UTIs.
 fn uti_from_extension(ext: &str) -> Option<&'static str> {
     match ext {
         "png" => Some("public.png"),

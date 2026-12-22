@@ -125,10 +125,10 @@ impl DesktopUiBridge {
                         }
                         Ok(Err(err)) => {
                             // SCM 临时查询失败绝不覆写为「未安装」或破坏已有缓存。
-                            warn!("后台刷新系统服务状态失败，保留上次已知状态：{err}");
+                            warn!("Background refresh of the system service status failed; keeping the last known status: {err}");
                         }
                         Err(err) => {
-                            warn!("后台刷新系统服务状态任务异常：{err}");
+                            warn!("The background task refreshing the system service status failed: {err}");
                         }
                     }
                 });

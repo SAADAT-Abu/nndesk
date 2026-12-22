@@ -252,28 +252,28 @@ fn offered_files_bar_title_matches_local_os_native_clipboard_paste_shortcut() {
 
     assert_eq!(
         format_offered_files_bar_title(&single, DeviceOs::Windows),
-        "远端已复制「design-spec.pdf」（2.0 MB） · 可本地 Ctrl+V"
+        "The remote copied “design-spec.pdf” (2.0 MB) · paste locally with Ctrl+V"
     );
     assert_eq!(
         format_offered_files_bar_title(&single, DeviceOs::MacOs),
-        "远端已复制「design-spec.pdf」（2.0 MB） · 可本地 ⌘V"
+        "The remote copied “design-spec.pdf” (2.0 MB) · paste locally with ⌘V"
     );
     assert_eq!(
         format_offered_files_bar_title(&single, DeviceOs::Linux),
-        "远端已复制「design-spec.pdf」（2.0 MB）"
+        "The remote copied “design-spec.pdf” (2.0 MB)"
     );
 
     assert_eq!(
         format_offered_files_bar_title(&multi, DeviceOs::Windows),
-        "远端已复制 3 个文件 · 可本地 Ctrl+V"
+        "The remote copied 3 files · paste locally with Ctrl+V"
     );
     assert_eq!(
         format_offered_files_bar_title(&multi, DeviceOs::MacOs),
-        "远端已复制 3 个文件 · 可本地 ⌘V"
+        "The remote copied 3 files · paste locally with ⌘V"
     );
     assert_eq!(
         format_offered_files_bar_title(&multi, DeviceOs::Linux),
-        "远端已复制 3 个文件"
+        "The remote copied 3 files"
     );
 }
 
@@ -288,7 +288,7 @@ fn privacy_mode_hint_reflects_virtual_display_takeover_fallback_and_macos_gamma_
         false,
         None,
     );
-    assert!(win_takeover_off.contains("虚拟屏接管真熄屏"));
+    assert!(win_takeover_off.contains("real screen-off to a virtual display"));
     assert!(win_takeover_off.contains("Ctrl+Alt+P"));
 
     let win_fallback_active = format_privacy_mode_hint(
@@ -299,8 +299,8 @@ fn privacy_mode_hint_reflects_virtual_display_takeover_fallback_and_macos_gamma_
         false,
         None,
     );
-    assert!(win_fallback_active.contains("平滑回退"));
-    assert!(win_fallback_active.contains("纯黑防窥幕布"));
+    assert!(win_fallback_active.contains("fell back smoothly"));
+    assert!(win_fallback_active.contains("plain black privacy curtain"));
 
     let mac_gamma_active = format_privacy_mode_hint(
         PrivacyScreenMode::MonitorPowerOff,
@@ -310,7 +310,7 @@ fn privacy_mode_hint_reflects_virtual_display_takeover_fallback_and_macos_gamma_
         false,
         None,
     );
-    assert!(mac_gamma_active.contains("Gamma 真熄屏"));
+    assert!(mac_gamma_active.contains("Gamma real screen-off"));
     assert!(mac_gamma_active.contains("⌃⌥P"));
 
     let disabled_hint = format_privacy_mode_hint(

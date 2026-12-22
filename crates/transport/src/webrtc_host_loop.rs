@@ -1,5 +1,7 @@
-//! `webrtc-host` `str0m` Sans-IO 事件主循环：严格遵循 `poll_output -> Timeout` 单步不变量，
-//! 驱动多网卡 UDP 收发、`ChannelBufferedAmountLow` 无损异步背压、2.5s 无脑裂软回退与真实 ICE RTT 采样。
+//! `webrtc-host` `str0m` Sans-IO event main loop: strictly follows the single-step
+//! `poll_output -> Timeout` invariant,
+//! driving multi-NIC UDP send/receive, lossless async `ChannelBufferedAmountLow` backpressure, the
+//! 2.5s split-brain-free soft fallback and real ICE RTT sampling.
 //!
 //! @author kongweiguang
 
@@ -40,7 +42,8 @@ use crate::{
 const PING_SAMPLE_INTERVAL: Duration = Duration::from_millis(900);
 const EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(250);
 
-/// 可靠控制/批量与生命周期命令（独立于高频媒体队列，杜绝 60fps 视频帧挤占控制与文件流）。
+/// Reliable control/bulk and lifecycle commands (separate from the high-frequency media queue, so
+/// 60fps video frames cannot crowd out control and file streams).
 pub(crate) enum ReliableBridgeCmd {
     RemoteIceCandidate(String),
     SendControl {
@@ -55,7 +58,7 @@ pub(crate) enum ReliableBridgeCmd {
     Shutdown,
 }
 
-/// 不可靠实时音视频发送命令。
+/// Unreliable real-time audio/video send commands.
 pub(crate) enum MediaBridgeCmd {
     SendVideo {
         display_id: u16,
@@ -91,8 +94,10 @@ struct UdpDatagram {
     data: Vec<u8>,
 }
 
-/// 运行 `str0m` Sans-IO 宿主事件循环：排空全部 `Output` 直至 `Output::Timeout`，响应 `ChannelBufferedAmountLow`
-/// 软超时仅恢复中继视频，三条通道必须在硬截止前完成握手。
+/// Runs the `str0m` Sans-IO host event loop: drains every `Output` until `Output::Timeout`,
+/// responding to `ChannelBufferedAmountLow`
+/// The soft timeout only resumes relay video; all three channels must finish the handshake before
+/// the hard deadline.
 pub(crate) async fn run_webrtc_host_loop(
     mut rtc: Rtc,
     sockets: Vec<BoundIceSocket>,
@@ -274,7 +279,7 @@ pub(crate) async fn run_webrtc_host_loop(
                         if ctrl_cid == Some(cid) {
                             ctrl_cid = None;
                             shared.ctrl_ready.store(false, Ordering::Release);
-                            ctrl_tx_queue.fail_all("WebRTC nndesk-ctrl 通道已关闭");
+                            ctrl_tx_queue.fail_all("The WebRTC nndesk-ctrl channel is closed");
                         }
                         if media_cid == Some(cid) {
                             media_cid = None;
@@ -283,7 +288,7 @@ pub(crate) async fn run_webrtc_host_loop(
                         if bulk_cid == Some(cid) {
                             bulk_cid = None;
                             shared.bulk_ready.store(false, Ordering::Release);
-                            bulk_tx_queue.fail_all("WebRTC nndesk-bulk 通道已关闭");
+                            bulk_tx_queue.fail_all("The WebRTC nndesk-bulk channel is closed");
                         }
                         if upgrade_announced
                             && (ctrl_cid.is_none() || media_cid.is_none() || bulk_cid.is_none())
@@ -448,8 +453,8 @@ pub(crate) async fn run_webrtc_host_loop(
     shared.ctrl_ready.store(false, Ordering::Release);
     shared.media_ready.store(false, Ordering::Release);
     shared.bulk_ready.store(false, Ordering::Release);
-    ctrl_tx_queue.fail_all("WebRTC 会话已关闭或回退至 iroh-relay");
-    bulk_tx_queue.fail_all("WebRTC 会话已关闭或回退至 iroh-relay");
+    ctrl_tx_queue.fail_all("The WebRTC session is closed or fell back to iroh-relay");
+    bulk_tx_queue.fail_all("The WebRTC session is closed or fell back to iroh-relay");
     for task in readers {
         task.abort();
     }

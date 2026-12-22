@@ -1,4 +1,5 @@
-//! 主副屏共享连接级 ABR 预算，编码器仅接收各自的份额。
+//! Connection-level ABR budget shared by the primary and secondary displays, with each encoder
+//! receiving only its own share.
 //!
 //! @author kongweiguang
 
@@ -16,8 +17,10 @@ pub struct StreamBudget {
 }
 
 impl StreamBudget {
-    /// 主屏启动时已经应用连接初值，故缓存 `Some(initial)` 避免首帧重复重配。
-    /// 主屏运行器替换后必须调用 `invalidate_applied`，不能让旧实例的缓存抑制新实例收预算。
+    /// The primary display already applied the connection's initial value at startup, so
+    /// `Some(initial)` is cached to avoid a repeated reconfiguration on the first frame.
+    /// After the primary display runner is replaced `invalidate_applied` must be called, so the old
+    /// instance's cache cannot suppress the new instance receiving its budget.
     pub fn new(
         primary: Arc<Mutex<Option<HostMediaRunner>>>,
         total: Arc<Mutex<EncoderConfig>>,
@@ -30,10 +33,13 @@ impl StreamBudget {
         }
     }
 
-    /// 仅同步速率和帧率，保留副屏本身的分辨率及编码格式。
+    /// Only syncs bitrate and frame rate, keeping the secondary display's own resolution and codec
+    /// format.
     ///
-    /// 设计原因：副屏启动时使用统一 `plan_display_budgets` 的 secondary 份额；没有活跃份额时写入
-    /// 0 kbps 仅作为“待暂停”标记，紧随拓扑提交后的 `rebalance` 会调用运行器的无锁暂停开关。
+    /// Design: a secondary display starts with the secondary share from the unified
+    /// `plan_display_budgets`; when there is no active share it writes
+    /// 0 kbps only as a "pending pause" marker, and the `rebalance` right after the topology commit
+    /// calls the runner's lock-free pause switch.
     pub fn apply_share(&self, cfg: &mut EncoderConfig, streams: usize) {
         let total = self.total.lock().unwrap_or_else(|p| p.into_inner());
         let plan = plan_display_budgets(total.bitrate_kbps, streams, total.target_fps);
@@ -49,7 +55,8 @@ impl StreamBudget {
         }
     }
 
-    /// 任何活跃副屏都应解除空闲冻结；已按预算暂停的副屏不产生保活帧，不得阻止主屏 IdleHold。
+    /// Any active secondary display should lift the idle freeze; a secondary display already paused
+    /// by budget produces no keepalive frames and must not block the primary display's IdleHold.
     pub fn all_idle<'a>(&self, others: impl Iterator<Item = &'a HostMediaRunner>) -> bool {
         let idle = self
             .primary
@@ -65,14 +72,19 @@ impl StreamBudget {
         )
     }
 
-    /// 主屏运行器替换或配置回写后失效旧缓存，强制下一轮向权威主屏实例下发当前份额。
+    /// After the primary display runner is replaced or its config written back, the old cache is
+    /// invalidated, forcing the next round to send the current share to the authoritative primary
+    /// instance.
     ///
-    /// 设计约束：只清除“已应用”事实，不修改连接总量；即使新旧配置数值相同也必须重新送达新实例。
+    /// Design constraint: only the "already applied" fact is cleared, without changing the
+    /// connection total; even when the old and new config values match they must be delivered to
+    /// the new instance again.
     pub fn invalidate_applied(&self) {
         *self.applied.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
-    /// 兼容旧调用方的预算重配入口，沿用主屏 `display_id = 0` 的历史约定。
+    /// Budget reconfiguration entry for old callers, keeping the historical convention of primary
+    /// display `display_id = 0`.
     pub fn rebalance<'a>(
         &self,
         others: impl ExactSizeIterator<Item = (u16, &'a HostMediaRunner, &'a mut EncoderConfig)>,
@@ -80,7 +92,8 @@ impl StreamBudget {
         let _ = self.rebalance_with_primary(0, others);
     }
 
-    /// 兼容旧调用方：所有副屏均具备激活资格，行为与原有权威主屏重配一致。
+    /// For old callers: every secondary display is eligible for activation, behaving the same as
+    /// the original authoritative primary reconfiguration.
     pub fn rebalance_with_primary<'a>(
         &self,
         primary_display_id: u16,
@@ -92,10 +105,14 @@ impl StreamBudget {
         )
     }
 
-    /// 按真实主屏 ID 和逐副屏资格重配，返回编码端与发送端共用的权威分配快照。
+    /// Reconfigures by the real primary display ID and per-secondary-display eligibility, returning
+    /// the authoritative allocation snapshot shared by the encode and send sides.
     ///
-    /// 设计约束：`eligible = false` 的副屏在计算计划前排除，直接暂停且不触发恢复 IDR；
-    /// 活跃名额和码率只分配给其余合格副屏，避免待重建流占槽后再在宿主层回滚暂停状态。
+    /// Design constraint: secondary displays with `eligible = false` are excluded before computing
+    /// the plan, paused directly without triggering a resume IDR;
+    /// active slots and bitrate are only allocated to the remaining eligible secondary displays, so
+    /// a stream pending rebuild cannot occupy a slot and then have its pause state rolled back at
+    /// the host layer.
     pub fn rebalance_with_primary_and_eligibility<'a>(
         &self,
         primary_display_id: u16,

@@ -24,7 +24,8 @@ use crate::session::{
 pub const RECONNECT_UI_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 手动重连 UI 保险丝超时后向用户展示的恢复提示文案。
-pub const RECONNECT_UI_TIMEOUT_MESSAGE: &str = "重新连接超时，请检查网络后重试";
+pub const RECONNECT_UI_TIMEOUT_MESSAGE: &str =
+    "Reconnection timed out. Please check the network and retry";
 
 /// 消费桥接侧异步重连失败反馈：收到错误时必须清除在途标记，并返回待展示给用户的错误文案。
 pub fn apply_reconnect_bridge_feedback(
@@ -227,9 +228,9 @@ impl RemoteSessionView {
         let hidden = self.fullscreen_hud.toggle_hide_trigger_strip();
         self.show_banner_note(
             if hidden {
-                "已隐藏全屏顶部提示条（移至顶边或按快捷键仍可唤出）"
+                "Hid the full-screen top bar (move to the top edge or press the shortcut to show it again)"
             } else {
-                "已恢复显示全屏顶部提示条"
+                "Showing the full-screen top bar again"
             },
             cx,
         );
@@ -250,9 +251,9 @@ impl RemoteSessionView {
                 self.close_control_center(cx);
             }
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端被控主机暂未开启远程终端".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    "The remote host has not enabled the remote terminal yet".to_owned()
+                }),
                 cx,
             );
             return;
@@ -261,7 +262,7 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.close_control_center(cx);
                 self.reset_os_input_hooks();
-                self.show_banner_note("已打开远程持久化终端窗口", cx);
+                self.show_banner_note("Opened the persistent remote terminal window", cx);
             }
             Err(err) => {
                 if let Some(window) = window {
@@ -285,7 +286,7 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.close_control_center(cx);
                 self.reset_os_input_hooks();
-                self.show_banner_note("已打开主控台快捷键配置页", cx);
+                self.show_banner_note("Opened the console shortcut settings page", cx);
             }
             Err(err) => {
                 self.close_control_center_with_focus(window, cx);
@@ -317,7 +318,7 @@ impl RemoteSessionView {
         cx: &mut Context<Self>,
     ) {
         if self.granted_access_mode == AccessMode::ViewOnly {
-            self.show_error_banner("当前会话由被控端限定为仅观看权限，无法切回控制模式", cx);
+            self.show_error_banner("The host limited this session to view only, so it cannot switch back to control mode", cx);
             return;
         }
         if self.snapshot.access_mode == AccessMode::FullControl {
@@ -327,7 +328,10 @@ impl RemoteSessionView {
             if let Some(window) = window {
                 self.sync_os_input_hooks(window);
             }
-            self.show_banner_note("已启用观看模式（屏蔽远端键鼠输入）", cx);
+            self.show_banner_note(
+                "View-only mode enabled (remote keyboard and mouse input blocked)",
+                cx,
+            );
         } else {
             self.local_view_only_override = false;
             self.snapshot.access_mode = self.granted_access_mode;
@@ -336,7 +340,7 @@ impl RemoteSessionView {
             if let Some(window) = window {
                 self.sync_os_input_hooks(window);
             }
-            self.show_banner_note("已退出观看模式，恢复完全控制", cx);
+            self.show_banner_note("Exited view-only mode; full control restored", cx);
         }
     }
 
@@ -357,9 +361,9 @@ impl RemoteSessionView {
         }
         self.show_banner_note(
             if self.capture_system_combos {
-                "已开启发送系统快捷键到被控端"
+                "Sending system shortcuts to the host enabled"
             } else {
-                "已关闭发送系统快捷键到被控端"
+                "Sending system shortcuts to the host disabled"
             },
             cx,
         );
@@ -401,9 +405,9 @@ impl RemoteSessionView {
         let decision = self.feature_capability(SessionFeature::CtrlAltDel);
         if !decision.enabled {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端不支持 Ctrl+Alt+Del 安全组合键".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    "The remote does not support the Ctrl+Alt+Del secure key combination".to_owned()
+                }),
                 cx,
             );
             return;
@@ -414,7 +418,7 @@ impl RemoteSessionView {
         {
             Ok(()) => self.show_banner_with_tone(
                 BannerTone::Info,
-                "已发送 Ctrl+Alt+Del 安全组合键请求，等待被控端确认…",
+                "Sent the Ctrl+Alt+Del secure key combination request, waiting for the host to confirm…",
                 cx,
             ),
             Err(err) => self.show_error_banner(err, cx),
@@ -446,7 +450,10 @@ impl RemoteSessionView {
     ) {
         let count = paths.len();
         match self.bridge.upload_dropped_files_at(paths, drop_target) {
-            Ok(()) => self.show_banner_note(format!("已加入 {count} 个拖拽文件至传输队列"), cx),
+            Ok(()) => self.show_banner_note(
+                format!("Added {count} dragged files to the transfer queue"),
+                cx,
+            ),
             Err(err) => self.show_error_banner(err, cx),
         }
     }

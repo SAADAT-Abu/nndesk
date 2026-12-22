@@ -305,11 +305,15 @@ impl DesktopRuntime {
         ));
         virtual_display.set_preferred_driver(ui_prefs.preferred_virtual_display_driver.clone());
         if let Err(err) = virtual_display.startup_self_heal() {
-            warn!("启动自检还原历史虚拟显示器状态失败：{err}");
+            warn!(
+                "Startup self-check failed to restore the historical virtual display state: {err}"
+            );
         }
         let audio_endpoint = create_audio_endpoint_port(layout.root());
         if !loopback_only && let Err(err) = audio_endpoint.recover_stale_endpoint_on_startup() {
-            warn!("启动自检还原历史默认麦克风端点失败：{err}");
+            warn!(
+                "Startup self-check failed to restore the historical default microphone endpoint: {err}"
+            );
         }
         let terminal_port = create_persistent_terminal_port();
 
@@ -329,7 +333,11 @@ impl DesktopRuntime {
                 (outcome, displays, fallback)
             })
             .await
-            .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Internal(format!(
+                    "Background probing of local media capabilities failed: {err}"
+                ))
+            })?;
         let codec_report = codec_outcome.report;
         let initial_hw_codec_status = hw_codec::map_guard_state_to_ui_snapshot(
             &codec_outcome.guard_state,
@@ -340,7 +348,7 @@ impl DesktopRuntime {
             hw_encoder = codec_report.has_hardware_encoder(),
             hw_decoder = codec_report.has_hardware_decoder(),
             displays = displays.len(),
-            "本机编解码器与显示器能力探测完成"
+            "Local codec and display capability probing finished"
         );
 
         let ep_config = build_startup_endpoint_config(

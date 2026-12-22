@@ -1,15 +1,23 @@
-//! 跨进程硬件编解码能力隔离探针（`--probe-codecs`）：
+//! Cross-process hardware codec capability isolation probe (`--probe-codecs`):
 //!
-//! 设计原因与取舍：
-//! - Windows 显卡驱动（如 `amdxc64.dll` / `amdh265enc64.dll` / `mfx_mft_*`）在 MFT 激活、D3D11 绑定或
-//!   格式协商时可能抛出原生 SEH 硬件异常（如 `0xC0000094` 整数除零、`0xC0000005` 访问违例），
-//!   Rust 侧无法在同进程安全拦截；
-//! - 本模块复用当前可执行文件自身（与 `--state-watchdog` 同构，零额外二进制分发成本），
-//!   以 `CREATE_NO_WINDOW` 无窗子进程运行硬件探测并在子进程内调用 `SetErrorMode(SEM_NOGPFAULTERRORBOX)`
-//!   抑制系统崩溃弹窗；父进程并行读取 stdout/stderr（防管道缓冲死锁）并设 15 秒超时上限；
-//! - 只有子进程以真实原生崩溃退出码（如 `0xC0000094`、Unix 信号）异常中止时才落盘 `hw_codec_guard.json`
-//!   并触发持久熔断；超时、启动失败、输出非法等临时失败仅在当前进程内临时降级且绝不写盘，
-//!   下次启动自动重试，同时兼容自动清理历史「`exit_code: null` / `0`」错误落盘的旧熔断文件。
+//! Design and trade-offs:
+//! - Windows GPU drivers (such as `amdxc64.dll` / `amdh265enc64.dll` / `mfx_mft_*`) may raise
+//!   native SEH hardware exceptions
+//!   (such as `0xC0000094` integer divide by zero, `0xC0000005` access violation) during MFT
+//!   activation, D3D11 binding or format negotiation,
+//!   which the Rust side cannot intercept safely in the same process;
+//! - this module reuses the current executable itself (the same shape as `--state-watchdog`, with
+//!   zero extra binary distribution cost),
+//!   running the hardware probe in a windowless `CREATE_NO_WINDOW` child process that calls
+//!   `SetErrorMode(SEM_NOGPFAULTERRORBOX)`
+//!   to suppress system crash dialogs; the parent reads stdout/stderr in parallel (preventing pipe
+//!   buffer deadlock) with a 15 second timeout cap;
+//! - `hw_codec_guard.json` is persisted and a lasting circuit break triggered only when the child
+//!   process aborts with a real native crash exit code (such as `0xC0000094`, a Unix signal);
+//!   temporary failures such as timeouts, start failures or invalid output only degrade temporarily
+//!   within the current process and are never written to disk,
+//!   retrying automatically on next startup, while also cleaning up old circuit breaker files
+//!   wrongly persisted as "`exit_code: null` / `0`" in the past.
 //!
 //! @author kongweiguang
 
@@ -39,30 +47,36 @@ use crate::codec::{
     probe_admission::update_admitted_native_nvenc_codecs_from_report,
 };
 
-/// 命令行首参标志：将当前二进制切换为短生命周期硬件编解码隔离探针子进程模式。
+/// First command-line argument flag: switches the current binary into the short-lived hardware
+/// codec isolation probe child process mode.
 pub const CODEC_PROBE_CLI_FLAG: &str = "--probe-codecs";
 
-/// 传递给探针子进程的防递归环境变量标识。
+/// Anti-recursion environment variable marker passed to the probe child process.
 pub const CODEC_PROBE_CHILD_ENV_VAR: &str = "NNDESK_CODEC_PROBE_CHILD";
 
-/// 探针子进程 stderr 阶段标记前缀（用于在硬件异常瞬间精准定位故障阶段）。
+/// Prefix of the probe child process stderr stage markers (to pinpoint the failing stage the
+/// instant a hardware exception happens).
 pub const CODEC_PROBE_STAGE_PREFIX: &str = "NNDESK_PROBE_STAGE:";
 
-/// 隔离探针子进程默认超时预算（正常机器 30~300ms 完成，15s 兜底慢驱动初始化与临时卡顿）。
+/// Default timeout budget of the isolated probe child process (normal machines finish in 30~300ms;
+/// 15s covers slow driver initialization and temporary stalls).
 pub const DEFAULT_CODEC_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 隔离硬件编解码探测结果，同时承载最终可用报告、护盾运行态及是否本次首次触发自动熔断。
+/// Isolated hardware codec probe result, carrying the final usable report, the shield runtime state
+/// and whether this run tripped the automatic circuit breaker for the first time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IsolatedCodecProbeOutcome {
     pub report: CodecProbeReport,
     pub guard_state: HardwareCodecGuardState,
-    /// `true` 表示本次启动/重测中刚捕获到新的显卡驱动崩溃并落盘熔断，供 UI 做单次温和提示。
+    /// `true` means a new GPU driver crash was just caught and a circuit break persisted during
+    /// this startup/retest, for the UI to show a single gentle notice.
     pub freshly_tripped_fault: bool,
 }
 
 pub use super::probe_deferred::{DeferredCodecProbeOutcome, publish_deferred_codec_probe_outcome};
 
-/// 构造无副作用结果；全局发布统一由 `publish_deferred_codec_probe_outcome` 完成。
+/// Builds a side-effect-free result; global publishing is done uniformly by
+/// `publish_deferred_codec_probe_outcome`.
 fn finish_outcome(
     report: CodecProbeReport,
     guard_state: HardwareCodecGuardState,
@@ -75,7 +89,8 @@ fn finish_outcome(
     })
 }
 
-/// 成功探测附带“发布时才清除旧熔断”动作，过期结果丢弃时保留既有保护记录。
+/// A successful probe carries a "clear the old circuit breaker only on publish" action, so the
+/// existing protection record is kept when a stale result is dropped.
 fn finish_successful_outcome(
     report: CodecProbeReport,
     guard_state: HardwareCodecGuardState,
@@ -91,8 +106,10 @@ fn finish_successful_outcome(
     )
 }
 
-/// 在不启动子进程、不读写熔断文件的前提下解析隔离探测的显式策略与平台短路结果。
-/// Env/Cli/User 的先后顺序不可调整；只有这些显式意愿都放行时，不支持平台才返回 PlatformUnsupported。
+/// Resolves the explicit policy and platform short-circuit results of the isolated probe without
+/// starting a child process or reading/writing the circuit breaker file.
+/// The order of Env/Cli/User cannot change; only when all those explicit wishes allow does an
+/// unsupported platform return PlatformUnsupported.
 pub fn try_short_circuit_isolated_probe_for_platform(
     env_disabled: bool,
     cli_disabled: bool,
@@ -117,7 +134,8 @@ pub fn try_short_circuit_isolated_probe_for_platform(
     })
 }
 
-/// 纯函数判断命令行参数是否命中 `<exe> --probe-codecs` 隔离探针子进程入口。
+/// Pure function deciding whether the command-line arguments hit the `<exe> --probe-codecs`
+/// isolated probe child process entry.
 pub fn is_codec_probe_child_args<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -129,7 +147,8 @@ where
         .is_some_and(|arg| arg.as_ref() == CODEC_PROBE_CLI_FLAG)
 }
 
-/// 从探针子进程 `stderr` 文本中提取最后一条 `NNDESK_PROBE_STAGE:<stage>` 阶段名。
+/// Extracts the last `NNDESK_PROBE_STAGE:<stage>` stage name from the probe child process `stderr`
+/// text.
 pub fn parse_last_probe_stage(stderr_text: &str) -> String {
     stderr_text
         .lines()
@@ -144,15 +163,17 @@ pub fn parse_last_probe_stage(stderr_text: &str) -> String {
         .unwrap_or_else(|| "startup_init".to_owned())
 }
 
-/// 供 `nndesk-desktop` / `nndesk-host` 的 `main.rs` 顶部调用的早退入口：
-/// - 命中 `--probe-codecs` 时在当前隔离进程内完成硬件探测、将 JSON 输出至 stdout 并返回 `Some(ExitCode::SUCCESS)`；
-/// - 常规启动时零开销返回 `None`。
+/// Early-exit entry called at the top of `main.rs` in `nndesk-desktop` / `nndesk-host`:
+/// - on `--probe-codecs` it runs the hardware probe in the current isolated process, writes JSON to
+///   stdout and returns `Some(ExitCode::SUCCESS)`;
+/// - on a normal startup it returns `None` at zero cost.
 pub fn maybe_run_codec_probe_child_from_args() -> Option<ExitCode> {
     if !is_codec_probe_child_args(env::args()) {
         return None;
     }
     suppress_native_crash_dialogs();
-    // 直接 CLI 调用也遵循同一短路顺序；不支持平台不得清理或扫描驱动状态、不得进入任何硬件后端。
+    // Direct CLI calls follow the same short-circuit order; an unsupported platform must not clean
+    // up or scan driver state, nor enter any hardware backend.
     let early = try_short_circuit_isolated_probe_for_platform(
         is_hardware_codec_disabled_by_env(),
         is_hardware_codec_disabled_by_cli(),
@@ -163,7 +184,8 @@ pub fn maybe_run_codec_probe_child_from_args() -> Option<ExitCode> {
         update_admitted_native_nvenc_codecs_from_report(&outcome.report);
         outcome.report
     } else {
-        // 子进程只负责探测真实硬件，清除可能残留的进程内熔断位。
+        // The child process only probes real hardware, clearing any possibly leftover in-process
+        // circuit breaker bit.
         set_hardware_codec_driver_fault(None);
         probe_local_codecs_with_stages(|stage| {
             let mut err = io::stderr().lock();
@@ -184,7 +206,8 @@ pub fn maybe_run_codec_probe_child_from_args() -> Option<ExitCode> {
     }
 }
 
-/// 供无返回值 `fn main()` 组合根一行接入的便捷入口：命中 `--probe-codecs` 时执行完探测后直接退出。
+/// Convenience entry for a `fn main()` composition root with no return value to hook in with one
+/// line: on `--probe-codecs` it exits directly after the probe.
 pub fn run_codec_probe_child_and_exit_if_matched() {
     if let Some(code) = maybe_run_codec_probe_child_from_args() {
         let raw = if code == ExitCode::SUCCESS { 0 } else { 1 };
@@ -192,14 +215,16 @@ pub fn run_codec_probe_child_and_exit_if_matched() {
     }
 }
 
-/// 在 Windows 探针子进程内关闭系统错误与 GP 故障弹窗，避免老驱动崩溃时 WER 挂起或弹窗打扰用户。
+/// Turns off system error and GP fault dialogs inside the Windows probe child process, so an old
+/// driver crash does not hang WER or disturb the user with a dialog.
 fn suppress_native_crash_dialogs() {
     #[cfg(windows)]
     {
         use windows::Win32::System::Diagnostics::Debug::{
             SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
         };
-        // SAFETY: 仅修改当前隔离探针子进程的错误提示模式，不影响父进程与其他进程。
+        // SAFETY: only changes the error prompt mode of the current isolated probe child process,
+        // without affecting the parent or other processes.
         unsafe {
             let _ = SetErrorMode(
                 SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
@@ -208,7 +233,7 @@ fn suppress_native_crash_dialogs() {
     }
 }
 
-/// 执行隔离探测并立即发布，保持既有调用方语义。
+/// Runs the isolated probe and publishes it immediately, keeping the existing caller semantics.
 pub fn probe_local_codecs_isolated(
     state_dir: Option<&Path>,
     force_reprobe: bool,
@@ -219,7 +244,8 @@ pub fn probe_local_codecs_isolated(
     ))
 }
 
-/// 执行隔离探测但不发布全局状态，供需要代次门控的 Host 组合根使用。
+/// Runs the isolated probe without publishing global state, for the Host composition root that
+/// needs generation gating.
 pub fn probe_local_codecs_isolated_deferred(
     state_dir: Option<&Path>,
     force_reprobe: bool,
@@ -241,7 +267,8 @@ pub fn probe_local_codecs_isolated_deferred(
     }
 }
 
-/// 非 Windows 平台默认进程内策略守卫探测（仍统一尊重 ENV / CLI / 用户偏好 / 熔断清除逻辑）。
+/// In-process policy-guarded probe by default on non-Windows platforms (still uniformly respecting
+/// the ENV / CLI / user preference / circuit breaker clearing logic).
 #[cfg(not(windows))]
 fn probe_local_codecs_in_process_guarded(
     state_dir: Option<&Path>,
@@ -255,14 +282,22 @@ fn probe_local_codecs_in_process_guarded(
     finish_successful_outcome(report, guard_state, state_dir)
 }
 
-/// 使用显式指定的探针子进程可执行文件与参数执行完整跨进程隔离探测（供 Windows 生产路径与跨平台故障仿真测试共用）。
+/// Runs the full cross-process isolated probe with an explicitly given probe child process
+/// executable and arguments (shared by the Windows production path and cross-platform fault
+/// simulation tests).
 ///
-/// 闭环语义：
-/// 1. 优先校验 `NNDESK_DISABLE_HW_CODEC` / `--disable-hw-codec` / 用户关闭开关 -> 0ms 返回软编解；
-/// 2. 非强制重测时校验 `hw_codec_guard.json`：仅真实原生崩溃且 GPU 驱动指纹一致才复用熔断；
-///    历史非崩溃旧记录（`exit_code: null`/`0`/普通错误）或指纹变更均自动删除旧文件并继续正常探测；
-/// 3. 拉起无窗口隔离探针子进程并设超时上限：成功才清除旧熔断并返回实测报告；
-///    真实原生崩溃则落盘熔断并置位驱动异常护盾；临时失败仅置位进程内临时门控，绝不写盘且保留既有有效崩溃记录。
+/// Closed-loop semantics:
+/// 1. checks `NNDESK_DISABLE_HW_CODEC` / `--disable-hw-codec` / the user switch being off first ->
+///    returns software codecs in 0ms;
+/// 2. on a non-forced retest it checks `hw_codec_guard.json`: the circuit break is reused only for
+///    a real native crash with a matching GPU driver fingerprint;
+///    historical non-crash old records (`exit_code: null`/`0`/ordinary errors) or a changed
+///    fingerprint delete the old file automatically and continue probing normally;
+/// 3. launches the windowless isolated probe child process with a timeout cap: only success clears
+///    the old circuit breaker and returns the measured report;
+///    a real native crash persists the circuit break and sets the driver fault shield; a temporary
+///    failure only sets the in-process temporary gate, never writing to disk and keeping the
+///    existing valid crash record.
 pub fn probe_local_codecs_isolated_with_executable(
     executable: Option<&Path>,
     probe_args: &[&str],
@@ -279,8 +314,10 @@ pub fn probe_local_codecs_isolated_with_executable(
     ))
 }
 
-/// 供跨平台回归测试注入目标平台能力；生产调用方应使用上述编译期平台入口。
-/// 该隐藏接口让 Windows 测试也能证明 `platform_supported = false` 在子进程启动前返回。
+/// Lets cross-platform regression tests inject the target platform capability; production callers
+/// should use the compile-time platform entry above.
+/// This hidden interface lets Windows tests also prove that `platform_supported = false` returns
+/// before the child process starts.
 #[doc(hidden)]
 pub fn probe_local_codecs_isolated_with_executable_for_platform(
     executable: Option<&Path>,
@@ -302,7 +339,8 @@ pub fn probe_local_codecs_isolated_with_executable_for_platform(
     )
 }
 
-/// 可延迟发布的显式可执行文件探测实现，默认使用当前编译目标的平台能力。
+/// Explicit executable probe implementation that can publish later, using the current compile
+/// target's platform capability by default.
 fn probe_local_codecs_isolated_deferred_with_executable(
     executable: Option<&Path>,
     probe_args: &[&str],
@@ -320,7 +358,8 @@ fn probe_local_codecs_isolated_deferred_with_executable(
     )
 }
 
-/// 带显式平台能力的探测实现；短路判定必须位于指纹读取、熔断文件访问和子进程创建之前。
+/// Probe implementation with explicit platform capability; the short-circuit decision must come
+/// before fingerprint reading, circuit breaker file access and child process creation.
 fn probe_local_codecs_isolated_deferred_with_executable_and_platform(
     executable: Option<&Path>,
     probe_args: &[&str],
@@ -336,8 +375,11 @@ fn probe_local_codecs_isolated_deferred_with_executable_and_platform(
     }
 
     let current_fp = current_gpu_driver_fingerprint();
-    // 强制重测前先快照既有有效崩溃熔断记录；替换探针成功前绝不删除文件，临时失败时原样保留保护。
-    // 同时保留进程内已生效但可能因落盘失败而不在磁盘上的有效熔断记录。
+    // Before a forced retest the existing valid crash circuit breaker record is snapshotted first;
+    // the file is never deleted before the replacement probe succeeds, and protection is kept as-is
+    // on temporary failure.
+    // Also keeps a valid circuit breaker record already in effect in process that may not be on
+    // disk because persistence failed.
     let prior_valid_crash_guard = if force_reprobe {
         let in_memory_prior = in_memory_driver_fault_record()
             .filter(|saved| should_reuse_driver_fault_record(saved, &current_fp));
@@ -356,7 +398,8 @@ fn probe_local_codecs_isolated_deferred_with_executable_and_platform(
         None
     };
 
-    // 防止误在探针子进程内嵌套拉起子进程导致无限递归。
+    // Prevents mistakenly launching a nested child process inside the probe child process, which
+    // would recurse forever.
     if env::var_os(CODEC_PROBE_CHILD_ENV_VAR).is_some() {
         let report = probe_local_codecs_with_stages(|_| {});
         let guard_state = guard_state_from_report(&report, platform_supported);
@@ -368,7 +411,8 @@ fn probe_local_codecs_isolated_deferred_with_executable_and_platform(
         None => Err(SubprocessProbeFailure {
             exit_code: None,
             stage: "resolve_probe_executable".to_owned(),
-            reason: "无法定位当前可执行文件路径以启动隔离探针".to_owned(),
+            reason: "Cannot locate the current executable path to start the isolated probe"
+                .to_owned(),
         }),
     };
 
@@ -435,7 +479,9 @@ fn probe_local_codecs_isolated_deferred_with_executable_and_platform(
     }
 }
 
-/// 统一执行外部禁用、用户关闭与同指纹历史熔断短路判定；命中时 0ms 返回软编解结果，无需启动子进程。
+/// Runs the short-circuit decisions for external disabling, the user switch being off and a
+/// same-fingerprint historical circuit break uniformly; on a hit it returns the software codec
+/// result in 0ms without starting a child process.
 #[cfg(not(windows))]
 fn evaluate_policy_short_circuit(
     state_dir: Option<&Path>,
@@ -448,7 +494,8 @@ fn evaluate_policy_short_circuit(
     )
 }
 
-/// 带显式平台能力的短路判定，保持生产路径与跨平台测试完全一致。
+/// Short-circuit decision with explicit platform capability, keeping the production path and
+/// cross-platform tests exactly consistent.
 fn evaluate_policy_short_circuit_for_platform(
     state_dir: Option<&Path>,
     force_reprobe: bool,
@@ -489,7 +536,9 @@ fn evaluate_policy_short_circuit_for_platform(
             );
             clear_driver_fault_record(dir);
         }
-        // 磁盘无记录（如持久化曾失败）时仍复用进程内有效原生崩溃熔断，避免普通重测绕过真实崩溃保护。
+        // When the disk has no record (such as after a past persistence failure) the valid
+        // in-process native crash circuit break is still reused, so an ordinary retest cannot
+        // bypass real crash protection.
         if !disk_record_present
             && let Some(saved) = in_memory_driver_fault_record()
             && should_reuse_driver_fault_record(&saved, &current_fp)
@@ -510,7 +559,8 @@ fn evaluate_policy_short_circuit_for_platform(
     None
 }
 
-/// 根据探针返回的报告及显式平台能力推导护盾运行态，保持真实路径与注入测试一致。
+/// Derives the shield runtime state from the report the probe returned and the explicit platform
+/// capability, keeping the real path and injected tests consistent.
 fn guard_state_from_report(
     report: &CodecProbeReport,
     platform_supported: bool,
@@ -536,11 +586,13 @@ struct SubprocessProbeFailure {
     reason: String,
 }
 
-/// 探针子进程退出或被强杀后等待 stdout/stderr 管道排空的最长宽限，防止后代进程
-/// 继承了管道写端句柄时阻塞父进程无限等待。
+/// Maximum grace for waiting for the stdout/stderr pipes to drain after the probe child process
+/// exits or is killed, so descendant processes
+/// that inherited the pipe write handles cannot block the parent forever.
 const PROBE_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
-/// 启动后台管道读取线程并通过通道回传读取结果，使父进程可对有界等待超时后安全放弃。
+/// Starts background pipe reader threads that send their results back through a channel, so the
+/// parent can give up safely after a bounded wait times out.
 fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -553,7 +605,8 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receive
     rx
 }
 
-/// 在统一截止时间前收取管道内容；超时或断连时返回空缓冲并保留已读取阶段信息不被阻塞。
+/// Collects pipe content before a unified deadline; on timeout or disconnect it returns an empty
+/// buffer without blocking, keeping the stage information already read.
 fn recv_pipe_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -578,24 +631,30 @@ mod probe_child_job {
         core::PCWSTR,
     };
 
-    /// 将隔离探针子进程绑定到随句柄关闭自动终止全树的 Job Object，确保后代进程不会泄漏管道写端。
+    /// Binds the isolated probe child process to a Job Object that terminates the whole tree
+    /// automatically when the handle closes, so descendant processes cannot leak pipe write ends.
     ///
-    /// 使用 `windows` crate 的类型化 ABI 和 `Option<HANDLE>` 独占句柄，将结构体布局、
-    /// API 错误与句柄生命周期纳入显式类型约束，避免手写 ABI 和裸句柄所有权漂移。
+    /// Uses the typed ABI of the `windows` crate and exclusive `Option<HANDLE>` handles, bringing
+    /// struct layout,
+    /// API errors and handle lifetimes under explicit type constraints, avoiding hand-written ABI
+    /// and raw handle ownership drift.
     pub(super) struct ProbeChildJob {
         handle: Option<HANDLE>,
     }
 
     impl ProbeChildJob {
-        /// 尝试创建 Job Object 并绑定刚启动的子进程；任一步失败时安全降级为仅终止直接子进程。
+        /// Tries to create a Job Object and bind the just started child process; if any step fails
+        /// it degrades safely to terminating only the direct child.
         pub(super) fn attach(child: &Child) -> Self {
-            // SAFETY: 传入空安全属性与空名称创建匿名 Job Object；返回的 HANDLE 由本守卫独占。
+            // SAFETY: creates an anonymous Job Object with null security attributes and a null
+            // name; the returned HANDLE is owned exclusively by this guard.
             let Ok(raw) = (unsafe { CreateJobObjectW(None, PCWSTR::null()) }) else {
                 return Self { handle: None };
             };
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: 类型化结构体及其确切大小由 windows crate 提供，指针在同步调用期间有效。
+            // SAFETY: the typed struct and its exact size come from the windows crate, and the
+            // pointer is valid during the synchronous call.
             let configured = unsafe {
                 SetInformationJobObject(
                     raw,
@@ -606,12 +665,14 @@ mod probe_child_job {
             };
             let assigned = configured.is_ok()
                 && unsafe {
-                    // SAFETY: 子进程句柄仍由 `Child` 持有，仅借用本次同步绑定调用。
+                    // SAFETY: the child process handle is still held by `Child`, only borrowed for
+                    // this synchronous bind call.
                     AssignProcessToJobObject(raw, HANDLE(child.as_raw_handle()))
                 }
                 .is_ok();
             if !assigned {
-                // SAFETY: 绑定未成功，关闭本守卫尚未接管的 Job Object 句柄。
+                // SAFETY: the bind did not succeed, so it closes the Job Object handle this guard
+                // has not yet taken over.
                 unsafe {
                     let _ = CloseHandle(raw);
                 }
@@ -620,10 +681,12 @@ mod probe_child_job {
             Self { handle: Some(raw) }
         }
 
-        /// 在超时路径立即终止 Job Object 内的全部进程树，随后由调用方回收直接子进程。
+        /// On the timeout path it immediately terminates the whole process tree inside the Job
+        /// Object, after which the caller reaps the direct child.
         pub(super) fn terminate(&self) {
             if let Some(handle) = self.handle {
-                // SAFETY: 句柄由本实例独占且仍未关闭，TerminateJobObject 只作用于该作业树。
+                // SAFETY: the handle is owned exclusively by this instance and not yet closed, and
+                // TerminateJobObject only acts on that job tree.
                 unsafe {
                     let _ = TerminateJobObject(handle, 1);
                 }
@@ -632,10 +695,12 @@ mod probe_child_job {
     }
 
     impl Drop for ProbeChildJob {
-        /// 关闭 Job Object 句柄；配置了 KILL_ON_JOB_CLOSE 时同时兜底清除残留后代进程。
+        /// Closes the Job Object handle; with KILL_ON_JOB_CLOSE configured this also clears
+        /// leftover descendant processes as a fallback.
         fn drop(&mut self) {
             if let Some(handle) = self.handle.take() {
-                // SAFETY: `take` 确保句柄只关闭一次，且不会关闭 `Child` 自身的进程句柄。
+                // SAFETY: `take` ensures the handle is closed only once, and never closes the
+                // `Child`'s own process handle.
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
@@ -652,16 +717,19 @@ struct ProbeChildJob;
 
 #[cfg(not(windows))]
 impl ProbeChildJob {
-    /// 非 Windows 平台无 Job Object 树杀机制，返回空守卫并依赖有界管道排空兜底。
+    /// Non-Windows platforms have no Job Object tree kill, so it returns an empty guard and relies
+    /// on the bounded pipe drain as the fallback.
     fn attach(_child: &std::process::Child) -> Self {
         Self
     }
 
-    /// 非 Windows 平台仅终止直接子进程，后代进程由有界管道等待超时脱离。
+    /// Non-Windows platforms only terminate the direct child, and descendants are detached by the
+    /// bounded pipe wait timing out.
     fn terminate(&self) {}
 }
 
-/// 启动隔离探针子进程，并行排空 stdout/stderr 管道防死锁，超时后终止进程树并在有界宽限内回收管道。
+/// Starts the isolated probe child process, drains the stdout/stderr pipes in parallel against
+/// deadlock, terminates the process tree on timeout and reaps the pipes within a bounded grace.
 fn run_probe_subprocess(
     exe: &Path,
     probe_args: &[&str],
@@ -684,7 +752,7 @@ fn run_probe_subprocess(
     let mut child = cmd.spawn().map_err(|err| SubprocessProbeFailure {
         exit_code: None,
         stage: "spawn_probe_child".to_owned(),
-        reason: format!("启动硬件编解码探针子进程失败：{err}"),
+        reason: format!("Failed to start the hardware codec probe child process: {err}"),
     })?;
     let child_job = ProbeChildJob::attach(&child);
 
@@ -712,8 +780,9 @@ fn run_probe_subprocess(
             }
         }
     };
-    // Windows 下先关闭 Job 句柄（KILL_ON_JOB_CLOSE 清理任何残留后代），再在统一短宽限内收取管道，避免死等；
-    // 非 Windows 无 Job 句柄，空守卫无需提前 drop。
+    // On Windows the Job handle is closed first (KILL_ON_JOB_CLOSE cleans up any leftover
+    // descendants), then the pipes are collected within one short grace, avoiding waiting forever;
+    // non-Windows has no Job handle, so the empty guard needs no early drop.
     #[cfg(windows)]
     drop(child_job);
     let drain_deadline = Instant::now() + PROBE_PIPE_DRAIN_GRACE;
@@ -727,7 +796,7 @@ fn run_probe_subprocess(
             exit_code: None,
             stage: last_stage,
             reason: format!(
-                "硬件编解码探测在 {}s 内未响应（疑似驱动初始化超时）",
+                "Hardware codec detection did not respond within {}s (suspected driver initialization timeout)",
                 timeout.as_secs().max(1)
             ),
         });
@@ -746,11 +815,14 @@ fn run_probe_subprocess(
                 raw
             }
         };
-        let detail = code.map_or_else(|| "进程被信号异常终止".to_owned(), describe_probe_exit_code);
+        let detail = code.map_or_else(
+            || "The process was terminated abnormally by a signal".to_owned(),
+            describe_probe_exit_code,
+        );
         return Err(SubprocessProbeFailure {
             exit_code: code,
             stage: last_stage,
-            reason: format!("硬件编解码探测异常退出：{detail}"),
+            reason: format!("Hardware codec detection exited abnormally: {detail}"),
         });
     }
 
@@ -758,7 +830,7 @@ fn run_probe_subprocess(
         SubprocessProbeFailure {
             exit_code: status.code(),
             stage: last_stage,
-            reason: format!("解析硬件编解码探测结果失败：{err}"),
+            reason: format!("Failed to parse the hardware codec detection result: {err}"),
         }
     })
 }

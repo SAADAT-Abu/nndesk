@@ -132,7 +132,7 @@ pub(super) fn render_scale_card(
     let disabled_reason = scale_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端暂不支持调整系统缩放比例".to_owned());
+        .unwrap_or_else(|| "The remote does not support adjusting the system scaling".to_owned());
 
     let mut trough = apple_segmented_trough(theme);
     for pct in DISPLAY_SCALE_STEPS {
@@ -165,7 +165,7 @@ pub(super) fn render_scale_card(
                 .justify_between()
                 .child(apple_section_header(
                     theme,
-                    "系统缩放 (DPI)",
+                    "System scaling (DPI)",
                     Some(SharedString::from(format!("{current_scale}%"))),
                 ))
                 .when(scale_cap.enabled, |hdr| {
@@ -176,7 +176,7 @@ pub(super) fn render_scale_card(
                                 .py(px(2.0))
                                 .text_size(px(10.5))
                                 .text_color(theme.subtle)
-                                .child("高倍缩放"),
+                                .child("High scaling"),
                         )
                     } else {
                         hdr.child(
@@ -198,9 +198,9 @@ pub(super) fn render_scale_card(
                                     cx.notify();
                                 }))
                                 .child(if view.control_center.show_more_scales {
-                                    "收起"
+                                    "Collapse"
                                 } else {
-                                    "更多"
+                                    "More"
                                 }),
                         )
                     }
@@ -241,11 +241,11 @@ pub(super) fn render_virtual_display_card(
     let disabled_reason = vd_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端尚未安装虚拟屏驱动，请在被控端「设置 → 驱动」一键安装".to_owned());
+        .unwrap_or_else(|| "The remote has no virtual display driver installed. Install it with one click in “Settings → Drivers” on the host".to_owned());
 
     let mut card = apple_group_card(theme).child(apple_section_header(
         theme,
-        "虚拟显示器",
+        "Virtual display",
         (!vd_cap.enabled).then(|| SharedString::from(vd_cap.badge_or_default())),
     ));
 
@@ -255,7 +255,7 @@ pub(super) fn render_virtual_display_card(
         actions = actions.child(div().flex_1().child(apple_action_button(
             "cc-vd-exit-exclusive",
             Some(IconName::Monitor),
-            "退出独占虚拟屏",
+            "Exit dedicated virtual display",
             false,
             !can_restore,
             theme,
@@ -277,7 +277,7 @@ pub(super) fn render_virtual_display_card(
         actions = actions.child(div().flex_1().child(apple_action_button(
             "cc-vd-enter-exclusive",
             Some(IconName::Sparkles),
-            "切换至独占虚拟屏",
+            "Switch to dedicated virtual display",
             false,
             !vd_cap.enabled,
             theme,
@@ -293,7 +293,7 @@ pub(super) fn render_virtual_display_card(
             actions = actions.child(div().flex_1().child(apple_action_button(
                 "cc-vd-close-extend",
                 Some(IconName::X),
-                "关闭扩展虚拟屏",
+                "Close extended virtual display",
                 false,
                 !can_restore,
                 theme,
@@ -333,12 +333,12 @@ pub(super) fn render_window_card(
     }
 
     apple_group_card(theme)
-        .child(apple_section_header(theme, "窗口与缩放", None))
+        .child(apple_section_header(theme, "Window & scaling", None))
         .child(
             apple_segmented_trough(theme)
                 .child(apple_segment_item(
                     "cc-win-fit",
-                    "适应窗口",
+                    "Fit window",
                     view.scale_mode == ScaleMode::Fit,
                     false,
                     theme,
@@ -348,7 +348,7 @@ pub(super) fn render_window_card(
                 ))
                 .child(apple_segment_item(
                     "cc-win-native",
-                    "1:1 原始像素",
+                    "1:1 original pixels",
                     view.scale_mode == ScaleMode::NativeOneToOne,
                     false,
                     theme,
@@ -360,7 +360,7 @@ pub(super) fn render_window_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-win-top",
-                label: SharedString::from("窗口置顶"),
+                label: SharedString::from("Always on top"),
                 subtitle: None,
                 checked: view.always_on_top,
                 disabled: false,
@@ -375,8 +375,10 @@ pub(super) fn render_window_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-win-mini",
-                label: SharedString::from("紧凑小窗"),
-                subtitle: Some(SharedString::from("悬浮小窗模式，便捷边看边操作")),
+                label: SharedString::from("Compact mini window"),
+                subtitle: Some(SharedString::from(
+                    "Floating mini window mode for watching and operating side by side",
+                )),
                 checked: view.mini_window_mode,
                 disabled: false,
                 disabled_badge: None,
@@ -395,7 +397,7 @@ pub(super) fn render_window_card(
                 .pt(px(2.0))
                 .child(apple_section_header(
                     theme,
-                    "小窗不透明度",
+                    "Mini window opacity",
                     Some(SharedString::from(format!("{current_opacity_pct}%"))),
                 ))
                 .child(opacity_trough),

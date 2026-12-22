@@ -118,7 +118,7 @@ pub fn build_updater_http_client(for_download: bool) -> Result<Client, InfraErro
         builder = builder.timeout(MANIFEST_REQUEST_TIMEOUT);
     }
     builder.build().map_err(|error| InfraError::Update {
-        reason: format!("初始化更新 HTTP 客户端失败：{error}"),
+        reason: format!("Failed to initialize the update HTTP client: {error}"),
     })
 }
 
@@ -137,21 +137,26 @@ pub async fn fetch_signed_manifest(
             .send()
             .await
             .map_err(|error| InfraError::Update {
-                reason: format!("拉取更新清单失败：{error}"),
+                reason: format!("Failed to fetch the update manifest: {error}"),
             })?;
     if !response.status().is_success() {
         return Err(InfraError::Update {
-            reason: format!("更新源返回异常 HTTP 状态：{}", response.status()),
+            reason: format!(
+                "The update source returned an unexpected HTTP status: {}",
+                response.status()
+            ),
         });
     }
 
     let mut raw_bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| InfraError::Update {
-        reason: format!("读取更新清单响应流失败：{error}"),
+        reason: format!("Failed to read the update manifest response stream: {error}"),
     })? {
         if raw_bytes.len().saturating_add(chunk.len()) > MAX_ENVELOPE_BYTES {
             return Err(InfraError::Update {
-                reason: format!("更新清单响应超出安全大小上限（{MAX_ENVELOPE_BYTES} 字节）"),
+                reason: format!(
+                    "The update manifest response exceeds the safe size limit ({MAX_ENVELOPE_BYTES} bytes)"
+                ),
             });
         }
         raw_bytes.extend_from_slice(&chunk);
@@ -179,7 +184,7 @@ where
 {
     if cancel_flag.load(Ordering::Acquire) {
         return Err(InfraError::Update {
-            reason: "已取消更新包下载".to_owned(),
+            reason: "The update package download was cancelled".to_owned(),
         });
     }
 
@@ -198,11 +203,11 @@ where
             .send()
             .await
             .map_err(|error| InfraError::Update {
-                reason: format!("下载更新包失败：{error}"),
+                reason: format!("Failed to download the update package: {error}"),
             })?;
         if !response.status().is_success() {
             return Err(InfraError::Update {
-                reason: format!("更新包下载返回异常 HTTP 状态：{}", response.status()),
+                reason: format!("The update package download returned an unexpected HTTP status: {}", response.status()),
             });
         }
 
@@ -213,18 +218,18 @@ where
 
         on_progress(0, release.size_bytes);
         while let Some(chunk) = response.chunk().await.map_err(|error| InfraError::Update {
-            reason: format!("读取更新包下载流失败：{error}"),
+            reason: format!("Failed to read the update package download stream: {error}"),
         })? {
             if cancel_flag.load(Ordering::Acquire) {
                 return Err(InfraError::Update {
-                    reason: "已取消更新包下载".to_owned(),
+                    reason: "The update package download was cancelled".to_owned(),
                 });
             }
             received = received.saturating_add(chunk.len() as u64);
             if received > release.size_bytes {
                 return Err(InfraError::Update {
                     reason: format!(
-                        "下载字节数（{received}）超过签名清单声明大小（{}），已中止",
+                        "The downloaded byte count ({received}) exceeds the size declared in the signed manifest ({}); aborted",
                         release.size_bytes
                     ),
                 });
@@ -241,7 +246,7 @@ where
         if received != release.size_bytes {
             return Err(InfraError::Update {
                 reason: format!(
-                    "更新包不完整：实际 {received} 字节，预期 {} 字节",
+                    "The update package is incomplete: actual {received} bytes, expected {} bytes",
                     release.size_bytes
                 ),
             });
@@ -251,7 +256,7 @@ where
         if actual_sha256 != release.sha256 {
             return Err(InfraError::Update {
                 reason: format!(
-                    "更新包 SHA-256 校验失败（实际 {actual_sha256}，预期 {}）",
+                    "The update package SHA-256 check failed (actual {actual_sha256}, expected {})",
                     release.sha256
                 ),
             });
@@ -276,7 +281,7 @@ pub fn prepare_update_payload(
 ) -> Result<PreparedUpdatePayload, InfraError> {
     match release.archive_format {
         UpdateArchiveFormat::WindowsSetupExe => {
-            verify_file_magic(artifact_path, b"MZ", "Windows 安装程序 PE 头")?;
+            verify_file_magic(artifact_path, b"MZ", "Windows installer PE header")?;
             Ok(PreparedUpdatePayload::WindowsInstaller {
                 version: release.version.clone(),
                 release_tag: release.release_tag.clone(),
@@ -285,7 +290,7 @@ pub fn prepare_update_payload(
             })
         }
         UpdateArchiveFormat::LinuxAppImage => {
-            verify_file_magic(artifact_path, b"\x7fELF", "Linux AppImage ELF 头")?;
+            verify_file_magic(artifact_path, b"\x7fELF", "Linux AppImage ELF header")?;
             Ok(PreparedUpdatePayload::LinuxAppImage {
                 version: release.version.clone(),
                 release_tag: release.release_tag.clone(),
@@ -316,7 +321,10 @@ fn verify_file_magic(path: &Path, expected_prefix: &[u8], label: &str) -> Result
         .map_err(|error| InfraError::storage_io("stat_staged_artifact", error))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(InfraError::Update {
-            reason: format!("更新包产物不是常规文件：{}", path.display()),
+            reason: format!(
+                "The update package artifact is not a regular file: {}",
+                path.display()
+            ),
         });
     }
     let mut file = fs::File::open(path)
@@ -324,11 +332,13 @@ fn verify_file_magic(path: &Path, expected_prefix: &[u8], label: &str) -> Result
     let mut header = vec![0u8; expected_prefix.len()];
     file.read_exact(&mut header)
         .map_err(|_| InfraError::Update {
-            reason: format!("更新包内容过短，缺少合法 {label}"),
+            reason: format!("The update package content is too short and lacks a valid {label}"),
         })?;
     if header.as_slice() != expected_prefix {
         return Err(InfraError::Update {
-            reason: format!("更新包文件头与预期 {label} 不匹配，已拒绝安装"),
+            reason: format!(
+                "The update package file header does not match the expected {label}; installation refused"
+            ),
         });
     }
     Ok(())
@@ -376,7 +386,7 @@ fn extract_and_validate_macos_app_bundle(
     if top_apps.len() != 1 {
         return Err(InfraError::Update {
             reason: format!(
-                "macOS 更新包顶层应包含唯一 nnDesk.app 目录，实际发现 {} 个",
+                "The macOS update package should contain exactly one top-level nnDesk.app directory, found {}",
                 top_apps.len()
             ),
         });
@@ -386,7 +396,7 @@ fn extract_and_validate_macos_app_bundle(
     let main_bin = bundle.join("Contents/MacOS/nnDesk");
     if !plist.is_file() || !main_bin.is_file() {
         return Err(InfraError::Update {
-            reason: "macOS 更新包内的 nnDesk.app 缺少 Contents/Info.plist 或 Contents/MacOS/nnDesk"
+            reason: "The nnDesk.app in the macOS update package is missing Contents/Info.plist or Contents/MacOS/nnDesk"
                 .to_owned(),
         });
     }
@@ -404,7 +414,10 @@ fn reject_symlinks_recursive(dir: &Path) -> Result<(), InfraError> {
             .map_err(|error| InfraError::storage_io("stat_extracted_entry", error))?;
         if meta.file_type().is_symlink() {
             return Err(InfraError::Update {
-                reason: format!("更新包包含不允许的符号链接：{}", path.display()),
+                reason: format!(
+                    "The update package contains a disallowed symbolic link: {}",
+                    path.display()
+                ),
             });
         }
         if meta.is_dir() {
@@ -424,7 +437,7 @@ pub fn extract_and_validate_binaries(
 ) -> Result<ExtractedUpdatePayload, InfraError> {
     if release.platform_key.starts_with("windows-") {
         return Err(InfraError::Update {
-            reason: "Windows 平台已统一为管理员安装版，不支持便携压缩包更新".to_owned(),
+            reason: "Windows now uses the administrator installer only; portable archive updates are not supported".to_owned(),
         });
     }
 
@@ -451,7 +464,9 @@ pub fn extract_and_validate_binaries(
     )?;
 
     let desktop_binary = desktop_binary.ok_or_else(|| InfraError::Update {
-        reason: format!("更新包内未找到主程序可执行文件：{desktop_name}"),
+        reason: format!(
+            "The main program executable was not found in the update package: {desktop_name}"
+        ),
     })?;
 
     Ok(ExtractedUpdatePayload {
@@ -478,19 +493,19 @@ fn run_archive_extract(
             .output(),
         UpdateArchiveFormat::WindowsSetupExe | UpdateArchiveFormat::LinuxAppImage => {
             return Err(InfraError::Update {
-                reason: "单文件安装包格式无需归档解压".to_owned(),
+                reason: "The single-file installer format needs no archive extraction".to_owned(),
             });
         }
     }
     .map_err(|error| InfraError::Update {
-        reason: format!("启动归档解压工具失败：{error}"),
+        reason: format!("Failed to start the archive extraction tool: {error}"),
     })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(InfraError::Update {
             reason: format!(
-                "解压更新包失败（退出码 {:?}）：{stderr}",
+                "Extracting the update package failed (exit code {:?}): {stderr}",
                 output.status.code()
             ),
         });
@@ -516,7 +531,10 @@ fn scan_extracted_tree(
             .map_err(|error| InfraError::storage_io("stat_extracted_entry", error))?;
         if meta.file_type().is_symlink() {
             return Err(InfraError::Update {
-                reason: format!("更新包包含不允许的符号链接：{}", path.display()),
+                reason: format!(
+                    "The update package contains a disallowed symbolic link: {}",
+                    path.display()
+                ),
             });
         }
         if meta.is_dir() {

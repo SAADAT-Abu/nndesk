@@ -38,9 +38,9 @@ const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 从运行时 `AccessPolicy` 中剔除由云端同账号同步动态注入的免密信任节点，
 /// 防止跨进程移交策略时将动态条目污染为静态持久化白名单。
 pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy) -> AccessPolicy {
-    policy.trusted_peers.retain(|tp| {
-        tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
-    });
+    policy
+        .trusted_peers
+        .retain(|tp| !is_dynamic_same_account_peer_name(&tp.display_name));
     policy
 }
 
@@ -60,7 +60,7 @@ impl AccountSyncManager {
             .device_repo
             .list_devices()
             .await
-            .map_err(|err| format!("读取本地设备簿失败：{err}"))?;
+            .map_err(|err| format!("Failed to read the local device list: {err}"))?;
         if !self.session_generation_matches(expected_gen) {
             return Ok(false);
         }
@@ -174,7 +174,7 @@ impl AccountSyncManager {
                 return Ok(false);
             }
             if let Err(err) = self.device_repo.save_device_details(&dev).await {
-                warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
+                warn!(endpoint = %ep.short_label(), "Failed to write cloud-synced devices to local SQLite: {err}");
             }
         }
 
@@ -225,9 +225,9 @@ impl AccountSyncManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        policy.trusted_peers.retain(|tp| {
-            tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
-        });
+        policy
+            .trusted_peers
+            .retain(|tp| !is_dynamic_same_account_peer_name(&tp.display_name));
         let allow_same = *self
             .allow_same_account
             .lock()
@@ -245,11 +245,11 @@ impl AccountSyncManager {
             let now = Utc::now();
             for (ep, label) in synced_eps
                 .into_iter()
-                .map(|ep| (ep, "同账号信任设备"))
+                .map(|ep| (ep, "Same-account trusted device"))
                 .chain(
                     controller_eps
                         .into_iter()
-                        .map(|ep| (ep, "同账号信任移动设备")),
+                        .map(|ep| (ep, "Same-account trusted mobile device")),
                 )
             {
                 if self.is_self_endpoint(&ep) {
@@ -274,7 +274,7 @@ impl AccountSyncManager {
 
         self.host_orchestrator
             .update_access_policy(policy)
-            .map_err(|err| format!("更新被控端访问策略失败：{err}"))
+            .map_err(|err| format!("Failed to update the host access policy: {err}"))
     }
 
     /// 入站连接进入鉴权握手前按需刷新云端同账号信任白名单：
@@ -349,24 +349,34 @@ impl AccountSyncManager {
                     let _ = self.apply_effective_access_policy();
                 }
                 Ok(false) => {
-                    debug!("入站预检云端响应属于已过期账号会话代次，已丢弃");
+                    debug!(
+                        "The inbound precheck cloud response belongs to an expired account session generation; dropped"
+                    );
                 }
                 Err(err) => {
-                    debug!("入站预检合并云端白名单失败：{err}");
+                    debug!("Inbound precheck failed to merge the cloud allowlist: {err}");
                 }
             },
             Ok(Err(err)) if err.contains("unauthorized") => {
-                warn!("入站预检发现桌面端账号令牌已失效，清理过期会话：{err}");
+                warn!(
+                    "Inbound precheck found the desktop account token expired; cleaning up the expired session: {err}"
+                );
                 drop(_sync_guard);
                 if let Err(clear_err) = self.clear_local_session_if_generation(expected_gen).await {
-                    warn!("入站预检失效会话清理本地凭据失败：{clear_err}");
+                    warn!(
+                        "Inbound precheck failed to clear local credentials of the expired session: {clear_err}"
+                    );
                 }
             }
             Ok(Err(err)) => {
-                debug!("入站预检刷新云端白名单暂不可用，沿用最近缓存：{err}");
+                debug!(
+                    "Inbound precheck cannot refresh the cloud allowlist right now; using the latest cache: {err}"
+                );
             }
             Err(_) => {
-                debug!("入站预检刷新云端白名单超时，沿用最近缓存继续握手");
+                debug!(
+                    "Inbound precheck timed out refreshing the cloud allowlist; continuing the handshake with the latest cache"
+                );
             }
         }
     }
@@ -392,8 +402,22 @@ impl AccountSyncManager {
                 .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
                 .await
             {
-                debug!(%endpoint_id, "回补云端占位设备名失败：{err}");
+                debug!(%endpoint_id, "Failed to backfill the cloud placeholder device name: {err}");
             }
         });
     }
+}
+
+/// Returns whether a trusted peer name marks a dynamic same-account entry.
+///
+/// Older builds wrote the Chinese names, so both languages are recognized to keep stripping entries
+/// that were saved before the translation.
+fn is_dynamic_same_account_peer_name(name: &str) -> bool {
+    matches!(
+        name,
+        "同账号信任设备"
+            | "同账号信任移动设备"
+            | "Same-account trusted device"
+            | "Same-account trusted mobile device"
+    )
 }

@@ -96,7 +96,7 @@ impl TomlSettingsStore {
         task::spawn_blocking(move || store.inspect_recovery_state_sync())
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("检查配置恢复状态：{err}"),
+                reason: format!("Checking the config restore state: {err}"),
             })?
             .map_err(AppError::from)
     }
@@ -151,13 +151,16 @@ impl TomlSettingsStore {
         if current_revision != expected_revision {
             return Err(InfraError::Conflict {
                 reason: format!(
-                    "设置版本冲突：期望 revision={expected_revision}，当前磁盘 revision={current_revision}，请重新加载后再保存"
+                    "Settings version conflict: expected revision={expected_revision}, current disk revision={current_revision}. Reload before saving"
                 ),
             });
         }
 
         let next_revision = expected_revision.checked_add(1).ok_or_else(|| {
-            InfraError::invalid_input("revision", "设置版本号已达到 u64 上限，无法继续递增")
+            InfraError::invalid_input(
+                "revision",
+                "The settings version number reached the u64 limit and cannot be incremented",
+            )
         })?;
         let rendered = encode_settings_toml(settings, next_revision)?;
         atomic_write_file(&self.settings_path, rendered.as_bytes())?;
@@ -176,14 +179,19 @@ impl TomlSettingsStore {
                 return Err(InfraError::CorruptConfiguration {
                     path: self.settings_path.display().to_string(),
                     reason: format!(
-                        "配置文件大小（{} 字节）超过安全上限（{MAX_SETTINGS_FILE_BYTES} 字节）",
+                        "The config file size ({} bytes) exceeds the safety limit ({MAX_SETTINGS_FILE_BYTES} bytes)",
                         meta.len()
                     ),
                 });
             }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(InfraError::storage_io("检查 settings.toml 大小", err)),
+            Err(err) => {
+                return Err(InfraError::storage_io(
+                    "Checking the settings.toml size",
+                    err,
+                ));
+            }
         }
         let raw = match fs::read_to_string(&self.settings_path) {
             Ok(content) => content,
@@ -191,10 +199,10 @@ impl TomlSettingsStore {
             Err(err) if err.kind() == ErrorKind::InvalidData => {
                 return Err(InfraError::CorruptConfiguration {
                     path: self.settings_path.display().to_string(),
-                    reason: "配置文件包含非 UTF-8 字节".to_owned(),
+                    reason: "The config file contains non-UTF-8 bytes".to_owned(),
                 });
             }
-            Err(err) => return Err(InfraError::storage_io("读取 settings.toml", err)),
+            Err(err) => return Err(InfraError::storage_io("Reading settings.toml", err)),
         };
 
         let path_label = self.settings_path.display().to_string();
@@ -208,7 +216,7 @@ impl TomlSettingsStore {
             .lock()
             .map_err(|_| InfraError::InvalidInput {
                 field: "write_lock",
-                reason: "配置存储互斥锁已中毒".to_owned(),
+                reason: "The config storage mutex is poisoned".to_owned(),
             })
     }
 }
@@ -226,7 +234,7 @@ impl SettingsStore for TomlSettingsStore {
         task::spawn_blocking(move || store.load_sync())
             .await
             .map_err(|err| InfraError::TaskJoin {
-                reason: format!("加载应用设置：{err}"),
+                reason: format!("Loading app settings: {err}"),
             })?
             .map_err(AppError::from)
     }
@@ -244,7 +252,7 @@ impl SettingsStore for TomlSettingsStore {
         })
         .await
         .map_err(|err| InfraError::TaskJoin {
-            reason: format!("保存应用设置：{err}"),
+            reason: format!("Saving app settings: {err}"),
         })?
         .map_err(AppError::from)
     }

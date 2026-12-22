@@ -120,8 +120,8 @@ fn service_roots_fall_back_to_authorized_profile_and_public() -> TestResult {
 
     assert_eq!(error, None);
     assert_eq!(entries.len(), 2, "应按 canonical 路径大小写不敏感去重");
-    assert_eq!(entries[0].name, "用户主目录");
-    assert_eq!(entries[1].name, "公共目录");
+    assert_eq!(entries[0].name, "Home");
+    assert_eq!(entries[1].name, "Public");
     assert_eq!(
         canonical_compare_key(Path::new(&entries[0].path)),
         canonical_compare_key(&canonical_profile)
@@ -152,7 +152,7 @@ fn service_roots_recognize_profile_through_dot_path_alias() -> TestResult {
     let (entries, error) = into_listing(list_roots_with_guard_blocking(Some(&guard)));
     assert_eq!(error, None);
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "用户主目录");
+    assert_eq!(entries[0].name, "Home");
     assert_eq!(
         canonical_compare_key(Path::new(&entries[0].path)),
         canonical_compare_key(&canonical_profile)
@@ -180,8 +180,8 @@ fn service_roots_use_only_real_known_folder_snapshot_fields() -> TestResult {
     let (entries, error) = into_listing(list_roots_with_guard_blocking(Some(&guard)));
     assert_eq!(error, None);
     let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["图片", "视频", "用户主目录"]);
-    assert!(!names.contains(&"音乐"));
+    assert_eq!(names, ["Pictures", "Videos", "Home"]);
+    assert!(!names.contains(&"Music"));
     assert!(entries.iter().all(|entry| !entry.path.starts_with(r"\\?\")));
     Ok(())
 }
@@ -202,7 +202,7 @@ fn service_roots_missing_everything_returns_error_without_creating_dirs() -> Tes
 
     let (entries, error) = into_listing(list_roots_with_guard_blocking(Some(&guard)));
     assert!(entries.is_empty());
-    assert!(error.is_some_and(|message| message.contains("已授权根目录")));
+    assert!(error.is_some_and(|message| message.contains("authorized root directory")));
     assert!(!missing_profile.exists());
     assert!(!missing_public.exists());
     assert!(!missing_downloads.exists());
@@ -237,7 +237,7 @@ fn service_roots_identity_change_mid_enumeration_aborts_entire_listing() -> Test
 
     assert!(entries.is_empty(), "不得返回部分旧用户条目：{entries:?}");
     let message = error.expect("身份漂移必须返回错误");
-    assert!(message.contains("会话用户已切换或注销"));
+    assert!(message.contains("user switched or signed out"));
     assert!(!message.contains("file_access_identity"));
     assert!(!message.contains("S-1-"));
     assert!(calls.load(Ordering::SeqCst) >= 4);
@@ -264,8 +264,8 @@ fn create_directory_verifies_identity_before_parent_io() -> TestResult {
         FileBrowserFrame::OpResult { ok, error, .. } => {
             assert!(!ok);
             let message = error.expect("身份失效必须返回错误");
-            assert!(message.contains("会话用户已切换或注销"));
-            assert!(!message.contains("目标父目录不存在"));
+            assert!(message.contains("user switched or signed out"));
+            assert!(!message.contains("The target parent directory does not exist"));
             assert!(!message.contains("file_access_identity"));
         }
         other => panic!("expected OpResult, got {other:?}"),

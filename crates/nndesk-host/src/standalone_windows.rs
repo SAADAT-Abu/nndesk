@@ -393,7 +393,9 @@ pub(super) fn run(
     state.ensure_viewport();
     let mut hook = WinWindowDiscoveryAdapter::default()
         .subscribe()
-        .map_err(|error| tracing::warn!(%error,"窗口订阅失败，定时校准"))
+        .map_err(
+            |error| tracing::warn!(%error,"Window subscription failed; calibrating periodically"),
+        )
         .ok();
     let mut next_scan = Instant::now();
     let mut next_abr = Instant::now() + Duration::from_millis(250);
@@ -404,7 +406,7 @@ pub(super) fn run(
             match source.recv_timeout(0) {
                 Ok(event) => refresh |= event.is_some(),
                 Err(error) => {
-                    tracing::warn!(%error,"窗口订阅中断");
+                    tracing::warn!(%error,"Window subscription interrupted");
                     hook = None;
                 }
             }
@@ -428,7 +430,7 @@ pub(super) fn run(
             if let Some(source) = &hook
                 && let Err(error) = source.request_rescan()
             {
-                tracing::warn!(%error, "请求窗口校准失败");
+                tracing::warn!(%error, "Requesting window calibration failed");
             }
         }
         if refresh {
@@ -465,7 +467,7 @@ pub(super) fn run(
                     && let Some(source) = &hook
                     && let Err(error) = source.request_rescan()
                 {
-                    tracing::warn!(%error,"请求窗口校准失败");
+                    tracing::warn!(%error,"Requesting window calibration failed");
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -486,7 +488,7 @@ pub(super) fn run(
     if let Some(mut source) = hook
         && let Err(error) = source.shutdown()
     {
-        tracing::error!(%error,"关闭窗口订阅失败");
+        tracing::error!(%error,"Failed to close the window subscription");
     }
     if let Some(viewport) = &mut state.viewport {
         viewport.finish(state.clean.load(Ordering::Acquire));
@@ -531,7 +533,7 @@ impl Session {
                 cancellation_reason = reason,
                 discovery_observation = observation,
                 queue_depth = self.pending_control.len(),
-                "单应用会话结束"
+                "The single app session ended"
             );
         } else {
             tracing::warn!(
@@ -542,7 +544,7 @@ impl Session {
                 cancellation_reason = reason,
                 discovery_observation = observation,
                 queue_depth = self.pending_control.len(),
-                "取消单应用会话"
+                "Cancel the single app session"
             );
         }
         self.start.cancel.cancel();
@@ -1400,7 +1402,7 @@ impl Session {
             ) {
                 Ok(queue) => self.viewport = queue,
                 Err(error) => {
-                    tracing::error!(%error, "启动窗口账本工作者失败");
+                    tracing::error!(%error, "Failed to start the window ledger worker");
                     self.cancel_session(
                         "ViewportWorkerUnavailable",
                         None,
@@ -1574,7 +1576,7 @@ impl Session {
                     cancellation_reason = "Pending",
                     discovery_observation = "last_window_temporarily_missing",
                     queue_depth = self.pending_control.len(),
-                    "等待最后窗口关闭确认"
+                    "Waiting for the last window close confirmation"
                 );
             }
         } else {

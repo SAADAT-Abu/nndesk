@@ -119,7 +119,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                                     width = enc_cfg.width,
                                     height = enc_cfg.height,
                                     fps = enc_cfg.target_fps,
-                                    "被控端已启用原生 NVIDIA NVENC 显存零拷贝采集硬编管线"
+                                    "The host enabled the native NVIDIA NVENC zero-copy GPU memory capture hardware encoding pipeline"
                                 );
                                 return Ok(StartedHostMedia {
                                     runner,
@@ -134,11 +134,11 @@ pub(crate) async fn start_host_media_runner_with_request(
                                 if nndesk_media::is_dxgi_capture_unsupported_error(&err) {
                                     skip_mf_vram = true;
                                     warn!(
-                                        "原生 NVENC 显存零拷贝因 DXGI 采集不支持失败，直接回退标准采集编码路径：{err}"
+                                        "Native NVENC zero-copy failed because DXGI capture is unsupported; falling back directly to the standard capture encoding path: {err}"
                                     );
                                 } else {
                                     warn!(
-                                        "原生 NVENC 显存零拷贝管线启动失败，透明回退 MF 硬件 MFT 零拷贝路径：{err}"
+                                        "The native NVENC zero-copy pipeline failed to start; falling back transparently to the MF hardware MFT zero-copy path: {err}"
                                     );
                                 }
                             }
@@ -146,7 +146,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                     }
                     Err(err) => {
                         warn!(
-                            "原生 NVENC 编码器初始化失败，透明回退 MF 硬件 MFT 零拷贝路径：{err}"
+                            "The native NVENC encoder failed to initialize; falling back transparently to the MF hardware MFT zero-copy path: {err}"
                         );
                     }
                 }
@@ -170,7 +170,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                                     width = enc_cfg.width,
                                     height = enc_cfg.height,
                                     fps = enc_cfg.target_fps,
-                                    "被控端已启用 Windows MF 硬件 MFT 显存零拷贝采集硬编管线"
+                                    "The host enabled the Windows MF hardware MFT zero-copy GPU memory capture hardware encoding pipeline"
                                 );
                                 return Ok(StartedHostMedia {
                                     runner,
@@ -183,13 +183,13 @@ pub(crate) async fn start_host_media_runner_with_request(
                             }
                             Err(err) => {
                                 warn!(
-                                    "MF 硬件 MFT 零拷贝管线启动失败，透明回退标准采集编码路径：{err}"
+                                    "The MF hardware MFT zero-copy pipeline failed to start; falling back transparently to the standard capture encoding path: {err}"
                                 );
                             }
                         }
                     }
                     Err(err) => {
-                        warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂路径：{err}");
+                        warn!("The Media Foundation hardware encoder failed to initialize; falling back to the standard encoder factory path: {err}");
                     }
                 }
             }
@@ -216,7 +216,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                         width = enc_cfg.width,
                         height = enc_cfg.height,
                         fps = enc_cfg.target_fps,
-                        "被控端已启用 macOS ScreenCaptureKit + VideoToolbox IOSurface 零拷贝硬编管线"
+                        "The host enabled the macOS ScreenCaptureKit + VideoToolbox IOSurface zero-copy hardware encoding pipeline"
                     );
                     return Ok(StartedHostMedia {
                         runner,
@@ -228,7 +228,7 @@ pub(crate) async fn start_host_media_runner_with_request(
                     });
                 }
                 Err(err) => {
-                    warn!("macOS IOSurface 零拷贝管线启动失败，透明回退标准采集编码路径：{err}");
+                    warn!("The macOS IOSurface zero-copy pipeline failed to start; falling back transparently to the standard capture encoding path: {err}");
                 }
             }
         }
@@ -301,5 +301,5 @@ pub(crate) async fn start_host_media_runner_with_request(
         }
     })
     .await
-    .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))?
+    .map_err(|err| AppError::Internal(format!("The background task starting the host media pipeline terminated abnormally: {err}")))?
 }

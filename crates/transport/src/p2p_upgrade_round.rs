@@ -1,5 +1,6 @@
-//! 每轮协商独占临时证书、探测端口与信令收件箱。
-//! Traversal V2 在双方提交实际打洞套接字的新鲜 NAT 观测后才提交计划，旧协议保留 Offer/Answer 兼容。
+//! Each negotiation round owns its ephemeral certificate, probe ports and signalling inbox.
+//! Traversal V2 commits the plan only after both sides submit fresh NAT observations of the actual
+//! hole punching sockets, while the legacy protocol keeps Offer/Answer compatibility.
 //! @author kongweiguang
 
 use crate::{
@@ -35,7 +36,8 @@ pub(crate) struct RoundContext {
     pub loopback: bool,
 }
 
-/// 一轮升级请求的协商元数据，集中传递轮次、失败档位、对端能力与受邀消息。
+/// Negotiation metadata of one upgrade request, passing the round, failure tier, peer capabilities
+/// and invitation message together.
 pub(crate) struct EstablishParams {
     pub id: u64,
     pub failures: usize,
@@ -58,7 +60,8 @@ struct ObservedSocket {
     ipv6_socket: Option<UdpSocket>,
 }
 
-/// 只为实际绑定的 IPv6 地址预留位置，纯 IPv4 轮次仍可用满线缆预算。
+/// Space is only reserved for IPv6 addresses actually bound, so IPv4-only rounds can still use the
+/// full wire budget.
 fn append_ipv6(candidates: &mut Vec<String>, ips: &[IpAddr], port: u16) {
     let ipv6: Vec<_> = ips
         .iter()
@@ -71,14 +74,15 @@ fn append_ipv6(candidates: &mut Vec<String>, ips: &[IpAddr], port: u16) {
     candidates.truncate(limit);
 }
 
-/// 始终通过原会话传递证书指纹与切换标记。
+/// Certificate fingerprints and cutover markers are always passed over the original session.
 pub(crate) async fn signal(mux: &SidecarMux, msg: Signal) -> Result<(), AppError> {
     mux.writer
         .write(ControlMessage::P2pUpgradeSignal(msg))
         .await
 }
 
-/// 所有阶段按随机轮号匹配，过期答复不能推动当前状态机。
+/// Every stage matches by the random round number, so stale replies cannot drive the current state
+/// machine.
 pub(crate) fn nonce(msg: &Signal) -> u64 {
     match *msg {
         Signal::Offer { session_nonce, .. }
@@ -95,7 +99,7 @@ pub(crate) fn nonce(msg: &Signal) -> u64 {
     }
 }
 
-/// 单阶段有界等待，同轮 Abort 立即解除占用。
+/// Bounded wait per stage, and an Abort of the same round releases it immediately.
 pub(crate) async fn receive(rx: &mut mpsc::Receiver<Signal>, id: u64) -> Result<Signal, AppError> {
     tokio::time::timeout(Duration::from_secs(6), async {
         while let Some(msg) = rx.recv().await {
@@ -106,10 +110,10 @@ pub(crate) async fn receive(rx: &mut mpsc::Receiver<Signal>, id: u64) -> Result<
                 };
             }
         }
-        Err(AppError::Cancelled("信令泵已关闭".into()))
+        Err(AppError::Cancelled("The signaling pump is closed".into()))
     })
     .await
-    .map_err(|_| AppError::Timeout("等待升级信令".into()))?
+    .map_err(|_| AppError::Timeout("Waiting for upgrade signaling".into()))?
 }
 
 fn strategy_to_mode(strategy: TraversalStrategy) -> PunchMode {
@@ -124,12 +128,15 @@ fn strategy_to_mode(strategy: TraversalStrategy) -> PunchMode {
     }
 }
 
-/// 计算本轮额外绑定的打洞套接字数量（不含首个主套接字）。
+/// Computes the number of extra hole punching sockets bound this round (excluding the first primary
+/// socket).
 ///
-/// 设计约束：
-/// - 困难端按计划预算扩容；
-/// - 双侧可预测额外需要一条备用 IPv4 套接字隔离直连候选/挑战，保护预测映射序号；
-/// - 旧协议（无 V2 计划）只排单套接字猜测，不得预绑 `BirthdaySpray` 整套池（审计 P1-05）。
+/// Design constraints:
+/// - the hard side expands by the planned budget;
+/// - two-way predictability needs one extra standby IPv4 socket to isolate direct
+///   candidates/challenges, protecting the predicted mapping sequence;
+/// - the legacy protocol (no V2 plan) only schedules single-socket guessing and must not pre-bind
+///   the whole `BirthdaySpray` pool (audit P1-05).
 pub(crate) fn desired_extra_sockets(plan: Option<&TraversalPlan>, role: PunchRole) -> usize {
     let Some(plan) = plan else {
         return 0;
@@ -148,7 +155,8 @@ pub(crate) fn desired_extra_sockets(plan: Option<&TraversalPlan>, role: PunchRol
 }
 
 impl RoundContext {
-    /// 端点缓存和中继端口来自同一代配置，网卡枚举与异步探测都在解锁后执行。
+    /// The endpoint cache and relay ports come from the same config generation, and NIC enumeration
+    /// and async probes all run after unlocking.
     fn environment(&self) -> RoundEnvironment {
         let (endpoint, stun, cached) = {
             let state = self.endpoint.read().unwrap();
@@ -174,7 +182,8 @@ impl RoundContext {
         }
     }
 
-    /// 在同一个实际打洞套接字上执行新鲜 STUN 观测并生成 V2 档案与候选列表。
+    /// Runs a fresh STUN observation on the same actual hole punching socket and produces the V2
+    /// profile and candidate list.
     async fn observe(
         &self,
         socket: &UdpSocket,
@@ -216,7 +225,8 @@ impl RoundContext {
         let mut legacy_addrs = probe.initial_candidate_addrs();
         legacy_addrs.extend(v2_addrs.iter().copied());
         if probe.topology == crate::stun::StunNatTopology::Unknown {
-            // 旧协议兼容：仅用于 V1 候选提示，不把缓存映射写入新 V2 档案候选。
+            // Legacy protocol compatibility: only used for V1 candidate hints, never writing cached
+            // mappings into the new V2 profile candidates.
             legacy_addrs.extend(
                 env.cached
                     .predicted_external_addrs()
@@ -264,7 +274,8 @@ impl RoundContext {
         })
     }
 
-    /// 按计划角色组成套接字集合：稳定端仅保留单 IPv4 套接字，困难端按预算扩容并优雅降级。
+    /// Builds the socket set by planned role: the stable side keeps only a single IPv4 socket,
+    /// while the hard side expands by budget and degrades gracefully.
     async fn allocate_sockets(
         &self,
         primary: UdpSocket,
@@ -274,7 +285,7 @@ impl RoundContext {
         legacy_mode: Option<PunchMode>,
     ) -> Result<Vec<UdpSocket>, AppError> {
         let mut sockets = vec![primary];
-        // 旧协议不管 `PunchMode` 如何都只使用第一个 IPv4 套接字。
+        // The legacy protocol only uses the first IPv4 socket regardless of `PunchMode`.
         let _ = legacy_mode;
         let desired_extra = desired_extra_sockets(plan, role);
         if desired_extra > 0 {
@@ -290,7 +301,8 @@ impl RoundContext {
         Ok(sockets)
     }
 
-    /// 证书指纹仅来自已认证主流，QUIC 接管同一个胜出的 UDP 端口。
+    /// Certificate fingerprints come only from the authenticated main stream, and QUIC takes over
+    /// the same winning UDP port.
     pub(crate) async fn establish(
         &self,
         mux: &SidecarMux,
@@ -310,7 +322,9 @@ impl RoundContext {
             .await?
             .into_iter()
             .next()
-            .ok_or_else(|| AppError::Transport("无法绑定 IPv4 打洞套接字".into()))?;
+            .ok_or_else(|| {
+                AppError::Transport("Cannot bind the IPv4 hole punching socket".into())
+            })?;
         let mut observed = self.observe(&primary, &env).await?;
         let identity = generate_ephemeral_sidecar_identity()?;
         let peer_v2 =
@@ -341,7 +355,9 @@ impl RoundContext {
                     ..
                 } = answer
                 else {
-                    return Err(AppError::InvalidState("升级 V2 应答阶段不匹配".into()));
+                    return Err(AppError::InvalidState(
+                        "Upgrade V2 answer phase mismatch".into(),
+                    ));
                 };
                 remote_profile.sanitize();
                 let plan = plan_traversal(
@@ -349,8 +365,9 @@ impl RoundContext {
                     &remote_profile,
                     failures.min(u32::MAX as usize) as u32,
                 );
-                plan.validate()
-                    .map_err(|reason| AppError::InvalidState(format!("本端计划无效：{reason}")))?;
+                plan.validate().map_err(|reason| {
+                    AppError::InvalidState(format!("Invalid local plan: {reason}"))
+                })?;
                 signal(
                     mux,
                     Signal::TraversalV2Plan {
@@ -360,7 +377,9 @@ impl RoundContext {
                 )
                 .await?;
                 if !matches!(receive(rx, id).await?, Signal::TraversalV2Ready { .. }) {
-                    return Err(AppError::InvalidState("缺少 V2 就绪确认".into()));
+                    return Err(AppError::InvalidState(
+                        "Missing V2 ready confirmation".into(),
+                    ));
                 }
                 let role = plan.role_for(true);
                 let mode = strategy_to_mode(plan.strategy);
@@ -398,7 +417,9 @@ impl RoundContext {
                 ..
             }) = offer
             else {
-                return Err(AppError::InvalidState("缺少 V2 发起观测".into()));
+                return Err(AppError::InvalidState(
+                    "Missing V2 initiator observation".into(),
+                ));
             };
             remote_profile.sanitize();
             signal(
@@ -413,16 +434,18 @@ impl RoundContext {
             .await?;
             let plan = match receive(rx, id).await? {
                 Signal::TraversalV2Plan { plan, .. } => plan,
-                _ => return Err(AppError::InvalidState("缺少 V2 计划".into())),
+                _ => return Err(AppError::InvalidState("Missing V2 plan".into())),
             };
             plan.validate()
-                .map_err(|reason| AppError::InvalidState(format!("对端计划无效：{reason}")))?;
+                .map_err(|reason| AppError::InvalidState(format!("Invalid peer plan: {reason}")))?;
             let expected = plan_traversal(&remote_profile, &observed.profile, 0);
             if plan.strategy != expected.strategy
                 || plan.initiator_role != expected.initiator_role
                 || plan.responder_role != expected.responder_role
             {
-                return Err(AppError::InvalidState("对端计划与双方观测不匹配".into()));
+                return Err(AppError::InvalidState(
+                    "The peer plan does not match the observations of both sides".into(),
+                ));
             }
             let role = plan.role_for(false);
             let mode = strategy_to_mode(plan.strategy);
@@ -455,7 +478,8 @@ impl RoundContext {
                 .await;
         }
 
-        // 旧协议 FEAT_OOB_P2P_UPGRADE 兼容路径：Offer/Answer 内联模式，不支持 V2 计划交换。
+        // Legacy FEAT_OOB_P2P_UPGRADE compatibility path: inline Offer/Answer mode, without V2 plan
+        // exchange.
         if initiator {
             let (remote_nat, remote_stride) = *self.remote_nat.lock().unwrap();
             let mode = crate::oob_punch_wire::round_punch_mode(
@@ -486,10 +510,14 @@ impl RoundContext {
                 ..
             } = answer
             else {
-                return Err(AppError::InvalidState("升级应答阶段不匹配".into()));
+                return Err(AppError::InvalidState(
+                    "Upgrade answer phase mismatch".into(),
+                ));
             };
             if punch_mode != mode {
-                return Err(AppError::InvalidState("升级应答模式不匹配".into()));
+                return Err(AppError::InvalidState(
+                    "Upgrade answer mode mismatch".into(),
+                ));
             }
             *self.remote_nat.lock().unwrap() = (nat_kind, port_stride);
             signal(mux, Signal::Ready { session_nonce: id }).await?;
@@ -527,7 +555,9 @@ impl RoundContext {
                 ..
             }) = offer
             else {
-                return Err(AppError::InvalidState("缺少升级发起消息".into()));
+                return Err(AppError::InvalidState(
+                    "Missing the upgrade initiation message".into(),
+                ));
             };
             signal(
                 mux,
@@ -542,7 +572,9 @@ impl RoundContext {
             )
             .await?;
             if !matches!(receive(rx, id).await?, Signal::Ready { .. }) {
-                return Err(AppError::InvalidState("缺少探测同步标记".into()));
+                return Err(AppError::InvalidState(
+                    "Missing the probe sync marker".into(),
+                ));
             }
             let sockets = self
                 .allocate_sockets(
@@ -589,8 +621,10 @@ impl RoundContext {
         initiator: bool,
         handshaking: impl FnOnce(),
     ) -> Result<(Arc<DirectQuicSidecar>, noq::SendStream, noq::RecvStream), AppError> {
-        // 双侧可预测必须使用零邻居容差：每步只发送一个中心端口，才能与对端预测序号严格对齐；
-        // 稳定端向困难端预测时保留 ±2 容差以吸收分配器抖动。
+        // Two-way predictability must use zero neighbour tolerance: only one center port per step,
+        // so it aligns strictly with the peer's predicted sequence;
+        // the stable side predicting toward the hard side keeps a +/-2 tolerance to absorb
+        // allocator jitter.
         let neighbor_tolerance = if matches!(
             plan.as_ref().map(|plan| plan.strategy),
             Some(TraversalStrategy::DualPredictable)
@@ -664,7 +698,7 @@ impl RoundContext {
         let (send, recv) =
             tokio::time::timeout(budget, control_stream(direct.connection(), initiator))
                 .await
-                .map_err(|_| AppError::Timeout("直连控制流健康检查".into()))??;
+                .map_err(|_| AppError::Timeout("Direct control stream health check".into()))??;
         Ok((Arc::new(direct), send, recv))
     }
 }
@@ -673,7 +707,8 @@ impl RoundContext {
 #[path = "../tests/unit/round_environment.rs"]
 mod tests;
 
-/// 在已认证直连流上交换路由标签与回声，以实际应用往返作为切换前置条件。
+/// Exchanges the route tag and echo on the authenticated direct stream, using a real application
+/// round trip as the precondition for cutover.
 async fn control_stream(
     conn: &noq::Connection,
     initiator: bool,
@@ -696,7 +731,7 @@ async fn control_stream(
         .await
         .map_err(|err| AppError::Transport(err.to_string()))?;
     if tag != [STREAM_TAG_CONTROL] {
-        return Err(AppError::Transport("直连控制标签错误".into()));
+        return Err(AppError::Transport("Direct control tag error".into()));
     }
     if !initiator {
         send.write_all(&tag)

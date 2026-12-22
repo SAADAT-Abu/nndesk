@@ -1,5 +1,7 @@
-//! NNDesk 传输层适配 crate：基于 Iroh 1.5 的四平面 QUIC 复用端点、局域网 mDNS 发现、
-//! 多屏 GoP 槽位隔离、抗 TUN 劫持网络环境嗅探与 AIMD/GCC-Lite 自适应码率控制。
+//! NNDesk transport layer adapter crate: four-plane multiplexed QUIC endpoint on Iroh 1.5, LAN mDNS
+//! discovery,
+//! multi-display GoP slot isolation, TUN-hijack-resistant network environment sniffing and
+//! AIMD/GCC-Lite adaptive bitrate control.
 //!
 //! @author kongweiguang
 
@@ -176,7 +178,8 @@ pub use webrtc_host_bridge::{
     media_pr_sctp_channel_config, ordered_reliable_channel_config,
 };
 
-/// 返回传输层冻结的协议 ALPN 标识，供组合根与测试确认线缆契约版本。
+/// Returns the protocol ALPN identifier frozen by the transport layer, for the composition root and
+/// tests to confirm the wire contract version.
 pub fn protocol_alpn() -> &'static [u8] {
     nndesk_protocol::PROTOCOL_ALPN
 }

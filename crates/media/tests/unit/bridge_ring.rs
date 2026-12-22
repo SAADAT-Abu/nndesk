@@ -6,7 +6,8 @@ use windows::Win32::Graphics::{
     Direct3D11::{D3D11_SDK_VERSION, D3D11CreateDevice},
 };
 
-/// 软件设备也能验证真实 COM 纹理不别名和格式失效，无需双显卡环境。
+/// A software device can also verify real COM textures do not alias and format invalidation,
+/// without a dual GPU environment.
 #[test]
 fn bridge_rotates_and_invalidates_ring() {
     let mut device = None;

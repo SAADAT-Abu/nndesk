@@ -107,7 +107,7 @@ impl RunningHostSession {
                 .await
                 .is_err()
             {
-                tracing::error!("独立应用泵关闭超过截止时间");
+                tracing::error!("The separate app pump took longer than the deadline to close");
             }
             self.vclip_mount.withdraw();
             self.local_clip_shelf.clear_and_withdraw();

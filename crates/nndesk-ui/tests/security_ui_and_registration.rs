@@ -44,18 +44,18 @@ fn sample_caps(missing: Vec<&str>) -> HostPlatformCapabilities {
 fn permissions_are_localized_and_feature_scoped_without_raw_key_leaks() {
     assert_eq!(
         localize_permission_label("input_injection"),
-        "辅助功能（输入控制）权限"
+        "Accessibility (input control) permission"
     );
     assert_eq!(
         localize_permission_label("screen_recording"),
-        "屏幕录制权限"
+        "Screen recording permission"
     );
     assert_eq!(
         localize_permission_label("system_audio"),
-        "系统音频录制权限"
+        "System audio recording permission"
     );
     let unknown = localize_permission_label("vendor_custom_key");
-    assert_eq!(unknown, "所需系统权限");
+    assert_eq!(unknown, "Required system permissions");
     assert!(!unknown.contains("vendor_custom_key"));
 
     let caps = sample_caps(vec![
@@ -71,10 +71,10 @@ fn permissions_are_localized_and_feature_scoped_without_raw_key_leaks() {
     let mute_reason = mute.disabled_reason.expect("mute disabled reason");
     assert!(!mute_reason.contains("input_injection"));
     assert!(!mute_reason.contains("screen_recording"));
-    assert!(!mute_reason.contains("辅助功能"));
-    assert!(!mute_reason.contains("屏幕录制"));
+    assert!(!mute_reason.contains("Accessibility"));
+    assert!(!mute_reason.contains("Screen recording"));
     assert!(!mute_reason.contains("vendor_custom_key"));
-    assert!(!mute_reason.contains("所需系统权限"));
+    assert!(!mute_reason.contains("Required system permissions"));
 
     // LockRemoteInput only references input injection permission, localized.
     let lock = evaluate_feature_capability(
@@ -84,9 +84,9 @@ fn permissions_are_localized_and_feature_scoped_without_raw_key_leaks() {
     );
     assert!(!lock.enabled);
     let lock_reason = lock.disabled_reason.expect("lock disabled reason");
-    assert!(lock_reason.contains("辅助功能（输入控制）权限"));
+    assert!(lock_reason.contains("Accessibility (input control) permission"));
     assert!(!lock_reason.contains("input_injection"));
-    assert!(!lock_reason.contains("屏幕录制"));
+    assert!(!lock_reason.contains("Screen recording"));
     assert!(!lock_reason.contains("vendor_custom_key"));
 
     // SystemAudio references system_audio / screen_recording, not input_injection.
@@ -97,9 +97,9 @@ fn permissions_are_localized_and_feature_scoped_without_raw_key_leaks() {
     );
     assert!(!audio.enabled);
     let audio_reason = audio.disabled_reason.expect("audio disabled reason");
-    assert!(audio_reason.contains("屏幕录制权限"));
-    assert!(audio_reason.contains("所需系统权限"));
-    assert!(!audio_reason.contains("输入控制"));
+    assert!(audio_reason.contains("Screen recording permission"));
+    assert!(audio_reason.contains("Required system permissions"));
+    assert!(!audio_reason.contains("input control"));
     assert!(!audio_reason.contains("input_injection"));
     assert!(!audio_reason.contains("vendor_custom_key"));
 
@@ -125,8 +125,8 @@ fn permissions_are_localized_and_feature_scoped_without_raw_key_leaks() {
         guidance: Some("请开启 input_injection 与 vendor_custom_key".to_owned()),
     };
     let (summary, primary) = permission_banner_summary(&state).expect("banner summary");
-    assert!(summary.contains("辅助功能（输入控制）权限"));
-    assert!(summary.contains("所需系统权限"));
+    assert!(summary.contains("Accessibility (input control) permission"));
+    assert!(summary.contains("Required system permissions"));
     assert!(!summary.contains("input_injection"));
     assert!(!summary.contains("vendor_custom_key"));
     assert!(!summary.contains("请开启 input_injection"));
@@ -152,7 +152,7 @@ fn host_audio_switches_require_streaming_full_control_and_mute_support() {
         unconfirmed_gate
             .restore_disabled_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("尚未确认"))
+            .is_some_and(|reason| reason.contains("not confirmed yet"))
     );
 
     let ok = evaluate_host_audio_switch_gates(true, true, true, false, false);
@@ -165,7 +165,7 @@ fn host_audio_switches_require_streaming_full_control_and_mute_support() {
         view_only
             .disabled_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("仅观看"))
+            .is_some_and(|reason| reason.contains("View-only"))
     );
     assert_eq!(
         resolve_effective_access_mode(AccessMode::FullControl, true),
@@ -190,7 +190,7 @@ fn host_audio_switches_require_streaming_full_control_and_mute_support() {
         unsupported
             .disabled_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("不支持"))
+            .is_some_and(|reason| reason.contains("does not support"))
     );
 
     let not_streaming = evaluate_host_audio_switch_gates(false, true, true, false, false);
@@ -199,7 +199,7 @@ fn host_audio_switches_require_streaming_full_control_and_mute_support() {
         not_streaming
             .disabled_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("串流"))
+            .is_some_and(|reason| reason.contains("stream"))
     );
 
     let mute_pending = evaluate_host_audio_switch_gates(true, true, true, true, false);
@@ -250,7 +250,10 @@ fn registration_policy_presentation_and_validation_cover_all_modes() {
     assert!(!open.show_invite_code);
     assert!(!open.invite_code_required);
     assert!(!open.submit_blocked);
-    assert!(open.status_badge.is_some_and(|b| b.contains("开放注册")));
+    assert!(
+        open.status_badge
+            .is_some_and(|b| b.contains("open registration"))
+    );
     assert_eq!(open.notice, None);
     assert!(validate_registration_submission(RegistrationMode::Open, None).is_ok());
     assert!(validate_registration_submission(RegistrationMode::Open, Some("")).is_ok());
@@ -259,11 +262,15 @@ fn registration_policy_presentation_and_validation_cover_all_modes() {
     assert!(invite.show_invite_code);
     assert!(invite.invite_code_required);
     assert!(!invite.submit_blocked);
-    assert_eq!(invite.status_badge, Some("邀请注册"));
+    assert_eq!(invite.status_badge, Some("Invite registration"));
     assert_eq!(invite.invite_placeholder, INVITE_REQUIRED_PLACEHOLDER);
-    assert!(invite.invite_caption.is_some_and(|c| c.contains("管理员")
-        && !c.contains("INVITE_CODE")
-        && !c.contains(".env")));
+    assert!(
+        invite
+            .invite_caption
+            .is_some_and(|c| c.contains("administrator")
+                && !c.contains("INVITE_CODE")
+                && !c.contains(".env"))
+    );
     assert!(validate_registration_submission(RegistrationMode::Invite, None).is_err());
     assert!(validate_registration_submission(RegistrationMode::Invite, Some("   ")).is_err());
     assert!(validate_registration_submission(RegistrationMode::Invite, Some("INV-1")).is_ok());
@@ -271,11 +278,12 @@ fn registration_policy_presentation_and_validation_cover_all_modes() {
     let closed = registration_policy_presentation(RegistrationMode::Closed);
     assert!(!closed.show_invite_code);
     assert!(closed.submit_blocked);
-    assert!(closed.status_badge.is_some_and(|b| b.contains("关闭")));
+    assert!(closed.status_badge.is_some_and(|b| b.contains("closed")));
     assert!(
         closed
             .notice
-            .is_some_and(|n| n.contains("已关闭新账号注册") && n.contains("已有账号可直接登录"))
+            .is_some_and(|n| n.contains("closed new account registration")
+                && n.contains("Existing accounts can sign in directly"))
     );
     assert!(validate_registration_submission(RegistrationMode::Closed, Some("INV-1")).is_err());
 
@@ -285,7 +293,7 @@ fn registration_policy_presentation_and_validation_cover_all_modes() {
     assert!(!unknown.submit_blocked);
     assert_eq!(unknown.status_badge, None);
     assert_eq!(unknown.invite_placeholder, UNKNOWN_INVITE_PLACEHOLDER);
-    assert!(unknown.invite_placeholder.contains("可选"));
+    assert!(unknown.invite_placeholder.contains("optional"));
     assert!(validate_registration_submission(RegistrationMode::Unknown, None).is_ok());
 
     assert_eq!(
@@ -331,10 +339,14 @@ fn registration_error_classification_maps_to_actionable_guidance() {
     );
     assert_eq!(invite.kind.as_wire(), "invite_code_invalid");
     let invite_guidance = registration_error_guidance(&invite);
-    assert!(invite_guidance.contains("邀请码"));
-    assert!(invite_guidance.contains("管理员"));
+    assert!(invite_guidance.contains("invite code"));
+    assert!(
+        invite_guidance.contains("administrator"),
+        "{}",
+        invite_guidance
+    );
     assert!(!invite_guidance.contains("INVITE_CODE"));
-    assert!(invite_guidance.contains("30 秒"));
+    assert!(invite_guidance.contains("30 s"));
     assert!(!invite_guidance.contains("(forbidden)"));
 
     let closed = RegistrationError::new(
@@ -344,7 +356,7 @@ fn registration_error_classification_maps_to_actionable_guidance() {
     );
     assert_eq!(closed.kind.as_wire(), "registration_closed");
     let closed_guidance = registration_error_guidance(&closed);
-    assert!(closed_guidance.contains("已关闭注册"));
+    assert!(closed_guidance.contains("closed registration"));
     assert!(!closed_guidance.contains("(forbidden)"));
 
     let other = RegistrationError::other("网络连接失败");
@@ -361,7 +373,8 @@ fn registration_error_classification_maps_to_actionable_guidance() {
     ] {
         let guidance = registration_error_guidance(&RegistrationError::other(raw));
         assert_eq!(
-            guidance, "操作未完成，请检查服务器与账号信息后重试",
+            guidance,
+            "The operation did not complete. Please check the server and account info and retry",
             "raw server token must not be rendered: {raw}"
         );
     }

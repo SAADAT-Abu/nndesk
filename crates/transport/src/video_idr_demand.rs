@@ -1,5 +1,6 @@
-//! Plane 2 视频发送侧 GoP 参考链断裂拦截、150ms 节流合并 + 500ms 空队列催促 IDR 状态机
-//! 与受控单帧时效写入守卫。
+//! Plane 2 video sender-side GoP reference chain break interception, IDR state machine with 150ms
+//! throttled coalescing + 500ms empty-queue nagging,
+//! and a controlled per-frame timeliness write guard.
 //!
 //! @author kongweiguang
 
@@ -21,41 +22,53 @@ use crate::{
     video_queue::VideoFrameBacklog,
 };
 
-/// 发送侧断链触发 `on_idr_needed` 回调的最小节流合并窗口（150ms），防止突发连丢时毫秒级风暴刷爆编码器。
+/// Minimum throttled coalescing window for sender-side breaks triggering the `on_idr_needed`
+/// callback (150ms), so sudden consecutive losses cannot flood the encoder with millisecond storms.
 pub const IDR_CALLBACK_THROTTLE: Duration = Duration::from_millis(150);
 
-/// `skip_deltas_until_idr` 持续等待关键帧超时自动催促间隔（500ms），防止单次请求被重建/忙状态吞没后死锁。
+/// Auto-nag interval when `skip_deltas_until_idr` keeps waiting for a keyframe (500ms), so a single
+/// request swallowed by a rebuild/busy state cannot deadlock.
 pub const IDR_STALL_REMINDER_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 无耦合 IDR 请求回调签名（保持 `nndesk-transport` 与 `nndesk-media` 严格零横向依赖）。
+/// Decoupled IDR request callback signature (keeping `nndesk-transport` and `nndesk-media` strictly
+/// free of lateral dependencies).
 pub type IdrNeededCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Relay / Connecting 路径队列目标滞留时长（80ms）：按耦合单槽速率换算在途字节预算，
-/// 替代旧固定 192~384 KiB 字节水位，避免慢速中继出现数秒级 bufferbloat。
+/// Target queue lag for Relay / Connecting paths (80ms): converted into an in-flight byte budget at
+/// the coupled per-slot rate,
+/// replacing the old fixed 192~384 KiB byte watermark, so slow relays do not get seconds of
+/// bufferbloat.
 pub const RELAY_QUEUE_TARGET: Duration = Duration::from_millis(80);
 const RELAY_DELTA_DEADLINE_MIN: Duration = Duration::from_millis(120);
 const RELAY_DELTA_DEADLINE_MAX: Duration = Duration::from_millis(250);
 
-/// 计算 Relay / Connecting 增量 P 帧最晚投递预算：`clamp(2 * queue_target, 120ms, 250ms)` = 160ms。
+/// Computes the latest delivery budget of incremental P-frames on Relay / Connecting:
+/// `clamp(2 * queue_target, 120ms, 250ms)` = 160ms.
 pub fn relay_delta_deadline() -> Duration {
     RELAY_QUEUE_TARGET
         .saturating_mul(2)
         .clamp(RELAY_DELTA_DEADLINE_MIN, RELAY_DELTA_DEADLINE_MAX)
 }
 
-/// 按链路字节速率计算出的视频发送耦合策略快照：
-/// `slot_bps` 同时用于 GoP 流排空估算与增量预算等待，`budget_bytes` 为 80ms 队列目标对应的在途字节上限。
+/// Snapshot of the video send coupling policy computed from the link byte rate:
+/// `slot_bps` is used both for GoP stream drain estimates and incremental budget waits, and
+/// `budget_bytes` is the in-flight byte cap for the 80ms queue target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VideoLinkPacing {
     pub slot_bps: u64,
     pub budget_bytes: u64,
 }
 
-/// 计算 Relay / Connecting 统一速率耦合策略（字节/秒），不设 64 KiB/s 无条件速率地板。
+/// Computes the unified Relay / Connecting rate coupling policy (bytes/second) without an
+/// unconditional 64 KiB/s rate floor.
 ///
-/// 设计原因：旧实现按固定 RTT 档位返回固定字节预算与 64 KiB/s 排空地板，在 350~500 kbps 慢速中继上
-/// 会把真实速率高估数倍导致预算等待失效、P 帧滞留 1~2.5 秒。这里统一按 `min(目标码率, cwnd/srtt)`
-/// 计算聚合链路速率，再按活跃屏幕数一次均分得到单槽速率，并据此派生 80ms 字节预算。
+/// Design: the old implementation returned fixed byte budgets by fixed RTT tiers with a 64 KiB/s
+/// drain floor, which on 350~500 kbps slow relays
+/// overestimated the real rate several times, making the budget wait ineffective and P-frames lag
+/// 1~2.5 seconds. Here the aggregate link rate is computed uniformly as
+/// `min(target bitrate, cwnd/srtt)`,
+/// split evenly once by the number of active displays to get the per-slot rate, from which the 80ms
+/// byte budget is derived.
 pub fn compute_relay_link_pacing(
     path: TransportPathKind,
     rtt: Duration,
@@ -100,7 +113,8 @@ pub fn compute_relay_link_pacing(
 
 pub(crate) const BACKPRESSURE_POLL_STEP: Duration = Duration::from_millis(5);
 
-/// 单帧增量 P 帧准入裁决：允许写入、按字节超额等待，或超预算/超时丢弃并触发 GoP 恢复。
+/// Per-frame admission verdict for incremental P-frames: allow the write, wait on byte overrun, or
+/// drop on over-budget/timeout and trigger GoP recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeltaAdmission {
     Admit,
@@ -108,8 +122,10 @@ pub enum DeltaAdmission {
     Drop,
 }
 
-/// 按“未排空字节 + 本帧字节 <= 80ms 预算字节”执行 Relay 严格增量准入，
-/// 并保留完全排空时单帧超大 P 帧在截止时间内可一次性放行的例外，避免慢中继上正常大 P 帧永久卡死。
+/// Applies strict Relay incremental admission by "undrained bytes + this frame's bytes <= 80ms
+/// budget bytes",
+/// keeping the exception that a single oversized P-frame may pass at once within the deadline when
+/// fully drained, so normal large P-frames on slow relays are not stuck forever.
 pub fn evaluate_delta_admission(
     estimated_unsent_bytes: u64,
     frame_bytes: u64,
@@ -149,30 +165,36 @@ pub fn evaluate_delta_admission(
     }
 }
 
-/// 预算等待期间重新采样到的同源速率耦合策略与路径代次变化信号。
+/// Same-source rate coupling policy and path generation change signal resampled during the budget
+/// wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GopPacingSample {
     pub slot_bps: u64,
     pub budget_bytes: u64,
     pub route_changed: bool,
-    /// 仅 Relay / Connecting 启用严格帧包含准入与超大单帧截止时间例外；Direct 保持既有宽松语义。
+    /// Only Relay / Connecting enable strict frame inclusion admission and the oversized single
+    /// frame deadline exception; Direct keeps the existing relaxed semantics.
     pub strict_relay_pacing: bool,
 }
 
-/// 单步预算准入裁决：生产发送等待循环与确定性测试共用同一状态转换。
+/// Single-step budget admission verdict: the production send wait loop and deterministic tests
+/// share the same state transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GopBudgetStep {
-    /// 允许写入当前帧。
+    /// Allow writing the current frame.
     Ready,
-    /// 保持等待并按给定上限休眠后重评估。
+    /// Keep waiting, sleeping up to the given cap before re-evaluating.
     Wait(Duration),
-    /// 丢弃当前帧并触发干净 GoP 恢复（或路径换代重置）。
+    /// Drop the current frame and trigger a clean GoP recovery (or a path generation reset).
     Drop,
 }
 
-/// 按当前注入的链路策略裁决单帧增量预算准入：
-/// - Relay / Connecting 执行 `unsent + frame_bytes <= budget_bytes` 的严格帧包含准入与超大单帧例外；
-/// - DirectLan / DirectWan 保持原有仅检查 `unsent <= max_bytes` 的宽松语义，绝不让单帧大小或剩余截止误触发 IDR 恢复。
+/// Rules on single-frame incremental budget admission by the currently injected link policy:
+/// - Relay / Connecting apply strict frame inclusion admission
+///   `unsent + frame_bytes <= budget_bytes` with the oversized single frame exception;
+/// - DirectLan / DirectWan keep the original relaxed semantics of only checking
+///   `unsent <= max_bytes`, never letting frame size or the remaining deadline trigger IDR recovery
+///   by mistake.
 pub fn evaluate_gop_budget_step(
     sample: &GopPacingSample,
     estimated_unsent_bytes: u64,
@@ -211,12 +233,16 @@ const WAN_MAX_DRAIN_BPS: u64 = 32 * 1024 * 1024;
 const DIRECT_MIN_DRAIN_BPS: u64 = 64 * 1024;
 const DIRECT_MIN_IN_FLIGHT_BYTES: u64 = 16 * 1024;
 
-/// 根据当前活跃路径类型、微秒精度 RTT、QUIC `cwnd` 与并发活跃屏幕数计算单条视频 GoP 流的有效排空速率（字节/秒）。
+/// Computes the effective drain rate (bytes/second) of a single video GoP stream from the current
+/// active path type, microsecond-precision RTT, QUIC `cwnd` and the number of concurrently active
+/// displays.
 ///
-/// 设计原因与约束：
-/// - DirectLan / DirectWan 保留既有 `cwnd / srtt` 与档位上下限调优；
-/// - Relay / Connecting 统一委托速率耦合策略，按 `min(目标上限, cwnd/srtt) / 屏幕数` 计算，
-///   彻底消除 `lost_bytes` 减法倒退、旧档位固定 64 KiB/s 地板高估与多屏重复均分问题。
+/// Design and constraints:
+/// - DirectLan / DirectWan keep the existing `cwnd / srtt` with tier bound tuning;
+/// - Relay / Connecting delegate uniformly to the rate coupling policy, computing
+///   `min(target cap, cwnd/srtt) / displays`,
+///   fully removing the `lost_bytes` subtraction regression, the old tier's fixed 64 KiB/s floor
+///   overestimate and repeated multi-display splitting.
 pub fn estimate_gop_drain_rate_bps(
     path: TransportPathKind,
     rtt: Duration,
@@ -252,7 +278,8 @@ pub fn estimate_gop_drain_rate_bps(
     (raw_link_bps / divisor).max(DIRECT_MIN_DRAIN_BPS)
 }
 
-/// 单帧落盘所需的完整速率耦合解析结果：排空速率与预算等待门限必须同源，避免两套速率错配。
+/// Full rate coupling resolution needed to persist a single frame: the drain rate and the budget
+/// wait threshold must share a source, avoiding two mismatched rates.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResolvedVideoPacing {
     pub(crate) slot_bps: u64,
@@ -261,8 +288,9 @@ pub(crate) struct ResolvedVideoPacing {
     pub(crate) strict_relay_pacing: bool,
 }
 
-/// 按当前链路快照与目标码率解析统一发送策略：
-/// Relay / Connecting 使用速率耦合 80ms 字节预算且不设 16 KiB 地板；DirectLan / DirectWan 保持既有字节窗口与排空调优。
+/// Resolves the unified send policy from the current link snapshot and target bitrate:
+/// Relay / Connecting use the rate-coupled 80ms byte budget without a 16 KiB floor; DirectLan /
+/// DirectWan keep the existing byte window and drain tuning.
 pub(crate) fn resolve_video_pacing(
     link_snap: &ConnectionPathSnapshot,
     active_display_slots: usize,
@@ -307,10 +335,13 @@ pub(crate) fn resolve_video_pacing(
     }
 }
 
-/// 按当前活跃链路路径与实时 RTT 计算 Plane 2 允许的最大并发在途流数与最大未出网字节水位。
+/// Computes the maximum concurrent in-flight streams and maximum unsent byte watermark Plane 2
+/// allows from the current active link path and live RTT.
 ///
-/// DirectLan / DirectWan 保持既有字节水位；Relay / Connecting 字节水位由默认 ABR 路径上限
-/// 代入统一速率耦合策略的 80ms 窗口派生，彻底移除旧 192~384 KiB 固定字节档位。
+/// DirectLan / DirectWan keep the existing byte watermark; the Relay / Connecting byte watermark is
+/// derived from the default ABR path cap
+/// fed into the unified rate coupling policy's 80ms window, fully removing the old fixed 192~384
+/// KiB byte tiers.
 pub fn in_flight_budget_for_link(path: TransportPathKind, rtt_ms: u32) -> (usize, usize) {
     match path {
         TransportPathKind::DirectLan => (6, 2_048 * 1024),
@@ -336,43 +367,52 @@ pub fn in_flight_budget_for_link(path: TransportPathKind, rtt_ms: u32) -> (usize
     }
 }
 
-/// 发送端 GoP 参考链断裂拦截与 `150ms 节流 + 500ms 催促` 纯确定性状态机。
+/// Pure deterministic state machine for sender-side GoP reference chain break interception and
+/// `150ms throttle + 500ms nag`.
 #[derive(Clone, Debug, Default)]
 pub struct SenderIdrDemandState {
     skip_deltas_until_idr: bool,
     skip_since: Option<Instant>,
     last_callback_at: Option<Instant>,
     pending_throttled_fire: bool,
-    /// 首帧完整 IDR 排空保护期间抑制恢复回调，仅保留至多一个待触发恢复需求。
+    /// Recovery callbacks are suppressed while the first complete IDR drain protection is active,
+    /// keeping at most one pending recovery demand.
     recovery_suppressed: bool,
 }
 
 impl SenderIdrDemandState {
-    /// 创建初始健康（不跳过 P 帧）的发送端 IDR 需求追踪器。
+    /// Creates a sender IDR demand tracker in the initial healthy state (not skipping P-frames).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 返回当前是否因上一条 GoP 断裂而正在拦截丢弃孤立 P 帧、等待全新 IDR。
+    /// Returns whether orphan P-frames are currently being intercepted and dropped while waiting
+    /// for a brand-new IDR because the previous GoP broke.
     pub fn is_skipping_deltas(&self) -> bool {
         self.skip_deltas_until_idr
     }
 
-    /// 统一开关首帧完整 IDR 排空保护期间的恢复回调抑制：
-    /// 保护期间 `on_gop_broken` 只合并至多一个待触发恢复需求且不回调，
-    /// 同时 `poll_scheduled_callback` 与 `next_wakeup_delay` 都不再产生 0ms 紧循环。
+    /// Switches recovery callback suppression during the first complete IDR drain protection
+    /// uniformly:
+    /// while protected, `on_gop_broken` only merges at most one pending recovery demand without
+    /// calling back,
+    /// and neither `poll_scheduled_callback` nor `next_wakeup_delay` produces a 0ms tight loop.
     pub fn set_recovery_suppressed(&mut self, suppressed: bool) {
         self.recovery_suppressed = suppressed;
     }
 
-    /// 返回当前是否处于首帧完整 IDR 排空保护的回调抑制期。
+    /// Returns whether the callback suppression of the first complete IDR drain protection is
+    /// currently active.
     pub fn is_recovery_suppressed(&self) -> bool {
         self.recovery_suppressed
     }
 
-    /// 记录一次 GoP 参考链断裂事件（P 帧或关键帧超时 Reset、建流超时、或待发队列溢出/过期丢帧）：
-    /// 立即置 `skip_deltas_until_idr = true`；保护抑制期间仅保留一个待触发需求并返回 `false`；
-    /// 非抑制期间若距上次回调已满 `150ms` 则返回 `true` 立即执行回调，否则合并至节流尾沿。
+    /// Records one GoP reference chain break (P-frame or keyframe timeout Reset, stream open
+    /// timeout, or pending queue overflow/expiry drop):
+    /// sets `skip_deltas_until_idr = true` immediately; during protective suppression it only keeps
+    /// one pending demand and returns `false`;
+    /// outside suppression it returns `true` to run the callback immediately if `150ms` have passed
+    /// since the last callback, otherwise it merges into the throttle trailing edge.
     pub fn on_gop_broken(&mut self, now: Instant) -> bool {
         self.skip_deltas_until_idr = true;
         if self.skip_since.is_none() {
@@ -395,9 +435,12 @@ impl SenderIdrDemandState {
         }
     }
 
-    /// 路径代次切换时彻底重置旧 epoch 的恢复计时与回调节流：
-    /// 立即重新要求新链路发送干净 IDR，并把待触发回调置为可立即执行，
-    /// 避免旧 epoch 的 `last_callback_at` 节流窗口或首帧排空抑制吞掉新链路的恢复请求。
+    /// On a path generation switch, fully resets the old epoch's recovery timing and callback
+    /// throttling:
+    /// immediately requires the new link to send a clean IDR again and makes the pending callback
+    /// runnable at once,
+    /// so the old epoch's `last_callback_at` throttle window or first-frame drain suppression
+    /// cannot swallow the new link's recovery request.
     pub fn reset_for_route_epoch(&mut self, now: Instant) {
         self.skip_deltas_until_idr = true;
         self.skip_since = Some(now);
@@ -406,22 +449,27 @@ impl SenderIdrDemandState {
         self.recovery_suppressed = false;
     }
 
-    /// 当出队一帧新的 IDR 关键帧准备发送时调用：暂时解除 P 帧拦截，
-    /// 但若该关键帧随后写出失败/超时 Reset，发送循环会再次调用 `on_gop_broken` 重新锁死拦截。
+    /// Called when a new IDR keyframe is dequeued to be sent: lifts the P-frame interception for
+    /// now,
+    /// but if that keyframe then fails to write/times out with a Reset, the send loop calls
+    /// `on_gop_broken` again to lock the interception back on.
     pub fn on_keyframe_dequeued(&mut self) {
         self.skip_deltas_until_idr = false;
         self.pending_throttled_fire = false;
     }
 
-    /// 当 IDR 关键帧真正完整写入 QUIC GoP 流后调用：彻底清除断链等待计时器。
+    /// Called once the IDR keyframe has really been fully written to the QUIC GoP stream: fully
+    /// clears the break wait timer.
     pub fn on_keyframe_sent(&mut self) {
         self.skip_deltas_until_idr = false;
         self.skip_since = None;
         self.pending_throttled_fire = false;
     }
 
-    /// 轮询检查是否到达 `150ms` 节流合并尾沿或 `500ms` 持续未收到关键帧催促时刻。
-    /// 首帧排空保护抑制期间返回 `false` 且不改写计时器，保护解除后统一重评估并触发待触发需求。
+    /// Polls whether the `150ms` throttle coalescing trailing edge or the `500ms` nag time for
+    /// still not receiving a keyframe has been reached.
+    /// Returns `false` without rewriting timers during first-frame drain protective suppression;
+    /// once protection lifts it re-evaluates uniformly and fires the pending demand.
     pub fn poll_scheduled_callback(&mut self, now: Instant) -> bool {
         if !self.skip_deltas_until_idr || self.recovery_suppressed {
             return false;
@@ -445,8 +493,10 @@ impl SenderIdrDemandState {
         false
     }
 
-    /// 计算在队列空闲时下一次需要唤醒执行节流尾沿或 `500ms` 催促的等待时长。
-    /// 首帧排空保护抑制期间返回 `None`，避免发送循环在 0ms 延迟上空转。
+    /// Computes how long to wait, while the queue is idle, until the next wakeup to run the
+    /// throttle trailing edge or the `500ms` nag.
+    /// Returns `None` during first-frame drain protective suppression, so the send loop does not
+    /// spin on a 0ms delay.
     pub fn next_wakeup_delay(&self, now: Instant) -> Option<Duration> {
         if !self.skip_deltas_until_idr || self.recovery_suppressed {
             return None;
@@ -463,7 +513,8 @@ impl SenderIdrDemandState {
     }
 }
 
-/// 将 `read_exact` 错误精确判定为正常流尾（`false`）或流重置/半截截断（`true`）。
+/// Classifies a `read_exact` error precisely as a normal stream end (`false`) or a stream
+/// reset/half truncation (`true`).
 pub fn is_read_exact_stream_reset(
     err: &iroh::endpoint::ReadExactError,
     at_frame_boundary: bool,
@@ -478,7 +529,8 @@ pub fn is_read_exact_stream_reset(
     }
 }
 
-/// 等待可选延迟：为 `None` 时挂起等待，供 `tokio::select!` 条件分支安全复用。
+/// Waits for an optional delay: pends when `None`, so `tokio::select!` conditional branches can
+/// reuse it safely.
 pub(crate) async fn wait_optional_delay(delay: Option<Duration>) {
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
@@ -487,7 +539,8 @@ pub(crate) async fn wait_optional_delay(delay: Option<Duration>) {
     }
 }
 
-/// 将发送端 GoP 参考链跳过标志原子同步至共享位以支持后置回调挂载，并在越过节流门限时触发 `on_idr_needed`。
+/// Atomically syncs the sender's GoP reference chain skip flag to a shared bit to support callbacks
+/// attached later, firing `on_idr_needed` once past the throttle threshold.
 pub(crate) fn sync_and_fire_idr_if_needed(
     idr_state: &SenderIdrDemandState,
     shared_skip_flag: &AtomicBool,
@@ -500,7 +553,8 @@ pub(crate) fn sync_and_fire_idr_if_needed(
     }
 }
 
-/// 单帧视频流发送阶段所需上下文，聚合抢占通知、时效预算与取消令牌避免过长参数列表。
+/// Context needed for the send stage of a single video frame, bundling the preemption notification,
+/// timeliness budget and cancel token to avoid a long parameter list.
 pub struct VideoWriteGuard<'a> {
     pub budget: Duration,
     pub is_keyframe: bool,
@@ -509,7 +563,8 @@ pub struct VideoWriteGuard<'a> {
     pub shutdown: &'a CancellationToken,
 }
 
-/// 单帧视频受控写入结果：用于驱动发送循环记录成功、`reset()` 弃旧或连接退出。
+/// Result of a controlled single video frame write: drives the send loop to record success,
+/// `reset()` to drop the old, or exit the connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoWriteOutcome {
     Sent,
@@ -517,7 +572,8 @@ pub enum VideoWriteOutcome {
     ConnectionClosed,
 }
 
-/// 在单帧动态预算、队列抢占信号与取消令牌约束下执行任意异步视频写入 Future。
+/// Runs an arbitrary async video write future under the per-frame dynamic budget, queue preemption
+/// signal and cancel token.
 pub async fn execute_guarded_video_write<F, E>(
     write_fut: F,
     guard: VideoWriteGuard<'_>,

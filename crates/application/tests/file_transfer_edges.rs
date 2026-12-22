@@ -1,4 +1,5 @@
-//! 文件传输异常边界、端口映射默认流编号与被控端 ViewOnly 全量门禁/过期 PIN 过滤回归测试。
+//! Regression tests for file transfer error boundaries, the port mapping default stream ID and the
+//! host's full ViewOnly gate / expired PIN filtering.
 //!
 //! @author kongweiguang
 
@@ -43,7 +44,8 @@ impl InputInjector for NoopInjector {
 
 #[tokio::test]
 async fn file_transfer_rejects_blake3_tamper_oversized_chunk_and_premature_eof() {
-    // 1. 篡改分块后，接收端与发送端必须双双标记 Failed（绝不伪造发送端 Completed）
+    // 1. After a tampered chunk, both receiver and sender must be marked Failed (never faking a
+    //    sender Completed)
     let (sender_stream, receiver_stream) = MemoryBulkStream::pair();
     let receiver_svc = Arc::new(FileTransferService::new());
     let receiver_svc_clone = Arc::clone(&receiver_svc);
@@ -71,7 +73,7 @@ async fn file_transfer_rejects_blake3_tamper_oversized_chunk_and_premature_eof()
         sender_stream.recv_frame().await.expect("accept"),
         Some(BulkFrame::FileTransfer(FileTransferFrame::Accept { .. }))
     ));
-    // 发送与预期摘要不符的篡改数据
+    // Send tampered data that does not match the expected digest
     sender_stream
         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Chunk {
             transfer_id: tid,
@@ -88,7 +90,7 @@ async fn file_transfer_rejects_blake3_tamper_oversized_chunk_and_premature_eof()
         .await
         .expect("complete");
 
-    // 接收端必须回发 Reject 并标记 Failed
+    // The receiver must reply with Reject and be marked Failed
     assert!(matches!(
         sender_stream.recv_frame().await.expect("reject"),
         Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { .. }))
@@ -99,7 +101,7 @@ async fn file_transfer_rejects_blake3_tamper_oversized_chunk_and_premature_eof()
         TransferState::Failed
     );
 
-    // 2. 恶意超长分块必须在拷贝前被拦截，且任务进入 Failed
+    // 2. A malicious oversized chunk must be blocked before copying, and the task enters Failed
     let (tx2, rx2) = MemoryBulkStream::pair();
     let svc2 = Arc::new(FileTransferService::new());
     let svc2_clone = Arc::clone(&svc2);
@@ -133,7 +135,8 @@ async fn file_transfer_rejects_blake3_tamper_oversized_chunk_and_premature_eof()
         TransferState::Failed
     );
 
-    // 3. 发送端在等待最终确认时对端断流，发送端任务必须进入 Failed 而非僵尸 Verifying
+    // 3. If the peer drops the stream while the sender waits for final confirmation, the sender
+    //    task must enter Failed rather than a zombie Verifying
     let (tx3, rx3) = MemoryBulkStream::pair();
     drop(rx3);
     let svc3 = FileTransferService::new();
@@ -190,7 +193,7 @@ async fn port_forward_default_starts_stream_id_at_one_and_checks_ack_stream_id()
         .open_tunnel(rule_id, &client)
         .await
         .expect_err("mismatched stream_id ack must be rejected as unexpected");
-    assert!(matches!(err, AppError::Transport(msg) if msg.contains("非预期帧")));
+    assert!(matches!(err, AppError::Transport(msg) if msg.contains("unexpected frame")));
     server_task.await.expect("server done");
 }
 
@@ -233,7 +236,7 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
         .expect("host"),
     );
 
-    // 1. 过期 PIN 绝不可出现在 AuthChallenge.methods 中
+    // 1. An expired PIN must never appear in AuthChallenge.methods
     let t0 = Utc::now();
     let expired_pin = host
         .rotate_temporary_pin([1, 2, 3, 4, 5, 6, 7, 8], t0, 10, false)
@@ -278,11 +281,12 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
         .expect_err("expired pin must not be offered");
     assert!(matches!(
         err,
-        AppError::AuthFailed(msg) if msg == "被控端当前无可用的外部验证方式"
+        AppError::AuthFailed(msg) if msg == "The host currently has no available external verification method"
     ));
     expired_task.await.expect("expired task");
 
-    // 2. 有效 PIN 建链进入 ViewOnly 后，所有宿主机变更指令必须全部返回 PermissionDenied
+    // 2. After a valid PIN connects into ViewOnly, every host-modifying command must return
+    //    PermissionDenied
     let fresh_pin = host
         .rotate_temporary_pin([8, 7, 6, 5, 4, 3, 2, 1], t_after_expiry, 300, false)
         .expect("fresh pin");
@@ -352,7 +356,7 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
         );
     }
 
-    // 单会话 disconnect_session 清理验证
+    // Verify single-session disconnect_session cleanup
     assert!(
         host.disconnect_session(
             record.session_id,

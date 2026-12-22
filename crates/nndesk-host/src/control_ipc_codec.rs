@@ -251,7 +251,10 @@ pub(crate) fn apply_hardware_codec_preference(
     if prefs.hardware_codec_enabled != hw_enabled
         || host.codec_pref_generation.load(Ordering::Acquire) != committed_generation
     {
-        tracing::debug!(committed_generation, "跳过已过期的硬编偏好即时发布");
+        tracing::debug!(
+            committed_generation,
+            "Skipping the expired hardware encoding preference instant publish"
+        );
         return;
     }
     let published = host
@@ -356,7 +359,7 @@ pub(crate) fn apply_hardware_codec_preference(
         let _inflight_guard = CodecProbeInflightGuard(Arc::clone(&host_bg));
         let _codec_guard = host_bg.codec_mutation_lock.lock().await;
         if let Err(err) = reprobe_hardware_codecs_and_refresh(&host_bg, false).await {
-            tracing::warn!("后台硬编探测失败：{err}");
+            tracing::warn!("Background hardware encoding probe failed: {err}");
         }
     });
 }
@@ -404,7 +407,10 @@ pub(crate) async fn reprobe_hardware_codecs_and_refresh(
             freshly_tripped_fault: false,
         });
         if !publish_hardware_codec_outcome_if_generation(host, generation, deferred) {
-            tracing::debug!(generation, "丢弃已过期的硬编短路结果");
+            tracing::debug!(
+                generation,
+                "Discarding the expired hardware encoding short-circuit result"
+            );
         }
         return Ok(());
     }
@@ -429,9 +435,14 @@ pub(crate) async fn reprobe_hardware_codecs_and_refresh(
         nndesk_media::probe_local_codecs_isolated_deferred(Some(&root), force_reprobe)
     })
     .await
-    .map_err(|err| format!("后台硬件编解码探测任务异常终止：{err}"))?;
+    .map_err(|err| {
+        format!("The background hardware codec probe task terminated abnormally: {err}")
+    })?;
     if !publish_hardware_codec_outcome_if_generation(host, generation, deferred) {
-        tracing::debug!(generation, "丢弃已过期的硬编探测结果");
+        tracing::debug!(
+            generation,
+            "Discarding the expired hardware encoding probe result"
+        );
     }
     Ok(())
 }

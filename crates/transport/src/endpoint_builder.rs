@@ -1,4 +1,5 @@
-//! Iroh 底层端点构造、`RelayPolicy` 协议校验、Home Relay 连接诊断与低延迟 CUBIC QUIC 传输参数模块。
+//! Module for underlying Iroh endpoint construction, `RelayPolicy` protocol validation, Home Relay
+//! connection diagnostics and low-latency CUBIC QUIC transport parameters.
 //!
 //! @author kongweiguang
 
@@ -43,14 +44,20 @@ const STREAM_RECEIVE_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
 const MAX_CONCURRENT_UNI_STREAMS: u32 = 256;
 const MAX_CONCURRENT_BIDI_STREAMS: u32 = 64;
 
-/// RFC 9002 默认 QUIC 初始 RTT（333ms）：
-/// `noq-proto` 基于 `initial_rtt / 10` 计算全部 9 轮 QNT UDP 打洞探测窗口（约 4.13s）；
-/// 严禁为局域网微调而将其压低（例如 30ms 会将整个跨网打洞窗口坍缩至 384ms，直接扼杀 WAN UDP P2P）。
+/// RFC 9002 default QUIC initial RTT (333ms):
+/// `noq-proto` computes all 9 rounds of QNT UDP hole punching probe windows from `initial_rtt / 10`
+/// (about 4.13s);
+/// it must never be lowered for LAN tuning (e.g. 30ms would collapse the whole cross-network hole
+/// punching window to 384ms, killing WAN UDP P2P outright).
 pub const DEFAULT_QUIC_INITIAL_RTT: Duration = Duration::from_millis(333);
 
-/// 判断给定校验后中继模式与端点配置是否应执行国内多节点 STUN NAT 映射预探测：
-/// - `DefaultN0` 与自建 `Custom` 单中继模式均开启（单中继部署同样依赖多 STUN 节点判定 Cone NAT、预热公网 `external_addr` 与复用本地 UDP 端口）；
-/// - 仅在环回隔离模式、显式关闭 STUN 探测或 `Disabled` 纯局域网模式下跳过。
+/// Decides whether the validated relay mode and endpoint config should run the multi-node domestic
+/// STUN NAT mapping pre-probe:
+/// - enabled for both `DefaultN0` and self-hosted `Custom` single relay modes (single relay
+///   deployments also rely on multiple STUN nodes to detect Cone NAT, warm up the public
+///   `external_addr` and reuse the local UDP port);
+/// - skipped only in loopback isolation mode, when STUN probing is explicitly off, or in `Disabled`
+///   LAN-only mode.
 pub fn should_probe_domestic_stun(mode: &ValidatedRelayMode, config: &EndpointConfig) -> bool {
     matches!(
         mode,
@@ -59,7 +66,8 @@ pub fn should_probe_domestic_stun(mode: &ValidatedRelayMode, config: &EndpointCo
         && config.enable_domestic_stun_probe
 }
 
-/// 绑定前固定进程 MTA；只保留成功结果，让暂时失败的初始化可以在下次绑定时重试。
+/// Pins the process MTA before binding; only a successful result is kept, so a transiently failed
+/// initialization can retry on the next bind.
 #[cfg(windows)]
 fn ensure_process_mta() -> Result<(), AppError> {
     static MTA: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
@@ -68,11 +76,12 @@ fn ensure_process_mta() -> Result<(), AppError> {
         return Ok(());
     }
     let mut cookie = std::ptr::null_mut();
-    // SAFETY: COM 接收有效的 cookie 输出指针；成功后的单个引用保留至进程退出。
+    // SAFETY: COM receives a valid cookie output pointer; on success the single reference is kept
+    // until process exit.
     let result = unsafe { windows_sys::Win32::System::Com::CoIncrementMTAUsage(&mut cookie) };
     if result < 0 {
         return Err(AppError::Transport(format!(
-            "初始化网络监测 COM MTA 失败：HRESULT 0x{:08X}",
+            "Failed to initialize the network monitor COM MTA: HRESULT 0x{:08X}",
             result as u32
         )));
     }
@@ -80,7 +89,8 @@ fn ensure_process_mta() -> Result<(), AppError> {
     Ok(())
 }
 
-/// 按校验后的中继策略构造底层端点；首次绑定和热切换共享同一进程 MTA 引用。
+/// Builds the underlying endpoint from the validated relay policy; the first bind and hot switches
+/// share the same process MTA reference.
 pub(crate) async fn bind_raw_endpoint(
     secret_key: &SecretKey,
     config: &EndpointConfig,
@@ -114,8 +124,10 @@ pub(crate) async fn bind_raw_endpoint(
     };
     let candidates = stun_report.initial_candidate_addrs();
     let endpoint = if !candidates.is_empty() {
-        // 先在持有 `stun_socket` 期间完成全部 Builder 构造（含代理与证书加载），
-        // 仅在 `builder.bind()` 前一瞬释放套接字，最大化消灭端口抢占窗口。
+        // All Builder construction (including proxy and certificate loading) is completed while
+        // holding `stun_socket` first,
+        // and the socket is released only right before `builder.bind()`, minimizing the port
+        // takeover window.
         let builder = build_endpoint_builder(
             secret_key,
             config,
@@ -137,7 +149,9 @@ pub(crate) async fn bind_raw_endpoint(
                     .bind()
                     .await
                     .map_err(|bind_err| {
-                        AppError::Transport(format!("绑定本地 Iroh 端点失败：{bind_err}"))
+                        AppError::Transport(format!(
+                            "Failed to bind the local Iroh endpoint: {bind_err}"
+                        ))
                     })?;
                 if stun_report.port_preserved
                     && let Some(mapped) = stun_report.external_addr
@@ -154,7 +168,9 @@ pub(crate) async fn bind_raw_endpoint(
         build_endpoint_builder(secret_key, config, mode, hint, &qad_probes, None)?
             .bind()
             .await
-            .map_err(|err| AppError::Transport(format!("绑定本地 Iroh 端点失败：{err}")))?
+            .map_err(|err| {
+                AppError::Transport(format!("Failed to bind the local Iroh endpoint: {err}"))
+            })?
     };
 
     if mode.allows_relay()
@@ -170,7 +186,9 @@ pub(crate) async fn bind_raw_endpoint(
             {
                 spawn_bounded_endpoint_close(endpoint);
             }
-            return Err(AppError::Timeout("等待 Home Relay 上线超时".to_owned()));
+            return Err(AppError::Timeout(
+                "Timed out waiting for the Home Relay to come online".to_owned(),
+            ));
         }
         let snap = inspect_relay_connection(&endpoint);
         warn!(
@@ -183,14 +201,15 @@ pub(crate) async fn bind_raw_endpoint(
     Ok((endpoint, stun_report))
 }
 
-/// 逐 URL 对齐的 Cloudflare 无 QAD 嗅探结果：只对 `Unknown` 状态的中继发起探测。
+/// Per-URL Cloudflare no-QAD sniffing result: only relays in the `Unknown` state are probed.
 struct QadProbeResults {
     urls: Vec<RelayUrl>,
     no_qad: Vec<bool>,
 }
 
 impl QadProbeResults {
-    /// 返回该中继的探测结果；未探测（显式关闭/显式配置/环回）严格为 `false`。
+    /// Returns this relay's probe result; strictly `false` when not probed (explicitly
+    /// off/explicitly configured/loopback).
     fn for_url(&self, url: &RelayUrl) -> bool {
         self.urls
             .iter()
@@ -200,7 +219,8 @@ impl QadProbeResults {
     }
 }
 
-/// 并发嗅探自定义中继列表是否位于无 UDP 7842 QAD 的 Cloudflare 反代之后。
+/// Concurrently sniffs whether custom relays sit behind a Cloudflare reverse proxy without UDP 7842
+/// QAD.
 async fn probe_custom_relay_no_qad_flags(
     urls: &[RelayUrl],
     extra_root_certs_der: &[Vec<u8>],
@@ -229,8 +249,10 @@ async fn probe_custom_relay_no_qad_flags(
     }
 }
 
-/// 组装 `iroh::endpoint::Builder`，集中处理代理、自定义中继证书固定、环回与 STUN 端口复用绑定。
-/// 在 TLS 握手前限定用途，未授权的应用请求不能进入四平面分派。
+/// Assembles the `iroh::endpoint::Builder`, centralizing proxy, custom relay certificate pinning,
+/// loopback and STUN port reuse binding.
+/// Restricts the purpose before the TLS handshake, so unauthorized app requests cannot enter the
+/// four-plane dispatch.
 fn build_endpoint_builder(
     secret_key: &SecretKey,
     config: &EndpointConfig,
@@ -309,17 +331,27 @@ fn build_endpoint_builder(
         builder = builder
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|err| AppError::Transport(format!("配置环回监听地址失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Transport(format!(
+                    "Failed to configure the loopback listen address: {err}"
+                ))
+            })?;
     } else if let Some((local_port, candidates)) = stun_probe {
         builder = builder
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::UNSPECIFIED, local_port))
-            .map_err(|err| AppError::Transport(format!("绑定 STUN 复用 IPv4 端口失败：{err}")))?
+            .map_err(|err| {
+                AppError::Transport(format!("Failed to bind the STUN-shared IPv4 port: {err}"))
+            })?
             .bind_addr_with_opts(
                 (Ipv6Addr::UNSPECIFIED, 0),
                 BindOpts::default().set_is_required(false),
             )
-            .map_err(|err| AppError::Transport(format!("配置可选 IPv6 监听地址失败：{err}")))?;
+            .map_err(|err| {
+                AppError::Transport(format!(
+                    "Failed to configure the optional IPv6 listen address: {err}"
+                ))
+            })?;
         for &addr in candidates {
             builder = builder.external_addr(addr);
         }
@@ -333,30 +365,42 @@ fn build_endpoint_builder(
     Ok(builder)
 }
 
-/// 在调用方预算耗尽或超时后，以独立有界任务继续完成底层 `Endpoint::close()` 回收端口资源。
+/// After the caller's budget runs out or times out, a separate bounded task keeps finishing the
+/// underlying `Endpoint::close()` to reclaim port resources.
 pub(crate) fn spawn_bounded_endpoint_close(endpoint: Endpoint) {
     tokio::spawn(async move {
         let _ = tokio::time::timeout(POLICY_SWAP_CLOSE_BUDGET, endpoint.close()).await;
     });
 }
 
-/// 返回生产环境默认 QUIC 拥塞控制工厂（RFC 8312/9438 `CubicConfig`），
-/// 供 `build_quic_transport_config` 与回归测试共享单一真值，防止回退至存在静置塌缩缺陷的实验性 `Bbr3Config`。
+/// Returns the production default QUIC congestion control factory (RFC 8312/9438 `CubicConfig`),
+/// shared by `build_quic_transport_config` and regression tests as the single source of truth,
+/// preventing a fallback to the experimental `Bbr3Config` with its idle collapse defect.
 pub fn default_congestion_controller_factory()
 -> std::sync::Arc<dyn noq_proto::congestion::ControllerFactory + Send + Sync> {
     std::sync::Arc::new(noq_proto::congestion::CubicConfig::default())
 }
 
-/// 构造适配远程桌面四平面并发与高频 Datagram 的低延迟 QUIC 传输参数：
-/// - 选用生产稳定的 RFC 8312/9438 `CubicConfig` 替代 `noq-proto 1.5` 实验性 `Bbr3Config`：
-///   `Bbr3::on_end_acks` 的 `else if app_limited` 缺陷会在后台静置低速率保活（500ms Ping / 750ms 静帧）期间
-///   将 `is_app_limited` 误清零并覆写 `max_bw_filter`，导致 12 秒内 `pacing_rate` 塌缩数千倍、切回前台时画面与点击卡死；
-///   CUBIC 在 `app_limited` 期间严格保持窗口不衰减且由 `cwnd / srtt` 稳定驱动平滑 pacing；
-/// - 保留 RFC 9002 默认 `initial_rtt(333ms)`（`DEFAULT_QUIC_INITIAL_RTT`）：
-///   `noq-proto` 按 `initial_rtt / 10` 推导整个 9 轮 QNT 打洞窗口，必须维持 333ms 保障跨网 WAN UDP P2P 有完整 ~4.13s 打洞窗口；
-///   局域网真实 RTT 在首个握手 RTT 样本到达后即刻收敛，不牺牲 LAN 首帧延迟；
-/// - `AckFrequencyConfig(max_ack_delay = 2ms)` 将对端延迟 ACK 上限从默认 `25ms` 收紧至 `2ms`，
-///   消除局域网低包率与控制交互路径上多余的 25ms QUIC Delayed ACK 惩罚。
+/// Builds low-latency QUIC transport parameters suited to four-plane remote desktop concurrency and
+/// high-frequency datagrams:
+/// - uses the production-stable RFC 8312/9438 `CubicConfig` instead of the experimental `noq-proto
+///   1.5` `Bbr3Config`:
+///   the `else if app_limited` defect in `Bbr3::on_end_acks`, during low-rate background keepalive
+///   (500ms Ping / 750ms static frames),
+///   wrongly clears `is_app_limited` and overwrites `max_bw_filter`, collapsing `pacing_rate`
+///   thousands of times within 12 seconds and freezing picture and clicks on return to the
+///   foreground;
+///   CUBIC strictly keeps the window from decaying while `app_limited` and drives smooth pacing
+///   steadily from `cwnd / srtt`;
+/// - keeps the RFC 9002 default `initial_rtt(333ms)` (`DEFAULT_QUIC_INITIAL_RTT`):
+///   `noq-proto` derives the whole 9-round QNT hole punching window from `initial_rtt / 10`, so
+///   333ms must be kept to give cross-network WAN UDP P2P a full ~4.13s window;
+///   the real LAN RTT converges as soon as the first handshake RTT sample arrives, without
+///   sacrificing LAN first frame latency;
+/// - `AckFrequencyConfig(max_ack_delay = 2ms)` tightens the peer's delayed ACK cap from the default
+///   `25ms` to `2ms`,
+///   removing the extra 25ms QUIC delayed ACK penalty on LAN low packet rate and control
+///   interaction paths.
 pub(crate) fn base_quic_transport_config_builder() -> QuicTransportConfigBuilder {
     let mut ack_freq = AckFrequencyConfig::default();
     ack_freq

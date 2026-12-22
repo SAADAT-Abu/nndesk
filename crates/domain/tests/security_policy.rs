@@ -1,4 +1,5 @@
-//! 安全策略、临时 PIN、防爆破退避、文件传输状态机与端口映射规则领域测试。
+//! Domain tests for security policy, temporary PINs, brute-force backoff, the file transfer state
+//! machine and port mapping rules.
 //!
 //! @author kongweiguang
 
@@ -52,7 +53,7 @@ fn brute_force_guard_applies_exponential_backoff_and_resets_on_success() {
     let attacker = peer("attacker");
     let mut guard = BruteForceGuard::new();
 
-    // 前两次失败尚未达到锁定阈值
+    // The first two failures do not yet reach the lockout threshold
     guard.record_failure(&attacker, &policy, now);
     guard.record_failure(&attacker, &policy, now + Duration::seconds(1));
     assert!(
@@ -61,14 +62,15 @@ fn brute_force_guard_applies_exponential_backoff_and_resets_on_success() {
             .is_ok()
     );
 
-    // 第 3 次失败触发 5s 锁定
+    // The 3rd failure triggers a 5s lockout
     guard.record_failure(&attacker, &policy, now + Duration::seconds(2));
     let locked = guard
         .check_allowed(&attacker, now + Duration::seconds(4))
         .expect_err("must be locked");
     assert_eq!(locked.code(), DomainErrorCode::AuthLockedOut);
 
-    // 锁定期过后放行，第 4 次失败升级为 15s 锁定
+    // After the lockout expires access is allowed again, and the 4th failure escalates to a 15s
+    // lockout
     assert!(
         guard
             .check_allowed(&attacker, now + Duration::seconds(8))
@@ -78,7 +80,7 @@ fn brute_force_guard_applies_exponential_backoff_and_resets_on_success() {
     assert_eq!(rec.consecutive_failures, 4);
     assert_eq!(rec.locked_until, Some(now + Duration::seconds(23)));
 
-    // 成功后清零
+    // Cleared after success
     guard.record_success(&attacker);
     assert!(guard.record_for(&attacker).is_none());
 }
@@ -101,7 +103,8 @@ fn access_policy_evaluates_trust_and_revocation_and_mode_clamp() {
         revoked: false,
     });
 
-    // 全局限制 ViewOnly 时，即使信任记录给 FullControl 也必须被夹紧为 ViewOnly
+    // When the global limit is ViewOnly, even a trust record granting FullControl must be clamped
+    // to ViewOnly
     assert_eq!(
         policy.evaluate_peer(&trusted, now),
         AccessDecision::TrustedDirect {
@@ -122,8 +125,9 @@ fn access_policy_evaluates_trust_and_revocation_and_mode_clamp() {
         AccessDecision::RequireAuthentication { .. }
     ));
 
-    // 关闭“允许他人远程协助”（allow_incoming = false）后：
-    // 未信任的外部节点与已撤销信任的节点必须被拒绝，但仍有效的受信任同账号设备必须继续直连放行。
+    // After turning off "allow others to assist remotely" (allow_incoming = false):
+    // untrusted external nodes and nodes whose trust was revoked must be refused, but still-valid
+    // trusted same-account devices must keep connecting directly.
     let same_account = peer("same_account");
     policy.allow_incoming = false;
     policy.default_access_mode = AccessMode::FullControl;
@@ -236,4 +240,108 @@ fn port_mapping_rule_detects_wildcard_conflicts() {
     assert!(rule_a.validate().is_ok());
     assert!(rule_a.conflicts_with(&rule_b));
     assert!(!rule_a.conflicts_with(&rule_udp));
+}
+
+/// Regression: failures from many distinct identities must trip the host-wide lockout, which a
+/// per-peer limit alone never does because each new key starts with a clean record.
+#[test]
+fn brute_force_guard_global_lockout_spans_identities_doubles_and_decays() {
+    use nndesk_domain::{
+        GLOBAL_AUTH_FAILURES_BEFORE_LOCKOUT, GLOBAL_BASE_LOCKOUT_SECS, GLOBAL_FAILURE_DECAY_SECS,
+        GLOBAL_MAX_LOCKOUT_SECS,
+    };
+
+    let now = Utc::now();
+    let policy = AccessPolicy::default();
+    let mut guard = BruteForceGuard::new();
+
+    for i in 0..GLOBAL_AUTH_FAILURES_BEFORE_LOCKOUT - 1 {
+        guard.record_failure(&peer(&format!("rot{i}")), &policy, now);
+        assert!(
+            guard.check_global_allowed(now).is_ok(),
+            "below threshold at {i}"
+        );
+    }
+    guard.record_failure(&peer("rot-last"), &policy, now);
+    let err = guard
+        .check_global_allowed(now)
+        .expect_err("threshold reached");
+    assert_eq!(err.code(), DomainErrorCode::AuthLockedOut);
+    assert_eq!(
+        guard.global_record().locked_until,
+        Some(now + Duration::seconds(GLOBAL_BASE_LOCKOUT_SECS as i64))
+    );
+    // A fresh identity is still allowed by its own per-peer record, which is why the global check is needed.
+    assert!(guard.check_allowed(&peer("brand-new"), now).is_ok());
+
+    // Each further failure doubles the lockout, up to the cap.
+    let later = now + Duration::seconds(GLOBAL_BASE_LOCKOUT_SECS as i64);
+    guard.record_failure(&peer("rot-next"), &policy, later);
+    assert_eq!(
+        guard.global_record().locked_until,
+        Some(later + Duration::seconds(GLOBAL_BASE_LOCKOUT_SECS as i64 * 2))
+    );
+    for i in 0..20 {
+        guard.record_failure(&peer(&format!("cap{i}")), &policy, later);
+    }
+    assert_eq!(
+        guard.global_record().locked_until,
+        Some(later + Duration::seconds(GLOBAL_MAX_LOCKOUT_SECS as i64))
+    );
+
+    // After a quiet decay period the counter is forgotten, so one typo does not re-lock the host.
+    let quiet =
+        later + Duration::seconds(GLOBAL_FAILURE_DECAY_SECS + GLOBAL_MAX_LOCKOUT_SECS as i64);
+    guard.record_failure(&peer("typo"), &policy, quiet);
+    assert_eq!(guard.global_record().consecutive_failures, 1);
+    assert!(guard.check_global_allowed(quiet).is_ok());
+}
+
+/// A successful credential login clears the host-wide counter.
+#[test]
+fn brute_force_guard_global_success_resets_counter() {
+    let now = Utc::now();
+    let policy = AccessPolicy::default();
+    let mut guard = BruteForceGuard::new();
+    for i in 0..5 {
+        guard.record_failure(&peer(&format!("s{i}")), &policy, now);
+    }
+    assert_eq!(guard.global_record().consecutive_failures, 5);
+    guard.record_global_success();
+    assert_eq!(guard.global_record().consecutive_failures, 0);
+    assert!(guard.check_global_allowed(now).is_ok());
+}
+
+/// Regression: a flood of fresh identities must not grow the per-peer map without bound, and stale
+/// records are pruned while active lockouts are kept.
+#[test]
+fn brute_force_guard_bounds_and_prunes_peer_records() {
+    use nndesk_domain::MAX_TRACKED_PEER_RECORDS;
+
+    let now = Utc::now();
+    let policy = AccessPolicy::default();
+    let mut guard = BruteForceGuard::new();
+    for i in 0..(MAX_TRACKED_PEER_RECORDS + 200) {
+        guard.record_failure(&peer(&format!("flood{i}")), &policy, now);
+    }
+    assert!(guard.tracked_peer_count() <= MAX_TRACKED_PEER_RECORDS);
+
+    // Flood records become stale after `max_lockout_secs`; a peer that is still locked must survive pruning.
+    let locked = peer("locked");
+    let lock_time = now + Duration::seconds(500);
+    for _ in 0..policy.max_auth_failures_before_lockout + 8 {
+        guard.record_failure(&locked, &policy, lock_time);
+    }
+    let prune_time = now + Duration::seconds(policy.max_lockout_secs as i64 + 100);
+    assert!(
+        guard.check_allowed(&locked, prune_time).is_err(),
+        "still locked at prune time"
+    );
+    guard.record_failure(&peer("late-arrival"), &policy, prune_time);
+    assert!(guard.record_for(&locked).is_some(), "active lockout kept");
+    assert!(
+        guard.tracked_peer_count() <= 3,
+        "stale flood records pruned, got {}",
+        guard.tracked_peer_count()
+    );
 }

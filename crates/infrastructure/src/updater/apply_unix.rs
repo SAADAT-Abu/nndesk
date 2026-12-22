@@ -90,14 +90,14 @@ pub(in crate::updater) fn apply_macos_app_bundle_and_relaunch(
         .map_err(|error| InfraError::storage_io("stat_target_app_bundle", error))?;
     if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
         return Err(InfraError::Update {
-            reason: "当前 nnDesk.app 路径不是可替换的常规应用目录，请前往发布页下载 DMG 手动更新"
+            reason: "The current nnDesk.app path is not a replaceable regular app directory. Go to the releases page to download the DMG and update manually"
                 .to_owned(),
         });
     }
     let parent = require_writable_parent(
         target_bundle,
-        "无法解析 nnDesk.app 所在父目录",
-        "当前应用所在目录无写入权限，请先将 nnDesk.app 移至“应用程序”后再更新",
+        "Cannot resolve the parent directory of nnDesk.app",
+        "There is no write permission on the app's directory. Move nnDesk.app to “Applications” first, then update",
     )?;
     let incoming = parent.join(format!(".nnDesk.app.incoming-{}", Uuid::new_v4()));
     if let Err(err) = copy_dir_recursive_no_symlinks(staged_bundle, &incoming) {
@@ -108,7 +108,7 @@ pub(in crate::updater) fn apply_macos_app_bundle_and_relaunch(
     ensure_unix_executable(&target_bundle.join("Contents/MacOS/nnDesk"));
     ensure_unix_executable(&target_bundle.join("Contents/MacOS/nndesk-host"));
     spawn_unix_relaunch_after_exit(target_bundle, true).map_err(|error| InfraError::Update {
-        reason: format!("替换应用完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
+        reason: format!("The app was replaced but restarting the new version failed. Reopen nnDesk manually: {error}"),
     })?;
     let _ = fs::remove_dir_all(staging_dir);
     Ok(())
@@ -125,18 +125,18 @@ pub(in crate::updater) fn apply_linux_appimage_and_relaunch(
         .map_err(|error| InfraError::storage_io("stat_target_appimage", error))?;
     if target_meta.file_type().is_symlink() || !target_meta.is_file() {
         return Err(InfraError::Update {
-            reason: "当前 AppImage 路径不是可替换的常规文件，请前往发布页手动更新".to_owned(),
+            reason: "The current AppImage path is not a replaceable regular file. Go to the releases page to update manually".to_owned(),
         });
     }
     let parent = require_writable_parent(
         target_appimage,
-        "无法解析 AppImage 所在父目录",
-        "当前 AppImage 所在目录无写入权限，请前往发布页手动更新",
+        "Cannot resolve the parent directory of the AppImage",
+        "There is no write permission on the AppImage's directory. Go to the releases page to update manually",
     )?;
     let incoming = stage_executable_copy(staged_appimage, parent, ".nndesk-appimage-incoming-")?;
     swap_target_with_old_backup(&incoming, target_appimage, "replace_current_appimage")?;
     spawn_unix_relaunch_after_exit(target_appimage, false).map_err(|error| InfraError::Update {
-        reason: format!("替换 AppImage 完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
+        reason: format!("The AppImage was replaced but restarting the new version failed. Reopen nnDesk manually: {error}"),
     })?;
     let _ = fs::remove_dir_all(staging_dir);
     Ok(())
@@ -159,7 +159,10 @@ pub(in crate::updater) fn copy_dir_recursive_no_symlinks(
             .map_err(|error| InfraError::storage_io("stat_staged_bundle_entry", error))?;
         if meta.file_type().is_symlink() {
             return Err(InfraError::Update {
-                reason: format!("应用包包含不允许的符号链接：{}", from.display()),
+                reason: format!(
+                    "The app bundle contains a disallowed symbolic link: {}",
+                    from.display()
+                ),
             });
         }
         if meta.is_dir() {
@@ -181,8 +184,8 @@ pub(in crate::updater) fn apply_unix_portable_in_place_and_relaunch(
 ) -> Result<(), InfraError> {
     let parent = require_writable_parent(
         current_exe,
-        "无法解析当前程序父目录",
-        "当前程序安装目录无写入权限，请前往发布页手动替换",
+        "Cannot resolve the current program's parent directory",
+        "There is no write permission on the program install directory. Go to the releases page to replace it manually",
     )?;
     let incoming = stage_executable_copy(&payload.desktop_binary, parent, ".nndesk-incoming-")?;
     swap_target_with_old_backup(&incoming, current_exe, "replace_current_desktop")?;
@@ -199,7 +202,7 @@ pub(in crate::updater) fn apply_unix_portable_in_place_and_relaunch(
     }
 
     spawn_unix_relaunch_after_exit(current_exe, false).map_err(|error| InfraError::Update {
-        reason: format!("替换完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
+        reason: format!("The replacement finished but restarting the new version failed. Reopen nnDesk manually: {error}"),
     })?;
     let _ = fs::remove_dir_all(&payload.staging_dir);
     Ok(())

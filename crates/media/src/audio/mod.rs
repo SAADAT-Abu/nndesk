@@ -1,8 +1,13 @@
-//! 超低延迟音频子系统：
-//! - 真 Opus 10ms（系统 `Application::Audio` / 语音 `Application::Voip` + 真 In-band FEC + 原生 PLC，DTX 关闭）编解码；
-//! - 跨回调有状态相位连续重采样器（`StatefulResampler`，支持 ±500/1000 ppm 时钟漂移补偿）与无锁 SPSC 环形缓冲；
-//! - 截止时间驱动的自适应抗抖动缓冲（初始 40ms / 下限 20ms+回调余量 / 上限 150ms）与强制 `5ms` 线性交叉淡化防爆音；
-//! - 桌面特性（`desktop`）下进一步启用无锁实时播放回调/独立解码工作线程、Windows WASAPI Process Loopback、纯 Rust WebRTC AEC3。
+//! Ultra-low-latency audio subsystem:
+//! - real Opus 10ms codec (system `Application::Audio` / voice `Application::Voip` + real in-band
+//!   FEC + native PLC, DTX off);
+//! - stateful phase-continuous resampler across callbacks (`StatefulResampler`, supporting
+//!   +/-500/1000 ppm clock drift compensation) and a lock-free SPSC ring buffer;
+//! - deadline-driven adaptive jitter buffer (initial 40ms / floor 20ms + callback margin / cap
+//!   150ms) with a mandatory `5ms` linear crossfade against pops;
+//! - the desktop feature (`desktop`) further enables the lock-free real-time playback
+//!   callback/separate decode worker thread, Windows WASAPI Process Loopback and pure Rust WebRTC
+//!   AEC3.
 //!
 //! @author kongweiguang
 
@@ -79,8 +84,10 @@ use std::{
 use cpal::traits::HostTrait;
 use nndesk_application::{AppError, ports::media::AudioFrame};
 
-/// 音频网络 ingress、解码 worker 与抖动缓冲共用的进程单调微秒时钟。
-/// 所有到达时间戳都必须在接收/入队瞬间采样，不能在 worker 批量排空时统一补 stamp。
+/// Process monotonic microsecond clock shared by audio network ingress, the decode worker and the
+/// jitter buffer.
+/// Every arrival timestamp must be sampled at the moment of receiving/enqueueing, never stamped
+/// uniformly when the worker drains in batches.
 pub fn monotonic_now_us() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH
@@ -90,10 +97,14 @@ pub fn monotonic_now_us() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-/// 探测本机是否存在真实的系统音频环回采集能力（Windows WASAPI 渲染端点 / macOS 14.2+ CoreAudio Tap / Linux `.monitor` 源）。
+/// Probes whether this machine has real system audio loopback capture capability (Windows WASAPI
+/// render endpoint / macOS 14.2+ CoreAudio Tap / Linux `.monitor` source).
 ///
-/// 安全约束：Windows 下仅检查默认输出设备或已安装的虚拟扬声器输出设备，
-/// **严禁将 `default_input_device()`（物理麦克风）视作系统音频环回端点**，防止无音箱主机误启偷采麦克风。
+/// Safety constraint: on Windows only the default output device or an installed virtual speaker
+/// output device is checked,
+/// and **treating `default_input_device()` (the physical microphone) as a system audio loopback
+/// endpoint is strictly forbidden**, so hosts without speakers never start secretly capturing the
+/// microphone.
 #[cfg(feature = "desktop")]
 pub fn has_audio_capture_endpoint() -> bool {
     #[cfg(windows)]
@@ -115,18 +126,21 @@ pub fn has_audio_capture_endpoint() -> bool {
     }
 }
 
-/// 探测本机是否存在可用于远程声音播放的输出音频端点。
+/// Probes whether this machine has an output audio endpoint usable for remote sound playback.
 #[cfg(feature = "desktop")]
 pub fn has_audio_playback_endpoint() -> bool {
     let host = cpal::default_host();
     host.default_output_device().is_some() || !enumerate_audio_output_devices().is_empty()
 }
 
-/// 音频设备热重绑最小重试退避间隔（防止全部音频输出拔出时忙等占满 CPU）。
+/// Minimum retry backoff interval for audio device hot rebinds (preventing busy waiting from
+/// saturating the CPU when every audio output is unplugged).
 pub const DEFAULT_AUDIO_REBIND_BACKOFF: Duration = Duration::from_millis(250);
 
-/// 音频端点热切换与失效重建状态机：统一聚合系统默认设备变更代数与流失效标志，
-/// 配合有界退避防抖动，供采集端与播放端共用并支持无硬件确定性单测。
+/// Audio endpoint hot switch and failure rebuild state machine: aggregates the system default
+/// device change generation and the stream failure flag uniformly,
+/// with bounded backoff against jitter, shared by capture and playback and supporting deterministic
+/// unit tests without hardware.
 #[derive(Debug)]
 pub struct AudioHotRebindTracker {
     change_epoch: Arc<AtomicU64>,
@@ -139,7 +153,8 @@ pub struct AudioHotRebindTracker {
 }
 
 impl AudioHotRebindTracker {
-    /// 创建绑定外部设备变更代数原子计数器的热重绑状态机。
+    /// Creates a hot rebind state machine bound to an external device change generation atomic
+    /// counter.
     pub fn new(change_epoch: Arc<AtomicU64>, backoff: Duration) -> Self {
         let observed_epoch = change_epoch.load(Ordering::Acquire);
         Self {
@@ -153,22 +168,24 @@ impl AudioHotRebindTracker {
         }
     }
 
-    /// 返回流错误回调共享的失效原子标志句柄。
+    /// Returns the failure atomic flag handle shared with the stream error callback.
     pub fn invalidated_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.invalidated)
     }
 
-    /// 标记当前音频流已失效（如 `AUDCLNT_E_DEVICE_INVALIDATED` 或通道断开）。
+    /// Marks the current audio stream as failed (such as `AUDCLNT_E_DEVICE_INVALIDATED` or a
+    /// disconnected channel).
     pub fn mark_invalidated(&self) {
         self.invalidated.store(true, Ordering::Release);
     }
 
-    /// 外部主动触发一次设备变更重绑检查。
+    /// Externally triggers one device change rebind check.
     pub fn bump_epoch(&self) {
         self.change_epoch.fetch_add(1, Ordering::Release);
     }
 
-    /// 判断当前是否需要重绑且已满足退避窗口（`stream_missing` 为 `true` 表示当前无活跃流待恢复）。
+    /// Returns whether a rebind is needed now and the backoff window has passed (`stream_missing`
+    /// being `true` means there is no active stream to recover).
     pub fn should_attempt_rebind(&self, stream_missing: bool, now: Instant) -> bool {
         let current_epoch = self.change_epoch.load(Ordering::Acquire);
         let dirty = stream_missing
@@ -183,7 +200,8 @@ impl AudioHotRebindTracker {
         }
     }
 
-    /// 记录一次成功重绑：同步最新代数、清零失效标志与失败计数，并递增成功重绑次数。
+    /// Records one successful rebind: syncs the latest generation, clears the failure flag and
+    /// failure count, and increments the successful rebind count.
     pub fn record_rebind_success(&mut self, now: Instant) {
         self.observed_epoch = self.change_epoch.load(Ordering::Acquire);
         self.invalidated.store(false, Ordering::Release);
@@ -192,24 +210,25 @@ impl AudioHotRebindTracker {
         self.rebind_count = self.rebind_count.saturating_add(1);
     }
 
-    /// 记录一次重绑失败：保留待重绑状态并推进退避计时器。
+    /// Records one rebind failure: keeps the pending rebind state and advances the backoff timer.
     pub fn record_rebind_failure(&mut self, now: Instant) {
         self.last_attempt = Some(now);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
     }
 
-    /// 返回自启动以来累计成功热重绑的次数。
+    /// Returns the cumulative number of successful hot rebinds since startup.
     pub fn rebind_count(&self) -> u64 {
         self.rebind_count
     }
 
-    /// 返回当前连续重绑失败次数。
+    /// Returns the current number of consecutive rebind failures.
     pub fn consecutive_failures(&self) -> u32 {
         self.consecutive_failures
     }
 }
 
-/// 不分配地按 ASCII 大小写不敏感匹配错误文本，供实时错误回调复用。
+/// Matches error text ASCII case-insensitively without allocating, for reuse by the real-time error
+/// callback.
 #[cfg(feature = "desktop")]
 pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
@@ -222,7 +241,8 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> b
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-/// 判断 `cpal::Error` 是否代表底层音频端点失效/拔出（含 `AUDCLNT_E_DEVICE_INVALIDATED`）。
+/// Returns whether a `cpal::Error` represents an underlying audio endpoint failure/unplug
+/// (including `AUDCLNT_E_DEVICE_INVALIDATED`).
 #[cfg(feature = "desktop")]
 pub fn is_stream_device_invalidated(err: &cpal::Error) -> bool {
     if matches!(
@@ -231,7 +251,8 @@ pub fn is_stream_device_invalidated(err: &cpal::Error) -> bool {
     ) {
         return true;
     }
-    // `message()` 是借用视图；禁止在这里 to_string/低级化分配，实时错误回调才能安全调用。
+    // `message()` is a borrowed view; to_string/lowercasing allocations are forbidden here so the
+    // real-time error callback can call it safely.
     let Some(msg) = err.message() else {
         return false;
     };
@@ -246,22 +267,27 @@ pub fn is_stream_device_invalidated(err: &cpal::Error) -> bool {
     }
 }
 
-/// 统一内部串流采样率（48 kHz，与 Opus 及 WASAPI 共享模式标准速率对齐）。
+/// Unified internal streaming sample rate (48 kHz, aligned with the standard rate shared by Opus
+/// and WASAPI shared mode).
 pub const STREAM_AUDIO_SAMPLE_RATE: u32 = 48_000;
-/// 系统环回音频串流声道数（双声道立体声）。
+/// Channel count of the system loopback audio stream (stereo).
 pub const STREAM_AUDIO_CHANNELS: u8 = 2;
-/// 麦克风语音串流声道数（单声道）。
+/// Channel count of the microphone voice stream (mono).
 pub const MIC_AUDIO_CHANNELS: u8 = 1;
-/// 传统裸 PCM16 辅助帧默认帧长（5 ms，保留供帧长计算与单包 PCM 回归测试兼容；线上真 Opus 统一使用 `OPUS_AUDIO_FRAME_MS = 10`）。
+/// Default frame length of legacy raw PCM16 auxiliary frames (5 ms, kept for frame length
+/// computation and single packet PCM regression test compatibility; real Opus online uses
+/// `OPUS_AUDIO_FRAME_MS = 10` uniformly).
 pub const DEFAULT_AUDIO_FRAME_MS: u8 = 5;
 
-/// 计算指定采样率、声道数与帧长对应的交错采样点数（每声道帧数 × 声道数）。
+/// Computes the number of interleaved sample points for a given sample rate, channel count and
+/// frame length (per-channel frames x channels).
 pub const fn samples_per_frame(sample_rate: u32, channels: u8, frame_ms: u8) -> usize {
     let frames_per_ch = (sample_rate as usize * frame_ms as usize) / 1000;
     frames_per_ch * (channels as usize)
 }
 
-/// 将 `f32`（`[-1.0, 1.0]`）交错音频样本编码为小端 `i16` PCM 字节切片，防溢出饱和限幅。
+/// Encodes `f32` (`[-1.0, 1.0]`) interleaved audio samples into a little-endian `i16` PCM byte
+/// slice, with saturating limiting against overflow.
 pub fn encode_f32_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(samples.len() * 2);
@@ -276,7 +302,8 @@ pub fn encode_f32_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
     }
 }
 
-/// 将小端 `i16` PCM 载荷解码为 `f32`（`[-1.0, 1.0]`）交错样本并按音量缩放。
+/// Decodes a little-endian `i16` PCM payload into `f32` (`[-1.0, 1.0]`) interleaved samples scaled
+/// by volume.
 pub fn decode_pcm16_le_to_f32(
     payload: &[u8],
     volume: f32,
@@ -284,7 +311,7 @@ pub fn decode_pcm16_le_to_f32(
 ) -> Result<(), AppError> {
     if !payload.len().is_multiple_of(2) {
         return Err(AppError::Media(format!(
-            "PCM16 音频载荷字节数必须为偶数，实际为 {}",
+            "The PCM16 audio payload byte count must be even, actual {}",
             payload.len()
         )));
     }
@@ -303,7 +330,8 @@ pub fn decode_pcm16_le_to_f32(
     Ok(())
 }
 
-/// 构造标准 48kHz 裸 PCM16 `AudioFrame` 封装包（供本地 PCM 辅助测试与非压缩帧构建使用）。
+/// Builds a standard 48kHz raw PCM16 `AudioFrame` packet (for local PCM helper tests and building
+/// uncompressed frames).
 pub fn build_pcm_audio_frame(
     seq: u32,
     timestamp_us: u64,

@@ -69,9 +69,9 @@ pub(crate) async fn bounded_control_write<F>(
 where
     F: std::future::Future<Output = Result<(), nndesk_application::AppError>>,
 {
-    tokio::time::timeout(timeout, write)
-        .await
-        .map_err(|_| nndesk_application::AppError::Timeout("发送控制消息超时".into()))?
+    tokio::time::timeout(timeout, write).await.map_err(|_| {
+        nndesk_application::AppError::Timeout("Timed out sending the control message".into())
+    })?
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +151,7 @@ where
                 reason,
                 ..
             }))) => {
-                return Some(reason.unwrap_or_else(|| "远端拒绝授权".into()));
+                return Some(reason.unwrap_or_else(|| "The remote refused authorization".into()));
             }
             Ok(Err(
                 error @ (nndesk_application::AppError::AuthFailed(_)

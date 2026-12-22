@@ -206,8 +206,11 @@ pub fn current_device_os() -> DeviceOs {
 /// 从操作系统密码学随机源读取 8 字节熵，用于签发 6 位临时协助 PIN。
 pub fn generate_pin_entropy() -> Result<[u8; 8], AppError> {
     let mut entropy = [0u8; 8];
-    getrandom::fill(&mut entropy)
-        .map_err(|err| AppError::Internal(format!("读取系统随机数熵源失败：{err}")))?;
+    getrandom::fill(&mut entropy).map_err(|err| {
+        AppError::Internal(format!(
+            "Failed to read the system random entropy source: {err}"
+        ))
+    })?;
     Ok(entropy)
 }
 

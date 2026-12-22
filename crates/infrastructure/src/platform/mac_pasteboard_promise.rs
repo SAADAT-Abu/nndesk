@@ -1,11 +1,18 @@
-//! macOS 访达（Finder）`NSPasteboardItemDataProvider` 延迟虚拟文件承诺管理器与本地文件剪贴板读取器。
+//! macOS Finder `NSPasteboardItemDataProvider` deferred virtual file promise manager and local file
+//! clipboard reader.
 //!
-//! 设计架构：
-//! - 跨平台缓存与防回环核心由 `virtual_file_source::promise_cache::PasteboardPromiseStageCache` 统一实现
-//!   （同 `offer_id` 缓存二次秒贴、`org.nspasteboard.TransientType` 瞬态豁免、`changeCount` 自回环抑制、会话结束递归清理）；
-//! - 在 `#[cfg(target_os = "macos")]` 下经 C ABI 驱动 `mac_pasteboard_promise.m` 中的 `NNDeskPasteboardPromiseProvider`
-//!   向 `NSPasteboard.generalPasteboard` 注册延迟 `public.file-url` 承诺，并在撤回/析构时安全释放；
-//! - 在非 macOS 平台上保持完整类型签名可用，非纯状态操作诚实返回 `InfraError::Unsupported`。
+//! Design architecture:
+//! - the cross-platform cache and anti-loopback core is implemented by
+//!   `virtual_file_source::promise_cache::PasteboardPromiseStageCache`
+//!   (instant second paste from the same `offer_id` cache, the `org.nspasteboard.TransientType`
+//!   transient exemption, `changeCount` self-loopback suppression, and recursive cleanup at session
+//!   end);
+//! - under `#[cfg(target_os = "macos")]` it drives `NNDeskPasteboardPromiseProvider` in
+//!   `mac_pasteboard_promise.m` through the C ABI
+//!   to register deferred `public.file-url` promises with `NSPasteboard.generalPasteboard`,
+//!   releasing them safely on withdrawal/drop;
+//! - on non-macOS platforms the full type signatures stay usable, and non-pure-state operations
+//!   honestly return `InfraError::Unsupported`.
 //!
 //! @author kongweiguang
 
@@ -20,14 +27,16 @@ pub use crate::platform::virtual_file_source::promise_cache::{
 };
 use crate::{error::InfraError, platform::virtual_file_source::VirtualFileChunkSource};
 
-/// macOS `NSPasteboard` 延迟虚拟文件承诺会话管理器（线程安全 `Send + Sync`，主控端与被控端对称复用）。
+/// macOS `NSPasteboard` deferred virtual file promise session manager (thread-safe `Send + Sync`,
+/// reused symmetrically by the controller and the host).
 pub struct MacPasteboardPromiseManager {
     cache: Arc<PasteboardPromiseStageCache>,
     provider_raw: Mutex<usize>,
 }
 
 impl MacPasteboardPromiseManager {
-    /// 以指定会话暂存根目录构造延迟粘贴板承诺管理器。
+    /// Builds the deferred pasteboard promise manager with the given session staging root
+    /// directory.
     pub fn new(stage_root: PathBuf) -> Self {
         Self {
             cache: Arc::new(PasteboardPromiseStageCache::new(stage_root)),
@@ -35,17 +44,20 @@ impl MacPasteboardPromiseManager {
         }
     }
 
-    /// 返回底层跨平台暂存缓存协调器引用，便于诊断与单测核验。
+    /// Returns a reference to the underlying cross-platform staging cache coordinator, for
+    /// diagnostics and unit test verification.
     pub fn stage_cache(&self) -> &Arc<PasteboardPromiseStageCache> {
         &self.cache
     }
 
-    /// 判断给定 `NSPasteboard.changeCount` 是否由本管理器自身挂载产生（用于轮询防回环）。
+    /// Returns whether the given `NSPasteboard.changeCount` was produced by this manager's own
+    /// mount (for polling anti-loopback).
     pub fn should_suppress_change_count(&self, change_count: i64) -> bool {
         self.cache.should_suppress_change_count(change_count)
     }
 
-    /// 向 macOS 系统粘贴板挂载新一轮远端虚拟文件/目录树延迟承诺，返回挂载后的系统剪贴板序列号。
+    /// Mounts a new round of deferred promises for remote virtual files/directory trees on the
+    /// macOS system pasteboard, returning the system clipboard sequence number after mounting.
     pub fn offer_virtual_tree(
         &self,
         offer_id: u64,
@@ -65,7 +77,9 @@ impl MacPasteboardPromiseManager {
         {
             let ctx_ptr = Arc::into_raw(Arc::clone(&self.cache)) as *mut std::ffi::c_void;
             let mut new_cc: i64 = -1;
-            // SAFETY: `ctx_ptr` 由 `Arc::into_raw` 生成，所有权交由 Objective-C provider 并在其 `dealloc` 中通过 `release_cache_ctx` 唯一回收。
+            // SAFETY: `ctx_ptr` comes from `Arc::into_raw`, with ownership handed to the
+            // Objective-C provider and reclaimed exactly once through `release_cache_ctx` in its
+            // `dealloc`.
             let handle = unsafe {
                 ffi::nndesk_mac_pb_promise_mount(
                     offer_id,
@@ -79,7 +93,8 @@ impl MacPasteboardPromiseManager {
             if handle.is_null() {
                 self.cache.withdraw_current();
                 return Err(InfraError::Clipboard {
-                    reason: "挂载 macOS NSPasteboard 延迟文件承诺失败".to_owned(),
+                    reason: "Failed to attach the macOS NSPasteboard deferred file promise"
+                        .to_owned(),
                 });
             }
             self.cache.record_own_change_count(new_cc);
@@ -91,12 +106,13 @@ impl MacPasteboardPromiseManager {
         {
             Err(InfraError::Unsupported {
                 feature: "mac_pasteboard_promise",
-                reason: "仅 macOS 平台支持 NSPasteboardItemDataProvider 系统粘贴板挂载".to_owned(),
+                reason: "Only macOS supports attaching NSPasteboardItemDataProvider to the system pasteboard".to_owned(),
             })
         }
     }
 
-    /// 撤回当前挂载的延迟文件承诺（若粘贴板尚未被用户新复制覆盖则清空）并清理该批次暂存文件。
+    /// Withdraws the currently mounted deferred file promise (clearing it if the pasteboard has not
+    /// been overwritten by a new user copy) and cleans up that batch's staged files.
     pub fn withdraw(&self) {
         let prev_handle = {
             let mut guard = self.provider_raw.lock().unwrap_or_else(|p| p.into_inner());
@@ -109,7 +125,8 @@ impl MacPasteboardPromiseManager {
 
         #[cfg(target_os = "macos")]
         if prev_handle != 0 {
-            // SAFETY: `prev_handle` 由 `nndesk_mac_pb_promise_mount` 返回且通过互斥锁保证唯一消费一次。
+            // SAFETY: `prev_handle` is returned by `nndesk_mac_pb_promise_mount`, and the mutex
+            // guarantees it is consumed exactly once.
             let cleared_cc = unsafe {
                 ffi::nndesk_mac_pb_promise_withdraw(
                     prev_handle as *mut std::ffi::c_void,
@@ -128,7 +145,8 @@ impl MacPasteboardPromiseManager {
         }
     }
 
-    /// 会话关闭时撤回系统粘贴板承诺并递归清理全部暂存目录。
+    /// Withdraws the system pasteboard promise and recursively cleans every staging directory when
+    /// the session closes.
     pub fn shutdown_and_cleanup(&self) {
         self.withdraw();
         self.cache.cleanup_session_all();
@@ -136,18 +154,20 @@ impl MacPasteboardPromiseManager {
 }
 
 impl Drop for MacPasteboardPromiseManager {
-    /// 析构时自动撤回系统粘贴板延迟承诺并递归清理会话暂存目录。
+    /// Automatically withdraws the system pasteboard deferred promise and recursively cleans the
+    /// session staging directory on drop.
     fn drop(&mut self) {
         self.shutdown_and_cleanup();
     }
 }
 
-/// 读取 macOS `NSPasteboard` 中用户本地复制的真实文件路径列表（自动跳过本机延迟承诺与 `TransientType`）。
+/// Reads the list of real file paths the user copied locally in macOS `NSPasteboard` (automatically
+/// skipping local deferred promises and `TransientType`).
 pub fn read_mac_pasteboard_local_files(skip_own_change_count: i64) -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let mut buf = vec![0u8; 64 * 1024];
-        // SAFETY: `buf` 提供连续可写内存与准确长度上限。
+        // SAFETY: `buf` provides contiguous writable memory with an exact length cap.
         let len = unsafe {
             ffi::nndesk_mac_pb_read_local_file_paths(
                 skip_own_change_count,
@@ -189,7 +209,8 @@ mod ffi {
     pub(super) type ReleaseCtxCb = unsafe extern "C" fn(*mut c_void);
 
     unsafe extern "C" {
-        /// 向 macOS `NSPasteboard.generalPasteboard` 挂载延迟虚拟文件承诺并返回保留句柄与新 `changeCount`。
+        /// Mounts a deferred virtual file promise on macOS `NSPasteboard.generalPasteboard`,
+        /// returning the retained handle and the new `changeCount`.
         pub(super) fn nndesk_mac_pb_promise_mount(
             offer_id: u64,
             top_item_count: usize,
@@ -199,13 +220,15 @@ mod ffi {
             out_change_count: *mut i64,
         ) -> *mut c_void;
 
-        /// 撤回并释放先前挂载的 Objective-C 数据提供者，在 `changeCount` 未变时清空粘贴板。
+        /// Withdraws and releases the previously mounted Objective-C data provider, clearing the
+        /// pasteboard when `changeCount` is unchanged.
         pub(super) fn nndesk_mac_pb_promise_withdraw(
             provider_handle: *mut c_void,
             expected_change_count: i64,
         ) -> i64;
 
-        /// 读取宿主机粘贴板中的本地真实文件路径列表（命中本机承诺或 `TransientType` 时跳过）。
+        /// Reads the list of real local file paths in the host pasteboard (skipping when a local
+        /// promise or `TransientType` is hit).
         pub(super) fn nndesk_mac_pb_read_local_file_paths(
             skip_own_change_count: i64,
             out_buf: *mut c_char,
@@ -213,7 +236,8 @@ mod ffi {
         ) -> usize;
     }
 
-    /// 供 Objective-C `provideDataForType:` 在后台线程回调兑现第 `item_index` 个顶层承诺路径。
+    /// Called back from Objective-C `provideDataForType:` on a background thread to fulfill the
+    /// `item_index`th top-level promise path.
     pub(super) unsafe extern "C" fn resolve_item_path_cb(
         rust_ctx: *const c_void,
         offer_id: u64,
@@ -225,7 +249,8 @@ mod ffi {
             return false;
         }
         let result = std::panic::catch_unwind(|| {
-            // SAFETY: `rust_ctx` 在 provider 存活期内始终指向有效 `PasteboardPromiseStageCache`。
+            // SAFETY: `rust_ctx` always points to a valid `PasteboardPromiseStageCache` while the
+            // provider is alive.
             let cache = unsafe { &*(rust_ctx.cast::<PasteboardPromiseStageCache>()) };
             let paths = cache.fulfill_offer(offer_id).ok()?;
             let target = paths.get(item_index)?;
@@ -233,7 +258,8 @@ mod ffi {
             if utf8.len() + 1 > out_cap {
                 return None;
             }
-            // SAFETY: 已校验 `utf8.len() + 1 <= out_cap`，写入 UTF-8 路径及结尾 NUL。
+            // SAFETY: `utf8.len() + 1 <= out_cap` has been checked, writing the UTF-8 path and the
+            // trailing NUL.
             unsafe {
                 ptr::copy_nonoverlapping(utf8.as_ptr(), out_utf8_path.cast::<u8>(), utf8.len());
                 ptr::write(out_utf8_path.add(utf8.len()), 0);
@@ -243,10 +269,11 @@ mod ffi {
         matches!(result, Ok(Some(())))
     }
 
-    /// 供 Objective-C `dealloc` 唯一回收 `Arc<PasteboardPromiseStageCache>` 引用。
+    /// Lets Objective-C `dealloc` reclaim the `Arc<PasteboardPromiseStageCache>` reference exactly
+    /// once.
     pub(super) unsafe extern "C" fn release_cache_ctx(rust_ctx: *mut c_void) {
         if !rust_ctx.is_null() {
-            // SAFETY: 与 `Arc::into_raw` 严格 1:1 配对。
+            // SAFETY: strictly paired 1:1 with `Arc::into_raw`.
             unsafe {
                 drop(Arc::from_raw(
                     rust_ctx.cast::<PasteboardPromiseStageCache>(),

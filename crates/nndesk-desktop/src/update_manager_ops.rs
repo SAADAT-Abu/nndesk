@@ -35,16 +35,20 @@ impl UpdateManager {
                     return Ok(());
                 }
                 UpdatePhase::Checking => {
-                    return Err("正在检查更新，请稍后再下载".to_owned());
+                    return Err("Checking for updates. Please download later".to_owned());
                 }
                 UpdatePhase::Installing { .. } => {
-                    return Err("正在安装更新并准备重启，请稍候".to_owned());
+                    return Err(
+                        "Installing the update and preparing to restart, please wait".to_owned(),
+                    );
                 }
                 _ => {}
             }
 
             let Some(release) = state.available_release.clone() else {
-                return Err("当前暂无可下载的新版本，请先检查更新".to_owned());
+                return Err(
+                    "No new version to download yet. Please check for updates first".to_owned(),
+                );
             };
             let cancel_handle = DownloadCancelHandle::new();
             state.download_cancel = Some(Arc::clone(&cancel_handle));
@@ -164,7 +168,7 @@ impl UpdateManager {
                             info!(
                                 version = %payload.version(),
                                 release_tag = %payload.release_tag(),
-                                "更新包下载校验与安装预检完成，等待用户确认重启安装"
+                                "Update package download, verification and install precheck finished; waiting for the user to confirm restart and install"
                             );
                             state.download_cancel = None;
                             state.snapshot.phase = UpdatePhase::ReadyToInstall {
@@ -193,7 +197,7 @@ impl UpdateManager {
                     manager.finish_download_error(
                         &cancel_handle,
                         &release,
-                        format!("校验更新包后台任务异常终止：{join_err}"),
+                        format!("The background task verifying the update package terminated abnormally: {join_err}"),
                     );
                 }
             }
@@ -210,7 +214,7 @@ impl UpdateManager {
                 if let Some(release) = state.available_release.clone()
                     && matches!(state.snapshot.phase, UpdatePhase::Downloading { .. })
                 {
-                    info!(version = %release.version, "用户已取消更新包下载，立即恢复为可下载状态");
+                    info!(version = %release.version, "The user cancelled the update package download; restored to the downloadable state immediately");
                     state.prepared_payload = None;
                     state.snapshot.phase = phase_available(&release);
                     true
@@ -235,7 +239,7 @@ impl UpdateManager {
         }
 
         let current_exe = std::env::current_exe().map_err(|err| {
-            format!("无法获取当前程序可执行文件路径，请前往发布页手动更新：{err}")
+            format!("Cannot get the current program executable path. Please update manually from the releases page: {err}")
         })?;
 
         let payload = {
@@ -244,11 +248,14 @@ impl UpdateManager {
                 UpdatePhase::Installing { .. } => return Ok(()),
                 UpdatePhase::ReadyToInstall { .. } => {}
                 _ => {
-                    return Err("当前暂无已就绪的更新包，请先完成下载与校验".to_owned());
+                    return Err("No ready update package yet. Please finish downloading and verifying first".to_owned());
                 }
             }
             let Some(payload) = state.prepared_payload.clone() else {
-                return Err("当前暂无已就绪的更新包，请先完成下载与校验".to_owned());
+                return Err(
+                    "No ready update package yet. Please finish downloading and verifying first"
+                        .to_owned(),
+                );
             };
             state.snapshot.phase = UpdatePhase::Installing {
                 version: payload.version().to_owned(),
@@ -277,26 +284,26 @@ impl UpdateManager {
                 Ok(Ok(())) => {
                     info!(
                         version = %version,
-                        "更新替换与新版重启调度成功，正在请求应用主循环优雅退出"
+                        "Update replacement and new version restart scheduling succeeded; requesting the app main loop to exit gracefully"
                     );
                     match manager.window_cmd_tx.send(WindowCommand::QuitApplication) {
                         Ok(()) => return,
                         Err(err) => {
-                            warn!("通知应用主循环优雅退出失败：{err}");
+                            warn!("Failed to tell the app main loop to exit gracefully: {err}");
                             (
-                                format!("已准备更新但通知应用退出失败，请手动重启 nnDesk：{err}"),
+                                format!("The update is prepared but telling the app to exit failed. Please restart nnDesk manually: {err}"),
                                 false,
                             )
                         }
                     }
                 }
                 Ok(Err(err)) => {
-                    warn!("应用更新包并拉起新版失败：{err}");
+                    warn!("Failed to apply the update package and launch the new version: {err}");
                     (err.to_string(), true)
                 }
                 Err(join_err) => {
-                    warn!("执行更新安装后台任务异常终止：{join_err}");
-                    (format!("执行更新安装任务异常终止：{join_err}"), true)
+                    warn!("The background task installing the update terminated abnormally: {join_err}");
+                    (format!("The update install task terminated abnormally: {join_err}"), true)
                 }
             };
 
@@ -331,7 +338,7 @@ impl UpdateManager {
             if !is_active_download(&state, cancel_handle) {
                 return;
             }
-            warn!(version = %release.version, "更新包下载或校验失败：{message}");
+            warn!(version = %release.version, "Update package download or verification failed: {message}");
             state.download_cancel = None;
             state.prepared_payload = None;
             state.available_release = Some(release.clone());
@@ -354,7 +361,7 @@ impl UpdateManager {
             if !is_active_download(&state, cancel_handle) {
                 return;
             }
-            info!(version = %release.version, "用户已取消更新包下载，恢复为可下载状态");
+            info!(version = %release.version, "The user cancelled the update package download; restored to the downloadable state");
             state.download_cancel = None;
             state.prepared_payload = None;
             state.available_release = Some(release.clone());

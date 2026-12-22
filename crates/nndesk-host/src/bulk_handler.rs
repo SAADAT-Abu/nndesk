@@ -67,19 +67,19 @@ pub fn sanitize_safe_file_name(file_name: &str) -> Result<String, AppError> {
         || file_name == ".."
     {
         return Err(AppError::PermissionDenied(
-            "非法或空文件名被拒绝".to_owned(),
+            "Illegal or empty file name rejected".to_owned(),
         ));
     }
     if file_name.ends_with(' ') || file_name.ends_with('.') {
         return Err(AppError::PermissionDenied(format!(
-            "文件名不得以空格或点号结尾：{file_name}"
+            "File names must not end with a space or dot: {file_name}"
         )));
     }
     if file_name.chars().any(|ch| {
         ch.is_control() || matches!(ch, ':' | '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*')
     }) {
         return Err(AppError::PermissionDenied(format!(
-            "文件名包含非法或平台保留字符：{file_name}"
+            "The file name contains illegal or platform reserved characters: {file_name}"
         )));
     }
 
@@ -88,7 +88,7 @@ pub fn sanitize_safe_file_name(file_name: &str) -> Result<String, AppError> {
         (Some(Component::Normal(normal)), None) if normal.to_str() == Some(file_name) => {}
         _ => {
             return Err(AppError::PermissionDenied(format!(
-                "文件名必须为单一普通路径组件：{file_name}"
+                "The file name must be a single plain path component: {file_name}"
             )));
         }
     }
@@ -100,7 +100,7 @@ pub fn sanitize_safe_file_name(file_name: &str) -> Result<String, AppError> {
         .to_ascii_uppercase();
     if WINDOWS_RESERVED_STEMS.contains(&stem.as_str()) {
         return Err(AppError::PermissionDenied(format!(
-            "文件名命中系统保留设备名：{file_name}"
+            "The file name is a system reserved device name: {file_name}"
         )));
     }
     Ok(file_name.to_owned())
@@ -134,7 +134,12 @@ pub(crate) async fn handle_bulk_stream(
 ) {
     let _ = &deps.file_transfer;
     if deps.granted_mode != AccessMode::FullControl {
-        reject_unauthorized_bulk_stream(kind, &*stream, "观看模式会话禁止执行该批量通道操作").await;
+        reject_unauthorized_bulk_stream(
+            kind,
+            &*stream,
+            "View-only sessions cannot run this bulk channel operation",
+        )
+        .await;
         let _ = stream.close().await;
         return;
     }
@@ -142,7 +147,12 @@ pub(crate) async fn handle_bulk_stream(
     match kind {
         BulkChannelKind::FileTransfer => {
             if deps.file_guard.is_none() && !deps.allow_file_transfer {
-                reject_unauthorized_bulk_stream(kind, &*stream, "被控端策略已禁用文件传输").await;
+                reject_unauthorized_bulk_stream(
+                    kind,
+                    &*stream,
+                    "The host policy has disabled file transfer",
+                )
+                .await;
                 let _ = stream.close().await;
                 return;
             }
@@ -159,7 +169,7 @@ pub(crate) async fn handle_bulk_stream(
             )
             .await
             {
-                warn!("处理 Plane 3 流式文件传输失败：{err}");
+                warn!("Failed to handle the Plane 3 streaming file transfer: {err}");
             }
             let _ = stream.close().await;
         }

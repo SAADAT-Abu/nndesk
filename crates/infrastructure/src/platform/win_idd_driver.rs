@@ -126,7 +126,10 @@ pub struct VirtualDisplayDiagnostic {
 impl VirtualDisplayDiagnostic {
     /// 转换为基础设施层强类型错误。
     pub fn into_infra_error(self) -> InfraError {
-        let full = format!("{}（建议操作：{}）", self.message, self.user_action_hint);
+        let full = format!(
+            "{} (suggested action: {})",
+            self.message, self.user_action_hint
+        );
         match self.kind {
             VirtualDisplayDiagKind::ElevationRequired => InfraError::PermissionDenied {
                 action: "virtual_display_idd",
@@ -154,9 +157,11 @@ pub fn validate_virtual_slot_quota(
         return Err(VirtualDisplayDiagnostic {
             kind: VirtualDisplayDiagKind::SlotLimitExceeded,
             message: format!(
-                "虚拟显示器槽位编号 {slot} 超出允许范围（最多挂载 {MAX_EXTENDED_VIRTUAL_DISPLAYS} 块虚拟屏）"
+                "Virtual display slot number {slot} is out of the allowed range (at most {MAX_EXTENDED_VIRTUAL_DISPLAYS} virtual displays can be mounted)"
             ),
-            user_action_hint: "请复用空闲槽位或先拔除不再使用的扩展虚拟屏".to_owned(),
+            user_action_hint:
+                "Reuse an idle slot or unplug extended virtual displays you no longer use first"
+                    .to_owned(),
         });
     }
     if mode == VirtualDisplayMountMode::Extended {
@@ -164,9 +169,10 @@ pub fn validate_virtual_slot_quota(
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::SlotLimitExceeded,
                 message: format!(
-                    "已挂载 {current_virtual_count} 块扩展虚拟屏，达到 {MAX_EXTENDED_VIRTUAL_DISPLAYS} 块上限"
+                    "{current_virtual_count} extended virtual displays are mounted, reaching the limit of {MAX_EXTENDED_VIRTUAL_DISPLAYS}"
                 ),
-                user_action_hint: "请关闭一块现有扩展虚拟屏后再添加新屏幕".to_owned(),
+                user_action_hint:
+                    "Close an existing extended virtual display before adding a new one".to_owned(),
             });
         }
         if active_physical_count.saturating_add(current_virtual_count) >= MAX_TOTAL_ACTIVE_DISPLAYS
@@ -174,9 +180,11 @@ pub fn validate_virtual_slot_quota(
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::SlotLimitExceeded,
                 message: format!(
-                    "物理屏（{active_physical_count} 块）与虚拟屏（{current_virtual_count} 块）已达 {MAX_TOTAL_ACTIVE_DISPLAYS} 块总上限"
+                    "Physical displays ({active_physical_count}) and virtual displays ({current_virtual_count}) have reached the total limit of {MAX_TOTAL_ACTIVE_DISPLAYS}"
                 ),
-                user_action_hint: "请切换至超级屏独占模式或移除多余扩展屏".to_owned(),
+                user_action_hint:
+                    "Switch to dedicated super display mode or remove extra extended displays"
+                        .to_owned(),
             });
         }
     }
@@ -274,7 +282,9 @@ impl ParsecKeepaliveHandle {
                 }
             })
             .map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("启动 Parsec VDD 100ms 保活心跳线程失败：{err}"),
+                reason: format!(
+                    "Failed to start the Parsec VDD 100ms keep-alive heartbeat thread: {err}"
+                ),
             })?;
         Ok(Self {
             stop_pair,
@@ -442,8 +452,8 @@ impl IddDriverController {
     fn lock_state_diag(&self) -> Result<MutexGuard<'_, ControllerInner>, VirtualDisplayDiagnostic> {
         self.state.lock().map_err(|_| VirtualDisplayDiagnostic {
             kind: VirtualDisplayDiagKind::DriverFailed,
-            message: "IddCx 驱动控制器状态锁已中毒".to_owned(),
-            user_action_hint: "请重启被控端服务后重试".to_owned(),
+            message: "The IddCx driver controller state lock is poisoned".to_owned(),
+            user_action_hint: "Restart the host service and try again".to_owned(),
         })
     }
 
@@ -453,8 +463,8 @@ impl IddDriverController {
             .lock()
             .map_err(|_| VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverFailed,
-                message: "IddCx 驱动控制器操作锁已中毒".to_owned(),
-                user_action_hint: "请重启被控端服务后重试".to_owned(),
+                message: "The IddCx driver controller operation lock is poisoned".to_owned(),
+                user_action_hint: "Restart the host service and try again".to_owned(),
             })
     }
 
@@ -464,7 +474,7 @@ impl IddDriverController {
             .lock()
             .map(|mut guard| std::mem::take(&mut guard.device_rebindings))
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })
     }
 
@@ -475,7 +485,7 @@ impl IddDriverController {
         device_name: &str,
     ) -> Result<bool, InfraError> {
         let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            reason: "The IddCx driver controller state lock is poisoned".to_owned(),
         })?;
         Ok(guard
             .active_slots
@@ -495,39 +505,39 @@ impl IddDriverController {
             MttVddOpError::ElevationRequired(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::ElevationRequired,
                 message: reason,
-                user_action_hint: "请以管理员提权运行或启动 NNDesk Windows 系统服务".to_owned(),
+                user_action_hint: "Run elevated as administrator or start the NNDesk Windows system service".to_owned(),
             },
             MttVddOpError::Busy(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverBusy,
                 message: reason,
-                user_action_hint: "其它进程正在使用虚拟显示器，请稍后重试".to_owned(),
+                user_action_hint: "Another process is using the virtual display. Try again later".to_owned(),
             },
             MttVddOpError::WouldBlackout(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::WouldBlackout,
                 message: reason,
-                user_action_hint: "当前为唯一活跃显示器，已保留以防止黑屏".to_owned(),
+                user_action_hint: "This is the only active display; it was kept to prevent a black screen".to_owned(),
             },
             MttVddOpError::Timeout(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
                 message: reason,
-                user_action_hint: "请检查 MttVDD 设备状态后重试".to_owned(),
+                user_action_hint: "Check the MttVDD device state and try again".to_owned(),
             },
             MttVddOpError::RollbackPending(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverFailed,
                 message: reason,
-                user_action_hint: "请重启 NNDesk 服务后重试".to_owned(),
+                user_action_hint: "Restart the NNDesk service and try again".to_owned(),
             },
             MttVddOpError::PipeUnavailable(reason) => VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverNotInstalled,
                 message: reason,
-                user_action_hint: "请安装 WHQL 签名开源 Virtual-Display-Driver (MttVDD) 后重试"
+                user_action_hint: "Install the WHQL-signed open-source Virtual-Display-Driver (MttVDD) and try again"
                     .to_owned(),
             },
             MttVddOpError::PnpFailed(reason) | MttVddOpError::IoFailure(reason) => {
                 VirtualDisplayDiagnostic {
                     kind: VirtualDisplayDiagKind::DriverFailed,
                     message: reason,
-                    user_action_hint: "请检查 WHQL 签名 MttVDD 驱动与配置目录权限".to_owned(),
+                    user_action_hint: "Check the WHQL-signed MttVDD driver and config directory permissions".to_owned(),
                 }
             }
         }
@@ -653,16 +663,19 @@ impl IddDriverController {
                                         .parsec_remove_display(driver_index)
                                         .err()
                                         .map(|remove_err| {
-                                            format!("；回滚移除失败：{}", remove_err.message)
+                                            format!(
+                                                "; rollback removal failed: {}",
+                                                remove_err.message
+                                            )
                                         })
                                         .unwrap_or_default();
                                     return Err(VirtualDisplayDiagnostic {
                                         kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
                                         message: format!(
-                                            "Parsec VDD 100ms 保活线程启动失败：{err}{remove}"
+                                            "Failed to start the Parsec VDD 100ms keep-alive thread: {err}{remove}"
                                         ),
                                         user_action_hint:
-                                            "请检查系统线程资源或改用 WHQL MttVDD 驱动".to_owned(),
+                                            "Check the system thread resources or switch to the WHQL MttVDD driver".to_owned(),
                                     });
                                 }
                             }
@@ -718,22 +731,24 @@ impl IddDriverController {
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::ElevationRequired,
                 message: reason,
-                user_action_hint: "请以管理员提权运行或启动 NNDesk Windows 系统服务".to_owned(),
+                user_action_hint:
+                    "Run elevated as administrator or start the NNDesk Windows system service"
+                        .to_owned(),
             });
         }
         if let Some(reason) = mtt_unavailable {
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverNotInstalled,
                 message: reason,
-                user_action_hint: "请安装 WHQL 签名开源 Virtual-Display-Driver (MttVDD) 后重试"
+                user_action_hint: "Install the WHQL-signed open-source Virtual-Display-Driver (MttVDD) and try again"
                     .to_owned(),
             });
         }
         Err(VirtualDisplayDiagnostic {
             kind: VirtualDisplayDiagKind::DriverNotInstalled,
-            message: "未检测到可握手的签名 IddCx 虚拟显示器驱动（MttVDD / Parsec VDD / Amyuni）"
+            message: "No signed IddCx virtual display driver that can handshake was detected (MttVDD / Parsec VDD / Amyuni)"
                 .to_owned(),
-            user_action_hint: "请安装 WHQL 签名开源 Virtual-Display-Driver (MttVDD) 后重试"
+            user_action_hint: "Install the WHQL-signed open-source Virtual-Display-Driver (MttVDD) and try again"
                 .to_owned(),
         })
     }
@@ -758,21 +773,23 @@ impl IddDriverController {
             Err(error) => {
                 self.unplug_slot_if(slot, pending).map_err(|rollback| {
                     InfraError::VirtualDisplay {
-                        reason: format!("{error}，回滚虚拟屏失败：{rollback}"),
+                        reason: format!(
+                            "{error}, rolling back the virtual display failed: {rollback}"
+                        ),
                     }
                 })?;
                 return Err(error);
             }
         };
         let mut state = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            reason: "The IddCx driver controller state lock is poisoned".to_owned(),
         })?;
         let entry = state
             .active_slots
             .iter_mut()
             .find(|entry| entry.slot == slot && pending(entry))
             .ok_or_else(|| InfraError::Conflict {
-                reason: "虚拟屏绑定已变化，请刷新后重试".to_owned(),
+                reason: "The virtual display binding has changed. Refresh and try again".to_owned(),
             })?;
         entry.device_name = name;
         Ok(entry.clone())
@@ -794,11 +811,11 @@ impl IddDriverController {
             .mutation_gate
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                reason: "The IddCx driver controller operation lock is poisoned".to_owned(),
             })?;
         let (remaining, tracked_outputs) = {
             let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })?;
             if guard
                 .active_slots
@@ -843,7 +860,7 @@ impl IddDriverController {
             Some(record.device_name.as_str()),
         )?;
         let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            reason: "The IddCx driver controller state lock is poisoned".to_owned(),
         })?;
         if let Some(pos) = guard
             .protected_mtt
@@ -873,18 +890,18 @@ impl IddDriverController {
             .mutation_gate
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                reason: "The IddCx driver controller operation lock is poisoned".to_owned(),
             })?;
         let (entry, remaining_mtt, tracked_outputs) = {
             let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })?;
             let Some(entry) = guard.active_slots.iter().find(|item| item.slot == slot) else {
                 return Ok(());
             };
             if !still_bound(entry) {
                 return Err(InfraError::VirtualDisplay {
-                    reason: "虚拟屏槽位已重新绑定，已保留新设备，请刷新显示器列表".to_owned(),
+                    reason: "The virtual display slot was rebound; the new device was kept. Refresh the display list".to_owned(),
                 });
             }
             let is_mtt = entry.protocol == IddDriverProtocol::MttVdd;
@@ -909,11 +926,11 @@ impl IddDriverController {
             self.unplug_driver_entry(&entry, remaining_mtt, &tracked_outputs, target_device)?;
         let heartbeat_to_stop = {
             let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })?;
             let Some(pos) = guard.active_slots.iter().position(|item| item.slot == slot) else {
                 return Err(InfraError::Conflict {
-                    reason: "虚拟屏槽位已在驱动事务期间被移除，请刷新显示器列表".to_owned(),
+                    reason: "The virtual display slot was removed during the driver transaction. Refresh the display list".to_owned(),
                 });
             };
             guard.active_slots.remove(pos);
@@ -946,15 +963,15 @@ impl IddDriverController {
             .mutation_gate
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                reason: "The IddCx driver controller operation lock is poisoned".to_owned(),
             })?;
         {
             let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })?;
             if !guard.active_slots.is_empty() {
                 return Err(InfraError::VirtualDisplay {
-                    reason: "仍有受管虚拟屏，已暂停批量清理，请在释放后重试".to_owned(),
+                    reason: "Managed virtual displays still exist; batch cleanup was paused. Try again after releasing them".to_owned(),
                 });
             }
             if slots
@@ -980,7 +997,7 @@ impl IddDriverController {
                 // 同一批屏已由单屏卸载写到 0 时不再重复下发，否则清完记录还须补一次真实归零。
                 let already_clear = {
                     let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                        reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                        reason: "The IddCx driver controller state lock is poisoned".to_owned(),
                     })?;
                     guard.mtt_zero_covered.as_ref().is_some_and(|covered| {
                         slots
@@ -991,7 +1008,7 @@ impl IddDriverController {
                 };
                 if already_clear {
                     let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                        reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                        reason: "The IddCx driver controller state lock is poisoned".to_owned(),
                     })?;
                     guard.protected_mtt.clear();
                     guard.mtt_inventory = counts::MttInventory::Matched;
@@ -1002,14 +1019,15 @@ impl IddDriverController {
                         .state
                         .lock()
                         .map_err(|_| InfraError::VirtualDisplay {
-                            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                            reason: "The IddCx driver controller state lock is poisoned".to_owned(),
                         })?
                         .tracked_mtt_outputs(None);
                     match self.unplug_driver_entry(item, 0, &tracked_outputs, None) {
                         Ok(rebindings) => {
                             let mut guard =
                                 self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                                    reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                                    reason: "The IddCx driver controller state lock is poisoned"
+                                        .to_owned(),
                                 })?;
                             apply_device_rebindings(&mut guard, &rebindings);
                             guard.mtt_zero_covered = Some(
@@ -1035,8 +1053,8 @@ impl IddDriverController {
         } else {
             Err(InfraError::VirtualDisplay {
                 reason: format!(
-                    "冷启动回收虚拟显示器驱动槽位部分失败：{}",
-                    errors.join("；")
+                    "Cold-start reclaim of virtual display driver slots partly failed: {}",
+                    errors.join("; ")
                 ),
             })
         }
@@ -1056,10 +1074,10 @@ impl IddDriverController {
             .mutation_gate
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                reason: "The IddCx driver controller operation lock is poisoned".to_owned(),
             })?;
         let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            reason: "The IddCx driver controller state lock is poisoned".to_owned(),
         })?;
         if let Some(entry) = guard.active_slots.iter_mut().find(|item| item.slot == slot) {
             entry.device_name = name;
@@ -1074,7 +1092,7 @@ impl IddDriverController {
             .lock()
             .map(|g| (g.active_slots.clone(), g.parsec_keepalive.is_some()))
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })
     }
 
@@ -1091,7 +1109,7 @@ impl IddDriverController {
             .mutation_gate
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                reason: "The IddCx driver controller operation lock is poisoned".to_owned(),
             })?;
         self.transport
             .mtt_recover_pending()
@@ -1104,11 +1122,11 @@ impl IddDriverController {
             .mutation_gate
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                reason: "The IddCx driver controller operation lock is poisoned".to_owned(),
             })?;
         {
             let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })?;
             if !guard.active_slots.is_empty() || !guard.protected_mtt.is_empty() {
                 return Ok(());
@@ -1147,11 +1165,11 @@ impl IddDriverController {
             .mutation_gate
             .lock()
             .map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器操作锁已中毒".to_owned(),
+                reason: "The IddCx driver controller operation lock is poisoned".to_owned(),
             })?;
         {
             let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-                reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+                reason: "The IddCx driver controller state lock is poisoned".to_owned(),
             })?;
             if guard.mtt_inventory != counts::MttInventory::Matched
                 || !guard.protected_mtt.is_empty()
@@ -1165,7 +1183,7 @@ impl IddDriverController {
         }
         let rebindings = self.transport_release_mtt(0, gpu.as_ref(), &[], target_device)?;
         let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
-            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+            reason: "The IddCx driver controller state lock is poisoned".to_owned(),
         })?;
         apply_device_rebindings(&mut guard, &rebindings);
         guard.mtt_zero_covered = Some(guard.protected_mtt.clone());

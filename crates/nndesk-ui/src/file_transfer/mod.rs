@@ -94,9 +94,9 @@ impl FileTransferView {
             .collect();
 
         let local_new_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新文件夹名称"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter a new folder name"));
         let remote_new_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入远端新文件夹名称"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter a new remote folder name"));
 
         let local_mkdir_sub = cx.subscribe_in(
             &local_new_folder_input,
@@ -288,7 +288,7 @@ fn render_titlebar(view: &FileTransferView, theme: ThemeTokens, window: &Window)
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child(format!("文件传输 · {}", view.device_name)),
+                        .child(format!("File transfer · {}", view.device_name)),
                 ),
         )
         .child(

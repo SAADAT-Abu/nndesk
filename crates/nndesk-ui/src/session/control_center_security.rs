@@ -41,11 +41,14 @@ pub fn evaluate_host_audio_switch_gates(
     restore_pending: bool,
 ) -> HostAudioSwitchGate {
     let disabled_reason = if !streaming {
-        Some("会话尚未进入串流阶段，暂不可调整远端音频".to_owned())
+        Some(
+            "The session has not started streaming yet, so remote audio cannot be adjusted"
+                .to_owned(),
+        )
     } else if !full_control {
-        Some("当前为仅观看模式，无法控制远端扬声器与断连音频恢复".to_owned())
+        Some("View-only mode: the remote speakers and audio restore on disconnect cannot be controlled".to_owned())
     } else if !supports_host_mute {
-        Some("远端暂不支持远程静音外放，无法启用扬声器静音与断连恢复".to_owned())
+        Some("The remote does not support remote speaker mute, so speaker mute and restore on disconnect cannot be enabled".to_owned())
     } else {
         None
     };
@@ -77,7 +80,7 @@ pub fn evaluate_host_audio_switch_gates_with_confirmation(
         gate.restore_enabled = false;
         if gate.disabled_reason.is_none() {
             gate.restore_disabled_reason =
-                Some("尚未确认远端扬声器静音能力，暂不可恢复断连音频设置".to_owned());
+                Some("The remote speaker mute capability is not confirmed yet, so audio restore on disconnect is unavailable".to_owned());
         }
     }
     gate
@@ -110,48 +113,48 @@ pub fn format_privacy_mode_hint(
         return disabled_reason
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("远端暂不支持防窥模式")
+            .unwrap_or("The remote does not support privacy mode")
             .to_owned();
     }
     if privacy_pending {
-        return "正在等待被控端确认防窥模式切换…".to_owned();
+        return "Waiting for the host to confirm the privacy mode switch…".to_owned();
     }
     match (mode, remote_os) {
         (PrivacyScreenMode::Off, Some(DeviceOs::Windows)) if supports_virtual_display => {
-            "「关闭物理屏」由虚拟屏接管真熄屏，断连自动恢复；本机按 Ctrl+Alt+P 可紧急退出"
+            "“Turn off physical screen” hands real screen-off to a virtual display and recovers automatically on disconnect; press Ctrl+Alt+P locally for an emergency exit"
                 .to_owned()
         }
         (PrivacyScreenMode::Off, Some(DeviceOs::Windows)) => {
-            "「关闭物理屏」在未装虚拟屏驱动时将平滑回退为纯黑幕布；本机按 Ctrl+Alt+P 可紧急退出"
+            "Without a virtual display driver, “Turn off physical screen” falls back smoothly to a plain black curtain; press Ctrl+Alt+P locally for an emergency exit"
                 .to_owned()
         }
         (PrivacyScreenMode::Off, Some(DeviceOs::MacOs)) => {
-            "「关闭物理屏」启用零泄密黑幕与全黑 Gamma 真熄屏；本机按 ⌃⌥P 可紧急退出".to_owned()
+            "“Turn off physical screen” enables a zero-leak black curtain with all-black Gamma real screen-off; press ⌃⌥P locally for an emergency exit".to_owned()
         }
         (PrivacyScreenMode::Off, _) => {
-            "开启后可遮挡远端屏幕防旁窥；「关闭物理屏」优先真熄屏，不支持时平滑回退黑幕布"
+            "Covers the remote screen against onlookers when on; “Turn off physical screen” prefers real screen-off and falls back smoothly to a black curtain when unsupported"
                 .to_owned()
         }
         (PrivacyScreenMode::BlackoutCurtain, Some(DeviceOs::MacOs)) => {
-            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 ⌃⌥P 可紧急退出防窥".to_owned()
+            "Capture-proof privacy black screen on; only you can see the desktop; press ⌃⌥P locally to exit privacy mode in an emergency".to_owned()
         }
         (PrivacyScreenMode::BlackoutCurtain, _) => {
-            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 Ctrl+Alt+P 可紧急退出并锁屏".to_owned()
+            "Capture-proof privacy black screen on; only you can see the desktop; press Ctrl+Alt+P locally to exit in an emergency and lock the screen".to_owned()
         }
         (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows))
             if supports_virtual_display =>
         {
-            "已由虚拟屏接管并真断开物理屏输出，断连自动点亮；本机按 Ctrl+Alt+P 可紧急退出"
+            "A virtual display took over and the physical screen output is really disconnected; it lights up automatically on disconnect; press Ctrl+Alt+P locally for an emergency exit"
                 .to_owned()
         }
         (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) => {
-            "未装虚拟屏驱动，已平滑回退纯黑防窥幕布（安装驱动后可真断物理屏输出）".to_owned()
+            "No virtual display driver installed, so it fell back smoothly to a plain black privacy curtain (install the driver to really disconnect the physical screen output)".to_owned()
         }
         (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::MacOs)) => {
-            "已启用全黑 Gamma 真熄屏与防捕获黑幕，断连自动恢复；本机按 ⌃⌥P 可紧急退出".to_owned()
+            "All-black Gamma real screen-off and the capture-proof black curtain are on and recover automatically on disconnect; press ⌃⌥P locally for an emergency exit".to_owned()
         }
         (PrivacyScreenMode::MonitorPowerOff, _) => {
-            "已开启物理屏真熄屏（无驱动时平滑回退黑幕布），断连后自动恢复".to_owned()
+            "Physical screen real screen-off is on (falls back smoothly to a black curtain without a driver) and recovers automatically after disconnect".to_owned()
         }
     }
 }
@@ -167,9 +170,13 @@ pub fn format_privacy_recovery_hint(
         return None;
     }
     if recovery_pending {
-        Some("远端防窥资源恢复未完成，请点击「关闭」重新执行恢复")
+        Some(
+            "Remote privacy resource recovery did not finish. Click “Off” to run the recovery again",
+        )
     } else if reconcile_required {
-        Some("上一防窥请求确认超时，实际状态待确认，请点击「关闭」尝试恢复")
+        Some(
+            "The previous privacy request confirmation timed out and the actual state is unconfirmed. Click “Off” to try to recover",
+        )
     } else {
         None
     }
@@ -182,13 +189,13 @@ pub fn format_control_center_input_lock_subtitle(
     recovery_pending: bool,
 ) -> &'static str {
     if pending {
-        "正在等待被控端确认…"
+        "Waiting for the host to confirm…"
     } else if recovery_pending {
-        "恢复未完成，点击重新解锁"
+        "Recovery not finished, click to unlock again"
     } else if reconcile_required {
-        "状态待确认，点击尝试解锁恢复"
+        "State unconfirmed, click to try unlocking to recover"
     } else {
-        "屏蔽远端本地物理键鼠输入"
+        "Blocks the remote's local physical keyboard and mouse input"
     }
 }
 
@@ -226,40 +233,40 @@ pub(crate) fn render_security_tab(
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
     let privacy_reason = if privacy_pending {
-        "正在等待被控端确认防窥切换…".to_owned()
+        "Waiting for the host to confirm the privacy switch…".to_owned()
     } else {
         privacy_cap
             .disabled_reason
             .clone()
-            .unwrap_or_else(|| "远端暂不支持防窥模式".to_owned())
+            .unwrap_or_else(|| "The remote does not support privacy mode".to_owned())
     };
     let privacy_status = if !privacy_cap.enabled {
         privacy_cap.badge_or_default()
     } else if privacy_pending {
-        "确认中…"
+        "Confirming…"
     } else if privacy_recovery_pending {
-        "恢复未完成"
+        "Recovery not finished"
     } else if privacy_reconcile {
-        "状态待确认"
+        "State unconfirmed"
     } else {
         match privacy_mode {
-            PrivacyScreenMode::Off => "未开启",
-            PrivacyScreenMode::BlackoutCurtain => "隐私黑屏",
-            PrivacyScreenMode::MonitorPowerOff => "物理屏已关",
+            PrivacyScreenMode::Off => "Off",
+            PrivacyScreenMode::BlackoutCurtain => "Privacy black screen",
+            PrivacyScreenMode::MonitorPowerOff => "Physical screen off",
         }
     };
 
     let mut privacy_trough = apple_segmented_trough(theme);
     for (id, label, mode) in [
-        ("cc-sec-priv-off", "关闭", PrivacyScreenMode::Off),
+        ("cc-sec-priv-off", "Close", PrivacyScreenMode::Off),
         (
             "cc-sec-priv-curtain",
-            "隐私黑屏",
+            "Privacy black screen",
             PrivacyScreenMode::BlackoutCurtain,
         ),
         (
             "cc-sec-priv-poweroff",
-            "关闭物理屏",
+            "Turn off physical screen",
             PrivacyScreenMode::MonitorPowerOff,
         ),
     ] {
@@ -269,9 +276,11 @@ pub(crate) fn render_security_tab(
         let item_disabled = privacy_disabled || recovery_blocked;
         let reason = if recovery_blocked && !privacy_disabled {
             if privacy_recovery_pending {
-                "被控端防窥资源恢复未完成，请先点击「关闭」恢复".to_owned()
+                "The host's privacy resource recovery did not finish. Click “Off” first to recover"
+                    .to_owned()
             } else {
-                "上一防窥请求状态待确认，请先点击「关闭」恢复".to_owned()
+                "The previous privacy request state is unconfirmed. Click “Off” first to recover"
+                    .to_owned()
             }
         } else {
             privacy_reason.clone()
@@ -313,7 +322,7 @@ pub(crate) fn render_security_tab(
     let privacy_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
-            "隐私防窥模式",
+            "Privacy mode",
             Some(SharedString::from(privacy_status)),
         ))
         .child(privacy_trough)
@@ -327,25 +336,24 @@ pub(crate) fn render_security_tab(
         );
 
     let lock_reason = if lock_pending {
-        "正在等待被控端确认键鼠锁定状态…".to_owned()
+        "Waiting for the host to confirm the keyboard & mouse lock state…".to_owned()
     } else {
-        lock_cap
-            .disabled_reason
-            .clone()
-            .unwrap_or_else(|| "远端不支持锁定本地键鼠".to_owned())
+        lock_cap.disabled_reason.clone().unwrap_or_else(|| {
+            "The remote does not support locking its local keyboard & mouse".to_owned()
+        })
     };
     let mute_reason = if mute_pending {
-        "正在等待被控端确认静音切换…".to_owned()
+        "Waiting for the host to confirm the mute switch…".to_owned()
     } else {
         host_audio_gate
             .disabled_reason
             .clone()
             .or_else(|| mute_cap.disabled_reason.clone())
-            .unwrap_or_else(|| "远端不支持静音外放".to_owned())
+            .unwrap_or_else(|| "The remote does not support speaker mute".to_owned())
     };
     let mute_disabled_badge =
         if !view.is_streaming() || view.effective_access_mode() != AccessMode::FullControl {
-            Some("不可用")
+            Some("Unavailable")
         } else if !mute_cap.enabled {
             Some(mute_cap.badge_or_default())
         } else {
@@ -357,30 +365,32 @@ pub(crate) fn render_security_tab(
         .restore_disabled_reason
         .clone()
         .or_else(|| host_audio_gate.disabled_reason.clone())
-        .unwrap_or_else(|| "当前不可设置断开后恢复远端声音".to_owned());
+        .unwrap_or_else(|| {
+            "Restoring remote sound after disconnect cannot be set right now".to_owned()
+        });
     let restore_disabled_badge = if !view.is_streaming() {
-        Some("未串流")
+        Some("Not streaming")
     } else if view.effective_access_mode() != AccessMode::FullControl {
-        Some("仅观看")
+        Some("View only")
     } else if !mute_cap.enabled {
-        Some("不支持")
+        Some("Not supported")
     } else if host_audio_gate.restore_disabled_reason.is_some() {
-        Some("待确认")
+        Some("To be confirmed")
     } else {
         None
     };
     let restore_subtitle = if restore_disabled {
         restore_reason.clone()
     } else {
-        "结束远控时自动还原远端扬声器设置".to_owned()
+        "Restore the remote speaker settings automatically when remote control ends".to_owned()
     };
 
     let switches_card = apple_group_card(theme)
-        .child(apple_section_header(theme, "会话防护开关", None))
+        .child(apple_section_header(theme, "Session protection switches", None))
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-sec-lock-input",
-                label: SharedString::from("锁定远端键鼠"),
+                label: SharedString::from("Lock remote keyboard & mouse"),
                 subtitle: Some(SharedString::from(
                     format_control_center_input_lock_subtitle(
                         lock_pending,
@@ -403,11 +413,11 @@ pub(crate) fn render_security_tab(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-sec-host-mute",
-                label: SharedString::from("静音远端扬声器"),
+                label: SharedString::from("Mute remote speakers"),
                 subtitle: Some(SharedString::from(if mute_pending {
-                    "正在等待被控端确认…"
+                    "Waiting for the host to confirm…"
                 } else {
-                    "静默远端本机外放，不影响主控端收听声音"
+                    "Silences the remote computer's own speakers without affecting audio on the controller"
                 })),
                 checked: control_ack.host_muted,
                 disabled: !host_audio_gate.mute_enabled,
@@ -424,8 +434,8 @@ pub(crate) fn render_security_tab(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-sec-autolock",
-                label: SharedString::from("断开后自动锁屏"),
-                subtitle: Some(SharedString::from("结束远控时自动锁定远端系统桌面")),
+                label: SharedString::from("Lock screen after disconnect"),
+                subtitle: Some(SharedString::from("Locks the remote system desktop automatically when remote control ends")),
                 checked: view.lock_on_disconnect,
                 disabled: false,
                 disabled_badge: None,
@@ -439,7 +449,7 @@ pub(crate) fn render_security_tab(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-sec-restore-audio",
-                label: SharedString::from("断开后恢复远端音量"),
+                label: SharedString::from("Restore remote volume after disconnect"),
                 subtitle: Some(SharedString::from(restore_subtitle)),
                 checked: control_ack.restore_host_audio,
                 disabled: restore_disabled,
@@ -455,20 +465,19 @@ pub(crate) fn render_security_tab(
         ));
 
     let cad_sc = format_local_shortcut(LocalShortcutAction::SendCtrlAltDel);
-    let cad_reason = cad_cap
-        .disabled_reason
-        .clone()
-        .unwrap_or_else(|| "远端不支持 Ctrl+Alt+Del 安全组合键".to_owned());
+    let cad_reason = cad_cap.disabled_reason.clone().unwrap_or_else(|| {
+        "The remote does not support the Ctrl+Alt+Del secure key combination".to_owned()
+    });
     let cad_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
-            "快捷安全指令",
+            "Quick security commands",
             Some(SharedString::from(cad_sc)),
         ))
         .child(apple_action_button(
             "cc-sec-cad",
             Some(IconName::Shield),
-            "发送 Ctrl+Alt+Del",
+            "Send Ctrl+Alt+Del",
             false,
             !cad_cap.enabled,
             theme,

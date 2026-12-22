@@ -1,4 +1,5 @@
-//! Windows 息屏唤醒策略、DXGI 可恢复 HRESULT 分类与采集专用线程构造回归测试。
+//! Regression tests for the Windows screen-off wake policy, DXGI recoverable HRESULT classification
+//! and capture dedicated thread construction.
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -77,7 +78,8 @@ impl VideoEncoder for NoopEncoder {
     }
 }
 
-/// 验证熄屏/锁屏/桌面切换对应的全部 DXGI `HRESULT` 均被判定为可自愈，非桌面类致命错误不误判。
+/// Verifies every DXGI `HRESULT` for screen-off/lock screen/desktop switches is judged
+/// self-healable, and non-desktop fatal errors are not misjudged.
 #[test]
 fn recoverable_dxgi_hresults_cover_access_denied_and_desktop_transitions() {
     for code in [
@@ -99,7 +101,8 @@ fn recoverable_dxgi_hresults_cover_access_denied_and_desktop_transitions() {
     assert!(!is_recoverable_dxgi_capture_hresult(0x8007_0057_u32 as i32)); // E_INVALIDARG
 }
 
-/// 验证 `SYSTEM` 服务模式拥有更宽容的息屏唤醒重试窗口，普通用户模式快速失败暴露清晰引导。
+/// Verifies the `SYSTEM` service mode has a more lenient screen-off wake retry window, while
+/// ordinary user mode fails fast with clear guidance.
 #[test]
 fn startup_retry_budget_scales_with_system_privilege() {
     let sys_budget = startup_capture_retry_budget(true);
@@ -115,7 +118,8 @@ fn startup_retry_budget_scales_with_system_privilege() {
     assert!((400..=1_000).contains(&total_user_ms));
 }
 
-/// 验证唤醒脉冲冷却判定在首次立即触发、冷却期内抑制、冷却期后重新放行。
+/// Verifies the wake pulse cooldown decision fires immediately the first time, suppresses within
+/// the cooldown and allows again after it.
 #[test]
 fn wake_pulse_cooldown_suppresses_high_frequency_retries() {
     let t0 = Instant::now();
@@ -133,8 +137,10 @@ fn wake_pulse_cooldown_suppresses_high_frequency_retries() {
     ));
 }
 
-/// 验证 `HostMediaRunner::spawn_with_capturer_builder` 在专用 `nndesk-host-media` 线程内构建采集器，
-/// 且构造失败时同步回传原始错误并干净回收线程。
+/// Verifies `HostMediaRunner::spawn_with_capturer_builder` builds the capturer inside the dedicated
+/// `nndesk-host-media` thread,
+/// and that on construction failure it passes back the original error synchronously and reaps the
+/// thread cleanly.
 #[test]
 fn host_media_runner_builds_capturer_on_dedicated_media_thread() {
     let built_on_media_thread = Arc::new(AtomicBool::new(false));
@@ -174,7 +180,8 @@ fn host_media_runner_builds_capturer_on_dedicated_media_thread() {
     assert!(err.to_string().contains("0x80070005"));
 }
 
-/// 回归测试：DXGI 启动重试预算耗尽时，仅可恢复 HRESULT（如锁屏 `0x80070005` / `ACCESS_LOST`）进入延迟恢复态。
+/// Regression test: when the DXGI startup retry budget is exhausted, only recoverable HRESULTs
+/// (such as lock screen `0x80070005` / `ACCESS_LOST`) enter the delayed recovery state.
 #[cfg(windows)]
 #[test]
 fn deferred_dxgi_startup_recovery_policy_matches_recoverable_hresults() {

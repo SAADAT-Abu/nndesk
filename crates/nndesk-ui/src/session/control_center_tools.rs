@@ -51,12 +51,12 @@ fn render_quick_tools_grid(
     let term_reason = term_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "被控端暂不支持远程终端".to_owned());
+        .unwrap_or_else(|| "The host does not support the remote terminal yet".to_owned());
     let term_tip = SharedString::from(term_reason.clone());
     let term_sc = format_local_shortcut(LocalShortcutAction::OpenRemoteTerminal);
 
     apple_group_card(theme)
-        .child(apple_section_header(theme, "常用工具", None))
+        .child(apple_section_header(theme, "Common tools", None))
         .child(
             div()
                 .flex()
@@ -66,7 +66,7 @@ fn render_quick_tools_grid(
                     AppleToolTileSpec {
                         id: "cc-tool-files",
                         icon: IconName::FolderOpen,
-                        label: "文件传输",
+                        label: "File transfer",
                         shortcut: None,
                         active: false,
                         disabled: false,
@@ -78,7 +78,7 @@ fn render_quick_tools_grid(
                             Ok(()) => {
                                 view.close_control_center(cx);
                                 view.reset_os_input_hooks();
-                                view.show_banner_note("已打开文件传输窗口", cx);
+                                view.show_banner_note("Opened the file transfer window", cx);
                             }
                             Err(err) => {
                                 view.close_control_center_with_focus(window, cx);
@@ -91,7 +91,7 @@ fn render_quick_tools_grid(
                     AppleToolTileSpec {
                         id: "cc-tool-terminal",
                         icon: IconName::SquareTerminal,
-                        label: "远程终端",
+                        label: "Remote terminal",
                         shortcut: Some(term_sc),
                         active: false,
                         disabled: !term_cap.enabled,
@@ -116,7 +116,7 @@ fn render_quick_tools_grid(
                     AppleToolTileSpec {
                         id: "cc-tool-port-forward",
                         icon: IconName::Network,
-                        label: "端口映射",
+                        label: "Port forwarding",
                         shortcut: None,
                         active: view.port_forward_modal_open,
                         disabled: false,
@@ -131,7 +131,7 @@ fn render_quick_tools_grid(
                     AppleToolTileSpec {
                         id: "cc-tool-screenshot",
                         icon: IconName::Image,
-                        label: "截取画面",
+                        label: "Capture screenshot",
                         shortcut: None,
                         active: false,
                         disabled: false,
@@ -163,7 +163,7 @@ fn render_peripherals_card(
     let clip_reason = clip_cap
         .disabled_reason
         .clone()
-        .unwrap_or_else(|| "远端未启用剪贴板同步".to_owned());
+        .unwrap_or_else(|| "The remote has not enabled clipboard sync".to_owned());
     let syskeys_supported = cfg!(windows);
     let active_mouse_mode = if game_locked {
         view.preferred_desktop_cursor_mode
@@ -181,7 +181,7 @@ fn render_peripherals_card(
     let mouse_trough = apple_segmented_trough(theme)
         .child(apple_segment_item(
             "cc-mouse-auto",
-            "自动",
+            "Auto",
             active_mouse_mode == CursorMode::Smart,
             false,
             theme,
@@ -191,7 +191,7 @@ fn render_peripherals_card(
         ))
         .child(apple_segment_item(
             "cc-mouse-remote",
-            "远端光标",
+            "Remote cursor",
             active_mouse_mode == CursorMode::RemoteRendered,
             false,
             theme,
@@ -201,7 +201,7 @@ fn render_peripherals_card(
         ))
         .child(apple_segment_item(
             "cc-mouse-local",
-            "本地光标",
+            "Local cursor",
             matches!(
                 active_mouse_mode,
                 CursorMode::DesktopLocal | CursorMode::GameRelativeLocked
@@ -214,7 +214,7 @@ fn render_peripherals_card(
         ));
 
     apple_group_card(theme)
-        .child(apple_section_header(theme, "操控与外设", None))
+        .child(apple_section_header(theme, "Control & peripherals", None))
         .when_some(cursor_fallback_note, |card, note| {
             card.child(
                 div()
@@ -228,9 +228,9 @@ fn render_peripherals_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-tool-viewonly",
-                label: SharedString::from("只读观看模式"),
+                label: SharedString::from("Read-only view mode"),
                 subtitle: Some(SharedString::from(format!(
-                    "屏蔽远端键鼠输入 · {}",
+                    "Blocks remote keyboard and mouse input · {}",
                     format_local_shortcut(LocalShortcutAction::ToggleViewOnly)
                 ))),
                 checked: is_view_only,
@@ -246,9 +246,9 @@ fn render_peripherals_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-tool-game-lock",
-                label: SharedString::from("游戏相对锁鼠"),
+                label: SharedString::from("Relative mouse lock for games"),
                 subtitle: Some(SharedString::from(format!(
-                    "第一人称视角相对位移 · {}",
+                    "Relative movement for first-person views · {}",
                     format_local_shortcut(LocalShortcutAction::ToggleCursorMode)
                 ))),
                 checked: game_locked,
@@ -264,8 +264,8 @@ fn render_peripherals_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-tool-game-mode",
-                label: SharedString::from("高刷游戏模式"),
-                subtitle: Some(SharedString::from("一键切换 144 fps 与低延迟锁鼠")),
+                label: SharedString::from("High refresh game mode"),
+                subtitle: Some(SharedString::from("Switch to 144 fps with low-latency mouse lock in one click")),
                 checked: view.game_mode_active,
                 disabled: false,
                 disabled_badge: None,
@@ -279,7 +279,7 @@ fn render_peripherals_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-tool-clipboard",
-                label: SharedString::from("双向剪贴板"),
+                label: SharedString::from("Two-way clipboard"),
                 subtitle: None,
                 checked: profile.clipboard_sync,
                 disabled: !clip_cap.enabled,
@@ -292,9 +292,9 @@ fn render_peripherals_card(
                 view.apply_profile_with_note(
                     next,
                     if *checked {
-                        "已开启双向剪贴板"
+                        "Two-way clipboard on"
                     } else {
-                        "已关闭双向剪贴板"
+                        "Two-way clipboard off"
                     },
                     cx,
                 );
@@ -306,15 +306,15 @@ fn render_peripherals_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-tool-syskeys",
-                label: SharedString::from("透传系统快捷键"),
+                label: SharedString::from("Pass through system shortcuts"),
                 subtitle: Some(SharedString::from(if syskeys_supported {
-                    "将 Win / Alt+Tab 等组合键直接送达远端"
+                    "Sends combinations such as Win / Alt+Tab directly to the remote"
                 } else {
-                    "仅 Windows 主控端支持低级截获系统快捷键"
+                    "Only Windows controllers support low-level capture of system shortcuts"
                 })),
                 checked: syskeys_supported && view.capture_system_combos,
                 disabled: !syskeys_supported,
-                disabled_badge: (!syskeys_supported).then_some("仅 Windows"),
+                disabled_badge: (!syskeys_supported).then_some("Windows only"),
             },
             theme,
             cx.listener(|view, _, window, cx| {
@@ -325,7 +325,7 @@ fn render_peripherals_card(
             Some(Box::new(cx.listener(|view, _, _, cx| {
                 view.show_banner_with_tone(
                     BannerTone::Info,
-                    "当前主控端操作系统暂不支持截获全局系统组合键",
+                    "This controller operating system does not support capturing global system key combinations yet",
                     cx,
                 );
             }))),
@@ -336,7 +336,7 @@ fn render_peripherals_card(
                 .flex_col()
                 .gap(px(5.0))
                 .pt(px(2.0))
-                .child(apple_section_header(theme, "鼠标渲染模式", None))
+                .child(apple_section_header(theme, "Mouse rendering mode", None))
                 .child(mouse_trough),
         )
         .child(
@@ -356,7 +356,7 @@ fn render_peripherals_card(
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.open_shortcut_settings_from_menu(window, cx);
                 }))
-                .child("快捷键设置…")
+                .child("Shortcut settings…")
                 .child(
                     Icon::new(IconName::ChevronRight)
                         .size(px(13.0))
@@ -377,12 +377,12 @@ fn render_debug_and_power_card(
     let strip_hidden = view.fullscreen_hud.is_trigger_strip_hidden();
 
     apple_group_card(theme)
-        .child(apple_section_header(theme, "调试与电源", None))
+        .child(apple_section_header(theme, "Debugging & power", None))
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-debug-hud",
-                label: SharedString::from("性能监控浮窗"),
-                subtitle: Some(SharedString::from(format!("快捷键 {hud_sc}"))),
+                label: SharedString::from("Performance overlay"),
+                subtitle: Some(SharedString::from(format!("Shortcut {hud_sc}"))),
                 checked: view.hud_visible,
                 disabled: false,
                 disabled_badge: None,
@@ -396,8 +396,8 @@ fn render_debug_and_power_card(
         .child(apple_switch_row(
             AppleSwitchRowSpec {
                 id: "cc-debug-hide-fs-strip",
-                label: SharedString::from("隐藏全屏顶部提示条"),
-                subtitle: Some(SharedString::from(format!("快捷键 {strip_sc}"))),
+                label: SharedString::from("Hide the full-screen top bar"),
+                subtitle: Some(SharedString::from(format!("Shortcut {strip_sc}"))),
                 checked: strip_hidden,
                 disabled: false,
                 disabled_badge: None,
@@ -417,14 +417,17 @@ fn render_debug_and_power_card(
                 .child(div().flex_1().child(apple_action_button(
                     "cc-debug-refresh-idr",
                     Some(IconName::RefreshCw),
-                    "刷新画面",
+                    "Refresh view",
                     false,
                     false,
                     theme,
                     cx.listener(|view, _, window, cx| {
                         view.close_control_center_with_focus(window, cx);
                         match view.bridge.request_idr(IdrReason::ManualRefresh) {
-                            Ok(()) => view.show_banner_note("已请求刷新远端关键帧画面", cx),
+                            Ok(()) => view.show_banner_note(
+                                "Requested a refreshed key frame from the remote",
+                                cx,
+                            ),
                             Err(err) => view.show_error_banner(err, cx),
                         }
                     }),
@@ -432,7 +435,7 @@ fn render_debug_and_power_card(
                 .child(div().flex_1().child(apple_action_button(
                     "cc-debug-export-diag",
                     Some(IconName::FileText),
-                    "导出诊断日志",
+                    "Export diagnostic logs",
                     false,
                     false,
                     theme,
@@ -457,7 +460,7 @@ fn render_debug_and_power_card(
                 .child(div().flex_1().child(apple_action_button(
                     "cc-power-restart",
                     Some(IconName::RotateCw),
-                    "重启远端…",
+                    "Restart remote…",
                     true,
                     false,
                     theme,
@@ -468,7 +471,7 @@ fn render_debug_and_power_card(
                 .child(div().flex_1().child(apple_action_button(
                     "cc-power-shutdown",
                     Some(IconName::Power),
-                    "关闭远端…",
+                    "Shut down remote…",
                     true,
                     false,
                     theme,

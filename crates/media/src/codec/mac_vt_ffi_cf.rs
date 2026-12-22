@@ -1,5 +1,6 @@
-//! macOS CoreFoundation 引用计数 RAII 守卫（`CfRef` / `SendCvPixelBuffer`）、字典构造器
-//! 与 VideoToolbox 会话属性写入辅助函数。
+//! macOS CoreFoundation reference counting RAII guards (`CfRef` / `SendCvPixelBuffer`), dictionary
+//! builders
+//! and VideoToolbox session property writing helpers.
 //!
 //! @author kongweiguang
 
@@ -26,37 +27,42 @@ use crate::codec::mac_vt_policy::{
     VtColorPrimaries, VtColorimetry, VtDataRateLimit, VtTransferFunction, VtYCbCrMatrix,
 };
 
-/// CoreFoundation 引用计数对象 RAII 守卫：支持 `CFRetain` 克隆与析构时自动 `CFRelease`。
+/// RAII guard of a reference-counted CoreFoundation object: supports `CFRetain` cloning and
+/// automatic `CFRelease` on drop.
 pub struct CfRef {
     ptr: CfTypeRef,
 }
 
 impl CfRef {
-    /// 接管已拥有 `+1` 引用计数（Create/Copy 规则）的 CoreFoundation 指针。
+    /// Takes over a CoreFoundation pointer that already owns a `+1` reference (the Create/Copy
+    /// rule).
     pub fn from_owned(ptr: CfTypeRef) -> Option<Self> {
         (!ptr.is_null()).then_some(Self { ptr })
     }
 
-    /// 对借用指针（Get 规则）执行 `CFRetain` 获取独立 `+1` 生命周期所有权。
+    /// Runs `CFRetain` on a borrowed pointer (the Get rule) to obtain separate `+1` lifetime
+    /// ownership.
     ///
     /// # Safety
-    /// 调用方须保证非空的 `ptr` 指向有效的 CoreFoundation 对象。
+    /// The caller must guarantee the non-null `ptr` points at a valid CoreFoundation object.
     pub unsafe fn retain_borrowed(ptr: CfTypeRef) -> Option<Self> {
         if ptr.is_null() {
             None
         } else {
-            // SAFETY: `ptr` 非空且由调用方保证为有效 CoreFoundation 对象，`CFRetain` 原子递增引用计数。
+            // SAFETY: `ptr` is non-null and the caller guarantees it is a valid CoreFoundation
+            // object; `CFRetain` increments the reference count atomically.
             let retained = unsafe { cf_retain(ptr) };
             (!retained.is_null()).then_some(Self { ptr: retained })
         }
     }
 
-    /// 返回底层只读指针。
+    /// Returns the underlying read-only pointer.
     pub fn as_ptr(&self) -> CfTypeRef {
         self.ptr
     }
 
-    /// 返回底层可变指针（用于 `CVPixelBufferRef` / `CMBlockBufferRef` / `CMSampleBufferRef`）。
+    /// Returns the underlying mutable pointer (for `CVPixelBufferRef` / `CMBlockBufferRef` /
+    /// `CMSampleBufferRef`).
     pub fn as_mut_ptr(&self) -> *mut c_void {
         self.ptr as *mut c_void
     }
@@ -64,7 +70,8 @@ impl CfRef {
 
 impl Clone for CfRef {
     fn clone(&self) -> Self {
-        // SAFETY: `self.ptr` 为本实例有效持有的 CoreFoundation 对象，`CFRetain` 线程安全。
+        // SAFETY: `self.ptr` is a CoreFoundation object validly held by this instance, and
+        // `CFRetain` is thread-safe.
         let retained = unsafe { cf_retain(self.ptr) };
         Self { ptr: retained }
     }
@@ -73,48 +80,53 @@ impl Clone for CfRef {
 impl Drop for CfRef {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` 为本守卫独占持有的 `+1` 引用计数对象。
+            // SAFETY: `self.ptr` is a `+1` reference-counted object held exclusively by this guard.
             unsafe { cf_release(self.ptr) };
         }
     }
 }
 
-/// 跨采集/编码线程安全传递的 `IOSurface` 支撑 `CVPixelBufferRef` RAII 句柄：
-/// 新帧覆写或克隆释放时立即触发 `CFRelease`，严防耗尽 ScreenCaptureKit 缓冲池。
+/// RAII handle of an `IOSurface`-backed `CVPixelBufferRef` passed safely across capture/encode
+/// threads:
+/// `CFRelease` fires immediately when a new frame overwrites it or a clone is released, strictly
+/// preventing the ScreenCaptureKit buffer pool from being exhausted.
 #[derive(Clone)]
 pub struct SendCvPixelBuffer(CfRef);
 
-// SAFETY: CoreVideo `CVPixelBufferRef`（尤其 `IOSurface` 支撑缓冲）的 `CFRetain`/`CFRelease` 为原子操作，
-// 且采集产出后仅作只读硬件编码输入跨线程移交。
+// SAFETY: `CFRetain`/`CFRelease` on a CoreVideo `CVPixelBufferRef` (especially an
+// `IOSurface`-backed buffer) are atomic operations,
+// and after capture it is only handed across threads as read-only hardware encode input.
 unsafe impl Send for SendCvPixelBuffer {}
 unsafe impl Sync for SendCvPixelBuffer {}
 
 impl SendCvPixelBuffer {
-    /// 接管已拥有 `+1` 引用计数的 `CVPixelBufferRef`。
+    /// Takes over a `CVPixelBufferRef` that already owns a `+1` reference.
     pub fn from_owned(ptr: CvPixelBufferRef) -> Option<Self> {
         CfRef::from_owned(ptr as CfTypeRef).map(Self)
     }
 
-    /// 零开销转移既有 `CfRef`（`CVPixelBuffer`）所有权，避免额外 `CFRetain`/`CFRelease` 或 `mem::forget`。
+    /// Moves ownership of an existing `CfRef` (`CVPixelBuffer`) at zero cost, avoiding an extra
+    /// `CFRetain`/`CFRelease` or `mem::forget`.
     pub fn from_cf_ref(cf: CfRef) -> Self {
         Self(cf)
     }
 
-    /// 返回底层 `CVPixelBufferRef` 供 `VTCompressionSessionEncodeFrame` 或 Metal 缩小器消费。
+    /// Returns the underlying `CVPixelBufferRef` for `VTCompressionSessionEncodeFrame` or the Metal
+    /// downscaler to consume.
     pub fn as_raw(&self) -> CvPixelBufferRef {
         self.0.as_mut_ptr()
     }
 }
 
-/// `CFMutableDictionary` 轻量构造器。
+/// Lightweight `CFMutableDictionary` builder.
 pub struct CfDictBuilder {
     dict: CfMutableDictionaryRef,
 }
 
 impl CfDictBuilder {
-    /// 创建带标准 `kCFTypeDictionary*CallBacks` 的可变字典。
+    /// Creates a mutable dictionary with the standard `kCFTypeDictionary*CallBacks`.
     pub fn new(capacity: isize) -> Result<Self, AppError> {
-        // SAFETY: 传入标准系统分配器与回调函数表地址。
+        // SAFETY: passes the standard system allocator and callback table addresses.
         let dict = unsafe {
             cf_dictionary_create_mutable(
                 K_CF_ALLOCATOR_DEFAULT,
@@ -124,20 +136,22 @@ impl CfDictBuilder {
             )
         };
         if dict.is_null() {
-            return Err(AppError::Media("创建 CFMutableDictionary 失败".to_owned()));
+            return Err(AppError::Media(
+                "Failed to create CFMutableDictionary".to_owned(),
+            ));
         }
         Ok(Self { dict })
     }
 
-    /// 写入原始 `CFTypeRef` 键值（字典内部自动 `CFRetain`）。
+    /// Writes a raw `CFTypeRef` key/value (the dictionary `CFRetain`s internally).
     pub(crate) fn set_raw(&mut self, key: CfStringRef, value: CfTypeRef) {
-        // SAFETY: `self.dict` 与键值均为有效 CoreFoundation 对象。
+        // SAFETY: `self.dict` and the key/value are all valid CoreFoundation objects.
         unsafe { cf_dictionary_set_value(self.dict, key, value) };
     }
 
-    /// 写入布尔键值。
+    /// Writes a boolean key/value.
     pub fn set_bool(&mut self, key: CfStringRef, value: bool) {
-        // SAFETY: 系统只读布尔常量。
+        // SAFETY: read-only system boolean constants.
         let cf_bool = unsafe {
             if value {
                 K_CF_BOOLEAN_TRUE
@@ -148,14 +162,14 @@ impl CfDictBuilder {
         self.set_raw(key, cf_bool);
     }
 
-    /// 写入 32 位整型键值。
+    /// Writes a 32-bit integer key/value.
     pub fn set_i32(&mut self, key: CfStringRef, value: i32) -> Result<(), AppError> {
         let num = create_cf_i32(value)?;
         self.set_raw(key, num.as_ptr());
         Ok(())
     }
 
-    /// 返回只读字典指针。
+    /// Returns the read-only dictionary pointer.
     pub fn as_dict(&self) -> CfDictionaryRef {
         self.dict as CfDictionaryRef
     }
@@ -164,15 +178,15 @@ impl CfDictBuilder {
 impl Drop for CfDictBuilder {
     fn drop(&mut self) {
         if !self.dict.is_null() {
-            // SAFETY: `self.dict` 由本实例独占创建。
+            // SAFETY: `self.dict` was created exclusively by this instance.
             unsafe { cf_release(self.dict as CfTypeRef) };
         }
     }
 }
 
-/// 构造托管 `CFNumber`（`SInt32`）。
+/// Builds a managed `CFNumber` (`SInt32`).
 pub fn create_cf_i32(value: i32) -> Result<CfRef, AppError> {
-    // SAFETY: 类型与指针宽度严格匹配。
+    // SAFETY: the type matches the pointer width exactly.
     let ptr = unsafe {
         cf_number_create(
             K_CF_ALLOCATOR_DEFAULT,
@@ -180,12 +194,13 @@ pub fn create_cf_i32(value: i32) -> Result<CfRef, AppError> {
             (&raw const value).cast(),
         )
     };
-    CfRef::from_owned(ptr).ok_or_else(|| AppError::Media("创建 CFNumber(i32) 失败".to_owned()))
+    CfRef::from_owned(ptr)
+        .ok_or_else(|| AppError::Media("Failed to create CFNumber(i32)".to_owned()))
 }
 
-/// 构造托管 `CFNumber`（`SInt64`）。
+/// Builds a managed `CFNumber` (`SInt64`).
 pub fn create_cf_i64(value: i64) -> Result<CfRef, AppError> {
-    // SAFETY: 类型与指针宽度严格匹配。
+    // SAFETY: the type matches the pointer width exactly.
     let ptr = unsafe {
         cf_number_create(
             K_CF_ALLOCATOR_DEFAULT,
@@ -193,12 +208,13 @@ pub fn create_cf_i64(value: i64) -> Result<CfRef, AppError> {
             (&raw const value).cast(),
         )
     };
-    CfRef::from_owned(ptr).ok_or_else(|| AppError::Media("创建 CFNumber(i64) 失败".to_owned()))
+    CfRef::from_owned(ptr)
+        .ok_or_else(|| AppError::Media("Failed to create CFNumber(i64)".to_owned()))
 }
 
-/// 构造托管 `CFNumber`（`Float64` / `f64`，用于 `0.5s` `DataRateLimits` 窗口）。
+/// Builds a managed `CFNumber` (`Float64` / `f64`, for the `0.5s` `DataRateLimits` window).
 pub fn create_cf_f64(value: f64) -> Result<CfRef, AppError> {
-    // SAFETY: 类型与 IEEE-754 64 位浮点宽度严格匹配。
+    // SAFETY: the type matches the IEEE-754 64-bit float width exactly.
     let ptr = unsafe {
         cf_number_create(
             K_CF_ALLOCATOR_DEFAULT,
@@ -206,12 +222,14 @@ pub fn create_cf_f64(value: f64) -> Result<CfRef, AppError> {
             (&raw const value).cast(),
         )
     };
-    CfRef::from_owned(ptr).ok_or_else(|| AppError::Media("创建 CFNumber(f64) 失败".to_owned()))
+    CfRef::from_owned(ptr)
+        .ok_or_else(|| AppError::Media("Failed to create CFNumber(f64)".to_owned()))
 }
 
-/// 从 UTF-8 字符串构造托管 `CFString`（用于跨 SDK 版本动态设置 `"HEVC_Main444_AutoLevel"` 与 `"ThroughputMode"`）。
+/// Builds a managed `CFString` from a UTF-8 string (for setting `"HEVC_Main444_AutoLevel"` and
+/// `"ThroughputMode"` dynamically across SDK versions).
 pub fn create_cf_str(text: &str) -> Result<CfRef, AppError> {
-    // SAFETY: `text.as_ptr()` 与 `text.len()` 为合法 UTF-8 字节序列。
+    // SAFETY: `text.as_ptr()` and `text.len()` form a valid UTF-8 byte sequence.
     let ptr = unsafe {
         cf_string_create_with_bytes(
             K_CF_ALLOCATOR_DEFAULT,
@@ -221,10 +239,11 @@ pub fn create_cf_str(text: &str) -> Result<CfRef, AppError> {
             0,
         )
     };
-    CfRef::from_owned(ptr).ok_or_else(|| AppError::Media(format!("创建 CFString({text}) 失败")))
+    CfRef::from_owned(ptr)
+        .ok_or_else(|| AppError::Media(format!("Failed to create CFString({text})")))
 }
 
-/// 将领域层 `VideoCodecKind` 映射为 CoreMedia FourCC。
+/// Maps the domain `VideoCodecKind` to a CoreMedia FourCC.
 pub const fn vt_codec_type(codec: VideoCodecKind) -> Option<u32> {
     match codec {
         VideoCodecKind::H264 => Some(K_CM_VIDEO_CODEC_TYPE_H264),
@@ -233,22 +252,23 @@ pub const fn vt_codec_type(codec: VideoCodecKind) -> Option<u32> {
     }
 }
 
-/// 为 VideoToolbox 会话写入 `CFTypeRef` 属性。
+/// Writes a `CFTypeRef` property on a VideoToolbox session.
 pub(crate) fn vt_set_property(
     session: *mut c_void,
     key: CfStringRef,
     value: CfTypeRef,
 ) -> OsStatus {
-    // SAFETY: 调用方保证会话与键值句柄有效。
+    // SAFETY: the caller guarantees the session and key/value handles are valid.
     unsafe { vt_session_set_property(session, key, value) }
 }
 
-/// 为 VideoToolbox 会话写入 `i32` 属性。
+/// Writes an `i32` property on a VideoToolbox session.
 pub fn vt_set_i32_property(session: *mut c_void, key: CfStringRef, value: i32) -> OsStatus {
     create_cf_i32(value).map_or(-1, |num| vt_set_property(session, key, num.as_ptr()))
 }
 
-/// 按动态字符串键名为 VideoToolbox 会话写入 `i32` 属性（如最佳努力 `"ThroughputMode" = 5`）。
+/// Writes an `i32` property on a VideoToolbox session by a dynamic string key name (such as the
+/// best-effort `"ThroughputMode" = 5`).
 pub fn vt_set_named_i32_property(session: *mut c_void, key_name: &str, value: i32) -> OsStatus {
     let (Ok(key), Ok(num)) = (create_cf_str(key_name), create_cf_i32(value)) else {
         return -1;
@@ -256,7 +276,8 @@ pub fn vt_set_named_i32_property(session: *mut c_void, key_name: &str, value: i3
     vt_set_property(session, key.as_ptr(), num.as_ptr())
 }
 
-/// 为编码会话配置滑动窗口突发上限 `DataRateLimits = [window_bytes, window_seconds]`（`0.5s` / `1.35x`）。
+/// Configures the sliding window burst cap `DataRateLimits = [window_bytes, window_seconds]` for an
+/// encode session (`0.5s` / `1.35x`).
 pub fn vt_set_data_rate_limit(session: *mut c_void, limit: VtDataRateLimit) -> OsStatus {
     let (Ok(bytes_num), Ok(secs_num)) = (
         create_cf_i64(limit.window_bytes),
@@ -265,7 +286,8 @@ pub fn vt_set_data_rate_limit(session: *mut c_void, limit: VtDataRateLimit) -> O
         return -1;
     };
     let values = [bytes_num.as_ptr(), secs_num.as_ptr()];
-    // SAFETY: `values` 含 2 个有效 `CFNumberRef`，回调表为系统标准 `kCFTypeArrayCallBacks`。
+    // SAFETY: `values` holds 2 valid `CFNumberRef`s, and the callback table is the standard system
+    // `kCFTypeArrayCallBacks`.
     let arr_ptr: CfArrayRef = unsafe {
         cf_array_create(
             K_CF_ALLOCATOR_DEFAULT,
@@ -277,14 +299,15 @@ pub fn vt_set_data_rate_limit(session: *mut c_void, limit: VtDataRateLimit) -> O
     let Some(array) = CfRef::from_owned(arr_ptr) else {
         return -1;
     };
-    // SAFETY: 系统静态属性键常量只读。
+    // SAFETY: system static property key constants are read-only.
     let key = unsafe { K_VT_COMP_PROP_DATA_RATE_LIMITS };
     vt_set_property(session, key, array.as_ptr())
 }
 
-/// 将策略层 `VtColorimetry` 映射为 CoreVideo 三个 VUI 常量指针 `(primaries, transfer, matrix)`。
+/// Maps the policy layer `VtColorimetry` to the three CoreVideo VUI constant pointers
+/// `(primaries, transfer, matrix)`.
 pub fn vt_colorimetry_refs(colorimetry: VtColorimetry) -> (CfStringRef, CfStringRef, CfStringRef) {
-    // SAFETY: 只读系统框架静态常量。
+    // SAFETY: read-only system framework static constants.
     unsafe {
         let primaries = match colorimetry.primaries {
             VtColorPrimaries::ItuR709 => K_CV_IMAGE_BUFFER_COLOR_PRIMARIES_ITU_R_709_2,

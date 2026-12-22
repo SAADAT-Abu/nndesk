@@ -66,9 +66,9 @@ pub(super) fn render(
                             view.path_feedback
                                 .begin_manual_p2p_upgrade(std::time::Instant::now());
                             cx.notify();
-                            "已开始尝试切换 P2P 直连…"
+                            "Started trying to switch to a P2P direct connection…"
                         } else {
-                            "当前暂无法发起切换，请稍后再试"
+                            "Cannot start switching right now. Please try again later"
                         };
                         view.show_banner_with_tone(BannerTone::Info, message, cx);
                     }))

@@ -1,4 +1,5 @@
-//! STUN 与直连探测共用套接字选项，单个不可达候选不应中断后续收包。
+//! Socket options shared by STUN and direct probes; a single unreachable candidate should not stop
+//! later receives.
 //!
 //! @author kongweiguang
 
@@ -7,7 +8,8 @@ use std::{
     net::{SocketAddr, UdpSocket},
 };
 
-/// 在注册到异步运行时前关闭 WinSock 的 UDP 端口不可达上报，保留真正的初始化错误。
+/// Turns off WinSock UDP port unreachable reporting before registering with the async runtime,
+/// keeping real initialization errors.
 #[cfg(windows)]
 pub fn disable_udp_connreset(socket: &UdpSocket) -> io::Result<()> {
     use std::{os::windows::io::AsRawSocket, ptr};
@@ -17,7 +19,8 @@ pub fn disable_udp_connreset(socket: &UdpSocket) -> io::Result<()> {
 
     let disabled: windows_sys::core::BOOL = 0;
     let mut returned = 0;
-    // SAFETY: 同步调用期间句柄由 socket 持有，输入 BOOL 与返回字节数均为有效栈地址。
+    // SAFETY: the handle is held by socket during the synchronous call, and the input BOOL and
+    // returned byte count are valid stack addresses.
     let status = unsafe {
         WSAIoctl(
             socket.as_raw_socket() as _,
@@ -37,13 +40,14 @@ pub fn disable_udp_connreset(socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-/// 非 Windows 系统没有这项 WinSock 设置，沿用平台的 UDP 错误语义。
+/// Non-Windows systems have no such WinSock setting and keep the platform's UDP error semantics.
 #[cfg(not(windows))]
 pub fn disable_udp_connreset(_socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
-/// 先配置再交给 Tokio，避免首次探测在套接字选项生效前发出。
+/// Configures first, then hands over to Tokio, so the first probe is never sent before the socket
+/// options take effect.
 pub async fn bind_resilient_udp_socket(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
     let socket = UdpSocket::bind(addr)?;
     socket.set_nonblocking(true)?;
@@ -51,7 +55,8 @@ pub async fn bind_resilient_udp_socket(addr: SocketAddr) -> io::Result<tokio::ne
     tokio::net::UdpSocket::from_std(socket)
 }
 
-/// 这些接收错误允许继续等待其他候选；权限与套接字配置错误应交由调用方处理。
+/// These receive errors allow waiting for other candidates; permission and socket configuration
+/// errors should be left to the caller.
 pub fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     #[cfg(windows)]
     if matches!(err.raw_os_error(), Some(10054 | 10052)) {
@@ -67,7 +72,8 @@ pub fn is_transient_udp_recv_error(err: &io::Error) -> bool {
     )
 }
 
-/// 按绑定地址族设置单播跳数，拒绝零或溢出值，避免平台截断后报告成功。
+/// Sets the unicast hop count by the bound address family, rejecting zero or overflowing values so
+/// platform truncation is not reported as success.
 pub fn try_set_low_ttl(socket: &tokio::net::UdpSocket, ttl: u32) -> bool {
     if !(1..=255).contains(&ttl) {
         return false;
@@ -82,7 +88,8 @@ pub fn try_set_low_ttl(socket: &tokio::net::UdpSocket, ttl: u32) -> bool {
         .is_ok()
 }
 
-/// 读取当前单播 TTL/Hop Limit，供可选低 TTL 预热在结束后恢复系统原值而非硬编码。
+/// Reads the current unicast TTL/Hop Limit, so the optional low-TTL warm-up can restore the
+/// original system value afterwards instead of a hard-coded one.
 pub fn try_get_unicast_ttl(socket: &tokio::net::UdpSocket) -> Option<u32> {
     let options = socket2::SockRef::from(socket);
     let addr = socket.local_addr().ok()?;
@@ -92,7 +99,8 @@ pub fn try_get_unicast_ttl(socket: &tokio::net::UdpSocket) -> Option<u32> {
     }
 }
 
-/// 恢复先前记录的原始 TTL；失败时调用方必须弃用该套接字，避免带错误跳数继续发包或交接。
+/// Restores the previously recorded original TTL; on failure the caller must abandon the socket, so
+/// it does not keep sending or hand over with the wrong hop count.
 pub fn restore_unicast_ttl(socket: &tokio::net::UdpSocket, ttl: u32) -> bool {
     if !(1..=255).contains(&ttl) {
         return false;

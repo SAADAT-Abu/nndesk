@@ -58,7 +58,9 @@ impl AccountSyncManager {
                 .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
                 .await
         {
-            warn!("启动恢复自建 STUN 站点与中继 QAD 提示失败：{err}");
+            warn!(
+                "Failed to restore the self-hosted STUN sites and relay QAD hints at startup: {err}"
+            );
         }
     }
 
@@ -78,7 +80,7 @@ impl AccountSyncManager {
             .apply_relay_policy_with_hint(policy, hint)
             .await
         {
-            warn!("应用自建 STUN 站点与中继 QAD 提示失败：{err}");
+            warn!("Failed to apply the self-hosted STUN sites and relay QAD hints: {err}");
         }
     }
 
@@ -88,10 +90,10 @@ impl AccountSyncManager {
         let _sync_guard = self.sync_lock.lock().await;
         let (sess, expected_gen) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let sess = guard
-                .session
-                .clone()
-                .ok_or_else(|| "请先登录自建服务器账号后再同步设备".to_owned())?;
+            let sess = guard.session.clone().ok_or_else(|| {
+                "Please sign in to your self-hosted server account before syncing devices"
+                    .to_owned()
+            })?;
             (sess, self.session_generation.load(Ordering::SeqCst))
         };
 
@@ -131,13 +133,17 @@ impl AccountSyncManager {
             .register_device(&sess.server_url, &sess.token, &reg_req)
             .await?;
         if self.session_generation.load(Ordering::SeqCst) != expected_gen {
-            debug!("账号本机注册响应到达时登录会话已切换，已丢弃旧代次结果");
+            debug!(
+                "The sign-in session switched before the account device registration response arrived; dropped the old generation result"
+            );
             return Ok(0);
         }
 
         let cloud_resp = self.api.list_devices(&sess.server_url, &sess.token).await?;
         if !self.merge_cloud_devices(expected_gen, &cloud_resp).await? {
-            debug!("账号设备清单响应属于已过期会话代次，已丢弃");
+            debug!(
+                "The account device list response belongs to an expired session generation; dropped"
+            );
             return Ok(0);
         }
         self.apply_effective_access_policy()?;
@@ -190,12 +196,12 @@ impl AccountSyncManager {
                             .await
                         {
                             if err.contains("unauthorized") {
-                                warn!("30s 心跳检测到账号会话令牌已失效，自动切回未登录态：{err}");
+                                warn!("The 30s heartbeat found the account session token expired; switched back to signed out automatically: {err}");
                                 if let Err(clear_err) = mgr
                                     .clear_local_session_if_generation(expected_gen)
                                     .await
                                 {
-                                    warn!("心跳失效会话清理本地凭据失败：{clear_err}");
+                                    warn!("Failed to clear local credentials of the session expired by heartbeat: {clear_err}");
                                 }
                                 break;
                             }
@@ -203,11 +209,11 @@ impl AccountSyncManager {
                                 let _ = mgr.register_local_and_sync().await;
                                 continue;
                             }
-                            debug!("自建服务器 30s 心跳上报失败：{err}");
+                            debug!("Self-hosted server 30s heartbeat report failed: {err}");
                             continue;
                         }
                         if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
-                            debug!("心跳成功响应到达时账号会话已切换，停止旧心跳循环");
+                            debug!("The account session switched before the heartbeat success response arrived; stopping the old heartbeat loop");
                             break;
                         }
 
@@ -229,18 +235,18 @@ impl AccountSyncManager {
                                 }
                             }
                             Err(err) if err.contains("unauthorized") => {
-                                warn!("心跳设备同步检测到账号令牌失效，自动切回未登录态：{err}");
+                                warn!("Heartbeat device sync found the account token expired; switched back to signed out automatically: {err}");
                                 drop(_sync_guard);
                                 if let Err(clear_err) = mgr
                                     .clear_local_session_if_generation(expected_gen)
                                     .await
                                 {
-                                    warn!("心跳失效会话清理本地凭据失败：{clear_err}");
+                                    warn!("Failed to clear local credentials of the session expired by heartbeat: {clear_err}");
                                 }
                                 break;
                             }
                             Err(err) => {
-                                debug!("心跳拉取账号设备清单失败：{err}");
+                                debug!("Heartbeat failed to fetch the account device list: {err}");
                             }
                         }
                     }
@@ -278,10 +284,10 @@ impl AccountSyncManager {
                     .await
                 {
                     Ok(()) => Err(format!(
-                        "清除本地加密 Vault 账号会话失败（已写入注销墓碑）：{delete_err}"
+                        "Failed to clear the local encrypted Vault account session (sign-out tombstone written): {delete_err}"
                     )),
                     Err(marker_err) => Err(format!(
-                        "清除本地加密 Vault 账号会话失败：{delete_err}；写入注销墓碑也失败：{marker_err}"
+                        "Failed to clear the local encrypted Vault account session: {delete_err}; writing the sign-out tombstone also failed: {marker_err}"
                     )),
                 }
             }
@@ -290,7 +296,7 @@ impl AccountSyncManager {
             (Ok(()), Ok(())) => Ok(true),
             (Err(policy_err), Ok(())) => Err(policy_err),
             (Ok(()), Err(vault_err)) => Err(vault_err),
-            (Err(policy_err), Err(vault_err)) => Err(format!("{policy_err}；{vault_err}")),
+            (Err(policy_err), Err(vault_err)) => Err(format!("{policy_err}; {vault_err}")),
         }
     }
 
@@ -356,14 +362,16 @@ impl AccountSyncManager {
                 nat_discovery: health.nat_discovery.clone(),
             })
             .unwrap_or_default();
-        let encoded =
-            serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
+        let encoded = serde_json::to_vec(&stored)
+            .map_err(|err| format!("Failed to encode the account session: {err}"))?;
         let installed_gen = {
             let _op_guard = self.session_op_lock.lock().await;
             self.vault
                 .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
                 .await
-                .map_err(|err| format!("写入加密 Vault 账号会话失败：{err}"))?;
+                .map_err(|err| {
+                    format!("Failed to write the account session to the encrypted Vault: {err}")
+                })?;
             let installed_gen = {
                 let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.session = Some(stored);
@@ -477,11 +485,13 @@ impl AccountSyncManager {
                     .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
                     .await
                 {
-                    warn!("持久化刷新后的自建中继 QAD 元信息至加密 Vault 失败：{err}");
+                    warn!(
+                        "Failed to persist the refreshed self-hosted relay QAD metadata to the encrypted Vault: {err}"
+                    );
                 }
             }
             Err(err) => {
-                warn!("编码刷新后的账号会话 JSON 失败：{err}");
+                warn!("Failed to encode the refreshed account session JSON: {err}");
             }
         }
     }
@@ -575,7 +585,7 @@ impl AccountSyncManager {
                             ..nndesk_infrastructure::HostServiceConfigPatch::default()
                         });
                     }
-                    info!(%relay_url, "已从默认 N0 自动切换并持久化为自建中继");
+                    info!(%relay_url, "Switched automatically from the default N0 to the self-hosted relay and saved it");
                 }
             }
             RelayPolicy::Custom(existing) if urls_contain_relay(existing, relay_url) => {

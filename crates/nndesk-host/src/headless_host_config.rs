@@ -277,12 +277,15 @@ impl HeadlessHostRuntime {
             return;
         }
         let reason = if want {
-            "nnDesk 活跃远程会话期间保持宿主机唤醒与屏幕点亮"
+            "nnDesk keeps the host awake with the screen on during active remote sessions"
         } else {
-            "nnDesk 全部远程会话已断开"
+            "All nnDesk remote sessions have disconnected"
         };
         if let Err(err) = inhibitor.set_inhibited(want, reason) {
-            warn!(want, "同步无头被控端防休眠状态失败：{err}");
+            warn!(
+                want,
+                "Failed to sync the headless host sleep prevention state: {err}"
+            );
         }
     }
 }

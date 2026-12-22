@@ -9,7 +9,7 @@ pub(crate) fn authorized_catalog<T>(
 ) -> Result<T, AppError> {
     if !full_control {
         return Err(AppError::PermissionDenied(
-            "观看模式不能查询单应用目录".to_owned(),
+            "View-only mode cannot query the single app directory".to_owned(),
         ));
     }
     enumerate()
