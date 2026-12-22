@@ -660,6 +660,84 @@ begin
   end;
 end;
 
+// 幂等配置单条 Windows 防火墙入站放行规则（先按同名清理防升级重复堆叠，仅放行 private,domain）。
+procedure EnsureInboundFirewallRule(const RuleName, ProgramPath, Protocol: String);
+var
+  NetshExe: String;
+  ResultCode: Integer;
+begin
+  NetshExe := ExpandConstant('{sys}\netsh.exe');
+  if not FileExists(NetshExe) then
+  begin
+    Log('netsh.exe not found; skipping firewall rule: ' + RuleName);
+    Exit;
+  end;
+
+  ResultCode := 0;
+  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s"', [RuleName]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  ResultCode := -1;
+  if (not Exec(
+        NetshExe,
+        Format(
+          'advfirewall firewall add rule name="%s" dir=in action=allow program="%s" protocol=%s profile=private,domain enable=yes',
+          [RuleName, ProgramPath, Protocol]
+        ),
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      )) or (ResultCode <> 0) then
+  begin
+    Log(Format('Failed to add Windows Firewall rule "%s" (exitCode=%d)', [RuleName, ResultCode]));
+  end;
+end;
+
+// 幂等移除单条由安装包创建的 Windows 防火墙入站放行规则。
+procedure RemoveInboundFirewallRule(const RuleName: String);
+var
+  NetshExe: String;
+  ResultCode: Integer;
+begin
+  NetshExe := ExpandConstant('{sys}\netsh.exe');
+  if not FileExists(NetshExe) then
+    Exit;
+
+  ResultCode := 0;
+  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s"', [RuleName]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+// 安装完成后幂等放行 nnDesk.exe 与 nndesk-host.exe 在 Private/Domain 网络下的 TCP/UDP 入站流量，
+// 避免后台系统服务因无弹窗提示被 Windows 防火墙静默拦截局域网直连（DirectLan）。
+procedure EnsureAppFirewallRules();
+var
+  AppExe: String;
+  HostExe: String;
+begin
+  AppExe := ExpandConstant('{app}\{#MyAppExeName}');
+  HostExe := ExpandConstant('{app}\{#MyHostExeName}');
+
+  if FileExists(AppExe) then
+  begin
+    EnsureInboundFirewallRule('nnDesk Desktop (TCP-In)', AppExe, 'TCP');
+    EnsureInboundFirewallRule('nnDesk Desktop (UDP-In)', AppExe, 'UDP');
+  end;
+  if FileExists(HostExe) then
+  begin
+    EnsureInboundFirewallRule('nnDesk Host Service (TCP-In)', HostExe, 'TCP');
+    EnsureInboundFirewallRule('nnDesk Host Service (UDP-In)', HostExe, 'UDP');
+  end;
+end;
+
+// 卸载时清理安装包创建的 nnDesk / nndesk-host 防火墙入站放行规则。
+procedure RemoveAppFirewallRules();
+begin
+  RemoveInboundFirewallRule('nnDesk Desktop (TCP-In)');
+  RemoveInboundFirewallRule('nnDesk Desktop (UDP-In)');
+  RemoveInboundFirewallRule('nnDesk Host Service (TCP-In)');
+  RemoveInboundFirewallRule('nnDesk Host Service (UDP-In)');
+end;
+
 // 安装主生命周期钩子：进入实际安装阶段才记录安装状态、停服、清理旧版并准备宿主二进制，
 // 避免可取消的预扫描提前删除或暂存运行中的文件；准备失败则保留宿主，只升级主客户端。
 // 服务启动统一收敛在 [Run] 阶段执行 `nndesk-host.exe --install-service`，避免重复启动竞态。
@@ -674,6 +752,11 @@ begin
       WasHostServiceRunning := False;
     CleanupLegacyPerUserInstall();
     SkipHostBinaryInstall := not PrepareHostBinaryForInstall();
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    if not ShouldSkipHostService() then
+      EnsureAppFirewallRules();
   end;
 end;
 
@@ -712,6 +795,9 @@ begin
         Log(Format('nndesk-host.exe --uninstall-service failed or returned non-zero (exitCode=%d)', [ResultCode]));
       end;
     end;
+
+    if not ShouldSkipHostService() then
+      RemoveAppFirewallRules();
 
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NNDesk');
     RegDeleteValue(HKEY_LOCAL_MACHINE, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NNDesk');
