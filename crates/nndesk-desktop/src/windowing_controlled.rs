@@ -322,15 +322,15 @@ pub(super) fn sync_incoming_host_banner(
                 warn!("被控胶囊窗配置或定位失败，移除隐藏窗口并回退主控台断开入口");
                 window.remove_window();
                 let _ = failure_tx.send(WindowCommand::OpenBeingControlledConsole);
-                return;
-            }
-            #[cfg(windows)]
-            {
-                window.bounds_changed(_cx);
-                if !show_host_controlled_banner_window_no_activate(window) {
-                    warn!("被控胶囊窗延迟显示失败，移除窗口并回退主控台断开入口");
-                    window.remove_window();
-                    let _ = failure_tx.send(WindowCommand::OpenBeingControlledConsole);
+            } else {
+                #[cfg(windows)]
+                {
+                    window.bounds_changed(_cx);
+                    if !show_host_controlled_banner_window_no_activate(window) {
+                        warn!("被控胶囊窗延迟显示失败，移除窗口并回退主控台断开入口");
+                        window.remove_window();
+                        let _ = failure_tx.send(WindowCommand::OpenBeingControlledConsole);
+                    }
                 }
             }
         });
