@@ -121,6 +121,13 @@ opt-level = 3
 [profile.dev.package.openh264]
 opt-level = 3
 
+# openh264 只是 Rust 封装，真正的 C 编解码器由 openh264-sys2 编译，必须单独开启优化。
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.dev.package.nndesk-media]
+opt-level = 3
+
 [profile.dev.package.opus1]
 opt-level = 3
 
